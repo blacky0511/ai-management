@@ -1,0 +1,134 @@
+{
+  "use": "후보 미술 18종. 기준 실행판은 work/assets, 확정 사진과 기준은 reference.",
+  "assets": [
+    {
+      "role": "배경 후보",
+      "name": "성벽 광장",
+      "file": "art/scenes/plaza.webp",
+      "bytes": 583162
+    },
+    {
+      "role": "배경 후보",
+      "name": "인쇄 공방",
+      "file": "art/scenes/press.webp",
+      "bytes": 219760
+    },
+    {
+      "role": "배경 후보",
+      "name": "월 시나 기록청",
+      "file": "art/scenes/records.webp",
+      "bytes": 200946
+    },
+    {
+      "role": "배경 후보",
+      "name": "마레 철도항",
+      "file": "art/scenes/port.webp",
+      "bytes": 219376
+    },
+    {
+      "role": "배경 후보",
+      "name": "엘빈 본부",
+      "file": "art/scenes/command.webp",
+      "bytes": 193308
+    },
+    {
+      "role": "투명 주민",
+      "name": "한지",
+      "file": "art/npcs/hange.png",
+      "bytes": 351654
+    },
+    {
+      "role": "투명 주민",
+      "name": "아르민",
+      "file": "art/npcs/armin.png",
+      "bytes": 301746
+    },
+    {
+      "role": "투명 주민",
+      "name": "미카사",
+      "file": "art/npcs/mikasa.png",
+      "bytes": 294806
+    },
+    {
+      "role": "투명 주민",
+      "name": "엘빈",
+      "file": "art/npcs/erwin.png",
+      "bytes": 364293
+    },
+    {
+      "role": "투명 주민",
+      "name": "연락병",
+      "file": "art/npcs/courier.png",
+      "bytes": 319275
+    },
+    {
+      "role": "소품 SVG",
+      "name": "말풍선",
+      "file": "art/ui/speech-bubble.svg",
+      "bytes": 217
+    },
+    {
+      "role": "소품 SVG",
+      "name": "이름표",
+      "file": "art/ui/nameplate.svg",
+      "bytes": 238
+    },
+    {
+      "role": "소품 SVG",
+      "name": "업무 수첩",
+      "file": "art/ui/field-notebook.svg",
+      "bytes": 463
+    },
+    {
+      "role": "소품 SVG",
+      "name": "대표의 가방",
+      "file": "art/ui/satchel.svg",
+      "bytes": 422
+    },
+    {
+      "role": "소품 SVG",
+      "name": "엘빈의 봉투",
+      "file": "art/ui/sealed-envelope.svg",
+      "bytes": 346
+    },
+    {
+      "role": "소품 SVG",
+      "name": "성문 방문증",
+      "file": "art/ui/visitor-pass.svg",
+      "bytes": 388
+    },
+    {
+      "role": "소품 SVG",
+      "name": "길 표지",
+      "file": "art/ui/way-sign.svg",
+      "bytes": 301
+    },
+    {
+      "role": "소품 SVG",
+      "name": "황동종",
+      "file": "art/ui/brass-bell.svg",
+      "bytes": 359
+    }
+  ],
+  "reference": [
+    "reference/01-plaza-target.png",
+    "reference/02-gate-original.png",
+    "reference/03-ledger-layout.jpg",
+    "reference/04-gate-before.jpg",
+    "docs/art-direction.md",
+    "reference/baseline-offline.html",
+    "docs/font-sources.json",
+    "art/masters/scenes-4up.png",
+    "art/masters/npcs-5up.png",
+    "art/masters/plaza-approved-style.png",
+    "art/masters/previous-rooms-4up.png"
+  ],
+  "fonts": [
+    "gal-bold.woff2",
+    "gal-regular.woff2",
+    "paper-bold.woff2",
+    "paper-regular.woff2",
+    "pret-variable.woff2"
+  ],
+  "oneFontAtATime": true
+}

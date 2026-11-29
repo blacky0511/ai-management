@@ -1,0 +1,8 @@
+{
+  "message": "[TERMINAL-POPUP-IDBANK-EVIDENCE-20261124 / 동일 팝업 조사 후속·기존 기록 대조만] HQ가 SelfMarketingWatchdog→wscript 실행기 796B 및 17:42:03~17:45:22 관측로그 4592B를 확인했습니다. 그 구성요소의 관측 단계만 확인되었고 전체 팝업 해결은 아닙니다. 다음 한 건: 기존 popup-next-cycle.log의 17:41:15 Windows Terminal 이벤트를, 당시 콘솔 PID/부모PID·기존 예약작업 이벤트/기존 명령줄 기록과 대조하여 IDBANK_sync_fast 또는 IDBANK_pipeline 중 어느 진입점인지 확정/상관관계/unknown을 구분해주세요. 현재 둘은 PowerShell 직접 실행입니다. 이미 정확한 대조 근거가 있으면 재조사하지 말고 위치만 회신. 없으면 ai-management/reports/terminal-popup-20261124/IDBANK-REMAINING-EVIDENCE.md에 근거와 미확인을 짧게 남기세요. 창 생성 경로의 기존 기록 읽기·문서만 허용: IDBANK 동기화·파이프라인 실행/설치/데이터·계정 작업, 새 추적기 기동, 이벤트로그 활성화, 코드/예약작업/실행기 설정 변경, 서비스 기동·중단·재시작, 모델 변경·유료 호출·push 모두 금지. 시간 일치만으로 인과나 완전 해결을 확정하지 마세요.",
+  "task": "TERMINAL-POPUP-IDBANK-EVIDENCE-20261124",
+  "status": "queue_accepted_receipt_unconfirmed",
+  "to": "JXC9rLFtP5ozw5BB",
+  "maxSends": 1,
+  "recordedAt": "2026-11-24T17:58:34.1119173+09:00"
+}

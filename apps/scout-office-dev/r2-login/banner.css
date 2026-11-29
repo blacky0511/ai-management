@@ -1,0 +1,19 @@
+/* Keep the full salute above the form, including on a narrow or zoomed screen. */
+main {
+  width: min(100%, 42rem);
+  padding: 0;
+}
+.login-banner {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 1.2rem 1.2rem 0 0;
+}
+.login-fields {
+  width: min(100%, 29rem);
+  margin-inline: auto;
+  padding: clamp(1rem, 3vw, 1.65rem) clamp(1.15rem, 4vw, 2.2rem) clamp(1.25rem, 3vw, 1.8rem);
+}
+@media (max-width: 30rem) {
+  body { padding: .75rem; }
+}

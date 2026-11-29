@@ -1,0 +1,33 @@
+# Local runtime state and generated caches
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.db
+**/*.db-*
+**/*.log
+**/*.err
+**/test-runs/
+**/pilot-runs/
+**/data/
+
+# Generated installers and release archives
+**/*.exe
+**/*.zip
+**/r2-admin-update/**/Scout*.exe
+**/r2-admin-update-staff/**/Scout*.exe
+**/r2-admin-update-staff-recovery/**/Scout*.exe
+
+# Historical evidence payloads and generated reports
+/reports/
+/codex-design-handoff/design-preview/
+/codex-design-handoff/design-release/*
+!/codex-design-handoff/design-release/city-hq-c5c430757ddc/
+!/codex-design-handoff/design-release/city-hq-c5c430757ddc/**
+
+# Local editor and OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

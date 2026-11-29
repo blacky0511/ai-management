@@ -1,0 +1,10 @@
+# gukbisil — 국비실(폰팜)
+
+- 위치: `C:\work\adspower_packet`
+- 포트: 18080(포털), 18081(팜 API)
+- 기동: `python -m ops.manual_naver --port 18080`
+- 데이터: `~/.adspower_packet/manual_naver/portal.db` — 174,356계정 (2026-11-20 확인)
+- 현재: 기존 실측 DOWN. 기동은 A-02 거부(범주 외 종결), 승인 대기나 실행 대상이 아님.
+- 완료 판정: 18080·18081 LISTEN + portal.db 계정수 174,356 유지
+- 주의: `.env`의 PORT=18080·FARM_API_PORT=18081은 구 PC에서 8080을 Java가 써서 바꾼 값. 이 PC에서 임의 변경 금지.
+- 현행 배정: 방 신설·지시·기동 없음. 과거 완료 판정 수치는 실행 허가가 아님. `hq/teams/gukbisil.md` 참조.

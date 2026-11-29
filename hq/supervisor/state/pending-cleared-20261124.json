@@ -1,0 +1,24 @@
+{
+  "clearedAt": "2026-11-24 04:19:26",
+  "reason": "HQ 실측으로 완료 확인. 감시견 pending 잔재 제거.",
+  "items": [
+    {
+      "session": "s472hRORELasBNaV",
+      "name": "셀프배포",
+      "task": "미커밋 220건 분류표 + commit-ready만 커밋 + 보호파일 해시 검증",
+      "evidence": "커밋 0d4762a docs(ops): 전체 작업트리 분류와 보호 해시 검증"
+    },
+    {
+      "session": "ay2JA1tN9NXzblBD",
+      "name": "쿠팡파트너스",
+      "task": "대시보드 /api/dashboard/summary 500 읽기전용 RCA (재시작/DB쓰기/커밋 금지)",
+      "evidence": "docs/DASHBOARD-500-RCA.md 107,300B (01:05)"
+    },
+    {
+      "session": "EYR9TVdHpC7ZLpwW",
+      "name": "팀장3",
+      "task": "셀프배포 실발행 검증 지시문 작성",
+      "evidence": "실발행 검증 완료 post_id 230426 HTTP 200"
+    }
+  ]
+}

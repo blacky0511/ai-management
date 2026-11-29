@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "paused": true,
+  "requestedBy": "representative",
+  "requestedInSession": "5qn9cSya8HkeQeez",
+  "recordedAt": "2026-11-24T10:01:02.015Z",
+  "scope": "HQ supervision only: watchdog, team tours, periodic and morning HQ status reports",
+  "routinesPausedByThisRequest": [
+    {
+      "id": "l2MEOq9IYy5lFYNL",
+      "name": "팀장 순회 확인 (10분)",
+      "status": "paused",
+      "rrule": "DTSTART;TZID=Asia/Seoul:20261123T214500\nRRULE:FREQ=MINUTELY;INTERVAL=10",
+      "nextRunAt": null
+    },
+    {
+      "id": "s5mdTWFYtHwifQJR",
+      "name": "총괄 3시간 보고",
+      "status": "paused",
+      "rrule": "DTSTART;TZID=Asia/Seoul:20261123T213000\nRRULE:FREQ=HOURLY;INTERVAL=3",
+      "nextRunAt": null
+    },
+    {
+      "id": "OeVjQPRL1Yq8W1Ue",
+      "name": "총괄 아침 상태 브리핑",
+      "status": "paused",
+      "rrule": "DTSTART:20261120T184706\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      "nextRunAt": null
+    }
+  ],
+  "alreadyPausedMonitorRoutine": {
+    "id": "FgN31jOOauCpKbPD",
+    "name": "크로미움150 빌드 진행 점검",
+    "status": "paused"
+  },
+  "scheduledTask": {
+    "name": "HQ-Supervisor-Watchdog",
+    "state": "Disabled",
+    "settingsEnabled": false,
+    "backup": "hq/supervisor/state/monitoring-pause-20261124/HQ-Supervisor-Watchdog.before.xml"
+  },
+  "runningHqMonitorChildren": 0,
+  "teamLeadStatuses": {
+    "team1": "idle",
+    "team2": "idle",
+    "team3": "idle"
+  },
+  "resumeOnlyOnExplicitUserRequest": true,
+  "queuedOldMonitorEvents": "Do not turn automatic events into new inspection, reassignment, retries or reports while paused",
+  "unchanged": [
+    "project business workers and development tasks",
+    "project-specific routines",
+    "HQ-Board-KeepAlive",
+    "HQ-Relay-Inbox",
+    "SelfMarketingWatchdog"
+  ],
+  "resumeGuide": "On explicit request only, restore the three paused routines to their prior active status and enable the existing HQ-Supervisor-Watchdog task. Do not automatically resume the already-paused Chromium monitor."
+}

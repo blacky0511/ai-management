@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="ko" data-typeface="paper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>성벽도시의 귀환종 · 견본 017</title>
+<link rel="stylesheet" href="style.css">
+<script src="crews.js" defer></script>
+<script src="shops.js" defer></script>
+<script src="casebook.js" defer></script>
+<script src="board-snapshot.js" defer></script>
+<script src="internal-case.js" defer></script>
+<script src="game.js" defer></script>
+</head>
+<body>
+<main>
+<section id="gate" aria-labelledby="title">
+ <header class="mast"><span class="seal" aria-hidden="true"></span><strong>조사병단 사령부</strong><div class="mast-actions"><button id="typeGateOpen" aria-haspopup="dialog" aria-controls="typePanel">서체 비교</button><button id="creditsOpen">출처 안내</button></div></header>
+ <aside id="fieldDispatch" aria-labelledby="dispatchTitle">
+  <header><h2 id="dispatchTitle" tabindex="-1">엘빈의 전언</h2><small>견본 017 · 모의 업무</small></header>
+  <div id="dispatchBody"></div><button type="button" data-latest-order hidden></button>
+ </aside>
+ <div class="gate-layout">
+  <figure class="gate-frame"><div class="projection"><img id="gateStill" src="assets/gate-still.webp" width="1080" height="611" alt="노을 아래 마주 선 한지와 리바이"></div><figcaption><span>성문 앞에서</span><i aria-hidden="true"></i><span>한지와 리바이</span></figcaption></figure>
+  <div class="invitation"><p class="eyebrow">초대받은 대표님께</p><h1 id="title">성벽도시의<br> 귀환종</h1><p class="intro">성문 안 연병장에 대원들이 모였습니다.<br> 원정 의뢰는 엘빈 스미스 단장에게 전하세요.</p><div class="pass"><div><small>성문 방문증</small><strong>대표 방문객</strong></div><span>견본 017</span></div><button class="enter" id="enter">광장 입장 <span aria-hidden="true">⟶</span></button></div>
+ </div>
+</section>
+<section id="world" hidden aria-labelledby="placeTitle">
+ <header class="world-top"><a href="../design-preview/forest-command/index.html" class="forest-back">숲속 지휘소</a><button id="leave">← 성문</button><div class="place-sign"><small id="placeKind" hidden></small><h1 id="placeTitle" tabindex="-1" aria-describedby="placeKind">성벽 광장</h1></div><div class="tools"><button id="typeWorldOpen" aria-haspopup="dialog" aria-controls="typePanel">서체 비교</button><button id="bagOpen">가방</button><button id="rosterOpen" aria-haspopup="dialog" aria-controls="panel">인물 수첩</button><button id="notesOpen" aria-haspopup="dialog" aria-controls="panel">업무 수첩</button><button id="messageOpen">엘빈의 의뢰 기록</button></div></header>
+ <div class="travel-layout">
+ <section id="assembly" aria-labelledby="assemblyTitle" hidden>
+  <aside class="duty-board" aria-labelledby="dutyTitle">
+   <header class="board-heading"><div><small>조사병단 사령부</small><h2 id="dutyTitle" tabindex="-1">업무판</h2></div><button type="button" id="crewJump">대원 보기 ↓</button></header>
+   <p id="boardDate"></p>
+   <section class="board-brief" aria-labelledby="briefTitle"><h3 id="briefTitle">엘빈의 전언</h3><p id="boardDispatch"></p><small>실제 의뢰 창구 · 텔레그램 엘빈 방</small></section>
+   <dl id="boardSummary" aria-label="시험 A 운영 현황"></dl>
+   <button id="pressProofOpen" type="button" aria-controls="dutyInspector"><span id="pressProofFace" class="face-medallion" aria-hidden="true"></span><span><strong>장 키르슈타인</strong><small>셀프배포 · 업무 기록 열기 →</small></span></button>
+   <details class="training-records"><summary>로컬 연습·시험 기록</summary><p id="internalCaseStatus" role="status" hidden></p><div id="dutyGroups"></div></details>
+  </aside>
+  <div class="assembly-yard">
+   <header class="yard-title"><h2 id="assemblyTitle">조사병단 광장</h2><p id="assemblyCount"></p></header>
+   <div class="officer-posts"><div id="commandLine" class="command-line" role="group" aria-label="본부 상주 리바이와 엘빈"></div><div id="researchLine" role="group" aria-label="연구동 한지"></div></div>
+   <div id="projectLine" class="project-line" role="group" aria-label="프로젝트별 올인원 담당자"></div>
+   <div id="cadetLine" class="cadet-line" role="group" aria-label="104기 동기"></div>
+  </div>
+  <aside id="commandDesk" class="assembly-desk" aria-labelledby="deskTitle"><small>조사병단 지휘 본부</small><h2 id="deskTitle">단장의 작전탁</h2>
+   <p>단장이 리바이의 의견을 듣습니다. 둘의 회의로도 결론이 나지 않으면 연구동의 한지를 부릅니다.</p><button id="deskOrder" class="ink-action">엘빈에게 연습 의뢰</button><button id="modelOpen">코드 업무 모델 설정</button>
+   <details class="old-log"><summary>이전 검수 시험 기록</summary><div id="caseLinks"></div></details><button type="button" id="parallelOpen">한 직원의 병렬 업무 보기 →</button>
+  </aside>
+  <aside id="dutyInspector" class="assembly-desk" aria-labelledby="dutyName" hidden>
+   <small>대원 업무 기록</small><div class="duty-person"><span id="dutyFace" class="face-medallion" aria-hidden="true"></span><h2 id="dutyName" tabindex="-1"></h2></div><p id="dutyScope"></p>
+   <section id="operatingProof" aria-label="시험 A 운영 근거" hidden></section><details id="dutyArchive"><summary>로컬 연습·시험 기록</summary><div id="dutyHistory"></div></details><button id="dutyRoom" type="button">작업장 방문</button>
+   <button id="dutyBack" type="button">단장의 작전탁으로</button>
+  </aside>
+ </section>
+ <nav id="routes" aria-label="장소 이동"><button data-place="plaza">전체 직원</button><button id="plazaWalk">광장 산책</button><button id="streetJump" aria-controls="streetAtlas">프로젝트 거리 ↗</button><button data-place="press">보급 인쇄소</button><span class="shared-routes" role="group" aria-label="공용 거점"><small aria-hidden="true">공용 거점</small><button data-place="records">병단 기록청</button><button data-place="port">병단 보급항</button></span><button data-place="command">엘빈 본부</button></nav>
+ <div class="stage" id="stage"><div class="map" id="map"><img id="terrain" alt="" hidden><div class="map-empty" id="mapEmpty">지도를 불러오지 못했어요.<br><small>길 안내로 주민과 소품을 만날 수 있어요.</small></div><div id="hotspots"></div></div>
+ <section id="dialogue" class="dialogue" tabindex="-1" aria-labelledby="speaker"><header><span id="speakerFace" class="face-medallion" aria-hidden="true" hidden></span><strong id="speaker">현장 안내</strong><span id="topic" hidden></span><button id="endTalk" aria-label="관찰 기록 닫기" hidden>×</button></header><p id="speech" aria-live="polite">어디부터 둘러볼까요?</p><div class="speech-actions"><button id="next">계속 →</button><button id="evidence">근거 보기</button><button id="memo">수첩에 메모</button></div></section></div>
+ <footer class="field-footer"><details class="directions"><summary>길 안내</summary><div id="accessiblePaths" aria-label="주민과 소품 길찾기"></div></details><small id="fieldCaption">견본 017 · 모의 탐방</small><label class="scenery-control"><input id="scenery" type="checkbox"> 풍경만</label></footer>
+ <section id="streetAtlas" aria-labelledby="streetTitle" hidden>
+  <header class="atlas-heading"><div><h2 id="streetTitle" tabindex="-1">광장의 프로젝트 거리</h2><p id="projectLegend"></p></div><span aria-hidden="true" class="compass-rose">✥</span></header>
+  <div id="districts"></div>
+  <section id="reserveGrounds" aria-labelledby="reserveTitle"><div><h3 id="reserveTitle">예비 팀 준비실</h3><p>프로젝트 미배정 · 성벽 외곽에서 다음 배정을 기다리는 팀을 만나보세요.</p></div></section>
+ </section></div>
+</section>
+</main>
+<template id="commissionTemplate">
+ <form id="orderForm" class="commission-form">
+  <p class="folio-id">현재 탐방에만 보관하는 모의 의뢰</p><h3>단장에게 의뢰</h3>
+  <label for="orderProject">담당 프로젝트</label><select id="orderProject"></select>
+  <label for="orderText">대표의 요청</label><textarea id="orderText" required maxlength="400" rows="2" placeholder="이번에 맡길 일을 적으세요."></textarea>
+  <label for="orderRoute">연습할 회의 상황</label><select id="orderRoute"><option value="agree">첫 의견 일치</option><option value="settle">2인 회의에서 합의</option><option value="escalate">이견 지속 · 한지 소집</option></select>
+  <details id="orderModelOptions"><summary>이번 코드 업무의 모델</summary>
+   <label class="override-choice"><input id="overrideModels" type="checkbox"> 이번 의뢰에만 다른 조합 사용</label>
+   <p class="fine" id="orderDefault"></p><div class="model-options" id="orderModelFields" hidden></div>
+  </details>
+  <button class="ink-action" type="submit">연습 의뢰 접수</button>
+ </form><div id="orderReceipt"></div>
+ <details class="specimen-options"><summary>견본 017 · 시안 수신 방식</summary><form id="commissionForm" class="commission-form">
+  <fieldset><legend>엘빈에게 맡길 방식</legend>
+   <div class="delivery-choices">
+    <label><input type="radio" name="delivery" value="draft" checked><span>시안 먼저</span></label>
+    <label><input type="radio" name="delivery" value="final"><span>완성본 요청</span></label>
+   </div>
+  </fieldset>
+  <p id="deliveryHint" class="fine"></p>
+  <label class="brief-label" for="commissionMemo">대표 메모 <small>선택</small></label>
+  <textarea id="commissionMemo" maxlength="240" rows="2" placeholder="엘빈에게 전할 내용을 적으세요."></textarea>
+  <button type="submit" class="ink-action" id="saveCommission"></button>
+  <p id="commissionStatus" role="status"></p>
+  <small class="session-scope">견본 017 · 모의 의뢰는 이 탐방에서만 보관합니다.</small>
+ </form></details>
+</template>
+<dialog id="panel" aria-labelledby="panelTitle"><header><h2 id="panelTitle"></h2><button id="panelClose" aria-label="창 닫기">닫기 ×</button></header><div id="panelBody"></div></dialog>
+<dialog id="typePanel" aria-labelledby="typeTitle" aria-describedby="typeNote">
+ <header><h2 id="typeTitle">서체 비교</h2><button id="typeClose" aria-label="서체 비교 닫기">닫기 ×</button></header>
+ <div class="type-choices" role="group" aria-label="화면 전체 서체">
+  <button type="button" data-font-choice="paper" aria-pressed="true">페이퍼로지</button>
+  <button type="button" data-font-choice="pret" aria-pressed="false">프리텐다드</button>
+  <button type="button" data-font-choice="gal" aria-pressed="false">갈무리11</button>
+ </div>
+ <section class="type-sample" aria-label="동일 문구 서체 견본">
+  <h3>성벽도시의 귀환종</h3>
+  <p>본부 · 리바이 · 부총괄</p>
+  <p>원본을 찾고, 오늘의 기록을 남겨요.</p>
+  <span class="type-badge">견본 017 · 18,000원 · GATE 01</span>
+  <button type="button" id="typeSampleButton">기록 확인 · 견본 버튼</button>
+  <p id="typeSampleStatus" role="status">같은 문구로 글자의 인상을 비교하세요.</p>
+ </section>
+ <p id="typeStatus" role="status"></p>
+ <p id="typeNote">숲 UI의 원본 글꼴은 미확인입니다. 프리텐다드는 상품 상세페이지 작업지시에서만 확인됐으며, 갈무리11은 게임풍 비교 후보입니다. 페이퍼로지는 현재 계열입니다.</p>
+ <p class="fine">선택한 한 가족을 모든 화면에 적용합니다. 이미지 속 원본 글자는 바뀌지 않습니다. 저장이 허용되면 다음 방문에도 선택을 기억합니다.</p>
+</dialog>
+</body>
+</html>

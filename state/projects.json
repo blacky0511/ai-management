@@ -1,0 +1,185 @@
+{
+  "updated": "2026-11-20 18:45:49",
+  "schema": 1,
+  "scoutOfficeDesktop": {
+    "entry": "ScoutOffice.exe",
+    "release": "city-hq-c5c430757ddc",
+    "verifiedDate": "2026-11-29",
+    "verifiedWindowSizes": 7,
+    "foldDevice": "PC signed in to Tailscale; remote device connection not verified",
+    "elvinAutostart": "ScoutOffice-Elvin scheduled at Windows user logon",
+    "hostedLogin": "https://scout.andgivemarketing.com/login",
+    "hostedBoardOrigin": "127.0.0.1:17886; ScoutOffice-WebBoard-Origin at Windows user logon",
+    "hostedForestRelease": "city-hq-9149caa2b591",
+    "staffUpdateManifest": "B57053C5CC266A155F0109A5586579E38FAB7D4AC8136B2BE73E6DF57E5D18B1",
+    "staffUpdateApplied": "2026-11-29 KST: 운영 PC에 직원 모델·사고 강도·아바타 업데이트 적용. 기존 완료 마커는 복구 업데이터가 보존했고, 설치 매니페스트 해시가 일치함.",
+    "hostedLoginArtwork": "2026-11-29 03:01 KST: verified the supplied salute photograph above the sign-in form on the public login page, served as a 1440x620 WebP in product B19359E600B2.",
+    "hostedCheck": "2026-11-29 03:14 KST: the native ScoutOffice window was closed normally while the PC stayed on. The local board origin 17886 and bridge 17883 remained listening. After refresh, the public board still displayed both PC ledger tickets FOLD-UI-20261124-01:PILOT-71040934 and OF-9018805132-7. One additional web chat message sent after app close received one visible reply. Home laptop hardware was not directly tested."
+  },
+  "scoutOfficeTelegram": {
+    "verifiedDate": "2026-11-28",
+    "bot": "ErwinScoutOfficeBot",
+    "ownerPrivateChatPaired": true,
+    "state": "connected",
+    "pending": null,
+    "liveTrialA": 1,
+    "verifiedProjectOrder": {
+      "ticket": "OF-9018805132-7",
+      "project": "naver-shopping",
+      "worker": "sasha",
+      "verdict": "pass",
+      "origin": 7,
+      "reply": 8,
+      "finding": "원자료에 없는 A5 및 100매를 검수에서 놓침. 상품명 규격 대조 보강 후 로컬 반려 검증."
+    },
+    "verifiedTrial": {
+      "ticket": "FOLD-UI-20261124-01:PILOT-71040934",
+      "revision": 1,
+      "worker": "jean",
+      "reviewer": "team-3",
+      "acceptedBy": "elvin",
+      "file": "candidates.csv",
+      "sha256": "9e5132945ea1335fa57b6b4992e4d18c484d0f8892bbd47d5956005a1873444c",
+      "origin": 5,
+      "reply": 6
+    }
+  },
+  "projects": [
+    {
+      "id": "cpv2",
+      "ports": [
+        5055
+      ],
+      "note": "2026-11-19 23:03 기동. cache supervisor 동반 여부는 별도 확인 항목.",
+      "pc": "this",
+      "verify": "포트 LISTEN + /health 200",
+      "start": "deploy\\host\\host-server.ps1 (python -m host.app)",
+      "status": "RUNNING",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\coupang_partners_v2",
+      "health": "http://127.0.0.1:5055/health",
+      "name": "쿠파스(쿠팡파트너스 v2)"
+    },
+    {
+      "id": "selfpost",
+      "ports": [
+        31880
+      ],
+      "note": "2026-11-20 14:32 기동(PID 32272). worker 상태는 사장 확인값.",
+      "pc": "this",
+      "verify": "포트 LISTEN + worker 정상",
+      "start": "python -m uvicorn web.app:app --host 0.0.0.0 --port 31880 --workers 1",
+      "status": "RUNNING",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\selfpost_py",
+      "health": "http://127.0.0.1:31880/",
+      "name": "셀프배포"
+    },
+    {
+      "id": "haevi",
+      "ports": [
+        5010,
+        3012
+      ],
+      "note": "데이터 이전 완료(inventory.db 14,312행). 5010·3012는 ..\\reward_1(Next.js) 필요, 이 PC에 없음 -> A-04 승인 필요.",
+      "pc": "this",
+      "verify": "5010·3012 LISTEN",
+      "start": "Flask app.py(:5000) + 브리지 5010 + 웹 3012",
+      "status": "DOWN",
+      "path": "C:\\work\\adspower-global",
+      "health": "",
+      "name": "해비실"
+    },
+    {
+      "id": "autocomplete",
+      "ports": [
+        4011,
+        4012,
+        4013,
+        4014,
+        4015
+      ],
+      "note": "데이터 이전 완료(893/83,941/247). 기동은 A-03 승인 대기.",
+      "pc": "this",
+      "verify": "5개 포트 LISTEN",
+      "start": "워커 5개 기동(4011~4015)",
+      "status": "DOWN",
+      "path": "C:\\work\\naver_autocomplete",
+      "health": "",
+      "name": "자동완성"
+    },
+    {
+      "id": "gukbisil",
+      "ports": [
+        18080,
+        18081
+      ],
+      "note": "데이터 이전 완료(기존 기록). A-02는 범주 외로 거부·종결. 기동·공개 터널은 배정하지 않음(hq/APPROVALS.md).",
+      "pc": "this",
+      "verify": "18080·18081 LISTEN + portal.db 계정수 174,356 일치",
+      "start": "python -m ops.manual_naver --port 18080 (팜 API 18081)",
+      "status": "DOWN",
+      "path": "C:\\work\\adspower_packet",
+      "health": "http://127.0.0.1:18080/",
+      "name": "국비실(폰팜)"
+    },
+    {
+      "id": "place",
+      "ports": [],
+      "note": "산출물만 이전됨. 실행 단위 확인 필요.",
+      "pc": "this",
+      "verify": "이전 10파일 확인",
+      "start": "산출물 기반 실행(방 확인)",
+      "status": "UNKNOWN",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\naver-place-picture",
+      "health": "",
+      "name": "플레이스"
+    },
+    {
+      "id": "naver-shopping",
+      "ports": [],
+      "note": "이 PC에서 확인 불가. 항상 unknown 유지.",
+      "pc": "DESKTOP-BP6AUPM",
+      "verify": "구 PC에서만 확인 가능",
+      "start": "구 PC에서 가동",
+      "status": "UNKNOWN",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\naver_shopping_traffic",
+      "health": "",
+      "name": "네이버쇼핑 트래픽"
+    },
+    {
+      "id": "coupang-traffic",
+      "ports": [],
+      "note": "경로 미확인. 구 PC 담당 확인 필요.",
+      "pc": "DESKTOP-BP6AUPM",
+      "verify": "구 PC에서만 확인 가능",
+      "start": "구 PC",
+      "status": "UNKNOWN",
+      "path": "(미확인)",
+      "health": "",
+      "name": "쿠팡 트래픽"
+    },
+    {
+      "id": "website",
+      "ports": [],
+      "note": "미가동(인수인계 기준).",
+      "pc": "DESKTOP-BP6AUPM",
+      "verify": "구 PC에서만 확인 가능",
+      "start": "구 PC",
+      "status": "UNKNOWN",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\andgivemarketing_website",
+      "health": "",
+      "name": "웹사이트"
+    },
+    {
+      "id": "finance",
+      "ports": [],
+      "note": "학습 단계, 운영 항목 아님.",
+      "pc": "this",
+      "verify": "-",
+      "start": "-",
+      "status": "LEARNING",
+      "path": "C:\\Users\\앤기브마케팅\\workspace\\finance-study",
+      "health": "",
+      "name": "재테크"
+    }
+  ]
+}

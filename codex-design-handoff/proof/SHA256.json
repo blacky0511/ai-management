@@ -1,0 +1,282 @@
+[
+  {
+    "file": "ASSET-GUIDE.html",
+    "bytes": 4628,
+    "sha256": "81D20636F2A1CB846D9A493D4F490833639FAB7C3D5CED06D5245AF32D1CF144"
+  },
+  {
+    "file": "START-HERE.md",
+    "bytes": 3933,
+    "sha256": "2A54440330E04CC3B755F62AF58260701125EC2A61863C00B3424FEFA6795B2F"
+  },
+  {
+    "file": "art/masters/npcs-5up.png",
+    "bytes": 1578604,
+    "sha256": "5701B78172BD6157C2E902CEFEF3FCB60310D23C66037E3F238DB938FC3B1E7F"
+  },
+  {
+    "file": "art/masters/plaza-approved-style.png",
+    "bytes": 3863633,
+    "sha256": "98DA0BFCC468DB65ADD9EA91BBAA9A868F89BDBEC72F1952DF615D448E239262"
+  },
+  {
+    "file": "art/masters/plaza-empty-candidate.png",
+    "bytes": 3609322,
+    "sha256": "D2824C0DEE413E9023966330919029045B42ECECB820E03670AD782A9F92745D"
+  },
+  {
+    "file": "art/masters/previous-rooms-4up.png",
+    "bytes": 3812552,
+    "sha256": "07A88F99521DED4D386C1CE4315B007F363C4569986DFC87AA1AB552EB7952FF"
+  },
+  {
+    "file": "art/masters/scenes-4up.png",
+    "bytes": 3760771,
+    "sha256": "F85CAB0C99D5667D54D981D5A0D08E07BA352E1BB7FE7E9D5EB7B25D1A066515"
+  },
+  {
+    "file": "art/npcs/armin.png",
+    "bytes": 301746,
+    "sha256": "13E4CCBA90C817E4DB6A91D765CD087B8678C05510679CEE7F2A307D9DFCCA0B"
+  },
+  {
+    "file": "art/npcs/courier.png",
+    "bytes": 319275,
+    "sha256": "26D6028CC8DEE436F0A412F7C2F9E07F1F3E8D9D16B06B731B6541A30CEFAFB2"
+  },
+  {
+    "file": "art/npcs/erwin.png",
+    "bytes": 364293,
+    "sha256": "F801D2E1BD3B875EE2165C4B7242FFA6DA0D05BBC52A37A1F52A9D231C994CA9"
+  },
+  {
+    "file": "art/npcs/hange.png",
+    "bytes": 351654,
+    "sha256": "D4E15EB956E7D1B8E4F90FA488F38F81A1EC8957CB61A98157DBE51F52F3BCE4"
+  },
+  {
+    "file": "art/npcs/mikasa.png",
+    "bytes": 294806,
+    "sha256": "A6EAA5C98A2EA8B0554526AC96492CF127D823F4DDC47D5DDB2ACAA05866C799"
+  },
+  {
+    "file": "art/scenes/command.webp",
+    "bytes": 193308,
+    "sha256": "E8D1ED2DCDE134D30AE719FE39E8FB5AB007E9122C778293F827F2445E23DE3D"
+  },
+  {
+    "file": "art/scenes/plaza.webp",
+    "bytes": 583162,
+    "sha256": "BA614DBBBAF25D3EE46394DE8E67A4201477BDA8FDDD2AC091542465291B861D"
+  },
+  {
+    "file": "art/scenes/port.webp",
+    "bytes": 219376,
+    "sha256": "2105A12DBBC20869871BC6C492916C5F2AAB7AA631B36C41FF9A547C2F394D25"
+  },
+  {
+    "file": "art/scenes/press.webp",
+    "bytes": 219760,
+    "sha256": "D2431C43EBEB2816FEC5E7851FEE9A897D6715750BF54E86EBC8FA5E5B1795D1"
+  },
+  {
+    "file": "art/scenes/records.webp",
+    "bytes": 200946,
+    "sha256": "D94AF0BB60CAE5F244F17E6994F4397BE592E1E0ACB0DAB2A9EEEEA5F0F9E616"
+  },
+  {
+    "file": "art/ui/brass-bell.svg",
+    "bytes": 359,
+    "sha256": "49311E422C7C7DAC9025A256129C715C7114A02B0CB589BB4CAF7C5EE39A7042"
+  },
+  {
+    "file": "art/ui/field-notebook.svg",
+    "bytes": 463,
+    "sha256": "2B77BC3A648A1F2929DFEB8C6E4D5E30246F0A6320A128AB4911DDEAD35CA068"
+  },
+  {
+    "file": "art/ui/nameplate.svg",
+    "bytes": 238,
+    "sha256": "A933AFC5648BA778207D19BF164B5B36F58617E9C42ECC1D82E47EDE767C63C9"
+  },
+  {
+    "file": "art/ui/satchel.svg",
+    "bytes": 422,
+    "sha256": "BCE8B820A0D34E55EC314AAB0CB1AF0C3C046DCED4199F90FBF3A825341FA966"
+  },
+  {
+    "file": "art/ui/sealed-envelope.svg",
+    "bytes": 346,
+    "sha256": "BED20A6418952ADCB5EA06D3D05A77A539F9A752ABED6FAABAD350D0B482E355"
+  },
+  {
+    "file": "art/ui/speech-bubble.svg",
+    "bytes": 217,
+    "sha256": "9CA484492F90204D789B3A5E663DA61F9DC832BD44949E4E6ACA92B10CADC365"
+  },
+  {
+    "file": "art/ui/visitor-pass.svg",
+    "bytes": 388,
+    "sha256": "571B8FF5C19D00D0DFD21E1A620517594F65DB5931808107D45648EE88776A0A"
+  },
+  {
+    "file": "art/ui/way-sign.svg",
+    "bytes": 301,
+    "sha256": "30D1D9A36044AEC6BDBDA71C20CBDEDFE7E0EF5D005AF399E348B8654A1D2879"
+  },
+  {
+    "file": "docs/art-direction.md",
+    "bytes": 1927,
+    "sha256": "999B93D4B2ACD1799EF87E4251366D5AC09F6EA4DBB957C0DF3C3EA51BE1A87E"
+  },
+  {
+    "file": "docs/assets.json",
+    "bytes": 3089,
+    "sha256": "C78E68E070705C8BF02253CABDA1A33B4E46DFE8EA93546C3C06D8C01DDC7BB2"
+  },
+  {
+    "file": "docs/font-sources.json",
+    "bytes": 1509,
+    "sha256": "1E0938D3FCA3338A9D6F31EFBAA3A0C17BB49BA6094358E7356EF791172929F6"
+  },
+  {
+    "file": "docs/generation-prompts.md",
+    "bytes": 5231,
+    "sha256": "2779099E1199CE76A6295F5FA334ACBE3E5D37686CD90B0E454C1407AFC495A1"
+  },
+  {
+    "file": "docs/rights.md",
+    "bytes": 1930,
+    "sha256": "A78FA4C931E4A1959E2800CFDF60BF6DF331712436589FAED6E69E675F4CB437"
+  },
+  {
+    "file": "docs/screen-map.md",
+    "bytes": 2419,
+    "sha256": "708F389D6E4B65A103816BA8B81AB7C78ABB9A09A2C323D953D066BAC22B8A6F"
+  },
+  {
+    "file": "proof/baseline-qa.json",
+    "bytes": 5211,
+    "sha256": "342F943F2966A759566A16668CDD21E9FB6D66C244570DF2E02630FEDA1EAABF"
+  },
+  {
+    "file": "proof/README.md",
+    "bytes": 499,
+    "sha256": "FDC2F1667C408CC531FA83987C47CA84EB6CFFF6451F822FD3F7D8E7CB48C478"
+  },
+  {
+    "file": "reference/01-plaza-target.png",
+    "bytes": 4057709,
+    "sha256": "61A172181FE220B90C003B6F94F78A1D7534D1F12799096F595ED6A2439C04ED"
+  },
+  {
+    "file": "reference/02-gate-original.png",
+    "bytes": 636736,
+    "sha256": "08DDF47F4EB3E79C00B59C73E811402681D2C2E22311B452471C82F49CDAF676"
+  },
+  {
+    "file": "reference/03-ledger-layout.jpg",
+    "bytes": 738069,
+    "sha256": "1BE588BB98ABD662CFA0C7BEB342277CF271E9689F550AA8516A444A54DF4DBF"
+  },
+  {
+    "file": "reference/04-gate-before.jpg",
+    "bytes": 98357,
+    "sha256": "8C0B80B8118D944016DE2FAF92C8693E5846C8672B543DCC9866195322725BDE"
+  },
+  {
+    "file": "reference/baseline-offline.html",
+    "bytes": 5255127,
+    "sha256": "0EA164BB8EB3FE675FEB0DA3FF6EECE74E9961BE766E79EE32A65BD67310E793"
+  },
+  {
+    "file": "work/game.js",
+    "bytes": 13787,
+    "sha256": "C9B628BCC27746B4C0ECE3E2A9E3129F63C85965BBF782A06E46EDB6213E601B"
+  },
+  {
+    "file": "work/index.html",
+    "bytes": 5449,
+    "sha256": "064FFC931DFBD9B2CDCDDDF5FC6CF38C5AC14897D0063FB186847B561BA0AB36"
+  },
+  {
+    "file": "work/style.css",
+    "bytes": 12609,
+    "sha256": "69F749A371F9B9E7CCCCEA8900ADAAA506B3F1ED64D3FD8461702E6C6D08C35B"
+  },
+  {
+    "file": "work/assets/command.webp",
+    "bytes": 107192,
+    "sha256": "9E1B06D481EF8EB996F319EC4229BBE270711ABD9CFBFCB95391D52E5D0D8D55"
+  },
+  {
+    "file": "work/assets/gal-bold.woff2",
+    "bytes": 166632,
+    "sha256": "8643094F395AA2DBAD6BC4385CC043314801EAEC2E759D549435EC8AC4F2D078"
+  },
+  {
+    "file": "work/assets/gal-regular.woff2",
+    "bytes": 504736,
+    "sha256": "F467D1B10E6B88DFA8399C9F93B38C7643E050ABFE4FC15800AC0B000F5A57D6"
+  },
+  {
+    "file": "work/assets/gate-still.webp",
+    "bytes": 53418,
+    "sha256": "49A2851D370F5A60293E13E9E48612B09F6D762DDA035A49792ABA3AFCFE99DB"
+  },
+  {
+    "file": "work/assets/paper-bold.woff2",
+    "bytes": 163844,
+    "sha256": "FE2A655EA14D43C9F8B91557FD1A5EBA423B1A6B0FA621B5749B9F5231634682"
+  },
+  {
+    "file": "work/assets/paper-regular.woff2",
+    "bytes": 163628,
+    "sha256": "9EDD76A2F1CEBB7A511323A593D03BD8B442DCD60F478582F8919ABA150521DD"
+  },
+  {
+    "file": "work/assets/plaza.webp",
+    "bytes": 319180,
+    "sha256": "20983380AC29368932540A596AF7A0A80FE5935C6B263B32633CEFC451CF7171"
+  },
+  {
+    "file": "work/assets/port.webp",
+    "bytes": 113612,
+    "sha256": "7AF36C1365D3C67637D0508A07CCD84C3E05CF56212199E1AF277487E04DBDF4"
+  },
+  {
+    "file": "work/assets/press.webp",
+    "bytes": 114354,
+    "sha256": "990AB580D0C3C43B0D8B7103AD489EEE02D3E4A283FFC5ED521AC7C979FF7826"
+  },
+  {
+    "file": "work/assets/pret-variable.woff2",
+    "bytes": 2057688,
+    "sha256": "9599F12FD42FC0BCE1CD50B47A0C022E108D7AA64DD0D1BB0ED44F3282D900B4"
+  },
+  {
+    "file": "work/assets/records.webp",
+    "bytes": 105424,
+    "sha256": "CC01B82B931CA7776EDE046A6DDFEE1E8E50DCFA97ABD7E0ACC1A9F990FDA7AC"
+  },
+  {
+    "file": "work/assets/town.webp",
+    "bytes": 37582,
+    "sha256": "F699BD48B6BAA77776CC75E6C9963DB4FE83D314EEAC1D2AC70212507A5CA2C8"
+  },
+  {
+    "file": "work/licenses/Galmuri-OFL.txt",
+    "bytes": 4266,
+    "sha256": "9A9E5A342C430C3FCF01A408B680F4405D5BF4AC659C931BE35F8A1B27EA69C9"
+  },
+  {
+    "file": "work/licenses/Paperlogy-OFL.txt",
+    "bytes": 4380,
+    "sha256": "603B2E7EF9EFFB9037B0B67F0530CACDC05E71A4E569032D7E4D98C2E6763135"
+  },
+  {
+    "file": "work/licenses/Pretendard-OFL.txt",
+    "bytes": 4418,
+    "sha256": "D31DDD9F2BED32FD7E302A205CF2380BA0DE6529152D239EF99CFB6F261BFC04"
+  }
+]

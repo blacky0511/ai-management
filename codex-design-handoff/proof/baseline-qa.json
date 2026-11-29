@@ -1,0 +1,215 @@
+{
+  "checks": {
+    "web 1360 one original-proportion image": true,
+    "web 1360 no player": true,
+    "web 1360 entry visible": true,
+    "web 390 one original-proportion image": true,
+    "web 390 no player": true,
+    "web 390 entry visible": true,
+    "web 360 one original-proportion image": true,
+    "web 360 no player": true,
+    "web 360 entry visible": true,
+    "web received second attachment derivative": true,
+    "web correct credits": true,
+    "web five scenes and font intact": true,
+    "web notebook intact": true,
+    "web return to new photo": true,
+    "web no motion media requested": true,
+    "web no external resources": true,
+    "web no runtime error": true,
+    "offline 1360 one original-proportion image": true,
+    "offline 1360 no player": true,
+    "offline 1360 entry visible": true,
+    "offline 390 one original-proportion image": true,
+    "offline 390 no player": true,
+    "offline 390 entry visible": true,
+    "offline 360 one original-proportion image": true,
+    "offline 360 no player": true,
+    "offline 360 entry visible": true,
+    "offline embedded exact still": true,
+    "offline correct credits": true,
+    "offline five scenes and font intact": true,
+    "offline notebook intact": true,
+    "offline return to new photo": true,
+    "offline no motion media requested": true,
+    "offline no external resources": true,
+    "offline no runtime error": true
+  },
+  "details": {
+    "web1360": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        606.28125,
+        342.984375
+      ],
+      "w": 1360,
+      "h": 820,
+      "overflow": false,
+      "enterBottom": 596.515625,
+      "entryTop": 539.515625,
+      "entryLeft": 741.0625,
+      "entryRight": 1305.609375,
+      "viewportRight": 673.671875,
+      "viewportLeft": 67.390625,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "web390": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        356,
+        201.390625
+      ],
+      "w": 390,
+      "h": 800,
+      "overflow": false,
+      "enterBottom": 575.78125,
+      "entryTop": 530.78125,
+      "entryLeft": 12,
+      "entryRight": 378,
+      "viewportRight": 373,
+      "viewportLeft": 17,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "web360": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        326,
+        184.421875
+      ],
+      "w": 360,
+      "h": 740,
+      "overflow": false,
+      "enterBottom": 558.8125,
+      "entryTop": 513.8125,
+      "entryLeft": 12,
+      "entryRight": 348,
+      "viewportRight": 343,
+      "viewportLeft": 17,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "web requests": {
+      "initialFile": "local website",
+      "motion": 0,
+      "errors": [],
+      "scenes": [
+        "성벽 광장",
+        "인쇄 공방",
+        "월 시나 기록청",
+        "마레 철도항",
+        "엘빈 본부"
+      ]
+    },
+    "offline1360": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        606.28125,
+        342.984375
+      ],
+      "w": 1360,
+      "h": 820,
+      "overflow": false,
+      "enterBottom": 596.515625,
+      "entryTop": 539.515625,
+      "entryLeft": 741.0625,
+      "entryRight": 1305.609375,
+      "viewportRight": 673.671875,
+      "viewportLeft": 67.390625,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "offline390": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        356,
+        201.390625
+      ],
+      "w": 390,
+      "h": 800,
+      "overflow": false,
+      "enterBottom": 575.78125,
+      "entryTop": 530.78125,
+      "entryLeft": 12,
+      "entryRight": 378,
+      "viewportRight": 373,
+      "viewportLeft": 17,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "offline360": {
+      "images": 1,
+      "video": 0,
+      "oldLabels": false,
+      "natural": [
+        1080,
+        611
+      ],
+      "size": [
+        326,
+        184.421875
+      ],
+      "w": 360,
+      "h": 740,
+      "overflow": false,
+      "enterBottom": 558.8125,
+      "entryTop": 513.8125,
+      "entryLeft": 12,
+      "entryRight": 348,
+      "viewportRight": 343,
+      "viewportLeft": 17,
+      "filter": "none",
+      "opacity": "1",
+      "alt": "노을 아래 마주 선 한지와 리바이"
+    },
+    "offline requests": {
+      "initialFile": "one local HTML",
+      "motion": 0,
+      "errors": [],
+      "scenes": [
+        "성벽 광장",
+        "인쇄 공방",
+        "월 시나 기록청",
+        "마레 철도항",
+        "엘빈 본부"
+      ]
+    }
+  },
+  "pass": true
+}

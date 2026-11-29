@@ -1,0 +1,79 @@
+<!doctype html>
+<html data-internal-case-a data-operating-case-a data-office-telegram lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>조사병단 지휘소</title>
+<link rel="stylesheet" href="forest-78234d1c255e.css">
+
+
+
+<script src="forest-0ffe67ad340d.js" defer></script>
+<script src="/forest-session.js" defer></script>
+</head>
+<body hidden>
+<header class="mast">
+ <div class="brand"><svg class="emblem" viewBox="18 3 58 59" aria-hidden="true"><use href="#portraitArt"></use></svg><h1>조사병단 지휘소</h1></div>
+ <nav class="view-controls" aria-label="지휘소 메뉴"><button id="expand" aria-pressed="false" aria-controls="layout">광장 넓게 보기</button><a id="staffLink" href="#staff">직원 관리</a><span id="account-controls"><button type="button" id="forest-logout">로그아웃</button></span></nav>
+</header>
+<main id="layout">
+ <aside class="board paper" aria-labelledby="boardTitle">
+  <h2 id="boardTitle">업무판</h2><p class="kicker" id="boardSource" role="status">예시 업무</p><div id="groups"></div>
+ </aside>
+ <section class="plaza" aria-label="숲속 지휘 야영지">
+  <div class="map-frame">
+  <div class="camp-edges" aria-hidden="true"></div>
+  <div class="landscape">
+   <svg class="scenery" viewBox="318 164 1108 713" role="img" aria-label="거대나무 숲 야영지. 중앙 천막에서 리바이, 엘빈, 한지가 지도를 보고 있다. 주변에는 훈련장, 나무 도서관, 마구간과 모닥불이 있다.">
+    <defs><image id="portraitArt" href="forest-0aee59a69984.png" width="1672" height="941"></image>
+     <image id="campArt" href="forest-ab6b3334ecc3.png" width="1717" height="916"></image>
+     <radialGradient id="breathFade"><stop offset="45%" stop-color="white"/><stop offset="100%" stop-color="white" stop-opacity="0"/></radialGradient>
+     <mask id="leviMotion" maskUnits="userSpaceOnUse" x="787" y="440" width="57" height="67"><ellipse cx="816" cy="473" rx="29" ry="33" fill="url(#breathFade)"/></mask>
+     <mask id="erwinMotion" maskUnits="userSpaceOnUse" x="846" y="415" width="66" height="91"><ellipse cx="879" cy="460" rx="33" ry="46" fill="url(#breathFade)"/></mask>
+     <mask id="hangeMotion" maskUnits="userSpaceOnUse" x="905" y="430" width="71" height="78"><ellipse cx="941" cy="469" rx="35" ry="39" fill="url(#breathFade)"/></mask>
+    </defs>
+    <use href="#campArt"></use>
+    <g class="council-motion" aria-hidden="true">
+     <g mask="url(#leviMotion)"><use href="#campArt"/></g>
+     <g mask="url(#erwinMotion)"><use href="#campArt"/></g>
+     <g mask="url(#hangeMotion)"><use href="#campArt"/></g>
+    </g>
+   </svg>
+   <div id="pins" class="show-labels"></div>
+  </div>
+  </div>
+  <div class="roster-picker"><p id="campActivity" aria-live="polite"></p><button type="button" id="labels" aria-pressed="true" aria-controls="pins">이름표</button><label>대원 찾기 <select id="member"></select></label><button type="button" id="openMember">대원 보기</button></div>
+ </section>
+ <aside id="inspector" class="inspector paper" aria-labelledby="name">
+  <div class="panel-tools"><p class="section-label">선택한 대원</p><button id="closeMember" type="button" aria-label="대원 패널 닫기">닫기</button></div>
+  <header class="profile"><svg id="portrait" class="portrait" aria-hidden="true"><use href="#portraitArt"></use></svg><div><h2 id="name" tabindex="-1"></h2><p id="role"></p></div></header>
+  <div id="reading"></div>
+  <section id="chatPanel" aria-labelledby="chatTitle" hidden>
+   <h3 id="chatTitle" class="detail-body-title">엘빈과 대화</h3>
+   <ol id="chatHistory" aria-label="대화 기록"></ol>
+   <form id="chatForm"><label for="chatInput">엘빈에게 보낼 메시지</label>
+    <textarea id="chatInput" rows="3" maxlength="2000" required></textarea>
+    <button id="sendChat" type="submit">보내기</button></form>
+   <p id="chatStatus" role="status"></p>
+  </section>
+ </aside>
+</main>
+<dialog id="memberDrawer" aria-labelledby="name"></dialog>
+<section id="staffPage" aria-labelledby="staffTitle" hidden>
+ <div class="staff-sheet paper">
+  <a id="backBoard" href="#board">← 업무판으로</a>
+  <h2 id="staffTitle" tabindex="-1">직원 관리</h2>
+  <form id="staffForm">
+   <label for="staffSelect">직원</label><select id="staffSelect"></select>
+   <label for="staffInstructions">업무 지침</label><textarea id="staffInstructions" rows="7" maxlength="2000"></textarea>
+   <label for="staffModel">사용 모델</label><select id="staffModel"></select>
+   <div class="staff-actions"><button id="staffSave" type="submit" disabled>저장</button><button id="staffReload" type="button" hidden>최신 설정 불러오기</button><p id="staffStatus" role="status"></p></div>
+  </form>
+ </div>
+</section>
+<dialog id="detail" aria-labelledby="detailTitle">
+ <header class="detail-head"><div><p class="kicker" id="detailSource">업무 수첩 · 예시 기록</p><h2 id="detailTitle"></h2></div><button id="close" aria-label="상세 기록 닫기">닫기</button></header>
+ <div id="detailBody"></div>
+</dialog>
+</body>
+</html>

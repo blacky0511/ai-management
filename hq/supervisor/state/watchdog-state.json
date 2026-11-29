@@ -1,0 +1,245 @@
+﻿{
+    "byVerdict":  {
+                      "OK":  17
+                  },
+    "plannedInjections":  [
+
+                          ],
+    "tourHeartbeat":  {
+                          "staleThresholdMin":  45,
+                          "minutesAgo":  8,
+                          "state":  "fresh"
+                      },
+    "sessions":  [
+                     {
+                         "session":  "dYqmTszP5nQ8qaCY",
+                         "name":  "HQ 구조 설계",
+                         "title":  "총괄 세션 폴더 확인",
+                         "status":  "running",
+                         "minutesSinceUpdate":  0,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "D0ZU724cjdOKQeZZ",
+                         "name":  "국비실",
+                         "title":  "국비실 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  884,
+                         "pending":  false,
+                         "owner":  "zndH5b87c8VgqxuB",
+                         "ownerName":  "팀장2",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "5qn9cSya8HkeQeez",
+                         "name":  "총괄 HQ",
+                         "title":  "총괄 HQ | CTO 겸 부사장 · DeepSeek Max",
+                         "status":  "running",
+                         "minutesSinceUpdate":  0,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "IV4uC2SsfpFQpq3Y",
+                         "name":  "네이버자동완성",
+                         "title":  "네이버자동완성 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  992,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "YL11493JC0MUAwep",
+                         "name":  "오퍼월",
+                         "title":  "등수 체크 API 원본 로직 분석",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  506,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "s472hRORELasBNaV",
+                         "name":  "셀프배포",
+                         "title":  "셀프배포 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  85,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "zwd7wN8PM32TUs1Z",
+                         "name":  "네이버쇼핑",
+                         "title":  "네이버쇼핑 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  894,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "C5TCHOJD8u9rpYu0",
+                         "name":  "해비실",
+                         "title":  "해비실 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  102,
+                         "pending":  false,
+                         "owner":  "zndH5b87c8VgqxuB",
+                         "ownerName":  "팀장2",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "aYHiJHeEXVtW7CNH",
+                         "name":  "재테크 공부",
+                         "title":  "재테크 공부 · 텔레그램 1:1",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  1419,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "bDOXaacbnZ8iMLGg",
+                         "name":  "셀프마케팅연구소",
+                         "title":  "셀프마케팅연구소",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  143,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "X4cz0NeWrHwyirmU",
+                         "name":  "네이버웹사이트",
+                         "title":  "네이버웹사이트 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  946,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "IxTxp38n2PjUrO5e",
+                         "name":  "도원 리워드 분석",
+                         "title":  "dowonmkt.com 리워드 작업 방식 분석",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  72,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "neYCDinKps68Cy50",
+                         "name":  "안티디텍트",
+                         "title":  "햄브라우저 안티디텍트 API 도입 시작하기",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  978,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "JXC9rLFtP5ozw5BB",
+                         "name":  "터미널 팝업 원인 조사",
+                         "title":  "어사이드 터미널 팝업 원인과 백그라운드 실행",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  54,
+                         "pending":  false,
+                         "owner":  "5qn9cSya8HkeQeez",
+                         "ownerName":  "총괄",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "ay2JA1tN9NXzblBD",
+                         "name":  "쿠팡파트너스",
+                         "title":  "쿠팡파트너스 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  1059,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "TG8HdEHVXFcXibo9",
+                         "name":  "쿠팡트래픽",
+                         "title":  "쿠팡트래픽 텔레그램",
+                         "status":  "idle",
+                         "minutesSinceUpdate":  2518,
+                         "pending":  false,
+                         "owner":  "EYR9TVdHpC7ZLpwW",
+                         "ownerName":  "팀장3",
+                         "assigned":  true,
+                         "prevStatus":  "idle",
+                         "verdict":  "OK"
+                     },
+                     {
+                         "session":  "mWvL8qCG5Fbjaruh",
+                         "name":  "해비실 후속 세션",
+                         "title":  "안녕",
+                         "status":  "running",
+                         "minutesSinceUpdate":  1,
+                         "pending":  false,
+                         "owner":  "zndH5b87c8VgqxuB",
+                         "ownerName":  "팀장2",
+                         "assigned":  true,
+                         "prevStatus":  "running",
+                         "verdict":  "OK"
+                     }
+                 ],
+    "findings":  [
+
+                 ],
+    "totalSessions":  98,
+    "generatedAt":  "2026-11-24 18:54:29",
+    "watched":  17,
+    "injected":  [
+
+                 ]
+}

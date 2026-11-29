@@ -1,0 +1,20 @@
+{
+  "video": "https://www.youtube.com/watch?v=qSFs6vgUx1M&t=50s",
+  "guide": "https://ionized-flyaway-38e.notion.site/4201a72665eb81c38a8ce4a6699d5d96",
+  "confirmed": "영상의 메노킨 상세페이지 작업지시에서 Pretendard(헤드 800/본문 500) 명시. 앱 이름표/말풍선 폰트 이름과 영상 편집 자막은 확인되지 않음.",
+  "alternative": "Galmuri11은 비교를 위한 게임풍 대안. 원본과 동일하다는 주장이 아님.",
+  "current": "기존 A의 CSS는 Paperlogy 우선이나 등록된 웹폰트가 없었음.",
+  "css": {
+    "pret": "https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.css",
+    "gal": "https://cdn.jsdelivr.net/npm/galmuri@2.40.3/dist/galmuri.css",
+    "paper": "https://cdn.jsdelivr.net/gh/fonts-archive/Paperlogy/Paperlogy.css"
+  },
+  "files": {
+    "pret-variable.woff2": "https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/variable/woff2/PretendardVariable.woff2",
+    "paper-regular.woff2": "https://cdn.jsdelivr.net/gh/fonts-archive/Paperlogy/Paperlogy-4Regular.woff2",
+    "paper-bold.woff2": "https://cdn.jsdelivr.net/gh/fonts-archive/Paperlogy/Paperlogy-7Bold.woff2",
+    "gal-regular.woff2": "https://cdn.jsdelivr.net/npm/galmuri@2.40.3/dist/Galmuri11.woff2",
+    "gal-bold.woff2": "https://cdn.jsdelivr.net/npm/galmuri@2.40.3/dist/Galmuri11-Bold.woff2",
+    "Pretendard-OFL.txt": "https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/LICENSE"
+  }
+}

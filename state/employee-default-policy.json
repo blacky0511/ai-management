@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "approvedOrigin": {
+    "ticket": "FOLD-UI-20261124-01:OPS-R1",
+    "messageRow": "62798687",
+    "session": "dYqmTszP5nQ8qaCY"
+  },
+  "role": "designated employee",
+  "requestedDefault": {
+    "modelId": "combo/ds1017",
+    "fastMode": false,
+    "provider": "inferhub",
+    "thinkingLevel": "high"
+  },
+  "applyTo": "new dedicated employee roles and currently registered employees, not ordinary rooms, HQ, leads, Hermes, personal chats or routines",
+  "knownEmployeeIds": [
+    "ay2JA1tN9NXzblBD",
+    "s472hRORELasBNaV",
+    "C5TCHOJD8u9rpYu0",
+    "D0ZU724cjdOKQeZZ",
+    "IV4uC2SsfpFQpq3Y",
+    "TG8HdEHVXFcXibo9",
+    "zwd7wN8PM32TUs1Z",
+    "X4cz0NeWrHwyirmU"
+  ],
+  "excludedManagementIds": [
+    "5qn9cSya8HkeQeez",
+    "uXWmW9kuZ2Nozrrn",
+    "zndH5b87c8VgqxuB",
+    "EYR9TVdHpC7ZLpwW"
+  ],
+  "effect": "onboarding configuration policy, not a scheduler or permission grant",
+  "beforeAndAfter": "Compare persisted selection independently. Actual response and receipt must be verified separately.",
+  "execution": "No automatic resumption, dispatch, external send or permission change",
+  "portfolio": "reports/작전실-검토-20261124/work/FOLD-UI-20261124-01/ops-r1/portfolio-handoff.md"
+}

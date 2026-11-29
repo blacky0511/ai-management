@@ -1,0 +1,106 @@
+{
+  "baseManifestSha256": "B19359E600B2D5B1AE3EABB68F2434EF9430F4BDE1341D63E8213D5F6F5D9376",
+  "newManifestSha256": "B57053C5CC266A155F0109A5586579E38FAB7D4AC8136B2BE73E6DF57E5D18B1",
+  "files": {
+    "password-product/forest/avatars/annie.png": {
+      "old": null,
+      "new": "6206ADD14B3A427BA886EF82E8C8C94291393D7A532C51F076D0825B9DEEA5A5"
+    },
+    "password-product/forest/avatars/armin.png": {
+      "old": null,
+      "new": "9C909CFF1A112C17807F5886F26F477E0E6F8EF007D86E4A9938CC034D5E0915"
+    },
+    "password-product/forest/avatars/bertolt.png": {
+      "old": null,
+      "new": "6925A0E52C5F45D25E02A328FA45262573B7009040CC4506FF8A9F1BC5D7F80D"
+    },
+    "password-product/forest/avatars/connie.png": {
+      "old": null,
+      "new": "D4C319844167CE694713CC1427ECC7AE732C2084CEA2E6A894E564F380A95C78"
+    },
+    "password-product/forest/avatars/eld.png": {
+      "old": null,
+      "new": "AEDD4022839D65F5D99528F1E72942475313164F09834810C0B9FBD9ABDBCBA5"
+    },
+    "password-product/forest/avatars/eren.png": {
+      "old": null,
+      "new": "00CB2848FD717AE43179D1CE558B6CE1E985D28B7566A8B4616A0F88F66BDD9D"
+    },
+    "password-product/forest/avatars/erwin.png": {
+      "old": null,
+      "new": "9C909CFF1A112C17807F5886F26F477E0E6F8EF007D86E4A9938CC034D5E0915"
+    },
+    "password-product/forest/avatars/hange.png": {
+      "old": null,
+      "new": "9A079F7928BB77ADEF0CECA87E8575B31A7918A613995518E4F48E9313306E11"
+    },
+    "password-product/forest/avatars/historia.png": {
+      "old": null,
+      "new": "8666B5221D4D4231CF6D17CAFF652779AAD04232ADA33C309FC4496D2CA9F897"
+    },
+    "password-product/forest/avatars/jean.png": {
+      "old": null,
+      "new": "AA1EBB8DD710E2E0F6B038C2209B9D6D4E1174C38201603A104EAD31D1FE3443"
+    },
+    "password-product/forest/avatars/levi.png": {
+      "old": null,
+      "new": "9A079F7928BB77ADEF0CECA87E8575B31A7918A613995518E4F48E9313306E11"
+    },
+    "password-product/forest/avatars/miche.png": {
+      "old": null,
+      "new": "53E270BB5139873D9810FD8DFA679B46EB7E501A85E7DF42F74D8A286ABBC2B6"
+    },
+    "password-product/forest/avatars/mikasa.png": {
+      "old": null,
+      "new": "6206ADD14B3A427BA886EF82E8C8C94291393D7A532C51F076D0825B9DEEA5A5"
+    },
+    "password-product/forest/avatars/moblit.png": {
+      "old": null,
+      "new": "9655DE6EEC16463D4CB3BD6B773CB4B8EF1B7BB1C4D635E138E9B22896A0C18B"
+    },
+    "password-product/forest/avatars/oluo.png": {
+      "old": null,
+      "new": "2AE6043D9281F5A808F90B157C5873AFB5D2FE8993B31A3A1D02A155452F2C66"
+    },
+    "password-product/forest/avatars/petra.png": {
+      "old": null,
+      "new": "E0FFE830CFE16E7652CFE5F6AC3F63896F53400BEB8AC413217F539DBFAAD1C1"
+    },
+    "password-product/forest/avatars/reiner.png": {
+      "old": null,
+      "new": "74752A3448E6692EC4EE2181509ABE9EB2BB7F414E9EAB9E611494DE97E1E131"
+    },
+    "password-product/forest/avatars/sasha.png": {
+      "old": null,
+      "new": "4A5F26F180B7593FBB42EA03324ED5D4F4B3729E22DC5F97C5267E5869BB5E72"
+    },
+    "password-product/forest/avatars/team-3.png": {
+      "old": null,
+      "new": "9A079F7928BB77ADEF0CECA87E8575B31A7918A613995518E4F48E9313306E11"
+    },
+    "password-product/forest/avatars/ymir.png": {
+      "old": null,
+      "new": "AACD3F5ECC77362E4FC93EDD2C1E579EC0B23B11E8E95F3FBEC499FB08351AB0"
+    },
+    "password-product/forest/forest-440328e52193.css": {
+      "old": null,
+      "new": "440328E521932D14584C69568AF16C2F77E918F7F87652EBE7FE0FFD154F3E42"
+    },
+    "password-product/forest/forest-fb92718561a9.js": {
+      "old": null,
+      "new": "FB92718561A9B2CBEC4A667E49AE216B88608AA0530E2DE6E0C2BFC651D75134"
+    },
+    "password-product/forest/forest.html": {
+      "old": "8D307C46DD85684CAB9B38059F2A709AE9E8E3DC83408FB4E2A24F96C4E96320",
+      "new": "89D006265B20199C050EDDC8002E7A8254D73BA2265C03A09E89115E539AE76C"
+    },
+    "password-product/r2_forest.py": {
+      "old": "DD50468418687D866049AD6E1785100B4A52BFCD03CFC110970539552670310A",
+      "new": "4958387ED8F8FFEA9809E0D37B9AA451723AA64191B405E5C9F7ACE9C0E273D0"
+    },
+    "password-product.sha256.json": {
+      "old": "B19359E600B2D5B1AE3EABB68F2434EF9430F4BDE1341D63E8213D5F6F5D9376",
+      "new": "B57053C5CC266A155F0109A5586579E38FAB7D4AC8136B2BE73E6DF57E5D18B1"
+    }
+  }
+}
