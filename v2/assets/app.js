@@ -595,26 +595,10 @@
   }
 
   async function renderSettings() {
-    const [settings, emps, outbox] = await Promise.all([
+    const [settings, emps] = await Promise.all([
       api("/api/v1/settings"),
       api("/api/v1/employees").catch(() => []),
-      api("/api/v1/telegram/outbox").catch(() => []),
     ]);
-    // 엘빈이 텔레그램으로 보낼 답장 중 대표님 승인이 필요한 것. 있을 때만 보인다 (외부 발송은 승인 게이트).
-    const tgWaiting = (outbox || []).filter((o) => o.status === "pending_approval" || o.status === "approved");
-    const tgHtml = tgWaiting.length
-      ? `<article class="card set-card">
-          <h2>텔레그램 답장 승인 <small>${tgWaiting.length}건</small></h2>
-          <p class="card-meta">엘빈이 텔레그램으로 대표님께 보내려는 답장입니다. 승인하면 다음 동기화 때 발송됩니다.</p>
-          <div class="list">${tgWaiting.map((o) => `<div class="row-item">
-            <pre class="code-box">${esc(o.body_text)}</pre>
-            <div class="btn-row" style="margin-top:0.4rem;">
-              ${o.status === "pending_approval" ? `<button class="btn btn-sm btn-brass" data-approve-tg="${esc(o.id)}">발송 승인</button>` : `<span class="card-meta">승인됨 · 발송 대기</span>`}
-            </div>
-          </div>`).join("")}</div>
-        </article>`
-      : "";
-
     const status = (settings.provider_catalog || []).map((c) => {
       const ok = (c.readiness && c.readiness.status) === "ready";
       const why = ok ? "" : setReasonKo(c.readiness && c.readiness.message);
@@ -645,7 +629,6 @@
 
     els.viewHost.innerHTML = `
       <div class="set-page">
-        ${tgHtml}
         <article class="card set-card">
           <h2>원탁 회의 모델</h2>
           <p class="card-meta">엘빈에게 일을 맡기면 이 세 명이 회의합니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
@@ -855,24 +838,6 @@
         await api("/api/v1/employees/seed-council", { method: "POST", body: "{}" });
         showToast("팀장 3명(엘빈·리바이·한지) 명부 등록 완료!");
         await renderRoster();
-        return;
-      }
-      if (btn.dataset.approveTg) {
-        await api(`/api/v1/telegram/outbox/${encodeURIComponent(btn.dataset.approveTg)}/approve`, {
-          method: "POST",
-          body: JSON.stringify({ actor: "operator" }),
-        });
-        showToast("Telegram Outbox 발송 승인 완료!");
-        await renderSettings();
-        return;
-      }
-      if (btn.dataset.sentTg) {
-        await api(`/api/v1/telegram/outbox/${encodeURIComponent(btn.dataset.sentTg)}/sent`, {
-          method: "POST",
-          body: JSON.stringify({ receipt_id: `rcpt-${Date.now()}` }),
-        });
-        showToast("Telegram 발송 영수증 기록 완료!");
-        await renderSettings();
         return;
       }
     } catch (err) {
