@@ -1204,6 +1204,13 @@ fn dispatch_api(
             let item = ledger.approve_merge_queue_item(queue_id, &parsed.actor)?;
             Ok(HttpResponse::json(200, &json!(item)))
         }
+        // The CEO answers "merge?" with yes: approve, merge into the base branch, delete the
+        // work branch (D-033). Never pushes.
+        ("POST", ["api", "v1", "merge-queue", queue_id, "merge"]) => {
+            let parsed: ApproveBody = serde_json::from_slice(body)?;
+            let outcome = crate::merge::approve_and_merge(ledger, queue_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(outcome)))
+        }
         ("POST", ["api", "v1", "merge-queue", queue_id, "record-merged"]) => {
             let parsed: RecordMergedBody = serde_json::from_slice(body)?;
             let item = ledger.record_human_merge(queue_id, &parsed.merge_commit, &parsed.actor)?;

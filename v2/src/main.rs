@@ -8,6 +8,7 @@ mod errors;
 mod isolation;
 mod limits;
 mod memory;
+mod merge;
 mod probe;
 mod providers;
 mod recovery;
