@@ -58,6 +58,53 @@ pub struct ProjectRecord {
     pub created_at: String,
 }
 
+/// Per-project Worker settings (D-028). Without a row the Worker keeps the original
+/// `v2/**` scope and the cargo verification gate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectWorkerSettings {
+    pub project_id: String,
+    /// Repository-relative paths the Worker may change. Each entry is a file or a directory
+    /// (`tests/ops` allows `tests/ops/x.py`). Forward slashes, no `..`, no absolute paths.
+    pub allowed_paths: Vec<String>,
+    /// Verification commands, run in order in the worktree root on the recorded commit:
+    /// program followed by its arguments. No shell is involved.
+    pub verification_commands: Vec<Vec<String>>,
+    pub updated_at: String,
+}
+
+/// Normalises one allowed path: forward slashes, no leading `./` or `/`, no trailing `/`.
+/// Rejects empty, absolute and parent-escaping paths.
+pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let invalid = trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains(':')
+        || trimmed
+            .split('/')
+            .any(|part| part == ".." || part.is_empty());
+    if invalid {
+        return Err(CoreError::InvalidState(format!(
+            "allowed path `{raw}` must be a repository-relative file or directory without `..`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// True when the repository path is one of the allowed files or lies under an allowed
+/// directory. Matching is case-sensitive, like git paths.
+pub fn path_is_allowed(path: &str, allowed_paths: &[String]) -> bool {
+    allowed_paths.iter().any(|allowed| {
+        path == allowed
+            || path
+                .strip_prefix(allowed.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GoalRecord {
     pub id: String,
@@ -770,6 +817,13 @@ impl Ledger {
                 heartbeat_at TEXT NOT NULL,
                 expires_at_micros INTEGER NOT NULL,
                 status TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_worker_settings (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                allowed_paths_json TEXT NOT NULL,
+                verification_commands_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
@@ -2095,6 +2149,99 @@ impl Ledger {
                 },
             )
             .optional()?)
+    }
+
+    /// Sets the Worker scope and verification commands of a project (D-028).
+    pub fn set_project_worker_settings(
+        &mut self,
+        project_id: &str,
+        allowed_paths: &[String],
+        verification_commands: &[Vec<String>],
+        actor: &str,
+    ) -> CoreResult<ProjectWorkerSettings> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        let mut normalized = Vec::with_capacity(allowed_paths.len());
+        for raw in allowed_paths {
+            let path = normalize_allowed_path(raw)?;
+            if !normalized.contains(&path) {
+                normalized.push(path);
+            }
+        }
+        if normalized.is_empty() {
+            return Err(CoreError::InvalidState(
+                "at least one allowed path is required".to_string(),
+            ));
+        }
+        let commands: Vec<Vec<String>> = verification_commands
+            .iter()
+            .map(|cmd| cmd.iter().map(|part| part.trim().to_string()).collect())
+            .collect();
+        if commands.is_empty()
+            || commands
+                .iter()
+                .any(|cmd: &Vec<String>| cmd.first().is_none_or(|program| program.is_empty()))
+        {
+            return Err(CoreError::InvalidState(
+                "at least one verification command with a program is required".to_string(),
+            ));
+        }
+        let updated_at = now();
+        let allowed_json = canonical(&normalized)?;
+        let commands_json = canonical(&commands)?;
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO project_worker_settings (project_id, allowed_paths_json, verification_commands_json, updated_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(project_id) DO UPDATE SET allowed_paths_json = excluded.allowed_paths_json, verification_commands_json = excluded.verification_commands_json, updated_at = excluded.updated_at",
+            params![project_id, allowed_json, commands_json, updated_at],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_settings_updated",
+            actor,
+            json!({ "allowed_paths": normalized, "verification_commands": commands }),
+        )?;
+        tx.commit()?;
+        Ok(ProjectWorkerSettings {
+            project_id: project_id.to_string(),
+            allowed_paths: normalized,
+            verification_commands: commands,
+            updated_at,
+        })
+    }
+
+    pub fn get_project_worker_settings(
+        &self,
+        project_id: &str,
+    ) -> CoreResult<Option<ProjectWorkerSettings>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT allowed_paths_json, verification_commands_json, updated_at FROM project_worker_settings WHERE project_id = ?",
+                [project_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((allowed_json, commands_json, updated_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ProjectWorkerSettings {
+            project_id: project_id.to_string(),
+            allowed_paths: serde_json::from_str(&allowed_json)?,
+            verification_commands: serde_json::from_str(&commands_json)?,
+            updated_at,
+        }))
     }
 
     pub fn get_goal(&self, id: &str) -> CoreResult<Option<GoalRecord>> {

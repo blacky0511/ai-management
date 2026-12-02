@@ -113,6 +113,24 @@ pub enum Commands {
 pub enum ProjectCommand {
     Init(Box<ProjectInitArgs>),
     Show(ProjectIdArgs),
+    /// Set the paths a Worker may change and the commands that verify its result (D-028).
+    SetWorker(ProjectSetWorkerArgs),
+    /// Show the project's Worker settings (or the v2/cargo default when none are set).
+    ShowWorker(ProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetWorkerArgs {
+    #[arg(long)]
+    pub project_id: String,
+    /// Repository-relative file or directory the Worker may change. Repeat for several.
+    #[arg(long, required = true)]
+    pub allow_path: Vec<String>,
+    /// JSON array of commands, each `[program, arg, ...]`, run in order in the worktree root.
+    #[arg(long)]
+    pub verify_json: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -744,6 +762,29 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     .get_project(&args.project_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("project {}", args.project_id)))?;
                 print_json(&record)?;
+            }
+            ProjectCommand::SetWorker(args) => {
+                let commands: Vec<Vec<String>> = serde_json::from_str(&args.verify_json)
+                    .map_err(|err| {
+                        CoreError::InvalidState(format!(
+                            "--verify-json must be a JSON array of [program, arg, ...] arrays: {err}"
+                        ))
+                    })?;
+                let settings = ledger.set_project_worker_settings(
+                    &args.project_id,
+                    &args.allow_path,
+                    &commands,
+                    &args.actor,
+                )?;
+                print_json(&settings)?;
+            }
+            ProjectCommand::ShowWorker(args) => {
+                let settings = ledger.get_project_worker_settings(&args.project_id)?;
+                print_json(&json!({
+                    "project_id": args.project_id,
+                    "settings": settings,
+                    "default_when_unset": "allowed path v2, cargo fmt/check/test/clippy in v2/"
+                }))?;
             }
         },
         Commands::Goal { command } => match command {

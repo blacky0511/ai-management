@@ -1,8 +1,8 @@
 //! Gate C minimal single Worker Run execution with real Git Worktree isolation.
 
 use crate::core::{
-    now, ArtifactRecord, AssignmentSnapshotRecord, Ledger, ReviewInput, ReviewRecord, RunRecord,
-    WorkerArtifactInput, WorkerRunInput,
+    now, path_is_allowed, ArtifactRecord, AssignmentSnapshotRecord, Ledger, ReviewInput,
+    ReviewRecord, RunRecord, WorkerArtifactInput, WorkerRunInput,
 };
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
@@ -73,7 +73,12 @@ pub struct WorkerExecutionContext {
     pub goal_acceptance: Vec<String>,
     /// Elvin's recorded final Council decision for this task, as stored in the ledger.
     pub council_decision_json: Option<String>,
+    /// Repository paths the Worker may change (project Worker settings, D-028; `v2` by default).
+    pub allowed_paths: Vec<String>,
 }
+
+/// Scope used when a project has no Worker settings: the original Gate C contract.
+pub const DEFAULT_WORKER_ALLOWED_PATH: &str = "v2";
 
 /// Reviewer recorded on the review that the verification gate creates by itself.
 /// No person or model reviewed the result on this path, so the ledger must not name one.
@@ -260,15 +265,25 @@ pub fn build_worker_prompts(
     context: &WorkerExecutionContext,
     instruction: &str,
 ) -> (String, String) {
+    let allowed = if context.allowed_paths.is_empty() {
+        format!("{DEFAULT_WORKER_ALLOWED_PATH}/**")
+    } else {
+        context
+            .allowed_paths
+            .iter()
+            .map(|path| format!("{path} (and anything under it)"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
-         Modify ONLY files under v2/**. Never commit, push, or merge main: leave your edits \
+         Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
          uncommitted in the working tree and the core will verify and record them. \
          Use only your file read, search and edit tools. Do not run shell commands (no build, \
          test, format or git commands): they are refused in this mode, and the core runs \
          formatting, build, tests and lints itself after you finish. \
          Return a brief summary of edits.",
-        context.employee_id, context.worktree_id
+        context.employee_id, context.worktree_id, allowed
     );
     let description = if context.task_description.trim().is_empty() {
         "(no description recorded)".to_string()
@@ -469,6 +484,65 @@ impl VerificationGate for CargoVerificationGate<'_> {
     }
 }
 
+/// Runs the project's own verification commands (D-028) in the worktree root, in order,
+/// stopping at the first failure. Each command is a program with arguments; no shell.
+struct ProjectCommandGate {
+    commands: Vec<Vec<String>>,
+}
+
+impl VerificationGate for ProjectCommandGate {
+    fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
+        let mut checks = Vec::with_capacity(self.commands.len());
+        let mut summary_lines = Vec::with_capacity(self.commands.len());
+        let mut all_passed = true;
+        for command in &self.commands {
+            let Some((program, args)) = command.split_first() else {
+                continue;
+            };
+            let label = command.join(" ");
+            let (code, passed, output_hash) = match Command::new(program)
+                .args(args)
+                .current_dir(worktree_path)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Ok(output) => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    (
+                        i64::from(output.status.code().unwrap_or(1)),
+                        output.status.success(),
+                        sha256_hex(&combined),
+                    )
+                }
+                // A command that cannot start is a failed check, not an error of the core.
+                Err(err) => (127, false, sha256_hex(&format!("spawn failed: {err}"))),
+            };
+            summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
+            checks.push(VerificationCommandResult {
+                command: label,
+                exit_code: code,
+                passed,
+                output_hash,
+            });
+            if !passed {
+                all_passed = false;
+                break;
+            }
+        }
+        let verified = !checks.is_empty();
+        Ok(GateOutcome {
+            checks,
+            all_passed: all_passed && verified,
+            summary: summary_lines.join("\n"),
+            verified,
+        })
+    }
+}
+
 /// Fixture / demo path: nothing is verified, and the outcome says so.
 struct SkippedVerificationGate;
 
@@ -493,13 +567,35 @@ pub fn execute_single_worker_run(
     request: &WorkerRunRequest,
     executor: &dyn WorkerExecutor,
 ) -> CoreResult<WorkerRunReport> {
-    if request.run_cargo_checks {
-        let gate = CargoVerificationGate {
-            cargo_target_dir: request.cargo_target_dir.as_deref(),
-        };
-        execute_single_worker_run_with_gate(ledger, request, executor, &gate)
-    } else {
-        execute_single_worker_run_with_gate(ledger, request, executor, &SkippedVerificationGate)
+    if !request.run_cargo_checks {
+        return execute_single_worker_run_with_gate(
+            ledger,
+            request,
+            executor,
+            &SkippedVerificationGate,
+        );
+    }
+    // A project with Worker settings is verified by its own commands (D-028); every other
+    // project keeps the original cargo gate on `v2/`.
+    let project_commands = match ledger.get_task(&request.task_id)? {
+        Some(task) => ledger
+            .get_project_worker_settings(&task.project_id)?
+            .map(|settings| settings.verification_commands),
+        None => None,
+    };
+    match project_commands {
+        Some(commands) => execute_single_worker_run_with_gate(
+            ledger,
+            request,
+            executor,
+            &ProjectCommandGate { commands },
+        ),
+        None => {
+            let gate = CargoVerificationGate {
+                cargo_target_dir: request.cargo_target_dir.as_deref(),
+            };
+            execute_single_worker_run_with_gate(ledger, request, executor, &gate)
+        }
     }
 }
 
@@ -515,6 +611,17 @@ fn execute_single_worker_run_with_gate(
     let project = ledger
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+    let worker_settings = ledger.get_project_worker_settings(&project.id)?;
+    let allowed_paths: Vec<String> = worker_settings
+        .as_ref()
+        .map(|settings| settings.allowed_paths.clone())
+        .unwrap_or_else(|| vec![DEFAULT_WORKER_ALLOWED_PATH.to_string()]);
+    let requested_scope = allowed_paths.join(",");
+    let verification_tool_name = if worker_settings.is_some() {
+        "project_verification_gate"
+    } else {
+        "cargo_verification_gate"
+    };
 
     let employee = match request.employee_id.as_deref() {
         Some(employee_id) => ledger
@@ -637,6 +744,7 @@ fn execute_single_worker_run_with_gate(
             .map(|g| g.acceptance.clone())
             .unwrap_or_default(),
         council_decision_json,
+        allowed_paths: allowed_paths.clone(),
     };
 
     // Repository instruction and agent-config files (AGENTS.md, CLAUDE.md, .claude/, ...) are
@@ -828,14 +936,15 @@ fn execute_single_worker_run_with_gate(
     if request.enforce_v2_only {
         let out_of_scope: Vec<String> = changed_files
             .iter()
-            .filter(|path| !path.starts_with("v2/"))
+            .filter(|path| !path_is_allowed(path, &allowed_paths))
             .cloned()
             .collect();
         if !out_of_scope.is_empty() {
             stop_run!(
                 "blocked",
                 format!(
-                    "worker modified files outside v2/**: {}",
+                    "worker modified files outside the allowed paths ({}): {}",
+                    allowed_paths.join(", "),
                     out_of_scope.join(", ")
                 ),
                 changed_files,
@@ -990,6 +1099,8 @@ fn execute_single_worker_run_with_gate(
             all_checks_passed,
             verified,
             enqueue: request.enqueue_merge_queue && merge_queue_skipped_reason.is_none(),
+            requested_scope: &requested_scope,
+            verification_tool_name,
         },
     );
     let (artifact, review) = match recorded {
@@ -1089,6 +1200,8 @@ struct RunOutcomeRecord<'a> {
     all_checks_passed: bool,
     verified: bool,
     enqueue: bool,
+    requested_scope: &'a str,
+    verification_tool_name: &'static str,
 }
 
 /// Writes the artifact, the audit rows and (when the gate passed) the gate's own review.
@@ -1113,7 +1226,7 @@ fn record_run_outcome(
             task_id: Some(record.task_id.to_string()),
             run_id: Some(run_id.clone()),
             goal_version_id: record.goal_version_id.to_string(),
-            requested_scope: "v2/**".to_string(),
+            requested_scope: record.requested_scope.to_string(),
             started_at: record.verify_started.to_string(),
             finished_at: record.verify_finished.to_string(),
             exit_status: 0,
@@ -1124,14 +1237,14 @@ fn record_run_outcome(
 
     for check in record.verification_checks {
         ledger.record_tool_execution(ToolExecutionInput {
-            tool_name: "cargo_verification_gate".to_string(),
+            tool_name: record.verification_tool_name.to_string(),
             command_text: check.command.clone(),
             actor: record.employee_id.to_string(),
             project_id: record.project_id.to_string(),
             task_id: Some(record.task_id.to_string()),
             run_id: Some(run_id.clone()),
             goal_version_id: record.goal_version_id.to_string(),
-            requested_scope: "v2/**".to_string(),
+            requested_scope: record.requested_scope.to_string(),
             started_at: record.verify_started.to_string(),
             finished_at: record.verify_finished.to_string(),
             exit_status: check.exit_code,
@@ -1906,6 +2019,196 @@ mod tests {
         req
     }
 
+    /// Edits files given relative to the worktree root, like a Worker in a non-v2 project.
+    struct PathWriterWorker {
+        files: Vec<(&'static str, &'static str)>,
+    }
+    impl WorkerExecutor for PathWriterWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            for (path, content) in &self.files {
+                let full = worktree_dir.join(path);
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent).expect("dir");
+                }
+                fs::write(full, content).expect("write");
+            }
+            Ok(WorkerExecutionOutput {
+                summary: "wrote files".to_string(),
+            })
+        }
+    }
+
+    /// A temp repository shaped like a non-v2 project (no v2/ directory at all).
+    fn create_temp_non_v2_repo() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("tests")).expect("dirs");
+        fs::create_dir_all(repo.join("ops")).expect("dirs");
+        fs::write(repo.join("ops/util.py"), "def f():\n    return 1\n").expect("w");
+        fs::write(repo.join("tests/test_util.py"), "def test_f():\n    pass\n").expect("w");
+        run_git(&repo, &["init", "-b", "main"]).expect("git init");
+        run_git(&repo, &["config", "user.email", "d028@example.local"]).expect("email");
+        run_git(&repo, &["config", "user.name", "D028 Test"]).expect("name");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "seed"]).expect("commit");
+        (dir, repo)
+    }
+
+    /// The verification command for the temp project: `git diff --quiet HEAD~1 -- tests` exits
+    /// non-zero when the recorded commit changed tests/, so it is a real, deterministic check
+    /// that needs no interpreter. Used inverted below via `git` itself.
+    fn git_command(args: &[&str]) -> Vec<String> {
+        std::iter::once("git".to_string())
+            .chain(args.iter().map(|a| a.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn project_worker_settings_validate_and_round_trip() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _task_id) = seed_ready_task(&mut ledger, &repo);
+        assert!(ledger
+            .get_project_worker_settings(&project_id)
+            .expect("get")
+            .is_none());
+        for bad in ["../x", "/abs", "C:/abs", "a//b", "  "] {
+            assert!(
+                ledger
+                    .set_project_worker_settings(
+                        &project_id,
+                        &[bad.to_string()],
+                        &[git_command(&["status"])],
+                        "test"
+                    )
+                    .is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(ledger
+            .set_project_worker_settings(&project_id, &["tests".to_string()], &[], "test")
+            .is_err());
+        let saved = ledger
+            .set_project_worker_settings(
+                &project_id,
+                &[r".\tests\".to_string(), "ops/util.py".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("set");
+        assert_eq!(saved.allowed_paths, vec!["tests", "ops/util.py"]);
+        let loaded = ledger
+            .get_project_worker_settings(&project_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(loaded.allowed_paths, saved.allowed_paths);
+        assert_eq!(loaded.verification_commands, saved.verification_commands);
+        assert!(path_is_allowed("tests/a/b.py", &loaded.allowed_paths));
+        assert!(path_is_allowed("ops/util.py", &loaded.allowed_paths));
+        assert!(!path_is_allowed("ops/util.py.bak", &loaded.allowed_paths));
+        assert!(!path_is_allowed("tests_old/x.py", &loaded.allowed_paths));
+    }
+
+    #[test]
+    fn non_v2_project_uses_its_allowed_paths_and_its_own_verification_commands() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                // Passes only when the recorded commit touched nothing outside tests/.
+                &[git_command(&[
+                    "diff",
+                    "--quiet",
+                    "HEAD~1",
+                    "HEAD",
+                    "--",
+                    ".",
+                    ":(exclude)tests",
+                ])],
+                "test",
+            )
+            .expect("settings");
+        let worker = PathWriterWorker {
+            files: vec![("tests/test_new.py", "def test_new():\n    assert True\n")],
+        };
+        let report =
+            execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+                .expect("run");
+        assert_eq!(report.final_state, "ready_for_human_merge", "{report:?}");
+        assert_eq!(report.changed_files, vec!["tests/test_new.py"]);
+        assert_eq!(report.verification_checks.len(), 1);
+        assert!(report.verification_checks[0]
+            .command
+            .starts_with("git diff --quiet"));
+        assert!(report.preserved_commit.is_some());
+    }
+
+    #[test]
+    fn non_v2_project_blocks_changes_outside_its_allowed_paths() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+        let worker = PathWriterWorker {
+            files: vec![
+                ("tests/test_new.py", "def test_new():\n    pass\n"),
+                ("ops/util.py", "def f():\n    return 2\n"),
+            ],
+        };
+        let report =
+            execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+                .expect("run");
+        assert_eq!(report.final_state, "blocked");
+        assert!(report.failure_reason.as_deref().is_some_and(|r| r
+            .contains("outside the allowed paths (tests)")
+            && r.contains("ops/util.py")));
+        assert!(report.preserved_commit.is_none());
+    }
+
+    #[test]
+    fn failing_project_verification_command_fails_the_run_and_preserves_nothing() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[
+                    git_command(&["status"]),
+                    vec!["v2-core-test-missing-program-xyz".to_string()],
+                ],
+                "test",
+            )
+            .expect("settings");
+        let worker = PathWriterWorker {
+            files: vec![("tests/test_new.py", "def test_new():\n    pass\n")],
+        };
+        let report =
+            execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+                .expect("run");
+        assert_eq!(report.final_state, "failed");
+        assert_eq!(report.verification_checks.len(), 2);
+        assert!(report.verification_checks[0].passed);
+        assert_eq!(report.verification_checks[1].exit_code, 127);
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
     #[test]
     fn agent_instruction_paths_are_recognised_at_any_depth() {
         for path in [
@@ -2619,12 +2922,16 @@ mod tests {
             goal_prohibited_scope: vec!["main auto-merge".to_string()],
             goal_acceptance: vec!["버튼을 누르면 로그인 화면이 보인다".to_string()],
             council_decision_json: Some("{\"verdict\":\"proceed\"}".to_string()),
+            allowed_paths: vec!["tests/ops".to_string(), "ops/util.py".to_string()],
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, "");
 
         assert!(system_prompt.contains("Never commit"));
         // Headless CLIs refuse shell commands; agy then ends the turn with an empty answer.
         assert!(system_prompt.contains("Do not run shell commands"));
+        // D-028: the project's allowed paths replace the fixed v2/** scope.
+        assert!(system_prompt.contains("tests/ops (and anything under it), ops/util.py"));
+        assert!(!system_prompt.contains("v2/**"));
         assert!(user_prompt.contains("Task title: 로그인 버튼 추가"));
         assert!(user_prompt.contains("Goal objective: 사용자가 로그인할 수 있다"));
         assert!(user_prompt.contains("- 버튼을 누르면 로그인 화면이 보인다"));
@@ -2896,6 +3203,7 @@ mod tests {
             goal_prohibited_scope: vec![huge.clone(); 100],
             goal_acceptance: vec![huge.clone(); 100],
             council_decision_json: Some(huge.clone()),
+            allowed_paths: Vec::new(),
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, &huge);
         assert!(system_prompt.chars().count() + user_prompt.chars().count() < 32_000);
