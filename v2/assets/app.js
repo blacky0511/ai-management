@@ -472,6 +472,7 @@
       api("/api/v1/employees"),
       api("/api/v1/assignments"),
     ]);
+    const projects = (state.dashboard && state.dashboard.projects) || [];
     // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 배정이 담당이다 (목록은 최신 순, 마을 화면과 같은 기준).
     const ownerOf = {};
     assignments.forEach((x) => {
