@@ -1608,7 +1608,7 @@ mod tests {
         // Public PWA shell assets serve 200
         let html = route_request(&mut ledger, &make_req("GET", "/", None, &[]), token);
         assert_eq!(html.status, 200);
-        assert!(String::from_utf8_lossy(&html.body).contains("조사병단 지휘소"));
+        assert!(String::from_utf8_lossy(&html.body).contains("조사병단 에이전트"));
 
         let svg = route_request(
             &mut ledger,

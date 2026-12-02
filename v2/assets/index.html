@@ -3,20 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>조사병단 지휘소 · ai-management V2</title>
+  <title>조사병단 에이전트</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/crest.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/MaruBuri-Bold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/MaruBuri-Regular.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/styles.css?v=20261203r">
+  <link rel="stylesheet" href="/styles.css?v=20261203s">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <img src="/crest.svg" alt="조사병단 문장">
       <div>
-        <h1>조사병단 지휘소</h1>
-        <small>AI 작전 관리 시스템 <i aria-hidden="true">|</i> 숲속 원정 전진기지</small>
+        <h1>조사병단 에이전트</h1>
       </div>
     </div>
 
@@ -28,6 +27,7 @@
     </nav>
 
     <div class="topbar-controls">
+      <div id="clockBox" class="st-date topbar-clock" aria-label="오늘 날짜와 시각" hidden></div>
       <div id="limitBox" class="limits" aria-label="AI 주간 한도 남은 양" hidden></div>
       <button id="refreshBtn" class="icon-btn" type="button" title="새로고침" aria-label="새로고침"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.9-4.4M16 3.5v3h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button id="bellBtn" class="icon-btn" type="button" title="확인 대기 보기" aria-label="확인 대기 보기"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a4.8 4.8 0 0 0-4.8 4.8c0 3.7-1.7 5-1.7 5.7h13c0-.7-1.7-2-1.7-5.7A4.8 4.8 0 0 0 10 2.5zM8.2 15.5a1.9 1.9 0 0 0 3.6 0z" fill="currentColor"/></svg><b id="bellCount" hidden></b></button>

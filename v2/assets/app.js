@@ -17,6 +17,7 @@
     toastHost: document.getElementById("toastHost"),
     viewHost: document.getElementById("viewHost"),
     limitBox: document.getElementById("limitBox"),
+    clockBox: document.getElementById("clockBox"),
     projectBar: document.getElementById("projectBar"),
     authDialog: document.getElementById("authDialog"),
     authForm: document.getElementById("authForm"),
@@ -655,6 +656,7 @@
         : `<option value="">프로젝트 없음</option>`;
 
       renderAlerts(dash.blocked_runs || []);
+      renderClock();
       // 프로젝트 고르기는 프로젝트 하나를 들여다보는 화면에서만 보인다.
       if (els.projectBar) els.projectBar.hidden = true;
 
@@ -680,6 +682,7 @@
     state.selectedRunId = "";
     render();
   });
+  setInterval(renderClock, 20000);
   els.refreshBtn.addEventListener("click", () => {
     render();
     loadLimits();
@@ -2484,10 +2487,6 @@
   function stRenderHud() {
     const c = stCounts();
     const total = st.cast.length;
-    st.dom.plaque.innerHTML =
-      st.scene === "village"
-        ? `<img src="/crest.svg" alt=""><span><strong>숲속 원정 전진기지</strong><small>대기 중인 대원 ${total - c.out}명</small></span>`
-        : `<img src="/crest.svg" alt=""><span><strong>거인 토벌 작전</strong><small>출격 ${c.out}명 · 진행 중 업무 ${c.working}건</small></span>`;
     st.dom.sw.innerHTML = `
       <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
       <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>`;
@@ -2504,29 +2503,33 @@
       els.bellCount.textContent = c.approval > 99 ? "99+" : String(c.approval);
       els.bellCount.hidden = !c.approval;
     }
-    stRenderDate();
+    renderClock();
   }
 
-  // 날짜·시각. "원정 N일째"는 지휘소에 첫 프로젝트를 등록한 날부터 센 날짜다.
-  function stRenderDate() {
+  // 위쪽 막대의 날짜·시각 (모든 화면 공통). "원정 N일째"는 첫 프로젝트를 등록한 날부터 센 날짜다.
+  let clockSig = "";
+  function renderClock() {
+    if (!els.clockBox) return;
+    const projects = (state.dashboard && state.dashboard.projects) || [];
     const now = new Date();
     const hour = now.getHours();
     const day = ["일", "월", "화", "수", "목", "금", "토"][now.getDay()];
     const clock = `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const first = Math.min(...st.projects.map((p) => Number(p.created_at) / 1000).filter((v) => v > 0));
+    const first = Math.min(...projects.map((p) => Number(p.created_at) / 1000).filter((v) => v > 0));
     let nth = "";
     if (Number.isFinite(first)) {
       const d0 = new Date(first);
       const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d0.getFullYear(), d0.getMonth(), d0.getDate())) / 86400000) + 1;
-      nth = `<i title="지휘소에 첫 프로젝트를 등록한 날부터 센 날짜">원정 ${days}일째</i>`;
+      nth = `<i title="첫 프로젝트를 등록한 날부터 센 날짜">원정 ${days}일째</i>`;
     }
     const icon = hour >= 6 && hour < 18
       ? '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
       : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 10.8A5.5 5.5 0 0 1 6 2.2a6 6 0 1 0 7.6 7.4 5.4 5.4 0 0 1-2.1 1.2z" fill="currentColor"/></svg>';
     const html = `${icon}<b>${now.getMonth() + 1}월 ${now.getDate()}일 (${day}) · ${clock}</b>${nth}`;
-    if (html !== st.dateSig) {
-      st.dateSig = html;
-      st.dom.date.innerHTML = html;
+    if (html !== clockSig) {
+      clockSig = html;
+      els.clockBox.innerHTML = html;
+      els.clockBox.hidden = false;
     }
   }
 
@@ -2943,7 +2946,12 @@
     const project = opt.pickProject
       ? `<label class="sr-only" for="stReorderProject">프로젝트</label><select id="stReorderProject" name="project_id" title="어느 프로젝트의 일인지">${opts}</select>`
       : `<input type="hidden" name="project_id" value="${esc(opt.projectId)}">`;
-    return `<form id="stReorderForm" class="st-form">
+    // 대원에게 직접 맡기는 칸이면 그 대원 id 를 같이 보낸다. 회의는 그대로 거치고, 보고는 엘빈이 한다.
+    const assign = opt.assignTo ? `<input type="hidden" name="assign_to" value="${esc(opt.assignTo)}">` : "";
+    const hint = opt.assignTo
+      ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지).`
+      : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). 보내면 엘빈에게 새 지시로 전달됩니다.";
+    return `<form id="stReorderForm" class="st-form">${assign}
       <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
       <textarea id="stReorderText" name="text" rows="4" placeholder="${esc(opt.placeholder)}"></textarea>
       <div class="st-attach" id="stAttachList"></div>
@@ -2953,7 +2961,7 @@
         ${project}
         <button type="submit" class="btn btn-brass">${esc(opt.submit)}</button>
       </div>
-      <p class="st-hint">캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). 보내면 엘빈에게 새 지시로 전달됩니다.</p>
+      <p class="st-hint">${hint}</p>
     </form>`;
   }
 
@@ -3031,7 +3039,14 @@
           <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p></div>
           ${order}
           ${sec(isChief ? 2 : 1, "맡은 일", `${mine.length}건`, jobsHtml)}
-          ${isChief ? "" : `<p class="st-hint st-order-hint">일은 대원에게 따로 시키지 않아도 됩니다. ${esc(stName(ST_CHIEF))}에게 시키면 알맞은 대원에게 나눠 주고, 끝나면 보고합니다. <button type="button" class="btn btn-sm btn-brass" data-st="order">${esc(stName(ST_CHIEF))}에게 일 시키기</button></p>`}
+          ${isChief ? "" : sec(2, `${esc(name)}에게 일 요청하기`, `보고는 ${esc(stName(ST_CHIEF))}이 합니다`, stOpinionForm({
+            projectId: projIds[0] || state.projectId || (st.projects[0] && st.projects[0].id) || "",
+            pickProject: true,
+            assignTo: emp.id,
+            label: "요청할 일",
+            placeholder: `${name}에게 맡길 일을 적어 주세요. 첫 줄이 제목이 됩니다.`,
+            submit: `${name}에게 요청하기`,
+          }))}
         </div>`;
       if (!m.open) m.showModal();
       return;
@@ -3435,10 +3450,6 @@
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-layer" id="stVillageLayer"></div></div>
             <div class="st-scene st-battle" id="stBattle"><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
-          <div class="st-side" id="stSide">
-            <div class="st-plaque" id="stPlaque"></div>
-            <div class="st-date" id="stDate"></div>
-          </div>
           <div class="st-switch" id="stSwitch" role="tablist" aria-label="무대 전환"></div>
           <div class="st-hud" id="stHud"></div>
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
@@ -3456,8 +3467,6 @@
       villageLayer: document.getElementById("stVillageLayer"),
       battleLayer: document.getElementById("stBattleLayer"),
       battleEmpty: document.getElementById("stBattleEmpty"),
-      plaque: document.getElementById("stPlaque"),
-      date: document.getElementById("stDate"),
       sw: document.getElementById("stSwitch"),
       hud: document.getElementById("stHud"),
       panel: document.getElementById("stPanel"),
@@ -3488,7 +3497,6 @@
       if (e.target === st.dom.modal) st.dom.modal.close();
     });
     st.dom.villageLayer.insertAdjacentHTML("beforeend", stDecorHtml());
-    st.dateSig = "";
     // 무대 크기는 바뀔 때만 잰다(매 프레임 재면 배치 계산이 강제돼 끊긴다).
     stLayout();
     if (window.ResizeObserver) {
@@ -3647,6 +3655,7 @@
     const fd = new FormData(form);
     const text = String(fd.get("text") || "").trim();
     const projectId = String(fd.get("project_id") || "");
+    const assignTo = String(fd.get("assign_to") || "");
     const files = st.files.slice();
     if (!text && !files.length) {
       showToast("의견을 적거나 사진·파일을 붙여 주세요.", true);
@@ -3667,7 +3676,7 @@
     }
     try {
       if (st.demo) {
-        stDemoDispatch((fromJob && fromJob.employeeId) || "", projectId, title);
+        stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", projectId, title);
         showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
       } else {
         // 파일을 먼저 올리고, 지시문에 주소와 PC 저장 위치를 적는다 (작업하는 AI가 그 위치의 파일을 읽을 수 있게).
@@ -3683,9 +3692,9 @@
         }
         await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
           method: "POST",
-          body: JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa" }),
+          body: JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null }),
         });
-        showToast(`${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일' 목록에 추가됐습니다.`);
+        showToast(assignTo ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.` : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일' 목록에 추가됐습니다.`);
         await stLoad();
       }
       if (fromJob && fromJob.status === "done") {

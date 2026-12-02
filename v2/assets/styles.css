@@ -1742,3 +1742,9 @@ button.st-sign:hover { background: linear-gradient(#63442a, #3a2716); border-col
 .set-ai.is-off b { color: var(--crimson); }
 .set-ai small { color: var(--ink-muted); font-size: 0.78rem; }
 @media (max-width: 900px) { .set-lead { grid-template-columns: 1fr 1fr; } .set-lead-who { grid-column: 1 / -1; } }
+
+/* 위쪽 막대의 날짜·시각 (마을 왼쪽 위에서 옮겨 옴) */
+.topbar-clock { font-size: 0.86rem; padding: 0.3em 0.9em 0.3em 0.65em; box-shadow: none; }
+.topbar-clock[hidden] { display: none; }
+@media (max-width: 1280px) { .topbar-clock i { display: none; } }
+@media (max-width: 1080px) { .topbar-clock { display: none; } }
