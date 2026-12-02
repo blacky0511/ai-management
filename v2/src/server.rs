@@ -1967,7 +1967,9 @@ mod tests {
         let app_resp = route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token);
         assert_eq!(app_resp.status, 200);
         let app_js = String::from_utf8_lossy(&app_resp.body);
-        assert!(app_js.contains("/goals`"));
+        // The project page revises goals and the village reads the autopilot (D-035).
+        assert!(app_js.contains("/goals/revise`"));
+        assert!(app_js.contains("/api/v1/autopilot"));
 
         let sw_resp = route_request(&mut ledger, &make_req("GET", "/sw.js", None, &[]), token);
         assert_eq!(sw_resp.status, 200);

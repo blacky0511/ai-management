@@ -3,7 +3,6 @@
     view: "village",
     projectId: "",
     selectedRunId: "",
-    eventFilter: "",
     probeResults: null,
     token: localStorage.getItem("v2_api_token") || sessionStorage.getItem("v2_api_token") || "",
     dashboard: null,
@@ -567,212 +566,28 @@
     `;
   }
 
-  async function renderRuns() {
-    if (!state.projectId) {
-      els.viewHost.innerHTML = `<article class="card"><p>먼저 프로젝트를 선택하세요.</p></article>`;
-      return;
-    }
-    const [summary, emps, queue, allHandovers] = await Promise.all([
-      api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/summary`),
-      api("/api/v1/employees"),
-      api("/api/v1/merge-queue"),
-      api("/api/v1/handovers").catch(() => []),
+  async function renderSettings() {
+    const [settings, memories, outbox] = await Promise.all([
+      api("/api/v1/settings"),
+      api("/api/v1/memory"),
+      api("/api/v1/telegram/outbox").catch(() => []),
     ]);
-    const handovers = allHandovers.filter((h) => h.project_id === state.projectId);
-    const runs = summary.runs || [];
-    const tasks = summary.tasks || [];
-    if (!state.selectedRunId && runs.length > 0) {
-      state.selectedRunId = runs[0].id;
-    }
-    const detail = state.selectedRunId && runs.some((r) => r.id === state.selectedRunId)
-      ? await api(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}`)
-      : null;
-
-    els.viewHost.innerHTML = `
-      <div class="grid">
-        <article class="card">
-          <div class="row-header">
-            <h2>작전 Run 생성 & 만료 복구</h2>
-            <button class="btn btn-sm" type="button" id="reapLeasesBtn">만료 Lease 회수</button>
-          </div>
-          ${tasks.length && emps.length ? `<form id="createRunForm">
-            <div class="form-row">
-              <div class="form-field">
-                <label for="runTask">업무 (Task)</label>
-                <select id="runTask">${tasks.map((t) => `<option value="${esc(t.id)}">${esc(t.title)}</option>`).join("")}</select>
-              </div>
-              <div class="form-field">
-                <label for="runEmp">수행 직원</label>
-                <select id="runEmp">${emps.map((e) => `<option value="${esc(e.id)}">${esc(e.display_name)} (${esc(e.id)})</option>`).join("")}</select>
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-field"><label for="runModelOv">Run 전용 Model Override (선택)</label><input id="runModelOv" placeholder="비우면 배정/직원 기본값 스냅샷"></div>
-              <div class="form-field"><label for="runReasonOv">Reasoning Override (선택)</label><input id="runReasonOv" placeholder="예: high"></div>
-            </div>
-            <button class="btn btn-brass" type="submit">새 Run 생성 (모델 스냅샷 고정)</button>
-          </form>` : `<p class="card-meta">Task와 직원이 모두 필요합니다.</p>`}
-
-          <hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
-          <h3>프로젝트 Run 목록 (${runs.length})</h3>
-          <div class="list">${runs.map((r) => `<div class="row-item" style="${r.id === state.selectedRunId ? "border:2px solid #1d3b2c;" : ""}">
-            <div class="row-header">
-              <strong>${esc(r.id.slice(0, 8))} · ${esc(r.employee_id)}</strong>
-              <div class="btn-row">${badge(r.state)}${badge(r.policy_state)}</div>
-            </div>
-            <p class="mono">${esc(r.resolved_provider)}/${esc(r.resolved_model_id)} (${esc(r.resolved_reasoning_effort)})${r.parent_run_id ? ` · parent=${esc(r.parent_run_id.slice(0, 8))}` : ""}</p>
-            <button class="btn btn-sm" type="button" data-select-run="${esc(r.id)}">상세·산출물·검수 열기</button>
-          </div>`).join("") || "<p>Run이 없습니다.</p>"}</div>
-        </article>
-
-        <article class="card">
-          <h2>Merge Queue (사람 병합 게이트 · ${queue.length})</h2>
-          <p class="card-meta">main 자동 병합은 영구 차단됩니다. 검수 통과 → 사람 승인 → 수동 병합 커밋 기록 순서를 강제합니다.</p>
-          <div class="list">${queue.length ? queue.map((q) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(q.branch_name)} → ${esc(q.base_branch)}</strong>${badge(q.status)}</div>
-            <p class="mono">run=${esc(q.run_id.slice(0, 8))} · diff=${esc(q.diff_hash.slice(0, 14))} · approved_by=${esc(q.approved_by || "-")}</p>
-            ${q.status === "queued" ? `<button class="btn btn-sm btn-brass" data-approve-mq="${esc(q.id)}">1단계: 사람 병합 승인</button>` : ""}
-            ${q.status === "approved_for_human_merge" ? `<form class="record-merged-form form-row" data-mq-id="${esc(q.id)}" style="margin-top:0.4rem;align-items:end;">
-              <div class="form-field"><label>병합 커밋 해시</label><input name="merge_commit" required placeholder="예: 9f3c2a1"></div>
-              <button class="btn btn-sm" type="submit">2단계: 병합 완료 기록</button>
-            </form>` : ""}
-            ${q.merge_commit ? `<p class="mono">merged_commit=${esc(q.merge_commit)} (${esc(q.merged_by || "")})</p>` : ""}
-          </div>`).join("") : "<p>병합 대기열이 비어 있습니다.</p>"}</div>
-        </article>
-      </div>
-
-      ${detail ? `<article class="card" style="margin-top:1rem;">
-        <div class="row-header">
-          <h2>Run 상세 · ${esc(detail.run.id)}</h2>
-          <div class="btn-row">
-            ${badge(detail.run.state)}
-            <button class="btn btn-sm" type="button" data-lease-run="${esc(detail.run.id)}">Lease 획득 (300s)</button>
-            ${detail.run.state === "ready_for_human_merge" && !detail.merge_queue_item ? `<button class="btn btn-sm btn-brass" type="button" data-enqueue-mq="${esc(detail.run.id)}">Merge Queue 등록</button>` : ""}
-            ${["failed", "blocked"].includes(detail.run.state) ? `<button class="btn btn-sm btn-danger" type="button" data-recover-run="${esc(detail.run.id)}">자식 Run으로 복구</button>` : ""}
-          </div>
-        </div>
-        <p class="mono">직원=${esc(detail.run.employee_id)} · 모델스냅샷=${esc(detail.run.resolved_provider)}/${esc(detail.run.resolved_model_id)} · Lease=${detail.lease ? `${esc(detail.lease.status)} (${esc(detail.lease.holder_id)})` : "없음"}</p>
-
-        <div class="grid" style="margin-top:0.75rem;">
-          <div>
-            <h3>산출물 (Artifacts · ${detail.artifacts.length})</h3>
-            <form id="createArtifactForm" data-run-id="${esc(detail.run.id)}" style="margin-bottom:0.6rem;">
-              <div class="form-field"><label>변경 요약</label><input name="summary" required value="기능 구현 및 테스트 통과"></div>
-              <div class="form-row">
-                <div class="form-field"><label>테스트 명령</label><input name="test_command" value="cargo test --locked"></div>
-                <div class="form-field"><label>Exit Code</label><input name="test_exit_code" type="number" value="0"></div>
-              </div>
-              <button class="btn btn-sm" type="submit">산출물 제출</button>
-            </form>
-            <div class="list">${detail.artifacts.map((a) => `<div class="row-item">
-              <div class="row-header"><strong>${esc(a.id.slice(0, 8))}</strong>${badge(a.test_exit_code === 0 ? "pass" : "failed")}</div>
-              <p class="mono">diff=${esc(a.diff_hash.slice(0, 14))} · cmd=${esc(a.test_command)}</p>
-            </div>`).join("")}</div>
-          </div>
-
-          <div>
-            <h3>검수 (Reviews · ${detail.reviews.length})</h3>
-            ${detail.artifacts.length ? `<form id="createReviewForm" data-run-id="${esc(detail.run.id)}" style="margin-bottom:0.6rem;">
-              <div class="form-row">
-                <div class="form-field">
-                  <label>검수 대상 Artifact</label>
-                  <select name="artifact_id">${detail.artifacts.map((a) => `<option value="${esc(a.id)}">${esc(a.id.slice(0, 8))} (${esc(a.diff_hash.slice(0, 10))})</option>`).join("")}</select>
-                </div>
-                <div class="form-field">
-                  <label>판정</label>
-                  <select name="verdict"><option value="pass">pass (사람 병합 대기)</option><option value="fail">fail (반려)</option></select>
-                </div>
-                <div class="form-field"><label>검수자</label><input name="reviewer" value="levi"></div>
-              </div>
-              <button class="btn btn-sm btn-brass" type="submit">검수 판정 기록</button>
-            </form>` : `<p class="card-meta">먼저 산출물을 제출하면 검수 판정을 남길 수 있습니다.</p>`}
-            <div class="list">${detail.reviews.map((rv) => `<div class="row-item">
-              <div class="row-header"><strong>${esc(rv.reviewer)}</strong>${badge(rv.verdict)}</div>
-              <p class="mono">checked_hash=${esc(rv.checked_artifact_hash.slice(0, 16))}</p>
-            </div>`).join("")}</div>
-          </div>
-        </div>
-      </article>` : ""}
-      <article class="card" style="margin-top:1rem;">
-        <h2>인수인계 <small>${handovers.length}건</small></h2>
-        <p class="card-meta">한 대원이 하던 작업을 다른 대원에게 넘길 때 씁니다 (막혔거나 AI를 바꿔서 다시 시킬 때). 지금까지의 결과물·남은 일·다음 확인 명령을 묶어 넘기고, 받는 쪽이 수락하면 이어서 할 새 작업이 만들어집니다.</p>
-          ${runs.length && emps.length ? `<form id="createHandoverForm" style="margin-bottom:0.8rem;">
-            <div class="form-row">
-              <div class="form-field">
-                <label for="hoRun">넘길 작업</label>
-                <select id="hoRun">${runs.map((r) => `<option value="${esc(r.id)}">${esc(r.id.slice(0, 8))} · ${esc(r.employee_id)} (${esc(r.state)})</option>`).join("")}</select>
-              </div>
-              <div class="form-field">
-                <label for="hoTo">넘겨받을 대원</label>
-                <select id="hoTo">${emps.map((e) => `<option value="${esc(e.id)}">${esc(e.display_name)} (${esc(e.id)})</option>`).join("")}</select>
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-field"><label for="hoPending">남은 일 (쉼표로 구분)</label><input id="hoPending" value="남은 테스트 보강"></div>
-              <div class="form-field"><label for="hoNext">다음에 돌릴 확인 명령</label><input id="hoNext" value="cargo test --locked"></div>
-            </div>
-            <button class="btn" type="submit">인수인계 보내기</button>
-          </form>` : `<p class="card-meta">이 프로젝트에 작업 기록이 생기면 인수인계를 보낼 수 있습니다.</p>`}
-          <div class="list">${handovers.length ? handovers.map((h) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(h.from_employee_id)} → ${esc(h.to_employee_id)}</strong>${badge(h.status)}</div>
-            <p class="mono">넘긴 작업 ${esc(h.from_run_id.slice(0, 8))} → 새 작업 ${esc(h.to_run_id ? h.to_run_id.slice(0, 8) : "아직 없음 (수락 전)")}</p>
-            ${h.status === "pending_acceptance" ? `<button class="btn btn-sm btn-brass" data-accept-ho="${esc(h.id)}" data-actor="${esc(h.to_employee_id)}">넘겨받기 수락 (새 작업 생성)</button>` : ""}
-          </div>`).join("") : "<p class=\"card-meta\">이 프로젝트에는 인수인계 기록이 없습니다.</p>"}</div>
-      </article>
-    `;
-  }
-
-  async function renderLogs() {
-    const [events, outbox] = await Promise.all([api("/api/v1/events"), api("/api/v1/telegram/outbox")]);
-    const filtered = state.eventFilter
-      ? events.filter((e) => `${e.event_type} ${e.aggregate_type} ${e.actor} ${e.aggregate_id}`.toLowerCase().includes(state.eventFilter.toLowerCase()))
-      : events;
-
-    els.viewHost.innerHTML = `
-      <div class="grid">
-        <article class="card">
-          <h2>Telegram 명령 게이트웨이 (8종 명령 + 멱등성)</h2>
-          <p class="card-meta">지원: /projects, /summary &lt;id&gt;, /goal &lt;id&gt;, /runs &lt;id&gt;, /logs &lt;id&gt;, /assign &lt;proj&gt; &lt;emp&gt;, /handover &lt;run&gt; &lt;emp&gt;, /probe</p>
-          <form id="telegramIngestForm">
-            <div class="form-row">
-              <div class="form-field"><label for="tgText">명령어 *</label><input id="tgText" required value="/summary ${esc(state.projectId || "demo-project")}"></div>
-              <div class="form-field"><label for="tgMsgId">Message ID (동일 ID 재전송 시 멱등 차단)</label><input id="tgMsgId" value="pwa-${Date.now()}"></div>
-            </div>
-            <button class="btn btn-brass" type="submit">명령 수신 & Outbox 생성</button>
-          </form>
-
-          <hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
-          <h3>Telegram Outbox 승인·영수증 (${outbox.length})</h3>
-          <div class="list">${outbox.map((o) => `<div class="row-item">
-            <div class="row-header"><strong>reply_to=${esc(o.reply_to_message_id)}</strong><div class="btn-row">${badge(o.status)}${badge(o.policy_state)}</div></div>
+    // 엘빈이 텔레그램으로 보낼 답장 중 대표님 승인이 필요한 것. 있을 때만 보인다 (외부 발송은 승인 게이트).
+    const tgWaiting = (outbox || []).filter((o) => o.status === "pending_approval" || o.status === "approved");
+    const tgHtml = tgWaiting.length
+      ? `<article class="card" style="margin-bottom:1rem;">
+          <h2>텔레그램 답장 승인 <small>${tgWaiting.length}건</small></h2>
+          <p class="card-meta">엘빈이 텔레그램으로 보내려는 답장입니다. 승인하면 다음 동기화 때 발송됩니다.</p>
+          <div class="list">${tgWaiting.map((o) => `<div class="row-item">
             <pre class="code-box">${esc(o.body_text)}</pre>
             <div class="btn-row" style="margin-top:0.4rem;">
-              ${o.status === "pending_approval" ? `<button class="btn btn-sm btn-brass" data-approve-tg="${esc(o.id)}">발송 승인</button>` : ""}
-              ${o.status === "approved" ? `<button class="btn btn-sm" data-sent-tg="${esc(o.id)}">발송 영수증 기록</button>` : ""}
+              ${o.status === "pending_approval" ? `<button class="btn btn-sm btn-brass" data-approve-tg="${esc(o.id)}">발송 승인</button>` : `<span class="card-meta">승인됨 · 발송 대기</span>`}
             </div>
-          </div>`).join("") || "<p>Outbox 항목이 없습니다.</p>"}</div>
-        </article>
-
-        <article class="card">
-          <div class="row-header">
-            <h2>원정 기록 (Append-Only Events · ${filtered.length})</h2>
-            <input id="eventFilterInput" placeholder="이벤트/액터 필터" value="${esc(state.eventFilter)}" style="max-width:190px;">
-          </div>
-          <div class="list" style="max-height:640px;overflow-y:auto;margin-top:0.5rem;">
-            ${filtered.map((ev) => `<div class="row-item">
-              <div class="row-header"><strong>${esc(ev.event_type)}</strong><span class="card-meta">${esc(ev.actor)}</span></div>
-              <p class="mono">${esc(ev.aggregate_type)}:${esc(ev.aggregate_id.slice(0, 14))} · hash=${esc(ev.payload_hash.slice(0, 14))}</p>
-              <details><summary>payload</summary><pre class="code-box">${esc(ev.payload_json)}</pre></details>
-            </div>`).join("")}
-          </div>
-        </article>
-      </div>
-    `;
-  }
-
-  async function renderSettings() {
-    const [settings, memories] = await Promise.all([api("/api/v1/settings"), api("/api/v1/memory")]);
+          </div>`).join("")}</div>
+        </article>`
+      : "";
     els.viewHost.innerHTML = `
+      ${tgHtml}
       <div class="grid">
         <article class="card">
           <h2>4대 AI 두뇌 상태 (Codex · Claude · Gemini · DeepSeek)</h2>
@@ -840,7 +655,7 @@
 
       renderAlerts(dash.blocked_runs || []);
       // 프로젝트 고르기는 프로젝트 하나를 들여다보는 화면에서만 보인다.
-      if (els.projectBar) els.projectBar.hidden = !["runs", "settings"].includes(state.view);
+      if (els.projectBar) els.projectBar.hidden = true;
 
       const mainEl = document.getElementById("appMain");
       if (mainEl) mainEl.classList.toggle("stage-mode", state.view === "village");
@@ -850,8 +665,6 @@
       if (state.view === "village") await renderVillage();
       else if (state.view === "projects") await renderProjects();
       else if (state.view === "roster") await renderRoster();
-      else if (state.view === "runs") await renderRuns();
-      else if (state.view === "logs") await renderLogs();
       else if (state.view === "settings") await renderSettings();
     } catch (err) {
       els.viewHost.innerHTML = `<article class="card"><h2>오류</h2><p>${esc(err.message)}</p></article>`;
@@ -966,10 +779,6 @@
       if (out) out.textContent = n.toLocaleString();
       return;
     }
-    if (e.target.id === "eventFilterInput") {
-      state.eventFilter = e.target.value;
-      renderLogs();
-    }
   });
 
   els.viewHost.addEventListener("change", (e) => {
@@ -1030,70 +839,13 @@
         await renderRoster();
         return;
       }
-      if (btn.dataset.selectRun) {
-        state.selectedRunId = btn.dataset.selectRun;
-        await renderRuns();
-        return;
-      }
-      if (btn.id === "reapLeasesBtn") {
-        const rep = await api("/api/v1/recovery/reap-leases", { method: "POST", body: "{}" });
-        showToast(`만료 Lease 회수 완료: ${rep.reaped_count}건`);
-        await render();
-        return;
-      }
-      if (btn.dataset.leaseRun) {
-        await api(`/api/v1/runs/${encodeURIComponent(btn.dataset.leaseRun)}/lease`, {
-          method: "POST",
-          body: JSON.stringify({ holder_id: "pwa-operator", ttl_seconds: 300 }),
-        });
-        showToast("Run Lease(300초) 획득 완료!");
-        await renderRuns();
-        return;
-      }
-      if (btn.dataset.enqueueMq) {
-        await api(`/api/v1/runs/${encodeURIComponent(btn.dataset.enqueueMq)}/enqueue-merge`, {
-          method: "POST",
-          body: "{}",
-        });
-        showToast("Merge Queue 등록 완료 (사람 승인 대기)");
-        await renderRuns();
-        return;
-      }
-      if (btn.dataset.recoverRun) {
-        const rep = await api(`/api/v1/runs/${encodeURIComponent(btn.dataset.recoverRun)}/recover`, {
-          method: "POST",
-          body: JSON.stringify({ actor: "operator" }),
-        });
-        state.selectedRunId = rep.new_run.id;
-        showToast(`자식 Run(${rep.new_run.id.slice(0, 8)})으로 복구 완료!`);
-        await renderRuns();
-        return;
-      }
-      if (btn.dataset.approveMq) {
-        await api(`/api/v1/merge-queue/${encodeURIComponent(btn.dataset.approveMq)}/approve`, {
-          method: "POST",
-          body: JSON.stringify({ actor: "operator" }),
-        });
-        showToast("사람 병합 승인 완료!");
-        await render();
-        return;
-      }
-      if (btn.dataset.acceptHo) {
-        await api(`/api/v1/handovers/${encodeURIComponent(btn.dataset.acceptHo)}/accept`, {
-          method: "POST",
-          body: JSON.stringify({ actor: btn.dataset.actor || "elvin", note: "PWA에서 인수 수락" }),
-        });
-        showToast("인수인계를 수락했습니다. 새 작업이 만들어졌습니다.");
-        await render();
-        return;
-      }
       if (btn.dataset.approveTg) {
         await api(`/api/v1/telegram/outbox/${encodeURIComponent(btn.dataset.approveTg)}/approve`, {
           method: "POST",
           body: JSON.stringify({ actor: "operator" }),
         });
         showToast("Telegram Outbox 발송 승인 완료!");
-        await renderLogs();
+        await renderSettings();
         return;
       }
       if (btn.dataset.sentTg) {
@@ -1102,7 +854,7 @@
           body: JSON.stringify({ receipt_id: `rcpt-${Date.now()}` }),
         });
         showToast("Telegram 발송 영수증 기록 완료!");
-        await renderLogs();
+        await renderSettings();
         return;
       }
       if (btn.dataset.runProbe) {
@@ -1214,90 +966,6 @@
         showToast("프로젝트 담당을 바꿨습니다.");
         state.rosterOpen = form.dataset.empId;
         await renderRoster();
-        return;
-      }
-      if (form.id === "createHandoverForm") {
-        await api("/api/v1/handovers", {
-          method: "POST",
-          body: JSON.stringify({
-            from_run_id: document.getElementById("hoRun").value,
-            to_employee_id: document.getElementById("hoTo").value,
-            pending_items: csvList(document.getElementById("hoPending").value),
-            next_command: document.getElementById("hoNext").value.trim(),
-          }),
-        });
-        showToast("인수인계를 보냈습니다. 받는 대원이 수락하면 새 작업이 만들어집니다.");
-        await render();
-        return;
-      }
-      if (form.id === "createRunForm") {
-        const r = await api(`/api/v1/tasks/${encodeURIComponent(document.getElementById("runTask").value)}/runs`, {
-          method: "POST",
-          body: JSON.stringify({
-            employee_id: document.getElementById("runEmp").value,
-            model_override: document.getElementById("runModelOv").value.trim() || null,
-            reasoning_override: document.getElementById("runReasonOv").value.trim() || null,
-          }),
-        });
-        state.selectedRunId = r.id;
-        showToast(`Run ${r.id.slice(0, 8)} 생성 완료!`);
-        await renderRuns();
-        return;
-      }
-      if (form.id === "createArtifactForm") {
-        const runId = form.dataset.runId;
-        const fd = new FormData(form);
-        await api(`/api/v1/runs/${encodeURIComponent(runId)}/artifacts`, {
-          method: "POST",
-          body: JSON.stringify({
-            summary: fd.get("summary"),
-            test_command: fd.get("test_command"),
-            test_exit_code: Number(fd.get("test_exit_code") || 0),
-            test_output: "submitted via PWA",
-          }),
-        });
-        showToast("산출물(Artifact) 제출 완료!");
-        await renderRuns();
-        return;
-      }
-      if (form.id === "createReviewForm") {
-        const runId = form.dataset.runId;
-        const fd = new FormData(form);
-        await api(`/api/v1/runs/${encodeURIComponent(runId)}/reviews`, {
-          method: "POST",
-          body: JSON.stringify({
-            artifact_id: fd.get("artifact_id"),
-            verdict: fd.get("verdict"),
-            reviewer: fd.get("reviewer"),
-          }),
-        });
-        showToast("검수 판정 기록 완료!");
-        await renderRuns();
-        return;
-      }
-      if (form.classList.contains("record-merged-form")) {
-        const mqId = form.dataset.mqId;
-        const fd = new FormData(form);
-        await api(`/api/v1/merge-queue/${encodeURIComponent(mqId)}/record-merged`, {
-          method: "POST",
-          body: JSON.stringify({ merge_commit: fd.get("merge_commit"), actor: "operator" }),
-        });
-        showToast("사람 수동 병합 완료 기록!");
-        await renderRuns();
-        return;
-      }
-      if (form.id === "telegramIngestForm") {
-        const rep = await api("/api/v1/telegram/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            chat_id: "pwa-console",
-            message_id: document.getElementById("tgMsgId").value.trim(),
-            actor: "operator",
-            text: document.getElementById("tgText").value.trim(),
-          }),
-        });
-        showToast(rep.deduplicated ? "중복 메시지 멱등 차단됨!" : "Telegram 명령 접수 및 Outbox 생성 완료!");
-        await renderLogs();
         return;
       }
       if (form.id === "memForm") {
@@ -3445,7 +3113,6 @@
       <footer class="st-modal-foot">
         ${stAutoActions(j)}
         ${ackBtn ? `<button type="button" class="btn ${acked ? "" : "btn-brass"}" data-st="ack" data-job="${esc(j.id)}">${ackBtn}</button>` : ""}
-        ${j.runId ? `<button type="button" class="btn" data-st="goto-run" data-run="${esc(j.runId)}" data-project="${esc(j.projectId)}">${j.runState === "ready_for_human_merge" ? "병합 승인 화면 열기" : "작전·병합 화면에서 보기"}</button>` : ""}
         <button type="button" class="btn btn-quiet" data-st="back">닫기</button>
       </footer>`;
     if (!m.open) m.showModal();
@@ -3927,11 +3594,6 @@
       stCloseModal();
       stRefresh();
       stRenderPanel(true);
-    } else if (act === "goto-run") {
-      state.projectId = t.dataset.project;
-      state.selectedRunId = t.dataset.run;
-      stCloseModal();
-      switchView("runs");
     } else if (act === "actor") {
       const a = st.actors.get(t.dataset.emp);
       if (!a) return;
