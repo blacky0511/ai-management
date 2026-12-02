@@ -487,6 +487,42 @@ pub enum MergeCommand {
     Approve(MergeApproveArgs),
     RecordMerged(MergeRecordMergedArgs),
     List(OptionalProjectIdArgs),
+    /// List the test and check weakening findings of a Run and who acknowledged them (D-031).
+    Weakenings(MergeEnqueueArgs),
+    /// Record that a person looked at a Run's weakening findings and why the change is
+    /// acceptable. Until then the merge of that Run cannot be approved (D-031).
+    AcknowledgeWeakening(MergeAcknowledgeWeakeningArgs),
+    /// Compare two commits of a repository for weakened tests or checks without recording
+    /// anything: the same scan a Worker Run gets (D-031).
+    ScanWeakening(MergeScanWeakeningArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MergeAcknowledgeWeakeningArgs {
+    #[arg(long)]
+    pub run_id: String,
+    /// The person acknowledging the findings.
+    #[arg(long)]
+    pub actor: String,
+    /// Why the change to the tests or checks is acceptable (at most 1,000 characters).
+    #[arg(long)]
+    pub note: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MergeScanWeakeningArgs {
+    /// Repository (or worktree) directory to read the commits from.
+    #[arg(long)]
+    pub repo: PathBuf,
+    /// Base commit or branch.
+    #[arg(long)]
+    pub base: String,
+    /// Commit or branch to compare with the base.
+    #[arg(long)]
+    pub commit: String,
+    /// Project whose verification commands name the files the gate runs. Optional.
+    #[arg(long)]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1131,6 +1167,34 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
             MergeCommand::List(args) => {
                 print_json(&ledger.list_merge_queue(args.project_id.as_deref())?)?;
+            }
+            MergeCommand::Weakenings(args) => {
+                print_json(&ledger.check_weakening_status(&args.run_id)?)?;
+            }
+            MergeCommand::AcknowledgeWeakening(args) => {
+                print_json(&ledger.acknowledge_check_weakenings(
+                    &args.run_id,
+                    &args.actor,
+                    &args.note,
+                )?)?;
+            }
+            MergeCommand::ScanWeakening(args) => {
+                let commands = match args.project_id.as_deref() {
+                    Some(project_id) => ledger
+                        .get_project_worker_settings(project_id)?
+                        .map(|settings| settings.verification_commands)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let findings =
+                    crate::weakening::scan_commit(&args.repo, &args.base, &args.commit, &commands);
+                print_json(&json!({
+                    "repo": args.repo.display().to_string(),
+                    "base": args.base,
+                    "commit": args.commit,
+                    "finding_count": findings.len(),
+                    "findings": findings
+                }))?;
             }
         },
         Commands::Telegram { command } => match command {

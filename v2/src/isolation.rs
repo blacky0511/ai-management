@@ -174,6 +174,14 @@ pub struct MergeQueueItem {
     pub merged_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Number of test or check weakening findings on the Run (D-031).
+    pub check_weakening_count: i64,
+    /// Who acknowledged those findings. While this is empty and the count is not zero, the
+    /// item cannot be approved.
+    pub check_weakenings_acknowledged_by: Option<String>,
+    /// Whether the Run's recorded commit was compared with its base at all. `false` for a Run
+    /// that predates the check or that an older core executed.
+    pub check_weakenings_scanned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -926,6 +934,9 @@ impl Ledger {
                 item.id, item.status
             )));
         }
+        // A Run that changed existing tests or checks is approved only after a person has
+        // acknowledged the findings (D-031).
+        self.require_check_weakenings_acknowledged(&item.run_id)?;
         let timestamp = now();
         let tx = self.immediate_transaction()?;
         tx.execute(
@@ -1012,7 +1023,7 @@ impl Ledger {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at FROM merge_queue WHERE id = ?",
+                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE id = ?",
                 [id],
                 merge_queue_from_row,
             )
@@ -1023,7 +1034,7 @@ impl Ledger {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at FROM merge_queue WHERE run_id = ?",
+                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE run_id = ?",
                 [run_id],
                 merge_queue_from_row,
             )
@@ -1032,7 +1043,7 @@ impl Ledger {
 
     pub fn list_merge_queue(&self, project_id: Option<&str>) -> CoreResult<Vec<MergeQueueItem>> {
         let mut statement = self.conn().prepare(
-            "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at FROM merge_queue WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC, id",
+            "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC, id",
         )?;
         let rows = statement.query_map([project_id], merge_queue_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1206,6 +1217,9 @@ fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueI
         merged_at: row.get(15)?,
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
+        check_weakening_count: row.get(18)?,
+        check_weakenings_acknowledged_by: row.get(19)?,
+        check_weakenings_scanned: row.get(20)?,
     })
 }
 

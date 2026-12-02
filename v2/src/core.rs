@@ -995,6 +995,136 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'interventions are append-only');
             END;
 
+            CREATE TABLE IF NOT EXISTS run_check_weakenings (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_check_weakenings_run
+                ON run_check_weakenings(run_id);
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakenings_no_update
+            BEFORE UPDATE ON run_check_weakenings
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening findings are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakenings_no_delete
+            BEFORE DELETE ON run_check_weakenings
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening findings are append-only');
+            END;
+
+            CREATE TABLE IF NOT EXISTS run_check_weakening_acks (
+                run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                actor TEXT NOT NULL,
+                note TEXT NOT NULL,
+                finding_count INTEGER NOT NULL,
+                acknowledged_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_acks_no_update
+            BEFORE UPDATE ON run_check_weakening_acks
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening acknowledgements are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_acks_no_delete
+            BEFORE DELETE ON run_check_weakening_acks
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening acknowledgements are append-only');
+            END;
+
+            -- `INSERT OR REPLACE` deletes the old row without firing the delete trigger, so
+            -- an insert over an existing row is refused as well.
+            CREATE TRIGGER IF NOT EXISTS run_check_weakenings_no_replace
+            BEFORE INSERT ON run_check_weakenings
+            WHEN EXISTS (SELECT 1 FROM run_check_weakenings WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening findings are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_acks_no_replace
+            BEFORE INSERT ON run_check_weakening_acks
+            WHEN EXISTS (SELECT 1 FROM run_check_weakening_acks WHERE run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening acknowledgements are append-only');
+            END;
+
+            -- One row per Run whose recorded commit was compared with its base, also when
+            -- nothing was found: "no findings" and "never scanned" must not look the same.
+            CREATE TABLE IF NOT EXISTS run_check_weakening_scans (
+                run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                finding_count INTEGER NOT NULL,
+                scanned_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_scans_no_update
+            BEFORE UPDATE ON run_check_weakening_scans
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening scan records are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_scans_no_delete
+            BEFORE DELETE ON run_check_weakening_scans
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening scan records are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_scans_no_replace
+            BEFORE INSERT ON run_check_weakening_scans
+            WHEN EXISTS (SELECT 1 FROM run_check_weakening_scans WHERE run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'check weakening scan records are append-only');
+            END;
+
+            -- An acknowledgement names who looked and why. A row without either is none.
+            CREATE TRIGGER IF NOT EXISTS run_check_weakening_acks_need_actor_and_note
+            BEFORE INSERT ON run_check_weakening_acks
+            WHEN trim(NEW.actor) = '' OR trim(NEW.note) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'an acknowledgement needs the name of a person and a note');
+            END;
+
+            -- A queue item stays the item of its Run: pointing it at a Run without findings for
+            -- the moment of the approval would walk around the trigger below.
+            CREATE TRIGGER IF NOT EXISTS merge_queue_run_no_update
+            BEFORE UPDATE OF run_id ON merge_queue
+            WHEN NEW.run_id <> OLD.run_id
+            BEGIN
+                SELECT RAISE(ABORT, 'the run of a merge queue item cannot be changed');
+            END;
+
+            -- The merge approval gate, held by the database as well as by the code: a queue
+            -- item of a Run with findings leaves `queued` only after the acknowledgement
+            -- exists. An older core binary on the same ledger meets the same refusal.
+            CREATE TRIGGER IF NOT EXISTS merge_queue_status_needs_weakening_ack
+            BEFORE UPDATE OF status ON merge_queue
+            WHEN NEW.status <> 'queued'
+                AND OLD.status = 'queued'
+                AND EXISTS (SELECT 1 FROM run_check_weakenings w WHERE w.run_id = NEW.run_id)
+                AND NOT EXISTS (SELECT 1 FROM run_check_weakening_acks a WHERE a.run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'weakened tests or checks of this run were not acknowledged by a person');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS merge_queue_insert_needs_weakening_ack
+            BEFORE INSERT ON merge_queue
+            WHEN NEW.status <> 'queued'
+                AND EXISTS (SELECT 1 FROM run_check_weakenings w WHERE w.run_id = NEW.run_id)
+                AND NOT EXISTS (SELECT 1 FROM run_check_weakening_acks a WHERE a.run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'weakened tests or checks of this run were not acknowledged by a person');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

@@ -10,6 +10,7 @@ use crate::providers::{
     redact_diagnostic_text, redact_secrets_in_text, resolve_worker_timeout_from_env, ExecutionMode,
     ModelProvider, ModelRequest, ModelResponseStatus, ProviderError,
 };
+use crate::weakening::{scan_commit, WeakeningFinding};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -96,6 +97,17 @@ pub const AUTO_GATE_REVIEW_KIND: &str = "automatic_verification_gate";
 /// preserved and never queued for merge.
 pub const SKIPPED_GATE_REVIEWER: &str = "verification-skipped";
 pub const SKIPPED_GATE_REVIEW_KIND: &str = "verification_skipped";
+
+/// Tells the Worker what the core does with changes to existing tests and checks (D-031). The
+/// scan runs whatever the Worker does; the sentence is there so that a Worker that has a good
+/// reason to change a test says which one and why, where the person who must acknowledge the
+/// finding will read it.
+const WORKER_CHECK_WEAKENING_RULE: &str = "Do not delete, skip or loosen an existing test, \
+     assertion, lint or check to get verification to pass. The core compares your change with \
+     the base commit and lists removed or skipped tests, rewritten assertions, added \
+     lint/type-check suppressions and edits to test data or check configuration; a person must \
+     look at that list and accept it before any merge. If the task itself requires such a change, make it \
+     and name it with the reason in your summary.";
 
 const PRESERVE_COMMIT_AUTHOR_NAME: &str = "v2-core";
 const PRESERVE_COMMIT_AUTHOR_EMAIL: &str = "v2-core@localhost";
@@ -338,6 +350,7 @@ pub fn build_worker_prompts(
          Use only your file read, search and edit tools. Do not run shell commands (no build, \
          test, format or git commands): they are refused in this mode, and the core runs \
          formatting, build, tests and lints itself after you finish. \
+         {WORKER_CHECK_WEAKENING_RULE} \
          Return a brief summary of edits.{}{}",
         context.employee_id, context.worktree_id, allowed, guide_block, common_block
     );
@@ -511,6 +524,9 @@ pub struct WorkerRunReport {
     pub requested_reviewer: Option<String>,
     /// Set when the caller asked for the merge queue but the Run was not queued.
     pub merge_queue_skipped_reason: Option<String>,
+    /// Changes in this Run that weaken, or may weaken, the project's tests or checks (D-031).
+    /// When this is not empty the merge cannot be approved until a person acknowledges them.
+    pub check_weakenings: Vec<WeakeningFinding>,
 }
 
 /// Result of running the verification gate on the recorded commit.
@@ -891,6 +907,10 @@ fn execute_single_worker_run_with_gate(
     };
     let _ = ledger.record_worker_summary(&task.id, &run.id, &exec_output.summary);
 
+    // Filled once the Run's commit is recorded. Declared here so that every later stop reports
+    // what was found, also when the gate then fails.
+    let mut check_weakenings: Vec<WeakeningFinding> = Vec::new();
+
     // Every stop after the Worker ran goes through here: record why, clean up, report.
     macro_rules! stop_run {
         ($state:expr, $reason:expr, $changed:expr, $artifact:expr, $checks:expr) => {{
@@ -908,7 +928,7 @@ fn execute_single_worker_run_with_gate(
             if request.cleanup_worktree {
                 let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
             }
-            return Ok(build_failure_report(
+            let mut report = build_failure_report(
                 &project.id,
                 &task.goal_version_id,
                 &task.id,
@@ -926,7 +946,9 @@ fn execute_single_worker_run_with_gate(
                 $checks,
                 Some(exec_output.summary.clone()),
                 reason,
-            ));
+            );
+            report.check_weakenings = check_weakenings;
+            return Ok(report);
         }};
     }
 
@@ -1070,6 +1092,33 @@ fn execute_single_worker_run_with_gate(
             format!(
                 "failed to reset the worktree to the recorded commit before verification: {err}"
             ),
+            changed_files,
+            None,
+            Vec::new()
+        );
+    }
+
+    // Compare the recorded commit with its base for changes that weaken the checks themselves
+    // (D-031): the gate below cannot tell a fixed bug from a deleted test. Findings do not stop
+    // the Run; they make the merge wait for a person. They are stored before the gate runs, so
+    // a Run that weakened a test and still failed leaves a trace too. If they cannot be
+    // stored, the Run stops: an unrecorded finding would let the merge be approved unseen.
+    let project_verification_commands: Vec<Vec<String>> = worker_settings
+        .as_ref()
+        .map(|settings| settings.verification_commands.clone())
+        .unwrap_or_default();
+    check_weakenings = scan_commit(
+        &worktree_path,
+        &base_commit,
+        &recorded_commit,
+        &project_verification_commands,
+    );
+    if let Err(err) =
+        ledger.record_check_weakenings(&project.id, &task.id, &run.id, &check_weakenings)
+    {
+        stop_run!(
+            "blocked",
+            format!("could not record the test and check weakening findings of this run: {err}"),
             changed_files,
             None,
             Vec::new()
@@ -1270,6 +1319,7 @@ fn execute_single_worker_run_with_gate(
             !name.trim().is_empty() && name != AUTO_GATE_REVIEWER && name != SKIPPED_GATE_REVIEWER
         }),
         merge_queue_skipped_reason,
+        check_weakenings,
     })
 }
 
@@ -1413,6 +1463,7 @@ fn build_failure_report(
         review_kind: None,
         requested_reviewer: None,
         merge_queue_skipped_reason: None,
+        check_weakenings: Vec::new(),
     }
 }
 
@@ -4024,5 +4075,411 @@ mod tests {
         let (system_prompt, user_prompt) = build_worker_prompts(&context, &huge);
         assert!(system_prompt.chars().count() + user_prompt.chars().count() < 32_000);
         assert!(user_prompt.contains("more not shown"));
+    }
+
+    /// The stub's only test, removed: what a Worker does when it "fixes" a failing test by
+    /// deleting it.
+    fn test_removing_worker() -> PathWriterWorker {
+        PathWriterWorker {
+            files: vec![(
+                "v2/src/providers/mod.rs",
+                "pub fn provider_count() -> usize {\n    4\n}\n",
+            )],
+        }
+    }
+
+    fn event_types_for_run(ledger: &Ledger, run_id: &str) -> Vec<String> {
+        ledger
+            .list_events(Some(run_id), 200)
+            .expect("events")
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect()
+    }
+
+    #[test]
+    fn a_run_that_removes_a_test_cannot_be_approved_until_a_person_acknowledges_it() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let mut req = fixture_request(&task_id);
+        req.enqueue_merge_queue = true;
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req,
+            &test_removing_worker(),
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        // The gate passed, so the Run is ready and queued as usual. The finding rides along.
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.preserved_commit.is_some());
+        assert_eq!(report.check_weakenings.len(), 1);
+        let found = &report.check_weakenings[0];
+        assert_eq!(found.kind, crate::weakening::KIND_TEST_CASES_REMOVED);
+        assert_eq!(found.path, "v2/src/providers/mod.rs");
+        assert_eq!(found.evidence, vec!["stub".to_string()]);
+        assert!(event_types_for_run(&ledger, &report.run.id)
+            .contains(&"check_weakening_detected".to_string()));
+
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert_eq!(item.status, "queued");
+        assert_eq!(item.check_weakening_count, 1);
+        assert!(item.check_weakenings_acknowledged_by.is_none());
+        let status = ledger
+            .check_weakening_status(&report.run.id)
+            .expect("status");
+        assert!(status.approval_blocked);
+        assert!(status.scanned);
+        assert!(item.check_weakenings_scanned);
+
+        // The database holds the gate too: a statement that does not go through the approval
+        // code (an older core on the same ledger, a hand-written update) is refused.
+        let direct = ledger.conn().execute(
+            "UPDATE merge_queue SET status = 'approved_for_human_merge' WHERE id = ?",
+            [&item.id],
+        );
+        assert!(direct
+            .expect_err("the database must refuse")
+            .to_string()
+            .contains("were not acknowledged by a person"));
+
+        // Approval is refused, and says what to do.
+        let refused = ledger
+            .approve_merge_queue_item(&item.id, "ceo")
+            .expect_err("approval must wait");
+        match refused {
+            CoreError::PolicyBlocked(message) => {
+                assert!(message.contains("test_cases_removed"), "{message}");
+                assert!(message.contains("acknowledge-weakening"), "{message}");
+            }
+            other => panic!("expected PolicyBlocked, got {other:?}"),
+        }
+        assert_eq!(
+            ledger
+                .get_merge_queue_item(&item.id)
+                .expect("queue")
+                .expect("item")
+                .status,
+            "queued"
+        );
+
+        // The database refuses an acknowledgement without a name and a note, and a queue item
+        // pointed at another Run for the moment of the approval.
+        let refused = ledger
+            .conn()
+            .execute(
+                "INSERT INTO run_check_weakening_acks (run_id, actor, note, finding_count, acknowledged_at) VALUES (?1, ' ', '', 0, '2026-01-01T00:00:00Z')",
+                [&report.run.id],
+            )
+            .expect_err("empty acknowledgement");
+        assert!(refused.to_string().contains("needs the name of a person"));
+        let refused = ledger
+            .conn()
+            .execute(
+                "UPDATE merge_queue SET run_id = 'another-run' WHERE id = ?1",
+                [&item.id],
+            )
+            .expect_err("run swap");
+        assert!(refused.to_string().contains("cannot be changed"));
+
+        // Only a named person with a reason can acknowledge.
+        let employee_with_role = format!("{} (worker)", report.run.employee_id);
+        let employee_numbered = format!("{} #2", report.run.employee_id);
+        for actor in [
+            "",
+            "worker",
+            "auto",
+            "v2-core",
+            "Claude",
+            "codex",
+            // The same names written another way.
+            "Claude Code",
+            "claude-code:d-030",
+            "worker-1",
+            "gpt-5",
+            "gpt5",
+            // The standing approval the automatic merge uses is not a person who looked.
+            "ceo-standing-approval",
+            "autopilot",
+            // The registered employee that ran this Run, in any letter case or as one word.
+            report.run.employee_id.as_str(),
+            &report.run.employee_id.to_uppercase(),
+            employee_with_role.as_str(),
+            employee_numbered.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    ledger.acknowledge_check_weakenings(&report.run.id, actor, "looked at it"),
+                    Err(CoreError::PolicyBlocked(_))
+                ),
+                "{actor}"
+            );
+        }
+        assert!(matches!(
+            ledger.acknowledge_check_weakenings(&report.run.id, "ceo", "   "),
+            Err(CoreError::InvalidState(_))
+        ));
+        // A note that the secret masking removes entirely says nothing.
+        assert!(matches!(
+            ledger.acknowledge_check_weakenings(&report.run.id, "ceo", "{\"thinking\": \"ok\"}"),
+            Err(CoreError::InvalidState(_))
+        ));
+        let too_long = "a".repeat(crate::weakening::WEAKENING_NOTE_MAX_CHARS + 1);
+        assert!(matches!(
+            ledger.acknowledge_check_weakenings(&report.run.id, "ceo", &too_long),
+            Err(CoreError::InvalidState(_))
+        ));
+        assert!(
+            ledger
+                .check_weakening_status(&report.run.id)
+                .expect("status")
+                .approval_blocked
+        );
+
+        let ack = ledger
+            .acknowledge_check_weakenings(
+                &report.run.id,
+                "ceo",
+                "the stub test is replaced by the contract test in the next task",
+            )
+            .expect("ack");
+        assert_eq!(ack.actor, "ceo");
+        assert_eq!(ack.finding_count, 1);
+        // A second acknowledgement does not overwrite the first.
+        let again = ledger
+            .acknowledge_check_weakenings(&report.run.id, "someone-else", "also fine")
+            .expect("ack again");
+        assert_eq!(again.actor, "ceo");
+        assert_eq!(again.note, ack.note);
+        assert!(event_types_for_run(&ledger, &report.run.id)
+            .contains(&"check_weakening_acknowledged".to_string()));
+
+        let approved = ledger
+            .approve_merge_queue_item(&item.id, "ceo")
+            .expect("approved after the acknowledgement");
+        assert_eq!(approved.status, "approved_for_human_merge");
+        assert_eq!(
+            approved.check_weakenings_acknowledged_by.as_deref(),
+            Some("ceo")
+        );
+
+        // Findings and acknowledgements cannot be edited or removed afterwards.
+        for statement in [
+            "UPDATE run_check_weakenings SET detail = 'edited'",
+            "DELETE FROM run_check_weakenings",
+            "UPDATE run_check_weakening_acks SET note = 'edited'",
+            "DELETE FROM run_check_weakening_acks",
+            "UPDATE run_check_weakening_scans SET finding_count = 0",
+            "DELETE FROM run_check_weakening_scans",
+            // `INSERT OR REPLACE` would swap a row without firing the delete trigger.
+            "INSERT OR REPLACE INTO run_check_weakenings SELECT id, run_id, project_id, task_id, 'none', path, detail, evidence_json, created_at FROM run_check_weakenings",
+            "INSERT OR REPLACE INTO run_check_weakening_acks SELECT run_id, 'someone-else', 'rewritten', 0, acknowledged_at FROM run_check_weakening_acks",
+            "INSERT OR REPLACE INTO run_check_weakening_scans SELECT run_id, project_id, task_id, 0, scanned_at FROM run_check_weakening_scans",
+        ] {
+            assert!(ledger.conn().execute(statement, []).is_err(), "{statement}");
+        }
+        let status = ledger
+            .check_weakening_status(&report.run.id)
+            .expect("status");
+        assert_eq!(status.findings.len(), 1);
+        assert_eq!(status.findings[0].kind, "test_cases_removed");
+        assert_eq!(
+            status.acknowledgement.map(|ack| ack.actor),
+            Some("ceo".to_string())
+        );
+    }
+
+    #[test]
+    fn a_run_whose_findings_cannot_be_stored_is_blocked() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        // The ledger refuses to store findings (a full disk, a damaged table).
+        ledger
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_findings BEFORE INSERT ON run_check_weakenings
+                 BEGIN SELECT RAISE(ABORT, 'no space left'); END;",
+            )
+            .expect("trigger");
+
+        let mut req = fixture_request(&task_id);
+        req.enqueue_merge_queue = true;
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req,
+            &test_removing_worker(),
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        // A finding that is not on record could not hold the approval back, so the Run stops
+        // instead of becoming ready, and nothing is queued.
+        assert_eq!(report.final_state, "blocked");
+        assert!(
+            report
+                .failure_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("could not record the test and check weakening findings"),
+            "{:?}",
+            report.failure_reason
+        );
+        assert_eq!(report.check_weakenings.len(), 1);
+        assert!(ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .is_none());
+        let status = ledger
+            .check_weakening_status(&report.run.id)
+            .expect("status");
+        assert!(!status.scanned);
+        assert!(status.findings.is_empty());
+    }
+
+    #[test]
+    fn a_run_that_only_adds_a_test_has_no_findings_and_is_approved_as_before() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let mut req = fixture_request(&task_id);
+        req.enqueue_merge_queue = true;
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req,
+            &ProviderContractTestWorker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.check_weakenings.is_empty());
+        assert!(!event_types_for_run(&ledger, &report.run.id)
+            .contains(&"check_weakening_detected".to_string()));
+        // Nothing to acknowledge, and nothing in the way of the approval.
+        assert!(matches!(
+            ledger.acknowledge_check_weakenings(&report.run.id, "ceo", "nothing to see"),
+            Err(CoreError::InvalidState(_))
+        ));
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert_eq!(item.check_weakening_count, 0);
+        assert!(item.check_weakenings_scanned);
+        let status = ledger
+            .check_weakening_status(&report.run.id)
+            .expect("status");
+        assert!(status.scanned && !status.approval_blocked);
+        let approved = ledger
+            .approve_merge_queue_item(&item.id, "ceo")
+            .expect("approved");
+        assert_eq!(approved.status, "approved_for_human_merge");
+    }
+
+    #[test]
+    fn weakening_findings_are_kept_when_the_gate_then_fails() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &test_removing_worker(),
+            &FailingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "failed");
+        assert!(report.preserved_commit.is_none());
+        assert_eq!(report.check_weakenings.len(), 1);
+        assert_eq!(
+            ledger
+                .list_check_weakenings(&report.run.id)
+                .expect("findings")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_changed_verification_script_and_a_new_suppression_are_reported_for_a_project_with_settings(
+    ) {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::create_dir_all(repo.join("tools")).expect("tools");
+        fs::write(repo.join("tools/check.js"), "process.exit(run());\n").expect("check");
+        fs::create_dir_all(repo.join("web")).expect("web");
+        fs::write(repo.join("web/app.ts"), "export const a: number = 1;\n").expect("app");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "add web and tools"]).expect("commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["web".to_string(), "tools".to_string()],
+                &[vec!["node".to_string(), "tools/check.js".to_string()]],
+                "test",
+            )
+            .expect("settings");
+
+        let worker = PathWriterWorker {
+            files: vec![
+                ("tools/check.js", "process.exit(0);\n"),
+                ("web/app.ts", "// @ts-ignore\nexport const a: number = 1;\n"),
+            ],
+        };
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &worker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        let reported: Vec<(&str, &str)> = report
+            .check_weakenings
+            .iter()
+            .map(|found| (found.path.as_str(), found.kind.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    "tools/check.js",
+                    crate::weakening::KIND_VERIFICATION_TARGET_CHANGED
+                ),
+                ("web/app.ts", crate::weakening::KIND_CHECK_SUPPRESSION_ADDED),
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_prompt_tells_the_worker_that_weakened_tests_and_checks_wait_for_a_person() {
+        let (system_prompt, _user) = build_worker_prompts(&guide_prompt_context(None), "");
+        let rule_at = system_prompt
+            .find("Do not delete, skip or loosen an existing test")
+            .expect("rule");
+        assert!(
+            rule_at
+                > system_prompt
+                    .find("Do not run shell commands")
+                    .expect("core")
+        );
+        assert!(system_prompt
+            .contains("a person must look at that list and accept it before any merge"));
+        assert!(system_prompt.contains("name it with the reason in your summary"));
+        // It is one block with single spaces: the string continuations left no gaps.
+        assert!(!WORKER_CHECK_WEAKENING_RULE.contains("  "));
     }
 }

@@ -9,6 +9,7 @@ mod probe;
 mod providers;
 mod recovery;
 mod server;
+mod weakening;
 mod worker;
 
 use clap::Parser;

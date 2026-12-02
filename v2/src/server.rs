@@ -157,6 +157,16 @@ struct ApproveBody {
     actor: String,
 }
 
+/// No default actor here: an acknowledgement must name the person who looked (D-031). A
+/// missing field arrives empty and is refused by the ledger with a readable message.
+#[derive(Debug, Deserialize)]
+struct AcknowledgeWeakeningBody {
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    note: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct RecordMergedBody {
     merge_commit: String,
@@ -988,6 +998,7 @@ fn dispatch_api(
             let tool_executions = ledger.list_tool_executions(Some(run_id), 50)?;
             let lease = ledger.get_run_lease(run_id)?;
             let merge_item = ledger.get_merge_queue_by_run(run_id)?;
+            let check_weakenings = ledger.check_weakening_status(run_id)?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -996,9 +1007,15 @@ fn dispatch_api(
                     "reviews": reviews,
                     "tool_executions": tool_executions,
                     "lease": lease,
-                    "merge_queue_item": merge_item
+                    "merge_queue_item": merge_item,
+                    "check_weakenings": check_weakenings
                 }),
             ))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "acknowledge-weakening"]) => {
+            let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
+            let ack = ledger.acknowledge_check_weakenings(run_id, &parsed.actor, &parsed.note)?;
+            Ok(HttpResponse::json(200, &json!(ack)))
         }
         ("POST", ["api", "v1", "runs", run_id, "artifacts"]) => {
             let parsed: ArtifactCreateBody = serde_json::from_slice(body)?;
@@ -1571,6 +1588,77 @@ mod tests {
         assert_eq!(mq_enq.status, 200);
         let mq_json: Value = serde_json::from_slice(&mq_enq.body).expect("mq");
         let mq_id = mq_json["id"].as_str().expect("mq_id");
+        assert_eq!(mq_json["check_weakening_count"], 0);
+
+        // D-031: a Run whose change weakened a test waits for a person before approval.
+        ledger
+            .record_check_weakenings(
+                "shiganshina",
+                task_id,
+                run_id,
+                &[crate::weakening::WeakeningFinding {
+                    kind: crate::weakening::KIND_TEST_CASES_REMOVED.to_string(),
+                    path: "v2/src/lib.rs".to_string(),
+                    detail: "1 of the 2 test cases at the base commit are gone".to_string(),
+                    evidence: vec!["empty_is_zero".to_string()],
+                }],
+            )
+            .expect("findings");
+        let run_detail = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{run_id}"), Some(token), b""),
+            token,
+        );
+        assert_eq!(run_detail.status, 200);
+        let detail_json: Value = serde_json::from_slice(&run_detail.body).expect("detail");
+        assert_eq!(detail_json["check_weakenings"]["approval_blocked"], true);
+        assert_eq!(
+            detail_json["check_weakenings"]["findings"][0]["evidence"][0],
+            "empty_is_zero"
+        );
+        assert_eq!(detail_json["merge_queue_item"]["check_weakening_count"], 1);
+
+        let approve_path = format!("/api/v1/merge-queue/{mq_id}/approve");
+        let blocked = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &approve_path,
+                Some(token),
+                br#"{"actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(blocked.status, 403);
+        assert!(String::from_utf8_lossy(&blocked.body).contains("acknowledge"));
+
+        let ack_path = format!("/api/v1/runs/{run_id}/acknowledge-weakening");
+        let no_actor = route_request(
+            &mut ledger,
+            &make_req("POST", &ack_path, Some(token), br#"{"note":"fine"}"#),
+            token,
+        );
+        assert_eq!(no_actor.status, 403);
+        let no_note = route_request(
+            &mut ledger,
+            &make_req("POST", &ack_path, Some(token), br#"{"actor":"ceo"}"#),
+            token,
+        );
+        assert_eq!(no_note.status, 400);
+        let acked = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &ack_path,
+                Some(token),
+                br#"{"actor":"ceo","note":"the removed case is covered by a new table test"}"#,
+            ),
+            token,
+        );
+        assert_eq!(acked.status, 200);
+        let ack_json: Value = serde_json::from_slice(&acked.body).expect("ack");
+        assert_eq!(ack_json["actor"], "ceo");
+        assert_eq!(ack_json["finding_count"], 1);
 
         let mq_app = route_request(
             &mut ledger,
