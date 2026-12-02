@@ -215,262 +215,229 @@
     render();
   }
 
-  async function renderHome(dash, projects) {
-    els.viewHost.innerHTML = `
-      <div class="stage-banner">
-        <img src="/sprites/village.webp" alt="시안 2 시간시나 구 광장 기준 배경">
-        <div class="stage-banner-meta">
-          <strong>기준 거점: 시안 2 · 시간시나 구 광장 (무인 원화 고정)</strong>
-          <span>기능 우선 완성 모드 · 모든 백엔드 API/Ledger/Worktree/Merge Gate 실시간 연동</span>
-        </div>
-        <a class="btn btn-brass" href="/concepts">시안 2 프리뷰 열기</a>
-      </div>
+  // ---------- 프로젝트 (등록하기 · 관리하기) ----------
+  // 지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 직원(워커)에게 가는 프로젝트 지침서 한 장에 세 칸으로 적는다.
+  // 원탁 회의도 보도록 지켜야 할 것+기억해야 할 것은 목표의 '제약', 하지 말아야 할 것은 목표의 '금지'에 같이 넣는다.
+  const PJ_SECTIONS = [
+    { key: "keep", title: "지켜야 할 것", hint: "예: 기존 로그인 방식은 바꾸지 않는다" },
+    { key: "remember", title: "기억해야 할 것", hint: "예: 운영 서버는 매일 새벽 3시에 재시작된다" },
+    { key: "avoid", title: "하지 말아야 할 것", hint: "예: 결제 관련 파일은 건드리지 않는다" },
+  ];
+  const pj = { open: "", cache: {} };
 
-      <div class="grid">
-        <article class="card">
-          <h2>작전 현황판</h2>
-          <p>등록 프로젝트: <strong>${projects.length}</strong> · 병단 직원: <strong>${dash.employee_count}</strong></p>
-          <p>병합 대기열: <strong>${dash.merge_queue_count}</strong> · 차단 경보: <strong>${(dash.blocked_runs || []).length}</strong></p>
-          <p class="card-meta">모든 상태 변경은 append-only SQLite Event Ledger에 해시와 함께 기록되며 main 자동 병합은 금지됩니다.</p>
-          <div class="btn-row" style="margin-top:0.6rem;">
-            <button class="btn" type="button" data-goto="summary">작전 요약</button>
-            <button class="btn" type="button" data-goto="council">원탁 회의</button>
-            <button class="btn btn-brass" type="button" data-goto="runs">작전·병합 게이트</button>
-          </div>
-        </article>
-
-        <article class="card">
-          <h2>새 프로젝트 등록 (Goal v1 자동 생성)</h2>
-          <form id="createProjectForm">
-            <div class="form-row">
-              <div class="form-field">
-                <label for="projName">프로젝트명 *</label>
-                <input id="projName" required placeholder="예: 쿠파스 상품 수집 엔진">
-              </div>
-              <div class="form-field">
-                <label for="projId">프로젝트 ID (선택)</label>
-                <input id="projId" placeholder="예: coupang-engine">
-              </div>
-            </div>
-            <div class="form-field">
-              <label for="projObjective">초기 목표 (Goal v1) *</label>
-              <input id="projObjective" required placeholder="예: 상품 수집 파이프라인 안정화 및 회귀 테스트 통과">
-            </div>
-            <div class="form-row">
-              <div class="form-field">
-                <label for="projRepo">저장소 경로</label>
-                <input id="projRepo" value=".">
-              </div>
-              <div class="form-field">
-                <label for="projBase">기준 브랜치</label>
-                <input id="projBase" value="main">
-              </div>
-              <div class="form-field">
-                <label for="projDev">개발 브랜치</label>
-                <input id="projDev" value="codex/dev">
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-field">
-                <label for="projScope">허용 범위 (쉼표 구분)</label>
-                <input id="projScope" value="v2/**">
-              </div>
-              <div class="form-field">
-                <label for="projProhibited">금지 범위 (쉼표 구분)</label>
-                <input id="projProhibited" value="main,secrets">
-              </div>
-            </div>
-            <button class="btn btn-brass" type="submit">프로젝트 + Goal v1 생성</button>
-          </form>
-        </article>
-      </div>
-
-      <h2 style="margin:1.2rem 0 0.6rem;">등록된 프로젝트 (${projects.length})</h2>
-      <div class="grid">
-        ${projects.length ? projects.map((p) => `<article class="card">
-          <div class="row-header"><h3>${esc(p.name)}</h3>${badge("active")}</div>
-          <p class="card-meta">${esc(p.summary)}</p>
-          <p class="mono">id=${esc(p.id)} · ${esc(p.development_branch)} → ${esc(p.base_branch)}</p>
-          <div class="btn-row" style="margin-top:0.5rem;">
-            <button class="btn btn-sm" type="button" data-select-project="${esc(p.id)}">이 프로젝트 작전 열기</button>
-          </div>
-        </article>`).join("") : `<article class="card"><p>등록된 프로젝트가 없습니다. 위 폼에서 첫 프로젝트를 생성하세요.</p></article>`}
-      </div>
-    `;
+  function pjLines(text) {
+    return String(text || "")
+      .split(/\r?\n/)
+      .map((s) => s.replace(/^\s*[-•*]\s*/, "").trim())
+      .filter(Boolean);
   }
 
-  async function renderSummary() {
-    if (!state.projectId) {
-      els.viewHost.innerHTML = `<article class="card"><p>먼저 지휘소 홈에서 프로젝트를 생성하거나 선택하세요.</p></article>`;
-      return;
+  // 지침서를 세 칸으로 나눈다. 칸 제목이 없는 옛 지침서는 통째로 '지켜야 할 것'에 넣는다(내용을 잃지 않게).
+  function pjSplitGuide(text) {
+    const out = { keep: "", remember: "", avoid: "" };
+    const raw = String(text || "");
+    if (!PJ_SECTIONS.some((s) => raw.includes(`## ${s.title}`))) {
+      out.keep = raw.trim();
+      return out;
     }
-    const [s, goalHistory] = await Promise.all([
-      api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/summary`),
-      api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/goals`),
-    ]);
-    const g = s.active_goal;
-    els.viewHost.innerHTML = `
-      <div class="grid">
-        <article class="card">
-          <div class="row-header">
-            <h2>작전 요약 · ${esc(s.project.name)}</h2>
-            ${badge(g ? `Goal v${g.version}` : "no_goal")}
-          </div>
-          <p><strong>활성 목표:</strong> ${esc(g ? g.objective : "없음")}</p>
-          ${g ? `<p class="mono">허용: ${esc((g.scope || []).join(", "))} | 금지: ${esc((g.prohibited_scope || []).join(", "))}</p>
-          <p class="mono">수락 기준: ${esc((g.acceptance || []).join(", "))}</p>` : ""}
-          <p class="mono">Tasks: ${s.tasks.length} · Runs: ${s.runs.length} · Worktrees: ${s.worktrees.length} · Merge Queue: ${s.merge_queue.length}</p>
-
-          <hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
-          <h3>Goal 버전 이력 (${goalHistory.length})</h3>
-          <div class="list" style="margin-bottom:0.75rem;">
-            ${goalHistory.length ? goalHistory.map((gv) => `<div class="row-item">
-              <div class="row-header">
-                <strong>v${esc(gv.version)} · ${esc(gv.change_type)}</strong>
-                <span class="badge">${esc(gv.created_at || "")}</span>
-              </div>
-              <p>${esc(gv.objective)}</p>
-            </div>`).join("") : "<p>기록된 Goal 버전이 없습니다.</p>"}
-          </div>
-          <h3>Goal 새 버전 개정 (기존 버전 불변 보존)</h3>
-          <form id="reviseGoalForm">
-            <div class="form-row">
-              <div class="form-field">
-                <label for="goalChangeType">변경 분류</label>
-                <select id="goalChangeType">
-                  <option value="superseding">superseding (새 활성 목표)</option>
-                  <option value="compatible">compatible (기존 호환 보완)</option>
-                  <option value="ambiguous">ambiguous (모호 · 확인 필요)</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label for="goalObjectiveInput">개정 목표 문구 *</label>
-                <input id="goalObjectiveInput" required placeholder="새 목표 설명을 입력하세요">
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-field">
-                <label for="goalScopeInput">허용 범위 (선택, 쉼표)</label>
-                <input id="goalScopeInput" placeholder="비워두면 유지">
-              </div>
-              <div class="form-field">
-                <label for="goalAcceptInput">수락 기준 (선택, 쉼표)</label>
-                <input id="goalAcceptInput" placeholder="예: cargo test,review pass">
-              </div>
-            </div>
-            <button class="btn" type="submit">Goal 새 버전 발행</button>
-          </form>
-        </article>
-
-        <article class="card">
-          <h2>새 업무 (Task) 등록</h2>
-          <form id="createTaskForm">
-            <div class="form-field">
-              <label for="taskTitle">업무 제목 *</label>
-              <input id="taskTitle" required placeholder="예: 쿠파스 수집기 타임아웃 버그 수정">
-            </div>
-            <div class="form-field">
-              <label for="taskDesc">상세 지시</label>
-              <textarea id="taskDesc" rows="3" placeholder="요구사항, 수정 대상, 검증 조건을 입력하세요"></textarea>
-            </div>
-            <div class="form-row">
-              <div class="form-field">
-                <label for="taskPolicy">정책 상태</label>
-                <select id="taskPolicy">
-                  <option value="auto_allowed">auto_allowed</option>
-                  <option value="approval_pending">approval_pending</option>
-                  <option value="ask_user">ask_user</option>
-                  <option value="blocked">blocked</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label for="taskReqHash">요청 해시 (선택 · 중복 방지)</label>
-                <input id="taskReqHash" placeholder="비워두면 자동 생성">
-              </div>
-            </div>
-            <button class="btn btn-brass" type="submit">업무 등록</button>
-          </form>
-
-          <hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
-          <h3>Goal Version 이력 (${s.goals.length})</h3>
-          <div class="list">${s.goals.map((ver) => `<div class="row-item">
-            <div class="row-header"><strong>v${ver.version} (${esc(ver.change_type)})</strong>${badge(ver.is_active ? "confirmed" : "stale")}</div>
-            <div>${esc(ver.objective)}</div>
-          </div>`).join("")}</div>
-        </article>
-      </div>
-
-      <article class="card" style="margin-top:1rem;">
-        <h2>프로젝트 업무 (Tasks · ${s.tasks.length})</h2>
-        <div class="list">${s.tasks.length ? s.tasks.map((t) => `<div class="row-item">
-          <div class="row-header">
-            <strong>${esc(t.title)}</strong>
-            <div class="btn-row">${badge(t.state)}${badge(t.policy_state)}</div>
-          </div>
-          <p class="card-meta">${esc(t.description || "(설명 없음)")}</p>
-          <p class="mono">task_id=${esc(t.id)} · origin=${esc(t.origin)} · goal=${esc(t.goal_version_id.slice(0, 8))}</p>
-          <div class="btn-row" style="margin-top:0.45rem;">
-            <button class="btn btn-sm" type="button" data-council-agree="${esc(t.id)}">원탁 합의 실행</button>
-            <button class="btn btn-sm" type="button" data-council-disagree="${esc(t.id)}">원탁 불일치(한지 소집)</button>
-            <button class="btn btn-sm btn-brass" type="button" data-council-live="${esc(t.id)}">실제 3자 라이브 원탁</button>
-            <button class="btn btn-sm" type="button" data-exec-worker="${esc(t.id)}">격리 Worker 실행</button>
-          </div>
-        </div>`).join("") : "<p>등록된 업무가 없습니다. 위 폼에서 첫 업무를 등록하세요.</p>"}</div>
-      </article>
-    `;
+    let cur = "";
+    raw.split(/\r?\n/).forEach((line) => {
+      const head = PJ_SECTIONS.find((s) => line.trim() === `## ${s.title}`);
+      if (head) {
+        cur = head.key;
+        return;
+      }
+      if (cur) out[cur] += (out[cur] ? "\n" : "") + line;
+    });
+    Object.keys(out).forEach((k) => (out[k] = out[k].trim()));
+    return out;
   }
 
-  async function renderCouncil() {
-    if (!state.projectId) {
-      els.viewHost.innerHTML = `<article class="card"><p>먼저 프로젝트를 선택하세요.</p></article>`;
+  function pjJoinGuide(parts) {
+    return PJ_SECTIONS.filter((s) => String(parts[s.key] || "").trim())
+      .map((s) => `## ${s.title}\n${String(parts[s.key]).trim()}`)
+      .join("\n\n");
+  }
+
+  async function renderProjects() {
+    const dash = state.dashboard || (await api("/api/v1/dashboard"));
+    const projects = dash.projects || [];
+    const [emps, assignments] = await Promise.all([
+      api("/api/v1/employees").catch(() => []),
+      api("/api/v1/assignments").catch(() => []),
+    ]);
+    const nameOf = {};
+    (emps || []).forEach((e) => (nameOf[e.id] = stShortName(e)));
+    const owner = {};
+    (assignments || []).forEach((a) => {
+      if (a.status === "active" && !a.task_id && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
+    });
+
+    els.viewHost.innerHTML = `
+      <div class="pj-page">
+        <article class="card pj-new">
+          <div class="row-header">
+            <h2>프로젝트 등록하기</h2>
+          </div>
+          <form id="pjCreateForm" class="pj-form">
+            <div class="form-field">
+              <label for="pjName">프로젝트명</label>
+              <input id="pjName" name="name" required placeholder="예: 쿠팡 상품 수집기">
+            </div>
+            <div class="form-field">
+              <label for="pjGoal">프로젝트 목표</label>
+              <textarea id="pjGoal" name="objective" rows="2" required placeholder="이 프로젝트로 이루려는 것을 한두 문장으로"></textarea>
+            </div>
+            <div class="form-field">
+              <label for="pjPath">경로</label>
+              <input id="pjPath" name="repository_root" required placeholder="예: C:\\Users\\앤기브마케팅\\workspace\\내프로젝트">
+              <small class="card-meta">이 PC에 있는 프로젝트 폴더 위치입니다. 기준 브랜치(main·master)는 폴더에서 알아서 읽습니다.</small>
+            </div>
+            <div class="btn-row"><button class="btn btn-brass" type="submit">등록하기</button></div>
+          </form>
+        </article>
+
+        <article class="card pj-listcard">
+          <div class="row-header">
+            <h2>등록된 프로젝트 관리하기 <small>${projects.length}개</small></h2>
+          </div>
+          <div class="pj-list">
+            ${projects.length ? projects.map((p) => {
+              const own = owner[p.id];
+              return `<section class="pj-item${pj.open === p.id ? " is-open" : ""}" data-pj="${esc(p.id)}">
+                <button class="pj-head" type="button" data-pj-toggle="${esc(p.id)}" aria-expanded="${pj.open === p.id}">
+                  <span class="pj-name">${esc(p.name)}</span>
+                  <span class="pj-owner">${own ? `담당 ${esc(nameOf[own] || own)}` : `<em>담당 없음</em>`}</span>
+                  <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
+                  <span class="pj-caret" aria-hidden="true">›</span>
+                </button>
+                <div class="pj-body" id="pjBody-${esc(p.id)}" ${pj.open === p.id ? "" : "hidden"}></div>
+              </section>`;
+            }).join("") : `<p class="card-meta">아직 등록된 프로젝트가 없습니다. 위에서 첫 프로젝트를 등록해 주세요.</p>`}
+          </div>
+        </article>
+      </div>`;
+    if (pj.open) await pjOpen(pj.open, true);
+  }
+
+  async function pjOpen(projectId, keep) {
+    const body = document.getElementById(`pjBody-${projectId}`);
+    if (!body) return;
+    if (!keep && pj.open === projectId) {
+      pj.open = "";
+      body.hidden = true;
+      body.closest(".pj-item").classList.remove("is-open");
       return;
     }
-    const [summary, sessions] = await Promise.all([
-      api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/summary`),
-      api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/councils`),
-    ]);
-    const tasks = summary.tasks || [];
-    els.viewHost.innerHTML = `
-      <article class="card" style="margin-bottom:1rem;">
-        <h2>원탁 회의 소집 (Elvin GPT-6.1 Sol · Levi DeepSeek 4.1 Flash · Hange Kimi 3.1 Pro)</h2>
-        <p class="card-meta">Elvin과 Levi가 동일한 frozen packet으로 독립 분석하며, 의견 불일치 시에만 Hange가 최대 1라운드 참여합니다.</p>
-        ${tasks.length ? `<form id="councilTriggerForm" class="form-row" style="align-items:end;">
-          <div class="form-field">
-            <label for="councilTaskSelect">대상 업무 (Task)</label>
-            <select id="councilTaskSelect">${tasks.map((t) => `<option value="${esc(t.id)}">${esc(t.title)} (${esc(t.id.slice(0, 8))})</option>`).join("")}</select>
+    document.querySelectorAll(".pj-item.is-open").forEach((el) => {
+      if (el.dataset.pj !== projectId) {
+        el.classList.remove("is-open");
+        const b = el.querySelector(".pj-body");
+        if (b) b.hidden = true;
+      }
+    });
+    pj.open = projectId;
+    body.hidden = false;
+    body.closest(".pj-item").classList.add("is-open");
+    body.innerHTML = `<p class="card-meta">불러오는 중...</p>`;
+    try {
+      const enc = encodeURIComponent(projectId);
+      const [summary, worker] = await Promise.all([
+        api(`/api/v1/projects/${enc}/summary`),
+        api(`/api/v1/projects/${enc}/worker`),
+      ]);
+      const p = summary.project;
+      const g = summary.active_goal || {};
+      const guide = (worker.guide && worker.guide.guide_text) || "";
+      const parts = pjSplitGuide(guide);
+      // 화면에 없던 기존 금지 항목이 저장 때 사라지지 않게, 지침서에 칸이 없으면 목표의 금지 항목을 미리 보여 준다.
+      if (!parts.avoid && (g.prohibited_scope || []).length) parts.avoid = g.prohibited_scope.join("\n");
+      const max = worker.guide_max_chars || 4000;
+      const allowed = (worker.settings && worker.settings.allowed_paths) || [];
+      pj.cache[projectId] = { project: p, goal: g, guide, parts };
+      body.innerHTML = `
+        <form class="pj-form pj-edit" data-pj-form="${esc(projectId)}">
+          <div class="pj-grid">
+            <div class="form-field">
+              <label>프로젝트명</label>
+              <input name="name" value="${esc(p.name)}" required>
+            </div>
+            <div class="form-field">
+              <label>경로</label>
+              <input name="repository_root" value="${esc(p.repository_root)}" required>
+              <small class="card-meta">기준 브랜치: ${esc(p.base_branch)}${allowed.length ? ` · 직원이 고칠 수 있는 곳: ${esc(allowed.join(", "))}` : ""}</small>
+            </div>
           </div>
           <div class="form-field">
-            <label for="councilModeSelect">실행 모드</label>
-            <select id="councilModeSelect">
-              <option value="agree">Fixture · 합의 (Hange 생략)</option>
-              <option value="disagree">Fixture · 불일치 (Hange 1라운드 토론)</option>
-              <option value="live">Live 3자 실제 모델 호출 (Dry-Run)</option>
-            </select>
+            <label>프로젝트 목표</label>
+            <textarea name="objective" rows="2" required>${esc(g.objective || "")}</textarea>
           </div>
-          <div class="form-field">
-            <button class="btn btn-brass" type="submit">원탁 회의 실행</button>
+          ${PJ_SECTIONS.map((s) => `<div class="form-field">
+            <label>${s.title} <small>한 줄에 하나씩</small></label>
+            <textarea name="${s.key}" rows="${s.key === "keep" ? 5 : 3}" placeholder="${esc(s.hint)}">${esc(parts[s.key])}</textarea>
+          </div>`).join("")}
+          <p class="card-meta pj-note">지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 이 프로젝트 일을 맡는 직원에게 매번 전달되고, 원탁 회의(엘빈·리바이·한지)도 봅니다. 세 칸 합쳐 ${max.toLocaleString()}자까지 · 지금 <b data-pj-count>${pjJoinGuide(parts).length.toLocaleString()}</b>자</p>
+          <div class="btn-row">
+            <button class="btn btn-brass" type="submit">저장</button>
+            <button class="btn" type="button" data-pj-toggle="${esc(projectId)}">닫기</button>
           </div>
-        </form>` : `<p>먼저 [작전 요약] 탭에서 업무(Task)를 등록하세요.</p>`}
-      </article>
+        </form>`;
+    } catch (err) {
+      body.innerHTML = `<p class="card-meta">불러오지 못했습니다: ${esc(err.message)}</p>`;
+    }
+  }
 
-      <article class="card">
-        <h2>원탁 회의 기록 (${sessions.length})</h2>
-        <div class="list">${sessions.length ? sessions.map((c) => `<div class="row-item">
-          <div class="row-header">
-            <strong>Session ${esc(c.id.slice(0, 8))} · Task ${esc(c.task_id.slice(0, 8))}</strong>
-            <div class="btn-row">${badge(c.mode)}${badge(c.hange_called ? "disagree" : "confirmed")}</div>
-          </div>
-          <p class="mono">packet_hash=${esc(c.packet_hash.slice(0, 16))} · hange_called=${c.hange_called} · rounds=${c.hange_rounds}</p>
-          <details>
-            <summary>Elvin 최종 결정 & 위원별 독립 의견 (${(c.opinions || []).length}건) · Provider 감사 (${(c.attempts || []).length}건)</summary>
-            <p class="card-meta" style="margin-top:0.4rem;"><strong>최종 결정:</strong></p>
-            <pre class="code-box">${esc(c.final_decision_json || "미결정")}</pre>
-            ${(c.opinions || []).map((op) => `<p class="card-meta"><strong>${esc(op.actor)}</strong> (packet=${esc(op.packet_hash.slice(0, 10))})</p><pre class="code-box">${esc(op.opinion_json)}</pre>`).join("")}
-            ${(c.attempts || []).length ? `<p class="card-meta"><strong>Provider 호출 감사:</strong></p><pre class="code-box">${esc(JSON.stringify(c.attempts, null, 2))}</pre>` : ""}
-          </details>
-        </div>`).join("") : "<p>기록된 원탁 회의 세션이 없습니다.</p>"}</div>
-      </article>
-    `;
+  async function pjSave(form) {
+    const projectId = form.dataset.pjForm;
+    const before = pj.cache[projectId];
+    if (!before) return;
+    const fd = new FormData(form);
+    const val = (k) => String(fd.get(k) || "").trim();
+    const enc = encodeURIComponent(projectId);
+    const done = [];
+
+    if (val("name") !== before.project.name || val("repository_root") !== before.project.repository_root) {
+      await api(`/api/v1/projects/${enc}/update`, {
+        method: "POST",
+        body: JSON.stringify({ name: val("name"), repository_root: val("repository_root"), actor: "ceo" }),
+      });
+      done.push("이름·경로");
+    }
+
+    const parts = { keep: val("keep"), remember: val("remember"), avoid: val("avoid") };
+    const guide = pjJoinGuide(parts);
+    if (guide !== pjJoinGuide(before.parts) || (!guide && before.guide)) {
+      await api(`/api/v1/projects/${enc}/worker-guide`, {
+        method: "POST",
+        body: JSON.stringify({ guide_text: guide, actor: "ceo" }),
+      });
+      done.push("지침서");
+    }
+
+    // 목표·제약·금지는 새 목표 버전으로 남긴다(이전 버전은 그대로 보존).
+    const g = before.goal || {};
+    // 회의 자료는 짧아야 하니 제목 줄(#)은 빼고 30줄까지만 넘긴다. 전문은 지침서로 직원에게 간다.
+    const constraints = pjLines(parts.keep).filter((s) => !s.startsWith("#")).concat(pjLines(parts.remember).map((s) => `기억: ${s}`)).slice(0, 30);
+    const prohibited = pjLines(parts.avoid);
+    const same = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
+    const goalChanged = val("objective") !== (g.objective || "");
+    const rulesChanged = (guide !== pjJoinGuide(before.parts)) && (!same(constraints, g.constraints) || !same(prohibited, g.prohibited_scope));
+    if (goalChanged || rulesChanged) {
+      await api(`/api/v1/projects/${enc}/goals/revise`, {
+        method: "POST",
+        body: JSON.stringify({
+          change_type: "superseding",
+          objective: val("objective"),
+          constraints: rulesChanged && constraints.length ? constraints : null,
+          prohibited_scope: rulesChanged && prohibited.length ? prohibited : null,
+        }),
+      });
+      done.push(goalChanged ? "목표" : "회의용 규칙");
+    }
+
+    showToast(done.length ? `저장했습니다: ${done.join(", ")}` : "바뀐 내용이 없습니다.");
+    state.dashboard = await api("/api/v1/dashboard");
+    await renderProjects();
   }
 
   async function renderRoster() {
@@ -873,7 +840,7 @@
 
       renderAlerts(dash.blocked_runs || []);
       // 프로젝트 고르기는 프로젝트 하나를 들여다보는 화면에서만 보인다.
-      if (els.projectBar) els.projectBar.hidden = !["summary", "council", "runs", "settings"].includes(state.view);
+      if (els.projectBar) els.projectBar.hidden = !["runs", "settings"].includes(state.view);
 
       const mainEl = document.getElementById("appMain");
       if (mainEl) mainEl.classList.toggle("stage-mode", state.view === "village");
@@ -881,9 +848,7 @@
       document.body.classList.toggle("stage-mode", state.view === "village");
 
       if (state.view === "village") await renderVillage();
-      else if (state.view === "home") await renderHome(dash, projects);
-      else if (state.view === "summary") await renderSummary();
-      else if (state.view === "council") await renderCouncil();
+      else if (state.view === "projects") await renderProjects();
       else if (state.view === "roster") await renderRoster();
       else if (state.view === "runs") await renderRuns();
       else if (state.view === "logs") await renderLogs();
@@ -993,6 +958,14 @@
   });
 
   els.viewHost.addEventListener("input", (e) => {
+    const pjForm = e.target.closest && e.target.closest("form[data-pj-form]");
+    if (pjForm) {
+      const fd = new FormData(pjForm);
+      const n = pjJoinGuide({ keep: fd.get("keep"), remember: fd.get("remember"), avoid: fd.get("avoid") }).length;
+      const out = pjForm.querySelector("[data-pj-count]");
+      if (out) out.textContent = n.toLocaleString();
+      return;
+    }
     if (e.target.id === "eventFilterInput") {
       state.eventFilter = e.target.value;
       renderLogs();
@@ -1032,6 +1005,10 @@
     const btn = e.target.closest("button");
     if (!btn) return;
     try {
+      if (btn.dataset.pjToggle) {
+        await pjOpen(btn.dataset.pjToggle);
+        return;
+      }
       if (btn.id === "toggleAllEmpsBtn") {
         const cards = Array.from(els.viewHost.querySelectorAll("details.emp-accordion"));
         const anyClosed = cards.some((d) => !d.open);
@@ -1053,50 +1030,9 @@
         await renderRoster();
         return;
       }
-      if (btn.dataset.goto) {
-        switchView(btn.dataset.goto);
-        return;
-      }
-      if (btn.dataset.selectProject) {
-        state.projectId = btn.dataset.selectProject;
-        state.selectedRunId = "";
-        switchView("summary");
-        return;
-      }
       if (btn.dataset.selectRun) {
         state.selectedRunId = btn.dataset.selectRun;
         await renderRuns();
-        return;
-      }
-      if (btn.dataset.councilAgree || btn.dataset.councilDisagree) {
-        const taskId = btn.dataset.councilAgree || btn.dataset.councilDisagree;
-        const mode = btn.dataset.councilAgree ? "agree" : "disagree";
-        await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/council`, {
-          method: "POST",
-          body: JSON.stringify({ mode }),
-        });
-        showToast(`원탁 회의 (${mode}) 완료!`);
-        switchView("council");
-        return;
-      }
-      if (btn.dataset.councilLive) {
-        showToast("실제 3자 원탁 회의(Elvin·Levi·Hange) 호출 중...");
-        await api(`/api/v1/tasks/${encodeURIComponent(btn.dataset.councilLive)}/council/dry-run`, {
-          method: "POST",
-          body: "{}",
-        });
-        showToast("실제 3자 라이브 원탁 회의 완료!");
-        switchView("council");
-        return;
-      }
-      if (btn.dataset.execWorker) {
-        showToast("격리 Worktree Worker 실행 중...");
-        const rep = await api(`/api/v1/tasks/${encodeURIComponent(btn.dataset.execWorker)}/execute`, {
-          method: "POST",
-          body: JSON.stringify({ executor: "deterministic", enqueue_merge_queue: true, run_cargo_checks: false }),
-        });
-        showToast(`Worker 완료: ${rep.final_state}`);
-        switchView("runs");
         return;
       }
       if (btn.id === "reapLeasesBtn") {
@@ -1188,67 +1124,38 @@
     e.preventDefault();
     const form = e.target;
     try {
-      if (form.id === "createProjectForm") {
-        const p = await api("/api/v1/projects", {
-          method: "POST",
-          body: JSON.stringify({
-            project_id: document.getElementById("projId").value.trim() || null,
-            name: document.getElementById("projName").value.trim(),
-            objective: document.getElementById("projObjective").value.trim(),
-            repository_root: document.getElementById("projRepo").value.trim() || ".",
-            base_branch: document.getElementById("projBase").value.trim() || "main",
-            development_branch: document.getElementById("projDev").value.trim() || "codex/dev",
-            summary: document.getElementById("projObjective").value.trim(),
-            scope: csvList(document.getElementById("projScope").value),
-            prohibited_scope: csvList(document.getElementById("projProhibited").value),
-            constraints: ["SQLite-first", "no auto main merge"],
-            acceptance: ["cargo test", "review pass"],
-          }),
-        });
-        state.projectId = p.id;
-        showToast(`프로젝트 '${p.name}' 생성 완료!`);
-        switchView("summary");
-        return;
-      }
-      if (form.id === "reviseGoalForm") {
-        const g = await api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/goals/revise`, {
-          method: "POST",
-          body: JSON.stringify({
-            change_type: document.getElementById("goalChangeType").value,
-            objective: document.getElementById("goalObjectiveInput").value.trim(),
-            scope: csvList(document.getElementById("goalScopeInput").value).length ? csvList(document.getElementById("goalScopeInput").value) : null,
-            acceptance: csvList(document.getElementById("goalAcceptInput").value).length ? csvList(document.getElementById("goalAcceptInput").value) : null,
-          }),
-        });
-        showToast(`Goal v${g.version} (${g.change_type}) 발행 완료!`);
-        await renderSummary();
-        return;
-      }
-      if (form.id === "createTaskForm") {
-        const t = await api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/tasks`, {
-          method: "POST",
-          body: JSON.stringify({
-            title: document.getElementById("taskTitle").value.trim(),
-            description: document.getElementById("taskDesc").value.trim(),
-            policy_state: document.getElementById("taskPolicy").value,
-            request_hash: document.getElementById("taskReqHash").value.trim() || null,
-          }),
-        });
-        showToast(`업무 '${t.title}' 등록 완료!`);
-        await renderSummary();
-        return;
-      }
-      if (form.id === "councilTriggerForm") {
-        const taskId = document.getElementById("councilTaskSelect").value;
-        const mode = document.getElementById("councilModeSelect").value;
-        if (mode === "live") {
-          showToast("실제 3자 라이브 원탁 회의 호출 중...");
-          await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/council/dry-run`, { method: "POST", body: "{}" });
-        } else {
-          await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/council`, { method: "POST", body: JSON.stringify({ mode }) });
+      if (form.id === "pjCreateForm") {
+        const fd = new FormData(form);
+        const objective = String(fd.get("objective") || "").trim();
+        const btn = form.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        try {
+          const p = await api("/api/v1/projects", {
+            method: "POST",
+            body: JSON.stringify({
+              name: String(fd.get("name") || "").trim(),
+              objective,
+              summary: objective,
+              repository_root: String(fd.get("repository_root") || "").trim(),
+            }),
+          });
+          showToast(`'${p.name}' 프로젝트를 등록했습니다. 아래에서 지켜야 할 것 등을 적어 주세요.`);
+          pj.open = p.id;
+          state.dashboard = await api("/api/v1/dashboard");
+          await renderProjects();
+        } finally {
+          if (btn) btn.disabled = false;
         }
-        showToast(`원탁 회의 (${mode}) 완료!`);
-        await renderCouncil();
+        return;
+      }
+      if (form.dataset.pjForm) {
+        const btn = form.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        try {
+          await pjSave(form);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
         return;
       }
       if (form.id === "createEmployeeForm") {
@@ -1783,13 +1690,109 @@
     return job;
   }
 
+  // ---------- 자동 진행 (엘빈에게 맡긴 일: 회의 → 직원에게 넘김 → 작업 → 자동 합병, D-032·D-034) ----------
+  function stAutoStopKo(d) {
+    const why = String((d && d.reason) || "");
+    switch (d && d.stage) {
+      case "policy":
+        return "승인이 필요한 일로 등록돼서 자동으로 돌리지 않았습니다.";
+      case "council":
+        if (/402|payment|insufficient/i.test(why)) return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI 하나가 결제 문제로 답하지 못했습니다.";
+        if (/final decision is (ask_user|block)/.test(why)) return "원탁 회의 결과, 엘빈이 대표님 확인이 필요하다고 판단해 작업을 시작하지 않았습니다.";
+        return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI가 제대로 답하지 못했습니다.";
+      case "dispatch":
+        if (/no assigned employee/.test(why)) return "이 프로젝트에 담당 직원이 없어서 엘빈이 일을 넘기지 못했습니다. 병단 명부에서 담당을 정해 주세요.";
+        if (/not in the roster/.test(why)) return "지정한 직원이 병단 명부에 없어서 일을 넘기지 못했습니다.";
+        return "엘빈이 직원에게 일을 넘기지 못했습니다.";
+      case "work":
+        if (/text-only/.test(why)) return "담당 직원의 AI가 글만 쓰는 AI라 파일을 고칠 수 없습니다. 병단 명부에서 담당을 Claude·Gemini 직원으로 바꿔 주세요.";
+        if (/already has/.test(why)) return "이미 한 번 작업한 일이라 같은 일로는 다시 돌릴 수 없습니다. 아래 단추로 새로 맡겨 주세요.";
+        if (/base branch|branch .* is not/.test(why)) return "프로젝트 폴더의 기준 브랜치를 찾지 못해 작업을 시작하지 못했습니다. 프로젝트 칸에서 경로를 확인해 주세요.";
+        return "직원 작업을 시작하지 못했습니다.";
+      case "restart":
+        return "서버가 다시 켜지면서 진행 중이던 일이 멈췄습니다. 다시 보내 주세요.";
+      default:
+        return "자동 진행 중 오류로 멈췄습니다.";
+    }
+  }
+
+  const ST_MERGE_KO = {
+    conflict: "먼저 합쳐진 다른 작업과 같은 부분을 고쳐서 자동으로 합치지 못했습니다. 최신 내용으로 다시 작업시키는 것이 안전합니다.",
+    uncommitted_changes: "프로젝트 폴더에 아직 저장(커밋)하지 않은 변경이 같은 파일에 있어서 합치지 않았습니다. 그 변경을 정리한 뒤 '다시 합병'을 눌러 주세요.",
+    branch_moved: "검증이 끝난 뒤 작업 내용이 바뀌어서 합치지 않았습니다. 다시 작업시켜 주세요.",
+    auto_merge_off: "자동 합병이 꺼져 있어 대표님 승인을 기다립니다.",
+    other: "합병하지 못했습니다.",
+  };
+
+  function stApplyAutopilot(jobs, ap) {
+    if (!ap) return;
+    const running = {};
+    (ap.running || []).forEach((r) => (running[r.task_id] = r));
+    const queued = new Set(ap.queued || []);
+    const last = {};
+    (ap.recent || []).forEach((r) => (last[r.task_id] = r));
+    jobs.forEach((j) => {
+      const r = running[j.id];
+      const l = last[j.id];
+      const d = (l && l.detail) || {};
+      if (l && d.employee_id && !j.runId) j.employeeId = d.employee_id;
+      if (r) {
+        if (r.employee_id) j.employeeId = r.employee_id;
+        j.status = "working";
+        j.stuck = false;
+        if (r.stage === "council") {
+          j.step = 1;
+          j.progress = Math.max(j.progress, 15);
+          j.stageLabel = "원탁 회의 중";
+          j.autoStage = "council";
+        } else if (r.stage === "waiting") {
+          j.step = 2;
+          j.progress = Math.max(j.progress, 30);
+          j.stageLabel = "직원 차례 기다리는 중";
+          j.autoStage = "waiting";
+        } else if (r.stage === "merge") {
+          j.step = 4;
+          j.progress = 95;
+          j.stageLabel = "합병 중";
+          j.autoStage = "merge";
+        } else if (!j.runId) {
+          j.step = 2;
+          j.progress = Math.max(j.progress, 40);
+          j.stageLabel = "출격 준비";
+          j.autoStage = "work";
+        }
+        return;
+      }
+      if (queued.has(j.id)) {
+        j.stageLabel = `${stName(ST_CHIEF)} 대기열에서 차례 기다리는 중`;
+        j.autoStage = "queued";
+        return;
+      }
+      if (!l) return;
+      if (l.event_type === "autopilot_stopped") {
+        j.stuck = true;
+        j.autoStop = d;
+        j.stageLabel = "막힘";
+      } else if (l.event_type === "autopilot_finished" && d.merge) {
+        j.merge = d.merge;
+        if (d.merge.status === "needs_ceo") {
+          j.stuck = true;
+          j.stageLabel = "합병 확인 필요";
+        } else if (d.merge.status === "merged") {
+          j.stageLabel = "완료 · 자동 합병됨";
+        }
+      }
+    });
+  }
+
   async function stLoad() {
     const dash = await api("/api/v1/dashboard");
     state.dashboard = dash;
     const projects = dash.projects || [];
-    const [employees, assignments, per] = await Promise.all([
+    const [employees, assignments, autopilot, per] = await Promise.all([
       api("/api/v1/employees"),
       api("/api/v1/assignments").catch(() => []),
+      api("/api/v1/autopilot").catch(() => null),
       Promise.all(
         projects.map((p) =>
           Promise.all([
@@ -1816,6 +1819,8 @@
         jobs.push(stMakeJob(p, t, run, owner[p.id]));
       });
     });
+    stApplyAutopilot(jobs, autopilot);
+    st.autopilot = autopilot;
     await Promise.all(
       jobs
         .filter((j) => j.status === "working" && j.runId)
@@ -2826,6 +2831,8 @@
   const ST_DONE_LIMIT = 30; // 완료 목록은 최근 30건만 보여 준다
   function stBucket(j) {
     if (j.status === "working") return "working";
+    // 검증을 통과해 자동으로 합쳐진 일은 대표님이 따로 볼 필요가 없다 (D-034: 겹칠 때만 묻는다).
+    if (j.merge && j.merge.status === "merged") return "done";
     if (j.status === "done" || j.stuck) return st.acked.has(j.id) ? "done" : "approval";
     return "given";
   }
@@ -2912,8 +2919,11 @@
 
   // 한 줄 상태 설명 (목록 오른쪽 · 모달 머리 공용)
   function stStateText(j) {
-    if (j.status === "working") return "진행 중";
+    if (j.status === "working") return j.autoStage && j.autoStage !== "work" ? j.stageLabel : "진행 중";
     const acked = st.acked.has(j.id);
+    if (j.merge && j.merge.status === "merged") return "완료 · 자동 합병됨";
+    if (j.merge && j.merge.status === "needs_ceo") return acked ? "확인함 · 합병 안 됨" : "합병 확인 필요";
+    if (j.autoStage === "queued") return "차례 기다리는 중";
     if (j.status === "done") {
       if (acked) return "완료";
       return j.runState === "ready_for_human_merge" ? "병합 승인 필요" : "결과 확인 필요";
@@ -3178,6 +3188,14 @@
     }
     const rev = x && x.review;
     const revSay = rev ? ` ${stJosa(stReviewer(rev.reviewer), "이", "가")} 검수해서 ${ST_VERDICT_SAY[rev.verdict] || `"${rev.verdict}"로 판정했습니다`}.` : "";
+    const chief = stName(ST_CHIEF);
+    if (j.autoStage === "queued") return `${stJosa(chief, "이", "가")} 다른 일을 먼저 처리하고 있어서, 이 일은 차례를 기다리는 중입니다.`;
+    if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
+    if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
+    if (j.autoStage === "merge") return `${whoGa} 작업을 끝냈고 검증을 통과했습니다. 지금 프로젝트에 합치는 중입니다.`;
+    if (j.merge && j.merge.status === "merged") return `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 자동으로 합쳤습니다.${revSay}`;
+    if (j.merge && j.merge.status === "needs_ceo") return `${whoGa} 작업을 끝냈고 검증도 통과했지만, ${ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other}`;
+    if (j.autoStop) return stAutoStopKo(j.autoStop);
     if (j.status === "working") {
       return `${whoGa} 지금 작업하고 있습니다 (${j.stageLabel} · 약 ${Math.floor(j.progress)}%).${revSay}`;
     }
@@ -3322,6 +3340,23 @@
     stClearFiles();
   }
 
+  // 자동 진행이 멈추거나 합병이 안 된 일에만 나오는 단추. 겹침이 있을 때만 대표님께 묻는다 (D-034).
+  function stAutoActions(j) {
+    if (j.demo) return "";
+    const chief = esc(stName(ST_CHIEF));
+    const out = [];
+    const m = j.merge && j.merge.status === "needs_ceo" ? j.merge : null;
+    if (m && !["conflict", "branch_moved"].includes(m.kind)) {
+      out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
+    }
+    if (m || (j.autoStop && j.runId)) {
+      out.push(`<button type="button" class="btn ${m && ["conflict", "branch_moved"].includes(m.kind) ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
+    } else if (j.autoStop) {
+      out.push(`<button type="button" class="btn btn-brass" data-st="resend" data-job="${esc(j.id)}">${chief}에게 다시 보내기</button>`);
+    }
+    return out.join("");
+  }
+
   function stRenderModal() {
     const m = st.dom.modal;
     if (!m) return;
@@ -3408,6 +3443,7 @@
         }))}
       </div>
       <footer class="st-modal-foot">
+        ${stAutoActions(j)}
         ${ackBtn ? `<button type="button" class="btn ${acked ? "" : "btn-brass"}" data-st="ack" data-job="${esc(j.id)}">${ackBtn}</button>` : ""}
         ${j.runId ? `<button type="button" class="btn" data-st="goto-run" data-run="${esc(j.runId)}" data-project="${esc(j.projectId)}">${j.runState === "ready_for_human_merge" ? "병합 승인 화면 열기" : "작전·병합 화면에서 보기"}</button>` : ""}
         <button type="button" class="btn btn-quiet" data-st="back">닫기</button>
@@ -3913,8 +3949,48 @@
       stRenderAttach();
     } else if (act === "demo") {
       stDemoDispatch();
+    } else if (act === "merge-retry" || act === "redo" || act === "resend") {
+      stAutoAction(act, t);
     }
   });
+
+  async function stAutoAction(act, btn) {
+    const j = st.jobs.find((x) => x.id === btn.dataset.job);
+    if (!j || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      if (act === "merge-retry") {
+        const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
+        const q = d.merge_queue_item;
+        if (!q) throw new Error("합병 대기열에서 이 작업을 찾지 못했습니다.");
+        await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
+        showToast("프로젝트에 합쳤습니다.");
+      } else if (act === "resend") {
+        await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
+        showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
+      } else {
+        // 같은 일은 한 번만 작업할 수 있어서, 같은 내용으로 새 일을 만들어 맡긴다.
+        await api(`/api/v1/projects/${stEnc(j.projectId)}/tasks`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: stPlainTitle(j).slice(0, 80),
+            description: `[다시 맡김: 이전 작업이 ${j.merge ? "프로젝트에 합쳐지지 못함" : "중간에 멈춤"}. 최신 내용 기준으로 다시 작업]\n\n${j.description || stPlainTitle(j)}`,
+            origin: "pwa",
+          }),
+        });
+        st.acked.add(j.id);
+        stSaveAcked();
+        showToast(`${stName(ST_CHIEF)}에게 새로 맡겼습니다.`);
+      }
+      stCloseModal();
+      await stLoad();
+      stRefresh();
+      stRenderPanel(true);
+    } catch (err) {
+      showToast(err.message, true);
+      btn.disabled = false;
+    }
+  }
 
   // 첨부 고르기 · 캡쳐 붙여 넣기(Ctrl+V)
   els.viewHost.addEventListener("change", (e) => {
@@ -3953,7 +4029,7 @@
       return;
     }
     if (!projectId) {
-      showToast("프로젝트가 없습니다. 지휘소 홈에서 프로젝트를 먼저 만들어 주세요.", true);
+      showToast("프로젝트가 없습니다. [프로젝트] 칸에서 프로젝트를 먼저 등록해 주세요.", true);
       return;
     }
     const title = (text.split("\n")[0] || `첨부 파일 ${files.length}개 전달`).slice(0, 80);
