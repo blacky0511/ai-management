@@ -89,7 +89,17 @@ pub struct WorkStep {
     pub preserved_commit: Option<String>,
 }
 
-/// The two model-calling steps, separated so tests can run the chain without real models.
+/// Actor recorded on merges the autopilot makes under the CEO's standing approval (D-034).
+pub const AUTO_MERGE_ACTOR: &str = "ceo-standing-approval";
+
+/// Outcome of the merge step after a verified Run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeStep {
+    pub merge_commit: String,
+}
+
+/// The model-calling and repository-changing steps, separated so tests can run the chain
+/// without real models or repositories.
 pub trait AutopilotSteps {
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
     fn work(
@@ -99,6 +109,30 @@ pub trait AutopilotSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep>;
+    /// Merges the verified Run into the project's base branch. An error leaves it for the CEO.
+    fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep>;
+}
+
+/// Whether verified work merges by itself: on unless `V2_AUTO_MERGE` is 0/false/off/no.
+pub fn auto_merge_from_env() -> bool {
+    std::env::var("V2_AUTO_MERGE")
+        .map(|v| switch_is_on(&v))
+        .unwrap_or(true)
+}
+
+/// What kind of problem stopped an automatic merge, for the screen.
+fn merge_problem_kind(reason: &str) -> &'static str {
+    if reason.contains("conflicts with") {
+        "conflict"
+    } else if reason.contains("uncommitted changes") {
+        "uncommitted_changes"
+    } else if reason.contains("changed after verification") {
+        "branch_moved"
+    } else if reason.contains("auto merge is off") {
+        "auto_merge_off"
+    } else {
+        "other"
+    }
 }
 
 /// Real steps: the live three-person council and the employee's own CLI worker.
@@ -173,6 +207,21 @@ impl AutopilotSteps for LiveSteps {
             final_state: report.final_state,
             failure_reason: report.failure_reason,
             preserved_commit: report.preserved_commit,
+        })
+    }
+
+    fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+        if !auto_merge_from_env() {
+            return Err(CoreError::InvalidState(
+                "auto merge is off (V2_AUTO_MERGE); waiting for the CEO".to_string(),
+            ));
+        }
+        let item = ledger.get_merge_queue_by_run(run_id)?.ok_or_else(|| {
+            CoreError::InvalidState(format!("run {run_id} is not in the merge queue"))
+        })?;
+        let outcome = crate::merge::approve_and_merge(ledger, &item.id, AUTO_MERGE_ACTOR)?;
+        Ok(MergeStep {
+            merge_commit: outcome.merge_commit,
         })
     }
 }
@@ -369,6 +418,23 @@ pub fn run_job(
     drop(slot);
     match outcome {
         Ok(work) => {
+            // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
+            let merge = if work.final_state == "ready_for_human_merge" {
+                on_stage("merge", Some(&employee.id));
+                match steps.merge(ledger, &work.run_id) {
+                    Ok(m) => json!({ "status": "merged", "merge_commit": m.merge_commit }),
+                    Err(err) => {
+                        let reason = err.to_string();
+                        json!({
+                            "status": "needs_ceo",
+                            "kind": merge_problem_kind(&reason),
+                            "reason": reason
+                        })
+                    }
+                }
+            } else {
+                json!({ "status": "not_verified" })
+            };
             // Link the Run column only to a Run the ledger holds (the column is a foreign key).
             let run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
             record(
@@ -382,7 +448,8 @@ pub fn run_job(
                     "run_id": work.run_id,
                     "final_state": work.final_state,
                     "failure_reason": work.failure_reason,
-                    "preserved_commit": work.preserved_commit
+                    "preserved_commit": work.preserved_commit,
+                    "merge": merge
                 }),
             )?;
             Ok(EVENT_FINISHED)
@@ -806,6 +873,8 @@ mod tests {
         mode: FixtureMode,
         worked: RefCell<Vec<(String, String)>>,
         work_error: Option<String>,
+        merge_error: Option<String>,
+        merged: RefCell<Vec<String>>,
     }
 
     impl FakeSteps {
@@ -814,6 +883,8 @@ mod tests {
                 mode,
                 worked: RefCell::new(Vec::new()),
                 work_error: None,
+                merge_error: None,
+                merged: RefCell::new(Vec::new()),
             }
         }
     }
@@ -854,6 +925,58 @@ mod tests {
                 preserved_commit: Some("abc123".to_string()),
             })
         }
+
+        fn merge(&self, _ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            if let Some(err) = &self.merge_error {
+                return Err(CoreError::InvalidState(err.clone()));
+            }
+            self.merged.borrow_mut().push(run_id.to_string());
+            Ok(MergeStep {
+                merge_commit: "m3rge".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn verified_work_merges_by_itself() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(*steps.merged.borrow(), vec![format!("run-for-{task_id}")]);
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["merge"]["status"], "merged");
+        assert_eq!(finished["merge"]["merge_commit"], "m3rge");
+    }
+
+    #[test]
+    fn a_merge_conflict_goes_to_the_ceo() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let mut steps = FakeSteps::new(FixtureMode::Agree);
+        steps.merge_error = Some(
+            "merge not done: the change conflicts with what is on the base branch now. git merge"
+                .to_string(),
+        );
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["merge"]["status"], "needs_ceo");
+        assert_eq!(finished["merge"]["kind"], "conflict");
     }
 
     fn setup() -> (tempfile::TempDir, Ledger, String) {
@@ -973,7 +1096,8 @@ mod tests {
             vec![
                 ("council".to_string(), None),
                 ("waiting".to_string(), Some("jean".to_string())),
-                ("work".to_string(), Some("jean".to_string()))
+                ("work".to_string(), Some("jean".to_string())),
+                ("merge".to_string(), Some("jean".to_string()))
             ]
         );
         let kinds: Vec<String> = events(&ledger, &task_id).into_iter().map(|e| e.0).collect();
