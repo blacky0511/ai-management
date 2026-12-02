@@ -2014,14 +2014,15 @@
       b.T = 2.4;
       b.cdy = -8;
     } else if (phase === "hover") {
-      b.T = T || stRand(1.6, 3.4);
+      // 왕복 간격은 대표 요청(2026-12-03 "텀을 반으로, 자주 싸우게")으로 예전(대기 1.6~3.4초·베기 0.95~1.2초·이탈 1.15~1.5초)의 절반이다.
+      b.T = T || stRand(0.8, 1.7);
     } else if (phase === "swing") {
-      b.T = stRand(0.95, 1.2);
+      b.T = stRand(0.48, 0.6);
       b.cdy = 9; // 진자처럼 아래로 처졌다가 올라오며 벤다
     } else if (phase === "retreat") {
       b.side = -b.side; // 거인을 지나쳐 반대편으로
       b.off = stHoverOffset(t, b.side, true);
-      b.T = stRand(1.15, 1.5);
+      b.T = stRand(0.58, 0.75);
       b.cdy = -10;
     } else if (phase === "dodge") {
       b.off = { dx: b.side * (t.h * 0.19 + stRand(10, 15)), dy: stRand(-17, -9) };
@@ -2229,7 +2230,7 @@
         stHit(t, b.side);
         stBattlePhase(a, t, "retreat");
       } else {
-        stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.8, 1.5) : 0);
+        stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.4, 0.75) : 0);
       }
     }
     if (b.phase !== "dodge" && !(b.phase === "enter" && b.t < b.T * 0.5)) {
@@ -3377,7 +3378,8 @@
     if (!st.mounted) return;
     // 프레임이 느려져도(백그라운드 탭 등) 실제 흐른 시간만큼 진행한다.
     let remain = Math.min(30, Math.max(0, (ts - (st.last || ts)) / 1000));
-    st.catchup = remain > 1; // 안 보던 동안의 시간을 따라잡는 중에는 효과(증기·베기)를 만들지 않는다
+    st.catchup = remain > 3; // 탭을 오래 비웠다 돌아온 때만. 잠깐 버벅인 화면(1~3초)에서는 효과를 그대로 낸다.
+    // 안 보던 동안의 시간을 따라잡는 중에는 효과(증기·베기)를 만들지 않는다
     st.last = ts;
     while (remain > 0.0005) {
       const dt = Math.min(0.05, remain);
