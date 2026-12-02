@@ -1111,7 +1111,10 @@
   // TITAN-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
   const ST_TITAN_COUNT = 14;
   // TITAN-ATLAS:END
-  const ST_REDUCED =!!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  // 윈도우의 "애니메이션 효과 끄기"(브라우저의 prefers-reduced-motion)는 따르지 않는다.
+  // 이 PC처럼 그 설정이 켜져 있으면 6초마다 모든 대원을 제자리로 되돌려(순간이동) 마을·전장이 멈춘 것처럼 보였다.
+  // 마을과 전장은 움직이는 것이 목적인 화면이라 늘 움직인다 (대표 지시 2026-12-03 "둘 다 멈추면 안 돼").
+  const ST_REDUCED = false;
   const ST_DEMO_TITLES = [
     "상품 수집 파이프라인 회귀 테스트",
     "로그인 세션 만료 버그 수정",

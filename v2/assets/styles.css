@@ -662,13 +662,7 @@ main.roster-mode { max-width: min(1900px, 96vw); }
   .brand img { width: 30px; height: 30px; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
+/* 움직임 줄이기 설정(prefers-reduced-motion)으로 모든 애니메이션을 끄던 규칙은 지웠다: 마을·전장은 늘 움직인다 (2026-12-03). */
 
 /* =====================================================================
    병단 마을 · 벽외 전장 스테이지
