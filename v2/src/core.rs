@@ -1,0 +1,3054 @@
+//! SQLite-first Core MVP domain and ledger.
+
+use crate::errors::{CoreError, CoreResult};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const POLICY_STATES: [&str; 4] = ["auto_allowed", "approval_pending", "ask_user", "blocked"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalChangeKind {
+    Compatible,
+    Superseding,
+    Ambiguous,
+}
+
+impl GoalChangeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compatible => "COMPATIBLE",
+            Self::Superseding => "SUPERSEDING",
+            Self::Ambiguous => "AMBIGUOUS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureMode {
+    Agree,
+    Disagree,
+    Unresolved,
+}
+
+impl FixtureMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agree => "agree",
+            Self::Disagree => "disagree",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub repository_root: String,
+    pub base_branch: String,
+    pub development_branch: String,
+    pub summary: String,
+    pub active_goal_version_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GoalRecord {
+    pub id: String,
+    pub project_id: String,
+    pub version: i64,
+    pub objective: String,
+    pub scope: Vec<String>,
+    pub prohibited_scope: Vec<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+    pub change_type: String,
+    pub supersedes_id: Option<String>,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmployeeRecord {
+    pub id: String,
+    pub display_name: String,
+    pub default_provider: String,
+    pub default_model_id: String,
+    pub default_reasoning_effort: String,
+    pub capabilities: Vec<String>,
+    pub availability: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub project_id: String,
+    pub goal_version_id: String,
+    pub origin: String,
+    pub request_hash: String,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub policy_state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CouncilSessionRecord {
+    pub id: String,
+    pub task_id: String,
+    pub packet_json: String,
+    pub packet_hash: String,
+    pub mode: String,
+    pub hange_called: bool,
+    pub hange_rounds: i64,
+    pub final_decision_json: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub struct CouncilOpinionRecord {
+    pub id: String,
+    pub session_id: String,
+    pub actor: String,
+    pub input_packet_json: String,
+    pub packet_hash: String,
+    pub opinion_json: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub struct CouncilProviderAttemptRecord {
+    pub id: String,
+    pub session_id: String,
+    pub actor: String,
+    pub stage: String,
+    pub provider_id: String,
+    pub requested_model_id: String,
+    pub status: String,
+    pub error_type: Option<String>,
+    pub timeout_seconds: i64,
+    pub latency_ms: i64,
+    pub attempt_count: i64,
+    pub request_id: Option<String>,
+    pub observed_model_id: Option<String>,
+    pub model_identity_status: String,
+    pub model_drift: Option<bool>,
+    pub execution_mode: String,
+    pub prompt_bytes: i64,
+    pub evidence_bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunRecord {
+    pub id: String,
+    pub task_id: String,
+    pub goal_version_id: String,
+    pub employee_id: String,
+    pub parent_run_id: Option<String>,
+    pub state: String,
+    pub policy_state: String,
+    pub resolved_provider: String,
+    pub resolved_model_id: String,
+    pub resolved_reasoning_effort: String,
+    pub workspace_metadata_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssignmentSnapshotRecord {
+    pub id: String,
+    pub run_id: String,
+    pub project_id: String,
+    pub goal_version_id: String,
+    pub task_id: String,
+    pub council_session_id: String,
+    pub employee_id: String,
+    pub employee_default_provider: String,
+    pub employee_default_model_id: String,
+    pub employee_default_reasoning_effort: String,
+    pub run_resolved_provider: String,
+    pub run_resolved_model_id: String,
+    pub run_resolved_reasoning_effort: String,
+    pub execution_mode: String,
+    pub snapshot_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub run_id: String,
+    pub diff_hash: String,
+    pub test_command: String,
+    pub test_exit_code: i64,
+    pub test_output_hash: String,
+    pub fixture_payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewRecord {
+    pub id: String,
+    pub run_id: String,
+    pub artifact_id: String,
+    pub verdict: String,
+    pub reviewer: String,
+    pub checked_artifact_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRecord {
+    pub event_id: String,
+    pub aggregate_type: String,
+    pub aggregate_id: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub event_type: String,
+    pub actor: String,
+    pub payload_json: String,
+    pub payload_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectInput {
+    pub project_id: Option<String>,
+    pub name: String,
+    pub repository_root: String,
+    pub base_branch: String,
+    pub development_branch: String,
+    pub summary: String,
+    pub objective: String,
+    pub scope: Vec<String>,
+    pub prohibited_scope: Vec<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmployeeInput {
+    pub employee_id: String,
+    pub display_name: String,
+    pub default_provider: String,
+    pub default_model_id: String,
+    pub default_reasoning_effort: String,
+    pub capabilities: Vec<String>,
+    pub availability: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmployeeUpdateInput {
+    pub employee_id: String,
+    pub display_name: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model_id: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub availability: Option<String>,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalRevisionInput {
+    pub project_id: String,
+    pub change_type: GoalChangeKind,
+    pub objective: Option<String>,
+    pub scope: Option<Vec<String>>,
+    pub prohibited_scope: Option<Vec<String>>,
+    pub constraints: Option<Vec<String>>,
+    pub acceptance: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskInput {
+    pub project_id: String,
+    pub goal_version_id: Option<String>,
+    pub origin: String,
+    pub request_hash: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub policy_state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunInput {
+    pub task_id: String,
+    pub employee_id: String,
+    pub parent_run_id: Option<String>,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub reasoning_override: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerRunInput {
+    pub task_id: String,
+    pub employee_id: String,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub reasoning_override: Option<String>,
+    pub execution_mode: String,
+    pub worktree_id: String,
+    pub worktree_path: String,
+    pub branch_name: String,
+    pub base_commit: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerArtifactInput {
+    pub run_id: String,
+    pub patch_hash: String,
+    pub changed_files: Vec<String>,
+    pub base_commit: String,
+    pub worktree_id: String,
+    pub worktree_path: String,
+    pub execution_mode: String,
+    pub test_command: String,
+    pub test_exit_code: i64,
+    pub test_output_summary: String,
+    pub verification_checks: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactInput {
+    pub run_id: String,
+    pub fixture_payload: Value,
+    pub test_command: String,
+    pub test_exit_code: i64,
+    pub test_output: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewInput {
+    pub run_id: String,
+    pub artifact_id: String,
+    pub verdict: String,
+    pub reviewer: String,
+    pub checked_artifact_hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalOpinionRecordInput {
+    pub actor: String,
+    pub input_packet_json: String,
+    pub packet_hash: String,
+    pub opinion_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalProviderAttemptInput {
+    pub actor: String,
+    pub stage: String,
+    pub provider_id: String,
+    pub requested_model_id: String,
+    pub status: String,
+    pub error_type: Option<String>,
+    pub timeout_seconds: i64,
+    pub latency_ms: i64,
+    pub attempt_count: i64,
+    pub request_id: Option<String>,
+    pub observed_model_id: Option<String>,
+    pub model_identity_status: String,
+    pub model_drift: Option<bool>,
+    pub execution_mode: String,
+    pub prompt_bytes: i64,
+    pub evidence_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalCouncilSessionInput {
+    pub task_id: String,
+    pub packet_json: String,
+    pub packet_hash: String,
+    pub mode: String,
+    pub hange_called: bool,
+    pub hange_rounds: i64,
+    pub material_agreement: bool,
+    pub task_state: String,
+    pub policy_state: String,
+    pub event_type: String,
+    pub final_decision_json: String,
+    pub context_diagnostics_json: Option<String>,
+    pub opinions: Vec<ExternalOpinionRecordInput>,
+    pub provider_attempts: Vec<ExternalProviderAttemptInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RiskItem {
+    pub id: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CouncilOpinion {
+    pub verdict: String,
+    pub scope: Vec<String>,
+    pub target_files: Vec<String>,
+    pub plan_steps: Vec<String>,
+    pub approval_triggers: Vec<String>,
+    pub risks: Vec<RiskItem>,
+    pub acceptance_checks: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub falsification_condition: String,
+    pub confidence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CouncilPacket {
+    pub task_id: String,
+    pub goal_version_id: String,
+    pub objective: String,
+    pub scope: Vec<String>,
+    pub prohibited_scope: Vec<String>,
+    pub constraints: Vec<String>,
+    pub acceptance: Vec<String>,
+    pub project_summary: String,
+    pub evidence_refs: Vec<String>,
+}
+
+pub struct Ledger {
+    conn: Connection,
+}
+
+impl Ledger {
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        let ledger = Self { conn };
+        ledger.configure()?;
+        ledger.create_schema()?;
+        Ok(ledger)
+    }
+
+    #[allow(dead_code)]
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let ledger = Self { conn };
+        ledger.configure()?;
+        ledger.create_schema()?;
+        Ok(ledger)
+    }
+
+    fn configure(&self) -> CoreResult<()> {
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        self.conn.busy_timeout(Duration::from_millis(5_000))?;
+        Ok(())
+    }
+
+    fn create_schema(&self) -> CoreResult<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                repository_root TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                development_branch TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                active_goal_version_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS goal_versions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                version INTEGER NOT NULL,
+                objective TEXT NOT NULL,
+                scope_json TEXT NOT NULL,
+                prohibited_scope_json TEXT NOT NULL,
+                constraints_json TEXT NOT NULL,
+                acceptance_json TEXT NOT NULL,
+                change_type TEXT NOT NULL,
+                supersedes_id TEXT REFERENCES goal_versions(id),
+                is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id, version)
+            );
+
+            CREATE TABLE IF NOT EXISTS employees (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                default_provider TEXT NOT NULL,
+                default_model_id TEXT NOT NULL,
+                default_reasoning_effort TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                availability TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                goal_version_id TEXT NOT NULL REFERENCES goal_versions(id),
+                origin TEXT NOT NULL,
+                request_hash TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                state TEXT NOT NULL,
+                policy_state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS council_sessions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                packet_json TEXT NOT NULL,
+                packet_hash TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                hange_called INTEGER NOT NULL CHECK (hange_called IN (0, 1)),
+                hange_rounds INTEGER NOT NULL,
+                final_decision_json TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS council_opinions (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES council_sessions(id),
+                actor TEXT NOT NULL,
+                input_packet_json TEXT NOT NULL,
+                packet_hash TEXT NOT NULL,
+                opinion_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS council_provider_attempts (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES council_sessions(id),
+                actor TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                requested_model_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error_type TEXT,
+                timeout_seconds INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                attempt_count INTEGER NOT NULL,
+                request_id TEXT,
+                observed_model_id TEXT,
+                model_identity_status TEXT NOT NULL,
+                model_drift INTEGER,
+                execution_mode TEXT NOT NULL,
+                prompt_bytes INTEGER NOT NULL,
+                evidence_bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                goal_version_id TEXT NOT NULL REFERENCES goal_versions(id),
+                employee_id TEXT NOT NULL REFERENCES employees(id),
+                parent_run_id TEXT REFERENCES runs(id),
+                state TEXT NOT NULL,
+                policy_state TEXT NOT NULL,
+                resolved_provider TEXT NOT NULL,
+                resolved_model_id TEXT NOT NULL,
+                resolved_reasoning_effort TEXT NOT NULL,
+                workspace_metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS assignment_snapshots (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                goal_version_id TEXT NOT NULL REFERENCES goal_versions(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                council_session_id TEXT NOT NULL REFERENCES council_sessions(id),
+                employee_id TEXT NOT NULL REFERENCES employees(id),
+                employee_default_provider TEXT NOT NULL,
+                employee_default_model_id TEXT NOT NULL,
+                employee_default_reasoning_effort TEXT NOT NULL,
+                run_resolved_provider TEXT NOT NULL,
+                run_resolved_model_id TEXT NOT NULL,
+                run_resolved_reasoning_effort TEXT NOT NULL,
+                execution_mode TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                diff_hash TEXT NOT NULL,
+                test_command TEXT NOT NULL,
+                test_exit_code INTEGER NOT NULL,
+                test_output_hash TEXT NOT NULL,
+                fixture_payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reviews (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+                verdict TEXT NOT NULL,
+                reviewer TEXT NOT NULL,
+                checked_artifact_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                event_id TEXT PRIMARY KEY,
+                aggregate_type TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                task_id TEXT REFERENCES tasks(id),
+                run_id TEXT REFERENCES runs(id),
+                event_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS worktrees (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                run_id TEXT REFERENCES runs(id),
+                repository_root TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                lifecycle_state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                cleaned_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS project_assignments (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT REFERENCES tasks(id),
+                employee_id TEXT NOT NULL REFERENCES employees(id),
+                reviewer TEXT NOT NULL,
+                scope_json TEXT NOT NULL,
+                provider_override TEXT,
+                model_override TEXT,
+                reasoning_override TEXT,
+                revision INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS handovers (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                goal_version_id TEXT NOT NULL REFERENCES goal_versions(id),
+                from_run_id TEXT NOT NULL REFERENCES runs(id),
+                to_run_id TEXT REFERENCES runs(id),
+                from_employee_id TEXT NOT NULL REFERENCES employees(id),
+                to_employee_id TEXT NOT NULL REFERENCES employees(id),
+                last_artifact_id TEXT REFERENCES artifacts(id),
+                last_artifact_hash TEXT,
+                package_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                acceptance_note TEXT,
+                accepted_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS merge_queue (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+                artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+                review_id TEXT NOT NULL REFERENCES reviews(id),
+                branch_name TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                diff_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                policy_state TEXT NOT NULL,
+                approved_by TEXT,
+                approved_at TEXT,
+                merge_commit TEXT,
+                merged_by TEXT,
+                merged_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tool_executions (
+                id TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                command_hash TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT REFERENCES tasks(id),
+                run_id TEXT REFERENCES runs(id),
+                goal_version_id TEXT NOT NULL REFERENCES goal_versions(id),
+                requested_scope TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL,
+                exit_status INTEGER NOT NULL,
+                output_hash TEXT NOT NULL,
+                artifact_ref TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS telegram_messages (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                origin_message_id TEXT NOT NULL,
+                reply_target_message_id TEXT,
+                actor TEXT NOT NULL,
+                project_id TEXT REFERENCES projects(id),
+                command_name TEXT NOT NULL,
+                raw_text_hash TEXT NOT NULL,
+                redacted_summary TEXT NOT NULL,
+                request_hash TEXT NOT NULL UNIQUE,
+                linked_task_id TEXT REFERENCES tasks(id),
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(chat_id, origin_message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS telegram_outbox (
+                id TEXT PRIMARY KEY,
+                inbound_message_id TEXT NOT NULL REFERENCES telegram_messages(id),
+                chat_id TEXT NOT NULL,
+                reply_to_message_id TEXT NOT NULL,
+                project_id TEXT REFERENCES projects(id),
+                body_text TEXT NOT NULL,
+                body_hash TEXT NOT NULL,
+                policy_state TEXT NOT NULL,
+                status TEXT NOT NULL,
+                approved_by TEXT,
+                receipt_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(inbound_message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS telegram_poll_state (
+                bot_key TEXT PRIMARY KEY,
+                last_update_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_items (
+                memory_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                project_id TEXT REFERENCES projects(id),
+                source_event_ids_json TEXT NOT NULL,
+                source_hashes_json TEXT NOT NULL,
+                confidence TEXT NOT NULL,
+                verification_status TEXT NOT NULL,
+                provenance TEXT NOT NULL,
+                verified_by TEXT,
+                supersedes_memory_id TEXT REFERENCES memory_items(memory_id),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS run_leases (
+                run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                holder_id TEXT NOT NULL,
+                lease_token TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL,
+                expires_at_micros INTEGER NOT NULL,
+                status TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_events_aggregate
+                ON events(aggregate_type, aggregate_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_project
+                ON tasks(project_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_task
+                ON runs(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_employee
+                ON runs(employee_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_assignment_snapshots_run
+                ON assignment_snapshots(run_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_council_attempts_session
+                ON council_provider_attempts(session_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_worktrees_run
+                ON worktrees(run_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_project_assignments_project
+                ON project_assignments(project_id, revision);
+            CREATE INDEX IF NOT EXISTS idx_handovers_task
+                ON handovers(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_merge_queue_project
+                ON merge_queue(project_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_memory_scope
+                ON memory_items(scope, verification_status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_run_leases_expiry
+                ON run_leases(status, expires_at_micros);
+
+            CREATE TRIGGER IF NOT EXISTS events_no_update
+            BEFORE UPDATE ON events
+            BEGIN
+                SELECT RAISE(ABORT, 'events are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_no_delete
+            BEFORE DELETE ON events
+            BEGIN
+                SELECT RAISE(ABORT, 'events are append-only');
+            END;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn init_project(&mut self, input: ProjectInput) -> CoreResult<ProjectRecord> {
+        let project_id = input.project_id.clone().unwrap_or_else(new_id);
+        if let Some(existing) = self.get_project(&project_id)? {
+            return Ok(existing);
+        }
+
+        let now = now();
+        let goal_id = new_id();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO projects (id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                project_id,
+                input.name,
+                input.repository_root,
+                input.base_branch,
+                input.development_branch,
+                input.summary,
+                goal_id,
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO goal_versions (id, project_id, version, objective, scope_json, prohibited_scope_json, constraints_json, acceptance_json, change_type, supersedes_id, is_active, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'INITIAL', NULL, 1, ?)",
+            params![
+                goal_id,
+                project_id,
+                input.objective,
+                canonical(&input.scope)?,
+                canonical(&input.prohibited_scope)?,
+                canonical(&input.constraints)?,
+                canonical(&input.acceptance)?,
+                now
+            ],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            &project_id,
+            None,
+            None,
+            "project_created",
+            "system",
+            json!({ "goal_version_id": goal_id }),
+        )?;
+        append_event(
+            &tx,
+            "goal_version",
+            &goal_id,
+            None,
+            None,
+            "goal_version_created",
+            "system",
+            json!({ "project_id": project_id, "version": 1 }),
+        )?;
+        tx.commit()?;
+        self.get_project(&project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id} after creation")))
+    }
+
+    pub fn seed_employee(&mut self, input: EmployeeInput) -> CoreResult<EmployeeRecord> {
+        if let Some(existing) = self.get_employee(&input.employee_id)? {
+            return Ok(existing);
+        }
+        let now = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO employees (id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                input.employee_id,
+                input.display_name,
+                input.default_provider,
+                input.default_model_id,
+                input.default_reasoning_effort,
+                canonical(&input.capabilities)?,
+                input.availability,
+                now
+            ],
+        )?;
+        append_event(
+            &tx,
+            "employee",
+            &input.employee_id,
+            None,
+            None,
+            "employee_seeded",
+            "system",
+            json!({ "display_name": input.display_name }),
+        )?;
+        tx.commit()?;
+        self.get_employee(&input.employee_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("employee {} after creation", input.employee_id))
+        })
+    }
+
+    pub fn update_employee_defaults(
+        &mut self,
+        input: EmployeeUpdateInput,
+    ) -> CoreResult<EmployeeRecord> {
+        let current = self
+            .get_employee(&input.employee_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {}", input.employee_id)))?;
+        let display_name = input
+            .display_name
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(current.display_name);
+        let default_provider = input
+            .default_provider
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(current.default_provider);
+        let default_model_id = input
+            .default_model_id
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(current.default_model_id);
+        let default_reasoning_effort = input
+            .default_reasoning_effort
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(current.default_reasoning_effort);
+        let availability = input
+            .availability
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(current.availability);
+        let actor = if input.actor.trim().is_empty() {
+            "operator".to_string()
+        } else {
+            input.actor
+        };
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE employees SET display_name = ?, default_provider = ?, default_model_id = ?, default_reasoning_effort = ?, availability = ? WHERE id = ?",
+            params![
+                display_name,
+                default_provider,
+                default_model_id,
+                default_reasoning_effort,
+                availability,
+                input.employee_id
+            ],
+        )?;
+        append_event(
+            &tx,
+            "employee",
+            &input.employee_id,
+            None,
+            None,
+            "employee_defaults_updated",
+            &actor,
+            json!({
+                "display_name": display_name,
+                "default_provider": default_provider,
+                "default_model_id": default_model_id,
+                "default_reasoning_effort": default_reasoning_effort,
+                "availability": availability
+            }),
+        )?;
+        tx.commit()?;
+        self.get_employee(&input.employee_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("employee {} after update", input.employee_id))
+        })
+    }
+
+    pub fn revise_goal(&mut self, input: GoalRevisionInput) -> CoreResult<GoalRecord> {
+        let current = self.get_active_goal(&input.project_id)?;
+        let next_version: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM goal_versions WHERE project_id = ?",
+            [&input.project_id],
+            |row| row.get(0),
+        )?;
+        let goal_id = new_id();
+        let objective = input.objective.unwrap_or_else(|| current.objective.clone());
+        let scope = input.scope.unwrap_or_else(|| current.scope.clone());
+        let prohibited_scope = input
+            .prohibited_scope
+            .unwrap_or_else(|| current.prohibited_scope.clone());
+        let constraints = input
+            .constraints
+            .unwrap_or_else(|| current.constraints.clone());
+        let acceptance = input
+            .acceptance
+            .unwrap_or_else(|| current.acceptance.clone());
+        let active = matches!(input.change_type, GoalChangeKind::Superseding);
+        let now = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO goal_versions (id, project_id, version, objective, scope_json, prohibited_scope_json, constraints_json, acceptance_json, change_type, supersedes_id, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                goal_id,
+                input.project_id,
+                next_version,
+                objective,
+                canonical(&scope)?,
+                canonical(&prohibited_scope)?,
+                canonical(&constraints)?,
+                canonical(&acceptance)?,
+                input.change_type.as_str(),
+                current.id,
+                i64::from(active),
+                now
+            ],
+        )?;
+        append_event(
+            &tx,
+            "goal_version",
+            &goal_id,
+            None,
+            None,
+            "goal_change_classified",
+            "goal_engine",
+            json!({
+                "project_id": input.project_id,
+                "from_goal_version_id": current.id,
+                "to_goal_version_id": goal_id,
+                "change_type": input.change_type.as_str()
+            }),
+        )?;
+        if active {
+            tx.execute(
+                "UPDATE goal_versions SET is_active = 0 WHERE id = ?",
+                [&current.id],
+            )?;
+            tx.execute(
+                "UPDATE projects SET active_goal_version_id = ? WHERE id = ?",
+                params![goal_id, input.project_id],
+            )?;
+            let mut statement = tx.prepare(
+                "SELECT id FROM tasks WHERE project_id = ? AND goal_version_id = ? AND state IN ('received', 'triaged', 'council_review', 'ready')",
+            )?;
+            let task_ids: Vec<String> = statement
+                .query_map(params![input.project_id, current.id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            for task_id in task_ids {
+                tx.execute(
+                    "UPDATE tasks SET goal_version_id = ?, updated_at = ? WHERE id = ?",
+                    params![goal_id, now, task_id],
+                )?;
+                append_event(
+                    &tx,
+                    "task",
+                    &task_id,
+                    Some(&task_id),
+                    None,
+                    "task_replanned",
+                    "goal_engine",
+                    json!({ "from_goal_version_id": current.id, "to_goal_version_id": goal_id }),
+                )?;
+            }
+        }
+        append_event(
+            &tx,
+            "goal_version",
+            &goal_id,
+            None,
+            None,
+            "goal_version_created",
+            "goal_engine",
+            json!({
+                "project_id": input.project_id,
+                "version": next_version,
+                "change_type": input.change_type.as_str(),
+                "supersedes_id": current.id
+            }),
+        )?;
+        tx.commit()?;
+        self.get_goal(&goal_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("goal version {goal_id} after creation")))
+    }
+
+    pub fn create_task(&mut self, input: TaskInput) -> CoreResult<TaskRecord> {
+        validate_policy_state(&input.policy_state)?;
+        let goal_version_id = match input.goal_version_id.clone() {
+            Some(value) => value,
+            None => self.get_active_goal(&input.project_id)?.id,
+        };
+        let request_hash = input.request_hash.clone().unwrap_or_else(|| {
+            hash_text(&format!(
+                "{}|{}|{}",
+                input.origin, input.title, input.description
+            ))
+        });
+        if let Some(existing) = self.get_task_by_request_hash(&request_hash)? {
+            return Ok(existing);
+        }
+        let id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO tasks (id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)",
+            params![
+                id,
+                input.project_id,
+                goal_version_id,
+                input.origin,
+                request_hash,
+                input.title,
+                input.description,
+                input.policy_state,
+                timestamp,
+                timestamp
+            ],
+        )?;
+        append_event(
+            &tx,
+            "task",
+            &id,
+            Some(&id),
+            None,
+            "task_created",
+            "gateway",
+            json!({ "request_hash": request_hash }),
+        )?;
+        tx.commit()?;
+        self.get_task(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {id} after creation")))
+    }
+
+    pub fn run_council(
+        &mut self,
+        task_id: &str,
+        mode: FixtureMode,
+    ) -> CoreResult<CouncilSessionRecord> {
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let project = self
+            .get_project(&task.project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+        let goal = self
+            .get_goal(&task.goal_version_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("goal version {}", task.goal_version_id)))?;
+        let packet = CouncilPacket {
+            task_id: task.id.clone(),
+            goal_version_id: goal.id.clone(),
+            objective: goal.objective.clone(),
+            scope: goal.scope.clone(),
+            prohibited_scope: goal.prohibited_scope.clone(),
+            constraints: goal.constraints.clone(),
+            acceptance: goal.acceptance.clone(),
+            project_summary: format!("{}: {}", project.name, project.summary),
+            evidence_refs: vec![format!("task:{}", task.id)],
+        };
+        let packet_json = canonical(&packet)?;
+        let packet_hash = hash_text(&packet_json);
+        let elvin = fixture_opinion(&task, false);
+        let levi = fixture_opinion(
+            &task,
+            matches!(mode, FixtureMode::Disagree | FixtureMode::Unresolved),
+        );
+        let material_agreement = opinions_agree(&elvin, &levi);
+        let hange_called = !material_agreement;
+        let hange_rounds = i64::from(hange_called);
+        let hange = if hange_called {
+            Some(fixture_hange_opinion(mode))
+        } else {
+            None
+        };
+        let unresolved = matches!(mode, FixtureMode::Unresolved);
+        let final_decision = if unresolved {
+            json!({ "status": "ask_user", "hange_rounds": hange_rounds })
+        } else {
+            json!({
+                "actor": "elvin",
+                "verdict": elvin.verdict,
+                "opinion": elvin,
+                "hange_rounds": hange_rounds
+            })
+        };
+        let session_id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = 'council_review', updated_at = ? WHERE id = ?",
+            params![timestamp, task.id],
+        )?;
+        tx.execute(
+            "INSERT INTO council_sessions (id, task_id, packet_json, packet_hash, mode, hange_called, hange_rounds, final_decision_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                session_id,
+                task.id,
+                packet_json,
+                packet_hash,
+                mode.as_str(),
+                i64::from(hange_called),
+                hange_rounds,
+                canonical(&final_decision)?,
+                timestamp
+            ],
+        )?;
+        insert_opinion(
+            &tx,
+            &session_id,
+            "elvin",
+            &packet_json,
+            &packet_hash,
+            &elvin,
+        )?;
+        insert_opinion(&tx, &session_id, "levi", &packet_json, &packet_hash, &levi)?;
+        if let Some(hange_opinion) = &hange {
+            let hange_input = canonical(&json!({
+                "packet": packet,
+                "proposal_a": elvin,
+                "proposal_b": levi
+            }))?;
+            insert_opinion(
+                &tx,
+                &session_id,
+                "hange",
+                &hange_input,
+                &packet_hash,
+                hange_opinion,
+            )?;
+        }
+        let (task_state, policy_state, event_type) = if unresolved {
+            ("blocked", "ask_user", "council_blocked")
+        } else {
+            ("ready", "auto_allowed", "council_ready")
+        };
+        tx.execute(
+            "UPDATE tasks SET state = ?, policy_state = ?, updated_at = ? WHERE id = ?",
+            params![task_state, policy_state, timestamp, task.id],
+        )?;
+        append_event(
+            &tx,
+            "council_session",
+            &session_id,
+            Some(&task.id),
+            None,
+            event_type,
+            "elvin",
+            json!({
+                "packet_hash": packet_hash,
+                "hange_called": hange_called,
+                "hange_rounds": hange_rounds,
+                "material_agreement": material_agreement
+            }),
+        )?;
+        tx.commit()?;
+        self.get_council_session(&session_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("council session {session_id} after creation"))
+        })
+    }
+
+    pub fn record_external_council_session(
+        &mut self,
+        input: ExternalCouncilSessionInput,
+    ) -> CoreResult<CouncilSessionRecord> {
+        validate_policy_state(&input.policy_state)?;
+        let task = self
+            .get_task(&input.task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {}", input.task_id)))?;
+        let session_id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = 'council_review', updated_at = ? WHERE id = ?",
+            params![timestamp, task.id],
+        )?;
+        tx.execute(
+            "INSERT INTO council_sessions (id, task_id, packet_json, packet_hash, mode, hange_called, hange_rounds, final_decision_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                session_id,
+                task.id,
+                input.packet_json,
+                input.packet_hash,
+                input.mode,
+                i64::from(input.hange_called),
+                input.hange_rounds,
+                input.final_decision_json,
+                timestamp
+            ],
+        )?;
+        for opinion in &input.opinions {
+            tx.execute(
+                "INSERT INTO council_opinions (id, session_id, actor, input_packet_json, packet_hash, opinion_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    new_id(),
+                    session_id,
+                    opinion.actor,
+                    opinion.input_packet_json,
+                    opinion.packet_hash,
+                    opinion.opinion_json,
+                    now()
+                ],
+            )?;
+        }
+        for attempt in &input.provider_attempts {
+            let attempt_id = new_id();
+            let attempt_timestamp = now();
+            tx.execute(
+                "INSERT INTO council_provider_attempts (id, session_id, actor, stage, provider_id, requested_model_id, status, error_type, timeout_seconds, latency_ms, attempt_count, request_id, observed_model_id, model_identity_status, model_drift, execution_mode, prompt_bytes, evidence_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    attempt_id,
+                    session_id,
+                    attempt.actor,
+                    attempt.stage,
+                    attempt.provider_id,
+                    attempt.requested_model_id,
+                    attempt.status,
+                    attempt.error_type,
+                    attempt.timeout_seconds,
+                    attempt.latency_ms,
+                    attempt.attempt_count,
+                    attempt.request_id,
+                    attempt.observed_model_id,
+                    attempt.model_identity_status,
+                    attempt.model_drift.map(i64::from),
+                    attempt.execution_mode,
+                    attempt.prompt_bytes,
+                    attempt.evidence_bytes,
+                    attempt_timestamp
+                ],
+            )?;
+            append_event(
+                &tx,
+                "council_provider_attempt",
+                &attempt_id,
+                Some(&task.id),
+                None,
+                "council_provider_attempt",
+                &attempt.actor,
+                json!({
+                    "session_id": session_id,
+                    "actor": attempt.actor,
+                    "stage": attempt.stage,
+                    "provider_id": attempt.provider_id,
+                    "requested_model_id": attempt.requested_model_id,
+                    "status": attempt.status,
+                    "error_type": attempt.error_type,
+                    "timeout_seconds": attempt.timeout_seconds,
+                    "latency_ms": attempt.latency_ms,
+                    "attempt_count": attempt.attempt_count,
+                    "request_id": attempt.request_id,
+                    "observed_model_id": attempt.observed_model_id,
+                    "model_identity_status": attempt.model_identity_status,
+                    "model_drift": attempt.model_drift,
+                    "execution_mode": attempt.execution_mode,
+                    "prompt_bytes": attempt.prompt_bytes,
+                    "evidence_bytes": attempt.evidence_bytes
+                }),
+            )?;
+        }
+        tx.execute(
+            "UPDATE tasks SET state = ?, policy_state = ?, updated_at = ? WHERE id = ?",
+            params![input.task_state, input.policy_state, timestamp, task.id],
+        )?;
+        let context_diagnostics_value = input
+            .context_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        append_event(
+            &tx,
+            "council_session",
+            &session_id,
+            Some(&task.id),
+            None,
+            &input.event_type,
+            "elvin",
+            json!({
+                "packet_hash": input.packet_hash,
+                "mode": input.mode,
+                "hange_called": input.hange_called,
+                "hange_rounds": input.hange_rounds,
+                "material_agreement": input.material_agreement,
+                "provider_attempt_count": input.provider_attempts.len(),
+                "context_diagnostics": context_diagnostics_value
+            }),
+        )?;
+        tx.commit()?;
+        self.get_council_session(&session_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("council session {session_id} after creation"))
+        })
+    }
+
+    pub fn create_run(&mut self, input: RunInput) -> CoreResult<RunRecord> {
+        let task = self
+            .get_task(&input.task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {}", input.task_id)))?;
+        let project = self
+            .get_project(&task.project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+        let employee = self
+            .get_employee(&input.employee_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {}", input.employee_id)))?;
+        let resolved_provider = input.provider_override.unwrap_or(employee.default_provider);
+        let resolved_model_id = input.model_override.unwrap_or(employee.default_model_id);
+        let resolved_reasoning_effort = input
+            .reasoning_override
+            .unwrap_or(employee.default_reasoning_effort);
+        let workspace_metadata = json!({
+            "repository_root": project.repository_root,
+            "base_branch": project.base_branch,
+            "intended_branch": format!("codex/v2/{}", task.id),
+            "actual_worktree_created": false,
+            "path": Value::Null
+        });
+        let id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO runs (id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', 'auto_allowed', ?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                task.id,
+                task.goal_version_id,
+                input.employee_id,
+                input.parent_run_id,
+                resolved_provider,
+                resolved_model_id,
+                resolved_reasoning_effort,
+                canonical(&workspace_metadata)?,
+                timestamp,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET state = 'active', updated_at = ? WHERE id = ?",
+            params![timestamp, task.id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            &id,
+            Some(&task.id),
+            Some(&id),
+            "run_created",
+            "elvin",
+            json!({ "state": "queued", "goal_version_id": task.goal_version_id }),
+        )?;
+        append_event(
+            &tx,
+            "task",
+            &task.id,
+            Some(&task.id),
+            Some(&id),
+            "task_activated",
+            "elvin",
+            json!({ "run_id": id }),
+        )?;
+        tx.commit()?;
+        self.get_run(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {id} after creation")))
+    }
+
+    pub fn create_artifact(&mut self, input: ArtifactInput) -> CoreResult<ArtifactRecord> {
+        let run = self
+            .get_run(&input.run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {}", input.run_id)))?;
+        let fixture_payload_json = canonical(&input.fixture_payload)?;
+        let diff_hash = hash_text(&fixture_payload_json);
+        let test_output_hash = hash_text(&input.test_output);
+        let id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO artifacts (id, run_id, diff_hash, test_command, test_exit_code, test_output_hash, fixture_payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                run.id,
+                diff_hash,
+                input.test_command,
+                input.test_exit_code,
+                test_output_hash,
+                fixture_payload_json,
+                timestamp
+            ],
+        )?;
+        append_event(
+            &tx,
+            "artifact",
+            &id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "artifact_created",
+            &run.employee_id,
+            json!({ "diff_hash": diff_hash, "test_exit_code": input.test_exit_code }),
+        )?;
+        tx.commit()?;
+        self.get_artifact(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("artifact {id} after creation")))
+    }
+
+    pub fn create_review(&mut self, input: ReviewInput) -> CoreResult<ReviewRecord> {
+        let run = self
+            .get_run(&input.run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {}", input.run_id)))?;
+        let artifact = self
+            .get_artifact(&input.artifact_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("artifact {}", input.artifact_id)))?;
+        if artifact.run_id != run.id {
+            return Err(CoreError::InvalidState(
+                "artifact and run do not match".to_string(),
+            ));
+        }
+        let checked_hash = input
+            .checked_artifact_hash
+            .unwrap_or_else(|| artifact.diff_hash.clone());
+        if checked_hash != artifact.diff_hash {
+            return Err(CoreError::InvalidState(
+                "checked artifact hash does not match artifact".to_string(),
+            ));
+        }
+        let verdict = input.verdict.to_ascii_lowercase();
+        if verdict != "pass" && verdict != "reject" {
+            return Err(CoreError::InvalidState(
+                "review verdict must be pass or reject".to_string(),
+            ));
+        }
+        if verdict == "pass" && artifact.test_exit_code != 0 {
+            return Err(CoreError::InvalidState(
+                "a passing review requires a zero test exit code".to_string(),
+            ));
+        }
+        let (next_run_state, next_policy_state) = if verdict == "pass" {
+            ("ready_for_human_merge", "approval_pending")
+        } else {
+            ("rejected", "blocked")
+        };
+        let id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO reviews (id, run_id, artifact_id, verdict, reviewer, checked_artifact_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                run.id,
+                artifact.id,
+                verdict,
+                input.reviewer,
+                checked_hash,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "UPDATE runs SET state = ?, policy_state = ?, updated_at = ? WHERE id = ?",
+            params![next_run_state, next_policy_state, timestamp, run.id],
+        )?;
+        append_event(
+            &tx,
+            "review",
+            &id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "review_created",
+            &input.reviewer,
+            json!({
+                "verdict": verdict,
+                "next_run_state": next_run_state,
+                "approval_state": next_policy_state,
+                "checked_artifact_hash": checked_hash
+            }),
+        )?;
+        tx.commit()?;
+        self.get_review(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("review {id} after creation")))
+    }
+
+    pub fn select_unassigned_employee(&self) -> CoreResult<Option<EmployeeRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT e.id, e.display_name, e.default_provider, e.default_model_id, e.default_reasoning_effort, e.capabilities_json, e.availability
+                 FROM employees e
+                 WHERE e.availability = 'available'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM runs r
+                       WHERE r.employee_id = e.id AND r.state IN ('queued', 'running')
+                   )
+                 ORDER BY e.created_at, e.id
+                 LIMIT 1",
+                [],
+                |row| {
+                    Ok(EmployeeRecord {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        default_provider: row.get(2)?,
+                        default_model_id: row.get(3)?,
+                        default_reasoning_effort: row.get(4)?,
+                        capabilities: parse_json(row.get(5)?)?,
+                        availability: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn get_latest_council_session_for_task(
+        &self,
+        task_id: &str,
+    ) -> CoreResult<Option<CouncilSessionRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, task_id, packet_json, packet_hash, mode, hange_called, hange_rounds, final_decision_json
+                 FROM council_sessions
+                 WHERE task_id = ?
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                [task_id],
+                |row| {
+                    Ok(CouncilSessionRecord {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        packet_json: row.get(2)?,
+                        packet_hash: row.get(3)?,
+                        mode: row.get(4)?,
+                        hange_called: row.get::<_, i64>(5)? == 1,
+                        hange_rounds: row.get(6)?,
+                        final_decision_json: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn create_worker_run(
+        &mut self,
+        input: WorkerRunInput,
+    ) -> CoreResult<(RunRecord, AssignmentSnapshotRecord)> {
+        if input.execution_mode != "worker_execution" {
+            return Err(CoreError::InvalidState(
+                "worker run requires execution_mode = worker_execution".to_string(),
+            ));
+        }
+        let task = self
+            .get_task(&input.task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {}", input.task_id)))?;
+        if task.state != "ready" {
+            return Err(CoreError::InvalidState(format!(
+                "task {} must be in ready state before starting a worker run (found {})",
+                task.id, task.state
+            )));
+        }
+        let council_session = self
+            .get_latest_council_session_for_task(&task.id)?
+            .filter(|session| {
+                session
+                    .final_decision_json
+                    .as_deref()
+                    .map(|raw| !raw.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                CoreError::InvalidState(format!(
+                    "task {} has no recorded council final decision",
+                    task.id
+                ))
+            })?;
+        let existing_runs = self.list_runs_for_task(&task.id)?;
+        if !existing_runs.is_empty() {
+            return Err(CoreError::InvalidState(format!(
+                "task {} already has {} run(s); Gate C allows only a single run",
+                task.id,
+                existing_runs.len()
+            )));
+        }
+        let project = self
+            .get_project(&task.project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+        let employee = self
+            .get_employee(&input.employee_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {}", input.employee_id)))?;
+        if employee.availability != "available" {
+            return Err(CoreError::InvalidState(format!(
+                "employee {} is not available (found {})",
+                employee.id, employee.availability
+            )));
+        }
+
+        let resolved_provider = input
+            .provider_override
+            .clone()
+            .unwrap_or_else(|| employee.default_provider.clone());
+        let resolved_model_id = input
+            .model_override
+            .clone()
+            .unwrap_or_else(|| employee.default_model_id.clone());
+        let resolved_reasoning_effort = input
+            .reasoning_override
+            .clone()
+            .unwrap_or_else(|| employee.default_reasoning_effort.clone());
+
+        let workspace_metadata = json!({
+            "execution_mode": input.execution_mode,
+            "repository_root": project.repository_root,
+            "base_branch": project.base_branch,
+            "base_commit": input.base_commit,
+            "worktree_id": input.worktree_id,
+            "worktree_path": input.worktree_path,
+            "branch_name": input.branch_name,
+            "actual_worktree_created": true
+        });
+        let run_id = new_id();
+        let snapshot_id = new_id();
+        let timestamp = now();
+        let snapshot_payload = json!({
+            "snapshot_id": snapshot_id,
+            "run_id": run_id,
+            "project_id": project.id,
+            "goal_version_id": task.goal_version_id,
+            "task_id": task.id,
+            "council_session_id": council_session.id,
+            "employee_id": employee.id,
+            "employee_display_name": employee.display_name,
+            "employee_default_provider": employee.default_provider,
+            "employee_default_model_id": employee.default_model_id,
+            "employee_default_reasoning_effort": employee.default_reasoning_effort,
+            "run_resolved_provider": resolved_provider,
+            "run_resolved_model_id": resolved_model_id,
+            "run_resolved_reasoning_effort": resolved_reasoning_effort,
+            "execution_mode": input.execution_mode,
+            "worktree_id": input.worktree_id,
+            "branch_name": input.branch_name,
+            "base_commit": input.base_commit
+        });
+        let snapshot_json = canonical(&snapshot_payload)?;
+
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO runs (id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 'running', 'auto_allowed', ?, ?, ?, ?, ?, ?)",
+            params![
+                run_id,
+                task.id,
+                task.goal_version_id,
+                employee.id,
+                resolved_provider,
+                resolved_model_id,
+                resolved_reasoning_effort,
+                canonical(&workspace_metadata)?,
+                timestamp,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO assignment_snapshots (id, run_id, project_id, goal_version_id, task_id, council_session_id, employee_id, employee_default_provider, employee_default_model_id, employee_default_reasoning_effort, run_resolved_provider, run_resolved_model_id, run_resolved_reasoning_effort, execution_mode, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                snapshot_id,
+                run_id,
+                project.id,
+                task.goal_version_id,
+                task.id,
+                council_session.id,
+                employee.id,
+                employee.default_provider,
+                employee.default_model_id,
+                employee.default_reasoning_effort,
+                resolved_provider,
+                resolved_model_id,
+                resolved_reasoning_effort,
+                input.execution_mode,
+                snapshot_json,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET state = 'active', updated_at = ? WHERE id = ?",
+            params![timestamp, task.id],
+        )?;
+        append_event(
+            &tx,
+            "assignment_snapshot",
+            &snapshot_id,
+            Some(&task.id),
+            Some(&run_id),
+            "assignment_snapshot_created",
+            "elvin",
+            snapshot_payload,
+        )?;
+        append_event(
+            &tx,
+            "run",
+            &run_id,
+            Some(&task.id),
+            Some(&run_id),
+            "run_created",
+            "elvin",
+            json!({
+                "state": "running",
+                "project_id": project.id,
+                "goal_version_id": task.goal_version_id,
+                "employee_id": employee.id,
+                "provider_id": resolved_provider,
+                "model_id": resolved_model_id,
+                "execution_mode": input.execution_mode,
+                "worktree_id": input.worktree_id,
+                "worktree_path": input.worktree_path,
+                "base_commit": input.base_commit
+            }),
+        )?;
+        append_event(
+            &tx,
+            "task",
+            &task.id,
+            Some(&task.id),
+            Some(&run_id),
+            "task_activated",
+            "elvin",
+            json!({ "run_id": run_id, "council_session_id": council_session.id }),
+        )?;
+        tx.commit()?;
+
+        let run = self
+            .get_run(&run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after creation")))?;
+        let snapshot = self
+            .get_assignment_snapshot_by_run(&run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("assignment snapshot for run {run_id}")))?;
+        Ok((run, snapshot))
+    }
+
+    pub fn create_worker_artifact(
+        &mut self,
+        input: WorkerArtifactInput,
+    ) -> CoreResult<ArtifactRecord> {
+        let run = self
+            .get_run(&input.run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {}", input.run_id)))?;
+        if input.patch_hash.trim().is_empty() {
+            return Err(CoreError::InvalidState(
+                "worker artifact requires non-empty patch_hash".to_string(),
+            ));
+        }
+        let payload = json!({
+            "changed_files": input.changed_files,
+            "patch_hash": input.patch_hash,
+            "base_commit": input.base_commit,
+            "worktree_id": input.worktree_id,
+            "worktree_path": input.worktree_path,
+            "execution_mode": input.execution_mode,
+            "verification_checks": input.verification_checks
+        });
+        let payload_json = canonical(&payload)?;
+        let test_output_hash = hash_text(&input.test_output_summary);
+        let id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO artifacts (id, run_id, diff_hash, test_command, test_exit_code, test_output_hash, fixture_payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                run.id,
+                input.patch_hash,
+                input.test_command,
+                input.test_exit_code,
+                test_output_hash,
+                payload_json,
+                timestamp
+            ],
+        )?;
+        append_event(
+            &tx,
+            "artifact",
+            &id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "artifact_created",
+            &run.employee_id,
+            json!({
+                "diff_hash": input.patch_hash,
+                "changed_files": input.changed_files,
+                "base_commit": input.base_commit,
+                "worktree_id": input.worktree_id,
+                "test_exit_code": input.test_exit_code
+            }),
+        )?;
+        tx.commit()?;
+        self.get_artifact(&id)?
+            .ok_or_else(|| CoreError::NotFound(format!("artifact {id} after creation")))
+    }
+
+    pub fn fail_or_block_run(
+        &mut self,
+        run_id: &str,
+        terminal_state: &str,
+        reason: &str,
+    ) -> CoreResult<RunRecord> {
+        if terminal_state != "failed" && terminal_state != "blocked" {
+            return Err(CoreError::InvalidState(format!(
+                "terminal failure state must be failed or blocked, got {terminal_state}"
+            )));
+        }
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let policy_state = if terminal_state == "blocked" {
+            "blocked"
+        } else {
+            "auto_allowed"
+        };
+        let event_type = if terminal_state == "blocked" {
+            "run_blocked"
+        } else {
+            "run_failed"
+        };
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE runs SET state = ?, policy_state = ?, updated_at = ? WHERE id = ?",
+            params![terminal_state, policy_state, timestamp, run.id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            &run.id,
+            Some(&run.task_id),
+            Some(&run.id),
+            event_type,
+            &run.employee_id,
+            json!({ "state": terminal_state, "policy_state": policy_state, "reason": reason }),
+        )?;
+        tx.commit()?;
+        self.get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after failure update")))
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_run_ready_for_human_merge(&mut self, run_id: &str) -> CoreResult<RunRecord> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let artifacts = self.list_artifacts_for_run(run_id)?;
+        let reviews = self.list_reviews_for_run(run_id)?;
+        let valid_pair = reviews.iter().any(|review| {
+            review.verdict == "pass"
+                && artifacts.iter().any(|artifact| {
+                    artifact.id == review.artifact_id
+                        && artifact.test_exit_code == 0
+                        && artifact.diff_hash == review.checked_artifact_hash
+                })
+        });
+        if !valid_pair {
+            return Err(CoreError::InvalidState(
+                "run cannot enter ready_for_human_merge without passing artifact and matching pass review".to_string(),
+            ));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE runs SET state = 'ready_for_human_merge', policy_state = 'approval_pending', updated_at = ? WHERE id = ?",
+            params![timestamp, run.id],
+        )?;
+        tx.commit()?;
+        self.get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))
+    }
+
+    pub fn get_assignment_snapshot_by_run(
+        &self,
+        run_id: &str,
+    ) -> CoreResult<Option<AssignmentSnapshotRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, run_id, project_id, goal_version_id, task_id, council_session_id, employee_id, employee_default_provider, employee_default_model_id, employee_default_reasoning_effort, run_resolved_provider, run_resolved_model_id, run_resolved_reasoning_effort, execution_mode, snapshot_json, created_at FROM assignment_snapshots WHERE run_id = ?",
+                [run_id],
+                |row| {
+                    Ok(AssignmentSnapshotRecord {
+                        id: row.get(0)?,
+                        run_id: row.get(1)?,
+                        project_id: row.get(2)?,
+                        goal_version_id: row.get(3)?,
+                        task_id: row.get(4)?,
+                        council_session_id: row.get(5)?,
+                        employee_id: row.get(6)?,
+                        employee_default_provider: row.get(7)?,
+                        employee_default_model_id: row.get(8)?,
+                        employee_default_reasoning_effort: row.get(9)?,
+                        run_resolved_provider: row.get(10)?,
+                        run_resolved_model_id: row.get(11)?,
+                        run_resolved_reasoning_effort: row.get(12)?,
+                        execution_mode: row.get(13)?,
+                        snapshot_json: row.get(14)?,
+                        created_at: row.get(15)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_runs_for_task(&self, task_id: &str) -> CoreResult<Vec<RunRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE task_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([task_id], |row| {
+            Ok(RunRecord {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                goal_version_id: row.get(2)?,
+                employee_id: row.get(3)?,
+                parent_run_id: row.get(4)?,
+                state: row.get(5)?,
+                policy_state: row.get(6)?,
+                resolved_provider: row.get(7)?,
+                resolved_model_id: row.get(8)?,
+                resolved_reasoning_effort: row.get(9)?,
+                workspace_metadata_json: row.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_artifacts_for_run(&self, run_id: &str) -> CoreResult<Vec<ArtifactRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, run_id, diff_hash, test_command, test_exit_code, test_output_hash, fixture_payload_json FROM artifacts WHERE run_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([run_id], |row| {
+            Ok(ArtifactRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                diff_hash: row.get(2)?,
+                test_command: row.get(3)?,
+                test_exit_code: row.get(4)?,
+                test_output_hash: row.get(5)?,
+                fixture_payload_json: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_reviews_for_run(&self, run_id: &str) -> CoreResult<Vec<ReviewRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, run_id, artifact_id, verdict, reviewer, checked_artifact_hash FROM reviews WHERE run_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([run_id], |row| {
+            Ok(ReviewRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                artifact_id: row.get(2)?,
+                verdict: row.get(3)?,
+                reviewer: row.get(4)?,
+                checked_artifact_hash: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn block_main_merge(&mut self, run_id: &str) -> CoreResult<()> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            &run.id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "main_merge_blocked",
+            "merge_policy",
+            json!({ "reason": "human merge required" }),
+        )?;
+        tx.commit()?;
+        Err(CoreError::PolicyBlocked(
+            "main automatic merge is disabled".to_string(),
+        ))
+    }
+
+    pub fn get_project(&self, id: &str) -> CoreResult<Option<ProjectRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at FROM projects WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(ProjectRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        repository_root: row.get(2)?,
+                        base_branch: row.get(3)?,
+                        development_branch: row.get(4)?,
+                        summary: row.get(5)?,
+                        active_goal_version_id: row.get(6)?,
+                        created_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn get_goal(&self, id: &str) -> CoreResult<Option<GoalRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, project_id, version, objective, scope_json, prohibited_scope_json, constraints_json, acceptance_json, change_type, supersedes_id, is_active, created_at FROM goal_versions WHERE id = ?",
+                [id],
+                goal_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_goals(&self, project_id: &str) -> CoreResult<Vec<GoalRecord>> {
+        let mut statement = self.conn.prepare("SELECT id, project_id, version, objective, scope_json, prohibited_scope_json, constraints_json, acceptance_json, change_type, supersedes_id, is_active, created_at FROM goal_versions WHERE project_id = ? ORDER BY version")?;
+        let rows = statement.query_map([project_id], goal_from_row)?;
+        let goals = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(goals)
+    }
+
+    pub fn get_active_goal(&self, project_id: &str) -> CoreResult<GoalRecord> {
+        let goal_id: String = self.conn.query_row(
+            "SELECT active_goal_version_id FROM projects WHERE id = ?",
+            [project_id],
+            |row| row.get(0),
+        )?;
+        self.get_goal(&goal_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("active goal version {goal_id}")))
+    }
+
+    pub fn get_employee(&self, id: &str) -> CoreResult<Option<EmployeeRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(EmployeeRecord {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        default_provider: row.get(2)?,
+                        default_model_id: row.get(3)?,
+                        default_reasoning_effort: row.get(4)?,
+                        capabilities: parse_json(row.get(5)?)?,
+                        availability: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn get_task(&self, id: &str) -> CoreResult<Option<TaskRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE id = ?",
+                [id],
+                task_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn get_council_session(&self, id: &str) -> CoreResult<Option<CouncilSessionRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, task_id, packet_json, packet_hash, mode, hange_called, hange_rounds, final_decision_json FROM council_sessions WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(CouncilSessionRecord {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        packet_json: row.get(2)?,
+                        packet_hash: row.get(3)?,
+                        mode: row.get(4)?,
+                        hange_called: row.get::<_, i64>(5)? == 1,
+                        hange_rounds: row.get(6)?,
+                        final_decision_json: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_council_opinions(&self, session_id: &str) -> CoreResult<Vec<CouncilOpinionRecord>> {
+        let mut statement = self.conn.prepare("SELECT id, session_id, actor, input_packet_json, packet_hash, opinion_json FROM council_opinions WHERE session_id = ? ORDER BY created_at, id")?;
+        let rows = statement.query_map([session_id], |row| {
+            Ok(CouncilOpinionRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                actor: row.get(2)?,
+                input_packet_json: row.get(3)?,
+                packet_hash: row.get(4)?,
+                opinion_json: row.get(5)?,
+            })
+        })?;
+        let opinions = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(opinions)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_council_provider_attempts(
+        &self,
+        session_id: &str,
+    ) -> CoreResult<Vec<CouncilProviderAttemptRecord>> {
+        let mut statement = self.conn.prepare("SELECT id, session_id, actor, stage, provider_id, requested_model_id, status, error_type, timeout_seconds, latency_ms, attempt_count, request_id, observed_model_id, model_identity_status, model_drift, execution_mode, prompt_bytes, evidence_bytes, created_at FROM council_provider_attempts WHERE session_id = ? ORDER BY created_at, id")?;
+        let rows = statement.query_map([session_id], |row| {
+            let drift_raw: Option<i64> = row.get(14)?;
+            Ok(CouncilProviderAttemptRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                actor: row.get(2)?,
+                stage: row.get(3)?,
+                provider_id: row.get(4)?,
+                requested_model_id: row.get(5)?,
+                status: row.get(6)?,
+                error_type: row.get(7)?,
+                timeout_seconds: row.get(8)?,
+                latency_ms: row.get(9)?,
+                attempt_count: row.get(10)?,
+                request_id: row.get(11)?,
+                observed_model_id: row.get(12)?,
+                model_identity_status: row.get(13)?,
+                model_drift: drift_raw.map(|value| value != 0),
+                execution_mode: row.get(15)?,
+                prompt_bytes: row.get(16)?,
+                evidence_bytes: row.get(17)?,
+                created_at: row.get(18)?,
+            })
+        })?;
+        let attempts = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(attempts)
+    }
+
+    pub fn get_run(&self, id: &str) -> CoreResult<Option<RunRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(RunRecord {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        goal_version_id: row.get(2)?,
+                        employee_id: row.get(3)?,
+                        parent_run_id: row.get(4)?,
+                        state: row.get(5)?,
+                        policy_state: row.get(6)?,
+                        resolved_provider: row.get(7)?,
+                        resolved_model_id: row.get(8)?,
+                        resolved_reasoning_effort: row.get(9)?,
+                        workspace_metadata_json: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn get_artifact(&self, id: &str) -> CoreResult<Option<ArtifactRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, run_id, diff_hash, test_command, test_exit_code, test_output_hash, fixture_payload_json FROM artifacts WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(ArtifactRecord {
+                        id: row.get(0)?,
+                        run_id: row.get(1)?,
+                        diff_hash: row.get(2)?,
+                        test_command: row.get(3)?,
+                        test_exit_code: row.get(4)?,
+                        test_output_hash: row.get(5)?,
+                        fixture_payload_json: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn get_review(&self, id: &str) -> CoreResult<Option<ReviewRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, run_id, artifact_id, verdict, reviewer, checked_artifact_hash FROM reviews WHERE id = ?",
+                [id],
+                |row| {
+                    Ok(ReviewRecord {
+                        id: row.get(0)?,
+                        run_id: row.get(1)?,
+                        artifact_id: row.get(2)?,
+                        verdict: row.get(3)?,
+                        reviewer: row.get(4)?,
+                        checked_artifact_hash: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_events(
+        &self,
+        aggregate_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<EventRecord>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.conn.prepare("SELECT event_id, aggregate_type, aggregate_id, task_id, run_id, event_type, actor, payload_json, payload_hash, created_at FROM events WHERE (?1 IS NULL OR aggregate_id = ?1) ORDER BY created_at, event_id LIMIT ?2")?;
+        let rows = statement.query_map(params![aggregate_id, limit], event_from_row)?;
+        let events = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(events)
+    }
+
+    pub fn list_projects(&self) -> CoreResult<Vec<ProjectRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at FROM projects ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                repository_root: row.get(2)?,
+                base_branch: row.get(3)?,
+                development_branch: row.get(4)?,
+                summary: row.get(5)?,
+                active_goal_version_id: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_employees(&self) -> CoreResult<Vec<EmployeeRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(EmployeeRecord {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                default_provider: row.get(2)?,
+                default_model_id: row.get(3)?,
+                default_reasoning_effort: row.get(4)?,
+                capabilities: parse_json(row.get(5)?)?,
+                availability: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_tasks_for_project(&self, project_id: &str) -> CoreResult<Vec<TaskRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE project_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([project_id], task_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_runs_for_project(&self, project_id: &str) -> CoreResult<Vec<RunRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT r.id, r.task_id, r.goal_version_id, r.employee_id, r.parent_run_id, r.state, r.policy_state, r.resolved_provider, r.resolved_model_id, r.resolved_reasoning_effort, r.workspace_metadata_json FROM runs r INNER JOIN tasks t ON r.task_id = t.id WHERE t.project_id = ? ORDER BY r.created_at, r.id",
+        )?;
+        let rows = statement.query_map([project_id], |row| {
+            Ok(RunRecord {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                goal_version_id: row.get(2)?,
+                employee_id: row.get(3)?,
+                parent_run_id: row.get(4)?,
+                state: row.get(5)?,
+                policy_state: row.get(6)?,
+                resolved_provider: row.get(7)?,
+                resolved_model_id: row.get(8)?,
+                resolved_reasoning_effort: row.get(9)?,
+                workspace_metadata_json: row.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_runs_for_employee(&self, employee_id: &str) -> CoreResult<Vec<RunRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE employee_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([employee_id], |row| {
+            Ok(RunRecord {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                goal_version_id: row.get(2)?,
+                employee_id: row.get(3)?,
+                parent_run_id: row.get(4)?,
+                state: row.get(5)?,
+                policy_state: row.get(6)?,
+                resolved_provider: row.get(7)?,
+                resolved_model_id: row.get(8)?,
+                resolved_reasoning_effort: row.get(9)?,
+                workspace_metadata_json: row.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_council_sessions_for_project(
+        &self,
+        project_id: &str,
+    ) -> CoreResult<Vec<CouncilSessionRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT cs.id, cs.task_id, cs.packet_json, cs.packet_hash, cs.mode, cs.hange_called, cs.hange_rounds, cs.final_decision_json FROM council_sessions cs INNER JOIN tasks t ON cs.task_id = t.id WHERE t.project_id = ? ORDER BY cs.created_at, cs.id",
+        )?;
+        let rows = statement.query_map([project_id], |row| {
+            Ok(CouncilSessionRecord {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                packet_json: row.get(2)?,
+                packet_hash: row.get(3)?,
+                mode: row.get(4)?,
+                hange_called: row.get::<_, i64>(5)? == 1,
+                hange_rounds: row.get(6)?,
+                final_decision_json: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    fn get_task_by_request_hash(&self, request_hash: &str) -> CoreResult<Option<TaskRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE request_hash = ?",
+                [request_hash],
+                task_from_row,
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn immediate_transaction(&mut self) -> CoreResult<Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_event(
+    tx: &Transaction<'_>,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    event_type: &str,
+    actor: &str,
+    payload: Value,
+) -> CoreResult<String> {
+    let event_id = new_id();
+    let payload_json = canonical(&payload)?;
+    let payload_hash = hash_text(&payload_json);
+    tx.execute(
+        "INSERT INTO events (event_id, aggregate_type, aggregate_id, task_id, run_id, event_type, actor, payload_json, payload_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            event_id,
+            aggregate_type,
+            aggregate_id,
+            task_id,
+            run_id,
+            event_type,
+            actor,
+            payload_json,
+            payload_hash,
+            now()
+        ],
+    )?;
+    Ok(event_id)
+}
+
+fn insert_opinion(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    actor: &str,
+    input_packet_json: &str,
+    packet_hash: &str,
+    opinion: &CouncilOpinion,
+) -> CoreResult<()> {
+    tx.execute(
+        "INSERT INTO council_opinions (id, session_id, actor, input_packet_json, packet_hash, opinion_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            new_id(),
+            session_id,
+            actor,
+            input_packet_json,
+            packet_hash,
+            canonical(opinion)?,
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+fn fixture_opinion(task: &TaskRecord, disagreement: bool) -> CouncilOpinion {
+    CouncilOpinion {
+        verdict: if disagreement { "revise" } else { "proceed" }.to_string(),
+        scope: if disagreement {
+            vec![format!("fixture://alternative/{}", task.id)]
+        } else {
+            vec![format!("fixture://task/{}", task.id)]
+        },
+        target_files: vec!["v2/fixture-artifact.json".to_string()],
+        plan_steps: vec![
+            "create fixture artifact".to_string(),
+            "run fixture test".to_string(),
+        ],
+        approval_triggers: vec!["main merge".to_string()],
+        risks: vec![RiskItem {
+            id: "fixture-risk".to_string(),
+            severity: "low".to_string(),
+        }],
+        acceptance_checks: vec!["fixture test exits zero".to_string()],
+        evidence_refs: vec![format!("task:{}", task.id)],
+        falsification_condition: "fixture test exits non-zero".to_string(),
+        confidence: "high".to_string(),
+    }
+}
+
+fn fixture_hange_opinion(mode: FixtureMode) -> CouncilOpinion {
+    CouncilOpinion {
+        verdict: if mode == FixtureMode::Unresolved {
+            "ask_user".to_string()
+        } else {
+            "proceed".to_string()
+        },
+        scope: vec!["fixture council dispute".to_string()],
+        target_files: vec!["v2/fixture-artifact.json".to_string()],
+        plan_steps: vec!["record the disputed proposals".to_string()],
+        approval_triggers: vec!["main merge".to_string()],
+        risks: vec![RiskItem {
+            id: "fixture-risk".to_string(),
+            severity: if mode == FixtureMode::Unresolved {
+                "high".to_string()
+            } else {
+                "low".to_string()
+            },
+        }],
+        acceptance_checks: vec!["Elvin final decision is recorded".to_string()],
+        evidence_refs: vec!["fixture:council".to_string()],
+        falsification_condition: "proposals cannot be reconciled".to_string(),
+        confidence: if mode == FixtureMode::Unresolved {
+            "low".to_string()
+        } else {
+            "high".to_string()
+        },
+    }
+}
+
+fn opinions_agree(elvin: &CouncilOpinion, levi: &CouncilOpinion) -> bool {
+    elvin.verdict == levi.verdict
+        && elvin.scope == levi.scope
+        && elvin.target_files == levi.target_files
+        && elvin.approval_triggers == levi.approval_triggers
+        && elvin.acceptance_checks == levi.acceptance_checks
+        && elvin.confidence != "low"
+        && levi.confidence != "low"
+        && elvin
+            .risks
+            .iter()
+            .filter(|risk| risk.severity == "high")
+            .eq(levi.risks.iter().filter(|risk| risk.severity == "high"))
+}
+
+fn goal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
+    Ok(GoalRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        version: row.get(2)?,
+        objective: row.get(3)?,
+        scope: parse_json(row.get(4)?)?,
+        prohibited_scope: parse_json(row.get(5)?)?,
+        constraints: parse_json(row.get(6)?)?,
+        acceptance: parse_json(row.get(7)?)?,
+        change_type: row.get(8)?,
+        supersedes_id: row.get(9)?,
+        is_active: row.get::<_, i64>(10)? == 1,
+        created_at: row.get(11)?,
+    })
+}
+
+fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        goal_version_id: row.get(2)?,
+        origin: row.get(3)?,
+        request_hash: row.get(4)?,
+        title: row.get(5)?,
+        description: row.get(6)?,
+        state: row.get(7)?,
+        policy_state: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
+    Ok(EventRecord {
+        event_id: row.get(0)?,
+        aggregate_type: row.get(1)?,
+        aggregate_id: row.get(2)?,
+        task_id: row.get(3)?,
+        run_id: row.get(4)?,
+        event_type: row.get(5)?,
+        actor: row.get(6)?,
+        payload_json: row.get(7)?,
+        payload_hash: row.get(8)?,
+        created_at: row.get(9)?,
+    })
+}
+
+pub(crate) fn parse_json<T: for<'de> Deserialize<'de>>(value: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+pub(crate) fn canonical<T: Serialize>(value: &T) -> CoreResult<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+pub(crate) fn hash_text(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn validate_policy_state(value: &str) -> CoreResult<()> {
+    if POLICY_STATES.contains(&value) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidState(format!(
+            "unknown policy state {value}"
+        )))
+    }
+}
+
+pub(crate) fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+pub(crate) fn now() -> String {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    micros.to_string()
+}
+
+pub(crate) fn now_micros() -> i64 {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    i64::try_from(micros).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+    use tempfile::tempdir;
+
+    fn test_ledger() -> (tempfile::TempDir, Ledger) {
+        let directory = tempdir().expect("temp directory");
+        let path = directory.path().join("core.sqlite3");
+        let ledger = Ledger::open(path).expect("ledger");
+        (directory, ledger)
+    }
+
+    fn project(ledger: &mut Ledger) -> ProjectRecord {
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("test-project".to_string()),
+                name: "Test Project".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "codex/test".to_string(),
+                summary: "fixture project".to_string(),
+                objective: "complete fixture work".to_string(),
+                scope: vec!["v2".to_string()],
+                prohibited_scope: vec!["main merge".to_string()],
+                constraints: vec!["SQLite only".to_string()],
+                acceptance: vec!["tests pass".to_string()],
+            })
+            .expect("project")
+    }
+
+    fn employee(ledger: &mut Ledger) {
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "unassigned-dev".to_string(),
+                display_name: "Unassigned Developer".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "standard".to_string(),
+                capabilities: vec!["development".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("employee");
+    }
+
+    fn task(ledger: &mut Ledger) -> TaskRecord {
+        let project = project(ledger);
+        ledger
+            .create_task(TaskInput {
+                project_id: project.id,
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("request-1".to_string()),
+                title: "Fixture task".to_string(),
+                description: "Run deterministic checks".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task")
+    }
+
+    #[test]
+    fn project_and_goal_v1_are_created() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+        let goal = ledger.get_active_goal(&project.id).expect("goal");
+        assert_eq!(goal.version, 1);
+        assert!(goal.is_active);
+    }
+
+    #[test]
+    fn sqlite_pragmas_are_configured() {
+        let (_directory, ledger) = test_ledger();
+        let foreign_keys: i64 = ledger
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys pragma");
+        let journal_mode: String = ledger
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode pragma");
+        let busy_timeout: i64 = ledger
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("busy timeout pragma");
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(busy_timeout, 5_000);
+    }
+
+    #[test]
+    fn goal_version_is_immutable_and_ambiguous_is_not_active() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+        let v1 = ledger.get_active_goal(&project.id).expect("v1");
+        let v2 = ledger
+            .revise_goal(GoalRevisionInput {
+                project_id: project.id.clone(),
+                change_type: GoalChangeKind::Ambiguous,
+                objective: Some("unclear change".to_string()),
+                scope: None,
+                prohibited_scope: None,
+                constraints: None,
+                acceptance: None,
+            })
+            .expect("v2");
+        assert_eq!(v1.version, 1);
+        assert_eq!(v2.version, 2);
+        assert!(!v2.is_active);
+        assert_eq!(
+            ledger.get_active_goal(&project.id).expect("active").id,
+            v1.id
+        );
+    }
+
+    #[test]
+    fn goal_compatible_keeps_active_pointer() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+        let v1 = ledger.get_active_goal(&project.id).expect("v1");
+        let compatible = ledger
+            .revise_goal(GoalRevisionInput {
+                project_id: project.id.clone(),
+                change_type: GoalChangeKind::Compatible,
+                objective: Some("compatible detail".to_string()),
+                scope: None,
+                prohibited_scope: None,
+                constraints: None,
+                acceptance: None,
+            })
+            .expect("compatible goal");
+        assert_eq!(compatible.change_type, "COMPATIBLE");
+        assert!(!compatible.is_active);
+        assert_eq!(
+            ledger.get_active_goal(&project.id).expect("active").id,
+            v1.id
+        );
+    }
+
+    #[test]
+    fn task_and_run_states_are_separate() {
+        let (_directory, mut ledger) = test_ledger();
+        employee(&mut ledger);
+        let task = task(&mut ledger);
+        let session = ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+        assert!(ledger
+            .get_council_session(&session.id)
+            .expect("session")
+            .is_some());
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "unassigned-dev".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        assert_eq!(
+            ledger.get_task(&task.id).expect("task").unwrap().state,
+            "active"
+        );
+        assert_eq!(run.state, "queued");
+    }
+
+    #[test]
+    fn approval_policy_has_four_states() {
+        assert_eq!(POLICY_STATES.len(), 4);
+        for policy_state in POLICY_STATES {
+            assert!(validate_policy_state(policy_state).is_ok());
+        }
+        assert!(validate_policy_state("unknown").is_err());
+    }
+
+    #[test]
+    fn council_agree_skips_hange() {
+        let (_directory, mut ledger) = test_ledger();
+        let task = task(&mut ledger);
+        let session = ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+        assert!(!session.hange_called);
+        assert_eq!(session.hange_rounds, 0);
+        assert_eq!(
+            ledger.get_task(&task.id).expect("task").unwrap().state,
+            "ready"
+        );
+        assert_eq!(
+            ledger
+                .list_council_opinions(&session.id)
+                .expect("opinions")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn council_disagree_calls_hange_once_and_keeps_packet_hash() {
+        let (_directory, mut ledger) = test_ledger();
+        let task = task(&mut ledger);
+        let session = ledger
+            .run_council(&task.id, FixtureMode::Disagree)
+            .expect("council");
+        let opinions = ledger.list_council_opinions(&session.id).expect("opinions");
+        assert!(session.hange_called);
+        assert_eq!(session.hange_rounds, 1);
+        assert_eq!(opinions.len(), 3);
+        let elvin = opinions
+            .iter()
+            .find(|opinion| opinion.actor == "elvin")
+            .unwrap();
+        let levi = opinions
+            .iter()
+            .find(|opinion| opinion.actor == "levi")
+            .unwrap();
+        let hange = opinions
+            .iter()
+            .find(|opinion| opinion.actor == "hange")
+            .unwrap();
+        assert_eq!(elvin.packet_hash, levi.packet_hash);
+        assert!(!levi.input_packet_json.contains("proposal_a"));
+        assert!(hange.input_packet_json.contains("proposal_a"));
+        assert_eq!(
+            ledger.get_task(&task.id).expect("task").unwrap().state,
+            "ready"
+        );
+    }
+
+    #[test]
+    fn unresolved_council_requires_user() {
+        let (_directory, mut ledger) = test_ledger();
+        let task = task(&mut ledger);
+        let session = ledger
+            .run_council(&task.id, FixtureMode::Unresolved)
+            .expect("council");
+        assert!(session.hange_called);
+        let task = ledger.get_task(&task.id).expect("task").unwrap();
+        assert_eq!(task.state, "blocked");
+        assert_eq!(task.policy_state, "ask_user");
+    }
+
+    #[test]
+    fn goal_superseding_replans_unstarted_task() {
+        let (_directory, mut ledger) = test_ledger();
+        let task = task(&mut ledger);
+        let old_goal = task.goal_version_id.clone();
+        let v2 = ledger
+            .revise_goal(GoalRevisionInput {
+                project_id: task.project_id.clone(),
+                change_type: GoalChangeKind::Superseding,
+                objective: Some("new objective".to_string()),
+                scope: None,
+                prohibited_scope: None,
+                constraints: None,
+                acceptance: None,
+            })
+            .expect("v2");
+        assert!(v2.is_active);
+        assert_ne!(old_goal, v2.id);
+        assert_eq!(
+            ledger
+                .get_task(&task.id)
+                .expect("task")
+                .unwrap()
+                .goal_version_id,
+            v2.id
+        );
+    }
+
+    #[test]
+    fn run_model_snapshot_is_immutable_and_parent_can_link() {
+        let (_directory, mut ledger) = test_ledger();
+        employee(&mut ledger);
+        let task = task(&mut ledger);
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+        let first = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "unassigned-dev".to_string(),
+                parent_run_id: None,
+                provider_override: Some("fixture".to_string()),
+                model_override: Some("model-v1".to_string()),
+                reasoning_override: Some("low".to_string()),
+            })
+            .expect("run");
+        let second = ledger
+            .create_run(RunInput {
+                task_id: task.id,
+                employee_id: "unassigned-dev".to_string(),
+                parent_run_id: Some(first.id.clone()),
+                provider_override: Some("fixture".to_string()),
+                model_override: Some("model-v2".to_string()),
+                reasoning_override: Some("high".to_string()),
+            })
+            .expect("run");
+        assert_eq!(
+            ledger
+                .get_run(&first.id)
+                .expect("run")
+                .unwrap()
+                .resolved_model_id,
+            "model-v1"
+        );
+        assert_eq!(second.parent_run_id, Some(first.id));
+        assert_eq!(second.resolved_model_id, "model-v2");
+    }
+
+    #[test]
+    fn artifact_review_hash_and_merge_gate() {
+        let (_directory, mut ledger) = test_ledger();
+        employee(&mut ledger);
+        let task = task(&mut ledger);
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id,
+                employee_id: "unassigned-dev".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        let artifact = ledger
+            .create_artifact(ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({ "changed": ["v2/fixture-artifact.json"] }),
+                test_command: "fixture-test".to_string(),
+                test_exit_code: 0,
+                test_output: "ok".to_string(),
+            })
+            .expect("artifact");
+        let review = ledger
+            .create_review(ReviewInput {
+                run_id: run.id.clone(),
+                artifact_id: artifact.id.clone(),
+                verdict: "pass".to_string(),
+                reviewer: "fixture-reviewer".to_string(),
+                checked_artifact_hash: Some(artifact.diff_hash.clone()),
+            })
+            .expect("review");
+        assert_eq!(review.checked_artifact_hash, artifact.diff_hash);
+        assert_eq!(
+            ledger.get_run(&run.id).expect("run").unwrap().state,
+            "ready_for_human_merge"
+        );
+        assert!(matches!(
+            ledger.block_main_merge(&run.id),
+            Err(CoreError::PolicyBlocked(_))
+        ));
+    }
+
+    #[test]
+    fn events_are_append_only() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+        let before = ledger.list_events(None, 100).expect("events").len();
+        let result = ledger.conn.execute(
+            "UPDATE events SET actor = ? WHERE aggregate_id = ?",
+            params!["changed", project.id],
+        );
+        assert!(result.is_err());
+        let after = ledger.list_events(None, 100).expect("events").len();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn duplicate_request_hash_is_idempotent() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+        let input = || TaskInput {
+            project_id: project.id.clone(),
+            goal_version_id: None,
+            origin: "telegram-fixture".to_string(),
+            request_hash: Some("same-request".to_string()),
+            title: "same".to_string(),
+            description: "same".to_string(),
+            policy_state: "auto_allowed".to_string(),
+        };
+        let first = ledger.create_task(input()).expect("task");
+        let second = ledger.create_task(input()).expect("task");
+        assert_eq!(first.id, second.id);
+        let task_events = ledger
+            .list_events(Some(&first.id), 100)
+            .expect("events")
+            .iter()
+            .filter(|event| event.event_type == "task_created")
+            .count();
+        assert_eq!(task_events, 1);
+    }
+}

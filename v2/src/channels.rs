@@ -1,0 +1,1515 @@
+//! Phase 4 (Gate E) Telegram Gateway ingress, command router, idempotency, and outbox receipts.
+//!
+//! Contracts (`PRODUCT_REQUIREMENTS.md` §3.2, `TOOLS_POLICY.md` §2.1, `MVP_ACCEPTANCE_TESTS.md` §5):
+//! - Minimal commands: `/projects`, `/summary`, `/goal`, `/runs`, `/logs`, `/assign`, `/handover`, `/probe`
+//! - Preserves `chat_id`, `origin_message_id`, `reply_target_message_id`, `actor`, `project_id`, `request_hash`
+//! - Duplicate `(chat_id, origin_message_id)` or `request_hash` never creates duplicate tasks or replies
+//! - Outbox dispatch requires explicit approval (`policy_state = approval_pending`) and receipt recording
+
+use crate::core::{append_event, hash_text, new_id, now, Ledger};
+use crate::errors::{CoreError, CoreResult};
+use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
+use crate::providers::{
+    codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text, ModelProvider,
+};
+use reqwest::blocking::Client;
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::fmt;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct TelegramIngressInput {
+    pub chat_id: String,
+    pub origin_message_id: String,
+    pub actor: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramMessageRecord {
+    pub id: String,
+    pub chat_id: String,
+    pub origin_message_id: String,
+    pub reply_target_message_id: Option<String>,
+    pub actor: String,
+    pub project_id: Option<String>,
+    pub command_name: String,
+    pub raw_text_hash: String,
+    pub redacted_summary: String,
+    pub request_hash: String,
+    pub linked_task_id: Option<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramOutboxRecord {
+    pub id: String,
+    pub inbound_message_id: String,
+    pub chat_id: String,
+    pub reply_to_message_id: String,
+    pub project_id: Option<String>,
+    pub body_text: String,
+    pub body_hash: String,
+    pub policy_state: String,
+    pub status: String,
+    pub approved_by: Option<String>,
+    pub receipt_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramIngressReport {
+    pub deduplicated: bool,
+    pub message: TelegramMessageRecord,
+    pub outbox: TelegramOutboxRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramCommand {
+    Projects,
+    Summary {
+        project_id: String,
+    },
+    Goal {
+        project_id: String,
+    },
+    Runs {
+        project_id: String,
+    },
+    Logs {
+        project_id: String,
+    },
+    Assign {
+        project_id: String,
+        employee_id: String,
+        task_id: Option<String>,
+    },
+    Handover {
+        run_id: String,
+        to_employee_id: String,
+    },
+    Probe,
+    Unknown(String),
+}
+
+impl TelegramCommand {
+    pub fn parse(raw: &str) -> Self {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let Some(head) = tokens.first() else {
+            return Self::Unknown(String::new());
+        };
+        let cmd = head.split('@').next().unwrap_or(head).to_ascii_lowercase();
+        match cmd.as_str() {
+            "/projects" => Self::Projects,
+            "/summary" if tokens.len() >= 2 => Self::Summary {
+                project_id: tokens[1].to_string(),
+            },
+            "/goal" if tokens.len() >= 2 => Self::Goal {
+                project_id: tokens[1].to_string(),
+            },
+            "/runs" if tokens.len() >= 2 => Self::Runs {
+                project_id: tokens[1].to_string(),
+            },
+            "/logs" if tokens.len() >= 2 => Self::Logs {
+                project_id: tokens[1].to_string(),
+            },
+            "/assign" if tokens.len() >= 3 => Self::Assign {
+                project_id: tokens[1].to_string(),
+                employee_id: tokens[2].to_string(),
+                task_id: tokens.get(3).map(|s| (*s).to_string()),
+            },
+            "/handover" if tokens.len() >= 3 => Self::Handover {
+                run_id: tokens[1].to_string(),
+                to_employee_id: tokens[2].to_string(),
+            },
+            "/probe" => Self::Probe,
+            other => Self::Unknown(other.to_string()),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Projects => "/projects",
+            Self::Summary { .. } => "/summary",
+            Self::Goal { .. } => "/goal",
+            Self::Runs { .. } => "/runs",
+            Self::Logs { .. } => "/logs",
+            Self::Assign { .. } => "/assign",
+            Self::Handover { .. } => "/handover",
+            Self::Probe => "/probe",
+            Self::Unknown(_) => "/unknown",
+        }
+    }
+
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::Summary { project_id }
+            | Self::Goal { project_id }
+            | Self::Runs { project_id }
+            | Self::Logs { project_id }
+            | Self::Assign { project_id, .. } => Some(project_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl Ledger {
+    pub fn ingest_telegram_command(
+        &mut self,
+        input: TelegramIngressInput,
+    ) -> CoreResult<TelegramIngressReport> {
+        let request_hash = hash_text(&format!(
+            "telegram|{}|{}|{}",
+            input.chat_id.trim(),
+            input.origin_message_id.trim(),
+            input.text.trim()
+        ));
+
+        if let Some(existing_msg) =
+            self.find_telegram_message(&input.chat_id, &input.origin_message_id, &request_hash)?
+        {
+            let existing_outbox = self
+                .get_telegram_outbox_by_inbound(&existing_msg.id)?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("telegram outbox for {}", existing_msg.id))
+                })?;
+            return Ok(TelegramIngressReport {
+                deduplicated: true,
+                message: existing_msg,
+                outbox: existing_outbox,
+            });
+        }
+
+        let parsed = TelegramCommand::parse(&input.text);
+        let raw_text_hash = hash_text(&input.text);
+        let safe_summary = redact_diagnostic_text(&input.text)
+            .unwrap_or_else(|| parsed.name().to_string())
+            .chars()
+            .take(160)
+            .collect::<String>();
+
+        let (resolved_project_id, reply_body, status) = match &parsed {
+            TelegramCommand::Projects => {
+                let projects = self.list_projects()?;
+                if projects.is_empty() {
+                    (None, "등록된 프로젝트가 없습니다.".to_string(), "processed")
+                } else {
+                    let lines: Vec<String> = projects
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "- {} ({}) branch={} active_goal={}",
+                                p.id,
+                                p.name,
+                                p.development_branch,
+                                p.active_goal_version_id.as_deref().unwrap_or("none")
+                            )
+                        })
+                        .collect();
+                    (
+                        None,
+                        format!("프로젝트 목록 ({}):\n{}", projects.len(), lines.join("\n")),
+                        "processed",
+                    )
+                }
+            }
+            TelegramCommand::Summary { project_id } => match self.get_project(project_id)? {
+                Some(project) => {
+                    let goal = self.get_active_goal(&project.id).ok();
+                    let tasks = self.list_tasks_for_project(&project.id)?;
+                    let runs = self.list_runs_for_project(&project.id)?;
+                    let blocked = runs.iter().filter(|r| r.state == "blocked").count();
+                    let ready_merge = runs
+                        .iter()
+                        .filter(|r| r.state == "ready_for_human_merge")
+                        .count();
+                    let body = format!(
+                        "[{}] {}\nGoal v{}: {}\nTasks: {} | Runs: {} (blocked={}, ready_for_human_merge={})",
+                        project.id,
+                        project.name,
+                        goal.as_ref().map(|g| g.version).unwrap_or(0),
+                        goal.as_ref()
+                            .map(|g| g.objective.as_str())
+                            .unwrap_or("unassigned"),
+                        tasks.len(),
+                        runs.len(),
+                        blocked,
+                        ready_merge
+                    );
+                    (Some(project.id), body, "processed")
+                }
+                None => (
+                    None,
+                    format!("프로젝트 `{project_id}`를 찾을 수 없습니다."),
+                    "ask_user",
+                ),
+            },
+            TelegramCommand::Goal { project_id } => match self.get_project(project_id)? {
+                Some(project) => {
+                    let goals = self.list_goals(&project.id)?;
+                    let lines: Vec<String> = goals
+                        .iter()
+                        .map(|g| {
+                            format!(
+                                "v{} [{}|{}] {}",
+                                g.version,
+                                if g.is_active { "ACTIVE" } else { "HISTORY" },
+                                g.change_type,
+                                g.objective
+                            )
+                        })
+                        .collect();
+                    (
+                        Some(project.id),
+                        format!("Goal Versions:\n{}", lines.join("\n")),
+                        "processed",
+                    )
+                }
+                None => (
+                    None,
+                    format!("프로젝트 `{project_id}`를 찾을 수 없습니다."),
+                    "ask_user",
+                ),
+            },
+            TelegramCommand::Runs { project_id } => match self.get_project(project_id)? {
+                Some(project) => {
+                    let runs = self.list_runs_for_project(&project.id)?;
+                    if runs.is_empty() {
+                        (
+                            Some(project.id),
+                            "실행된 Run이 없습니다.".to_string(),
+                            "processed",
+                        )
+                    } else {
+                        let lines: Vec<String> = runs
+                            .iter()
+                            .map(|r| {
+                                format!(
+                                    "- {} emp={} state={} policy={} model={}/{}",
+                                    r.id,
+                                    r.employee_id,
+                                    r.state,
+                                    r.policy_state,
+                                    r.resolved_provider,
+                                    r.resolved_model_id
+                                )
+                            })
+                            .collect();
+                        (
+                            Some(project.id),
+                            format!("Runs ({}):\n{}", runs.len(), lines.join("\n")),
+                            "processed",
+                        )
+                    }
+                }
+                None => (
+                    None,
+                    format!("프로젝트 `{project_id}`를 찾을 수 없습니다."),
+                    "ask_user",
+                ),
+            },
+            TelegramCommand::Logs { project_id } => match self.get_project(project_id)? {
+                Some(project) => {
+                    let events = self.list_events(None, 20)?;
+                    let lines: Vec<String> = events
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "- [{}] {} ({}) by {}",
+                                e.event_type, e.aggregate_type, e.aggregate_id, e.actor
+                            )
+                        })
+                        .collect();
+                    (
+                        Some(project.id),
+                        format!("최근 이벤트 ({}):\n{}", lines.len(), lines.join("\n")),
+                        "processed",
+                    )
+                }
+                None => (
+                    None,
+                    format!("프로젝트 `{project_id}`를 찾을 수 없습니다."),
+                    "ask_user",
+                ),
+            },
+            TelegramCommand::Assign {
+                project_id,
+                employee_id,
+                task_id,
+            } => match self.create_project_assignment(ProjectAssignmentInput {
+                project_id: project_id.clone(),
+                task_id: task_id.clone(),
+                employee_id: employee_id.clone(),
+                reviewer: "elvin".to_string(),
+                scope: vec!["telegram-assigned".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            }) {
+                Ok(assign) => (
+                    Some(assign.project_id.clone()),
+                    format!(
+                        "배정 완료: assignment={} employee={} revision={}",
+                        assign.id, assign.employee_id, assign.revision
+                    ),
+                    "processed",
+                ),
+                Err(err) => (
+                    self.get_project(project_id)?.map(|p| p.id),
+                    format!("배정 불가: {err}"),
+                    "blocked",
+                ),
+            },
+            TelegramCommand::Handover {
+                run_id,
+                to_employee_id,
+            } => match self.create_handover(HandoverCreateInput {
+                from_run_id: run_id.clone(),
+                to_employee_id: to_employee_id.clone(),
+                pending_items: vec!["continue task per telegram handover".to_string()],
+                failure_reason: None,
+                next_command: "cargo test --locked".to_string(),
+            }) {
+                Ok(ho) => (
+                    Some(ho.project_id.clone()),
+                    format!(
+                        "인수인계 패키지 생성: handover={} from={} to={} status={}",
+                        ho.id, ho.from_employee_id, ho.to_employee_id, ho.status
+                    ),
+                    "processed",
+                ),
+                Err(err) => (None, format!("인수인계 실패: {err}"), "blocked"),
+            },
+            TelegramCommand::Probe => {
+                let readiness = [
+                    CodexExecAdapter::from_env().readiness(),
+                    InferHubAdapter::deepseek_from_env().readiness(),
+                    InferHubAdapter::kimi_from_env().readiness(),
+                ];
+                let lines: Vec<String> = readiness
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "- {} ({}) status={:?} err={:?}",
+                            r.provider_id,
+                            r.requested_model_id.as_deref().unwrap_or("unconfirmed"),
+                            r.status,
+                            r.error_type
+                        )
+                    })
+                    .collect();
+                (
+                    None,
+                    format!("Provider Readiness:\n{}", lines.join("\n")),
+                    "processed",
+                )
+            }
+            TelegramCommand::Unknown(_) => (
+                parsed
+                    .project_id()
+                    .and_then(|pid| self.get_project(pid).ok().flatten().map(|p| p.id)),
+                "지원 명령: /projects, /summary <project_id>, /goal <project_id>, /runs <project_id>, /logs <project_id>, /assign <project_id> <employee_id>, /handover <run_id> <employee_id>, /probe".to_string(),
+                "ask_user",
+            ),
+        };
+
+        let safe_reply =
+            redact_diagnostic_text(&reply_body).unwrap_or_else(|| "처리 완료".to_string());
+        let body_hash = hash_text(&safe_reply);
+        let msg_id = new_id();
+        let outbox_id = new_id();
+        let timestamp = now();
+
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+            params![
+                msg_id,
+                input.chat_id,
+                input.origin_message_id,
+                input.origin_message_id,
+                input.actor,
+                resolved_project_id,
+                parsed.name(),
+                raw_text_hash,
+                safe_summary,
+                request_hash,
+                status,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+            params![
+                outbox_id,
+                msg_id,
+                input.chat_id,
+                input.origin_message_id,
+                resolved_project_id,
+                safe_reply,
+                body_hash,
+                timestamp,
+                timestamp
+            ],
+        )?;
+        append_event(
+            &tx,
+            "telegram_message",
+            &msg_id,
+            None,
+            None,
+            "telegram_command_ingested",
+            &input.actor,
+            json!({
+                "chat_id": input.chat_id,
+                "origin_message_id": input.origin_message_id,
+                "command_name": parsed.name(),
+                "project_id": resolved_project_id,
+                "request_hash": request_hash,
+                "outbox_id": outbox_id,
+                "outbox_policy_state": "approval_pending"
+            }),
+        )?;
+        tx.commit()?;
+
+        let message = self
+            .get_telegram_message(&msg_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram message {msg_id}")))?;
+        let outbox = self
+            .get_telegram_outbox(&outbox_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram outbox {outbox_id}")))?;
+        Ok(TelegramIngressReport {
+            deduplicated: false,
+            message,
+            outbox,
+        })
+    }
+
+    pub fn approve_telegram_outbox(
+        &mut self,
+        outbox_id: &str,
+        actor: &str,
+    ) -> CoreResult<TelegramOutboxRecord> {
+        let item = self
+            .get_telegram_outbox(outbox_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram outbox {outbox_id}")))?;
+        if actor.trim().is_empty() || actor == "worker" {
+            return Err(CoreError::PolicyBlocked(
+                "external Telegram dispatch approval requires explicit gateway/human actor"
+                    .to_string(),
+            ));
+        }
+        if item.status != "pending_approval" {
+            return Err(CoreError::InvalidState(format!(
+                "telegram outbox {} is not pending_approval (status={})",
+                item.id, item.status
+            )));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE telegram_outbox SET status = 'approved', policy_state = 'auto_allowed', approved_by = ?, updated_at = ? WHERE id = ?",
+            params![actor, timestamp, item.id],
+        )?;
+        append_event(
+            &tx,
+            "telegram_outbox",
+            &item.id,
+            None,
+            None,
+            "telegram_outbox_approved",
+            actor,
+            json!({
+                "outbox_id": item.id,
+                "chat_id": item.chat_id,
+                "reply_to_message_id": item.reply_to_message_id,
+                "body_hash": item.body_hash
+            }),
+        )?;
+        tx.commit()?;
+        self.get_telegram_outbox(outbox_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram outbox {outbox_id}")))
+    }
+
+    pub fn record_telegram_outbox_sent(
+        &mut self,
+        outbox_id: &str,
+        receipt_id: &str,
+    ) -> CoreResult<TelegramOutboxRecord> {
+        let item = self
+            .get_telegram_outbox(outbox_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram outbox {outbox_id}")))?;
+        if item.status != "approved" {
+            return Err(CoreError::PolicyBlocked(format!(
+                "telegram outbox {} requires approval before dispatch (status={})",
+                item.id, item.status
+            )));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE telegram_outbox SET status = 'sent', receipt_id = ?, updated_at = ? WHERE id = ?",
+            params![receipt_id, timestamp, item.id],
+        )?;
+        append_event(
+            &tx,
+            "telegram_outbox",
+            &item.id,
+            None,
+            None,
+            "telegram_outbox_sent",
+            "elvin_gateway",
+            json!({
+                "outbox_id": item.id,
+                "receipt_id": receipt_id,
+                "reply_to_message_id": item.reply_to_message_id
+            }),
+        )?;
+        tx.commit()?;
+        self.get_telegram_outbox(outbox_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("telegram outbox {outbox_id}")))
+    }
+
+    pub fn list_telegram_outbox(&self, limit: usize) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.conn().prepare(
+            "SELECT id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at FROM telegram_outbox ORDER BY created_at DESC, id LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], outbox_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn find_telegram_message(
+        &self,
+        chat_id: &str,
+        origin_message_id: &str,
+        request_hash: &str,
+    ) -> CoreResult<Option<TelegramMessageRecord>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at FROM telegram_messages WHERE (chat_id = ?1 AND origin_message_id = ?2) OR request_hash = ?3 LIMIT 1",
+                params![chat_id, origin_message_id, request_hash],
+                message_from_row,
+            )
+            .optional()?)
+    }
+
+    fn get_telegram_message(&self, id: &str) -> CoreResult<Option<TelegramMessageRecord>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at FROM telegram_messages WHERE id = ?",
+                [id],
+                message_from_row,
+            )
+            .optional()?)
+    }
+
+    fn get_telegram_outbox(&self, id: &str) -> CoreResult<Option<TelegramOutboxRecord>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at FROM telegram_outbox WHERE id = ?",
+                [id],
+                outbox_from_row,
+            )
+            .optional()?)
+    }
+
+    fn get_telegram_outbox_by_inbound(
+        &self,
+        inbound_id: &str,
+    ) -> CoreResult<Option<TelegramOutboxRecord>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at FROM telegram_outbox WHERE inbound_message_id = ?",
+                [inbound_id],
+                outbox_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn get_telegram_last_update_id(&self, bot_key: &str) -> CoreResult<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT last_update_id FROM telegram_poll_state WHERE bot_key = ?",
+                [bot_key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_telegram_last_update_id(
+        &mut self,
+        bot_key: &str,
+        last_update_id: i64,
+    ) -> CoreResult<()> {
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO telegram_poll_state (bot_key, last_update_id, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(bot_key) DO UPDATE SET last_update_id = MAX(last_update_id, excluded.last_update_id), updated_at = excluded.updated_at",
+            params![bot_key, last_update_id, timestamp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_approved_telegram_outbox(
+        &self,
+        limit: usize,
+    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.conn().prepare(
+            "SELECT id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at FROM telegram_outbox WHERE status = 'approved' ORDER BY created_at ASC, id ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], outbox_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn sync_telegram_once<T: TelegramTransport>(
+        &mut self,
+        config: &TelegramBotConfig,
+        transport: &T,
+        max_dispatch: usize,
+    ) -> CoreResult<TelegramSyncCycleReport> {
+        if config.bot_token.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(CoreError::PolicyBlocked(
+                "V2_TELEGRAM_BOT_TOKEN is not configured; refusing live Telegram sync".to_string(),
+            ));
+        }
+
+        let bot_key = config.bot_key();
+        let offset_before = self.get_telegram_last_update_id(&bot_key)?;
+        let request_offset = offset_before.map(|last| last.saturating_add(1));
+        let updates = transport.get_updates(config, request_offset)?;
+
+        let mut max_seen_update_id = offset_before;
+        let mut ingested_new = 0usize;
+        let mut deduplicated = 0usize;
+        let mut skipped_unauthorized = 0usize;
+        let mut skipped_non_text = 0usize;
+        let mut auto_approved = 0usize;
+
+        for update in &updates {
+            max_seen_update_id = Some(
+                max_seen_update_id
+                    .map(|prev| prev.max(update.update_id))
+                    .unwrap_or(update.update_id),
+            );
+
+            if !config.is_chat_allowed(&update.chat_id, &update.chat_type) {
+                skipped_unauthorized += 1;
+                continue;
+            }
+
+            let Some(text) = update
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                skipped_non_text += 1;
+                continue;
+            };
+
+            let report = self.ingest_telegram_command(TelegramIngressInput {
+                chat_id: update.chat_id.clone(),
+                origin_message_id: update.message_id.clone(),
+                actor: update.actor.clone(),
+                text: text.to_string(),
+            })?;
+
+            if report.deduplicated {
+                deduplicated += 1;
+            } else {
+                ingested_new += 1;
+                if let Some(approver) = config
+                    .auto_approve_actor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                {
+                    if report.outbox.status == "pending_approval" {
+                        self.approve_telegram_outbox(&report.outbox.id, approver)?;
+                        auto_approved += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(new_last) = max_seen_update_id {
+            if Some(new_last) != offset_before {
+                self.set_telegram_last_update_id(&bot_key, new_last)?;
+            }
+        }
+
+        let approved_items = self.list_approved_telegram_outbox(max_dispatch.max(1))?;
+        let mut dispatched_sent = 0usize;
+        let mut dispatch_errors = Vec::new();
+        for item in approved_items {
+            match transport.send_message(
+                config,
+                &item.chat_id,
+                &item.reply_to_message_id,
+                &item.body_text,
+            ) {
+                Ok(receipt_id) => {
+                    self.record_telegram_outbox_sent(&item.id, &receipt_id)?;
+                    dispatched_sent += 1;
+                }
+                Err(err) => {
+                    let safe_err = redact_diagnostic_text(&err.to_string())
+                        .unwrap_or_else(|| "telegram sendMessage failed".to_string());
+                    dispatch_errors.push(TelegramDispatchError {
+                        outbox_id: item.id,
+                        error: safe_err,
+                    });
+                }
+            }
+        }
+
+        Ok(TelegramSyncCycleReport {
+            bot_key,
+            offset_before,
+            offset_after: max_seen_update_id,
+            updates_fetched: updates.len(),
+            ingested_new,
+            deduplicated,
+            skipped_unauthorized,
+            skipped_non_text,
+            auto_approved,
+            dispatched_sent,
+            dispatch_errors,
+        })
+    }
+}
+
+pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+
+#[derive(Clone)]
+pub struct TelegramBotConfig {
+    pub bot_token: Option<String>,
+    pub api_base: String,
+    pub allowed_chat_ids: Vec<String>,
+    pub allow_group_chats: bool,
+    pub poll_timeout_seconds: u64,
+    pub http_timeout_seconds: u64,
+    pub auto_approve_actor: Option<String>,
+}
+
+impl fmt::Debug for TelegramBotConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TelegramBotConfig")
+            .field("bot_token", &self.bot_token.as_ref().map(|_| "[REDACTED]"))
+            .field("api_base", &self.api_base)
+            .field("allowed_chat_ids", &self.allowed_chat_ids)
+            .field("allow_group_chats", &self.allow_group_chats)
+            .field("poll_timeout_seconds", &self.poll_timeout_seconds)
+            .field("http_timeout_seconds", &self.http_timeout_seconds)
+            .field("auto_approve_actor", &self.auto_approve_actor)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramBotReadiness {
+    pub status: String,
+    pub api_base: String,
+    pub bot_token_configured: bool,
+    pub allowed_chat_ids_count: usize,
+    pub allow_group_chats: bool,
+    pub poll_timeout_seconds: u64,
+    pub auto_approve_enabled: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramIncomingUpdate {
+    pub update_id: i64,
+    pub chat_id: String,
+    pub chat_type: String,
+    pub message_id: String,
+    pub actor: String,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramDispatchError {
+    pub outbox_id: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramSyncCycleReport {
+    pub bot_key: String,
+    pub offset_before: Option<i64>,
+    pub offset_after: Option<i64>,
+    pub updates_fetched: usize,
+    pub ingested_new: usize,
+    pub deduplicated: usize,
+    pub skipped_unauthorized: usize,
+    pub skipped_non_text: usize,
+    pub auto_approved: usize,
+    pub dispatched_sent: usize,
+    pub dispatch_errors: Vec<TelegramDispatchError>,
+}
+
+impl TelegramBotConfig {
+    pub fn from_env() -> Self {
+        let bot_token = std::env::var("V2_TELEGRAM_BOT_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let api_base = std::env::var("V2_TELEGRAM_API_BASE")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_TELEGRAM_API_BASE.to_string());
+        let allowed_chat_ids = std::env::var("V2_TELEGRAM_ALLOWED_CHAT_IDS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let allow_group_chats = std::env::var("V2_TELEGRAM_ALLOW_GROUP_CHATS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let poll_timeout_seconds = std::env::var("V2_TELEGRAM_POLL_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(25)
+            .min(50);
+        let http_timeout_seconds = std::env::var("V2_TELEGRAM_HTTP_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(poll_timeout_seconds.saturating_add(10))
+            .max(poll_timeout_seconds.saturating_add(5));
+        let auto_approve_actor = std::env::var("V2_TELEGRAM_AUTO_APPROVE_ACTOR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self {
+            bot_token,
+            api_base,
+            allowed_chat_ids,
+            allow_group_chats,
+            poll_timeout_seconds,
+            http_timeout_seconds,
+            auto_approve_actor,
+        }
+    }
+
+    pub fn readiness(&self) -> TelegramBotReadiness {
+        let configured = self
+            .bot_token
+            .as_deref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
+        TelegramBotReadiness {
+            status: if configured {
+                "ready".to_string()
+            } else {
+                "blocked".to_string()
+            },
+            api_base: self.api_base.clone(),
+            bot_token_configured: configured,
+            allowed_chat_ids_count: self.allowed_chat_ids.len(),
+            allow_group_chats: self.allow_group_chats,
+            poll_timeout_seconds: self.poll_timeout_seconds,
+            auto_approve_enabled: self
+                .auto_approve_actor
+                .as_deref()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
+            message: if configured {
+                "Telegram Bot token configured; ready for getUpdates/sendMessage daemon".to_string()
+            } else {
+                "V2_TELEGRAM_BOT_TOKEN is missing; live Telegram polling is blocked".to_string()
+            },
+        }
+    }
+
+    pub fn bot_key(&self) -> String {
+        match self.bot_token.as_deref() {
+            Some(token) if !token.trim().is_empty() => {
+                let hashed = hash_text(&format!("tg-bot|{}|{}", self.api_base, token.trim()));
+                format!("bot-{}", &hashed[..16])
+            }
+            _ => "bot-unconfigured".to_string(),
+        }
+    }
+
+    pub fn is_chat_allowed(&self, chat_id: &str, chat_type: &str) -> bool {
+        if !self.allow_group_chats && chat_type != "private" {
+            return false;
+        }
+        if self.allowed_chat_ids.is_empty() {
+            return true;
+        }
+        self.allowed_chat_ids
+            .iter()
+            .any(|allowed| allowed == chat_id)
+    }
+}
+
+pub trait TelegramTransport: Send + Sync {
+    fn get_updates(
+        &self,
+        config: &TelegramBotConfig,
+        offset: Option<i64>,
+    ) -> CoreResult<Vec<TelegramIncomingUpdate>>;
+
+    fn send_message(
+        &self,
+        config: &TelegramBotConfig,
+        chat_id: &str,
+        reply_to_message_id: &str,
+        text: &str,
+    ) -> CoreResult<String>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReqwestTelegramTransport;
+
+impl ReqwestTelegramTransport {
+    fn endpoint(config: &TelegramBotConfig, method: &str) -> CoreResult<String> {
+        let token = config
+            .bot_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                CoreError::PolicyBlocked("V2_TELEGRAM_BOT_TOKEN is not configured".to_string())
+            })?;
+        Ok(format!(
+            "{}/bot{token}/{method}",
+            config.api_base.trim_end_matches('/')
+        ))
+    }
+
+    fn build_client(config: &TelegramBotConfig) -> CoreResult<Client> {
+        Client::builder()
+            .timeout(Duration::from_secs(config.http_timeout_seconds.max(5)))
+            .build()
+            .map_err(|_| CoreError::InvalidState("failed to initialize HTTP client".to_string()))
+    }
+}
+
+impl TelegramTransport for ReqwestTelegramTransport {
+    fn get_updates(
+        &self,
+        config: &TelegramBotConfig,
+        offset: Option<i64>,
+    ) -> CoreResult<Vec<TelegramIncomingUpdate>> {
+        let url = Self::endpoint(config, "getUpdates")?;
+        let client = Self::build_client(config)?;
+        let mut payload = json!({
+            "timeout": config.poll_timeout_seconds,
+            "allowed_updates": ["message"]
+        });
+        if let Some(off) = offset {
+            payload["offset"] = json!(off);
+        }
+        let response = client.post(url).json(&payload).send().map_err(|err| {
+            let kind = if err.is_timeout() {
+                "timeout"
+            } else {
+                "network"
+            };
+            CoreError::InvalidState(format!("Telegram getUpdates {kind} error"))
+        })?;
+        let status = response.status().as_u16();
+        let body: Value = response.json().map_err(|_| {
+            CoreError::InvalidState(format!(
+                "Telegram getUpdates invalid JSON response (status={status})"
+            ))
+        })?;
+        if status >= 400 || body.get("ok").and_then(Value::as_bool) != Some(true) {
+            let desc = body
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(CoreError::InvalidState(format!(
+                "Telegram getUpdates failed (status={status}): {desc}"
+            )));
+        }
+        let mut out = Vec::new();
+        if let Some(items) = body.get("result").and_then(Value::as_array) {
+            for item in items {
+                let Some(update_id) = item.get("update_id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(msg) = item.get("message") else {
+                    continue;
+                };
+                let Some(message_id) = msg.get("message_id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(chat) = msg.get("chat") else {
+                    continue;
+                };
+                let Some(chat_id) = chat.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let chat_type = chat
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let actor = msg
+                    .get("from")
+                    .and_then(|from| {
+                        from.get("username")
+                            .and_then(Value::as_str)
+                            .map(|u| format!("@{u}"))
+                            .or_else(|| {
+                                from.get("id")
+                                    .and_then(Value::as_i64)
+                                    .map(|id| format!("tg-user-{id}"))
+                            })
+                    })
+                    .unwrap_or_else(|| "telegram-user".to_string());
+                let text = msg
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                out.push(TelegramIncomingUpdate {
+                    update_id,
+                    chat_id: chat_id.to_string(),
+                    chat_type,
+                    message_id: message_id.to_string(),
+                    actor,
+                    text,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn send_message(
+        &self,
+        config: &TelegramBotConfig,
+        chat_id: &str,
+        reply_to_message_id: &str,
+        text: &str,
+    ) -> CoreResult<String> {
+        let url = Self::endpoint(config, "sendMessage")?;
+        let client = Self::build_client(config)?;
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": text,
+        });
+        if let Ok(reply_id) = reply_to_message_id.trim().parse::<i64>() {
+            payload["reply_parameters"] = json!({
+                "message_id": reply_id,
+                "allow_sending_without_reply": true
+            });
+        }
+        let response = client.post(url).json(&payload).send().map_err(|err| {
+            let kind = if err.is_timeout() {
+                "timeout"
+            } else {
+                "network"
+            };
+            CoreError::InvalidState(format!("Telegram sendMessage {kind} error"))
+        })?;
+        let status = response.status().as_u16();
+        let body: Value = response.json().map_err(|_| {
+            CoreError::InvalidState(format!(
+                "Telegram sendMessage invalid JSON response (status={status})"
+            ))
+        })?;
+        if status >= 400 || body.get("ok").and_then(Value::as_bool) != Some(true) {
+            let desc = body
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(CoreError::InvalidState(format!(
+                "Telegram sendMessage failed (status={status}): {desc}"
+            )));
+        }
+        let receipt_id = body
+            .get("result")
+            .and_then(|r| r.get("message_id"))
+            .and_then(Value::as_i64)
+            .map(|id| format!("tg-msg-{id}"))
+            .unwrap_or_else(|| format!("tg-sent-{}", new_id()));
+        Ok(receipt_id)
+    }
+}
+
+pub fn run_telegram_daemon<T: TelegramTransport>(
+    ledger: &mut Ledger,
+    config: &TelegramBotConfig,
+    transport: &T,
+    poll_interval_ms: u64,
+    max_dispatch: usize,
+    max_cycles: Option<usize>,
+) -> CoreResult<Vec<TelegramSyncCycleReport>> {
+    if config.bot_token.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(CoreError::PolicyBlocked(
+            "V2_TELEGRAM_BOT_TOKEN is not configured; cannot start Telegram daemon".to_string(),
+        ));
+    }
+    let mut reports = Vec::new();
+    let mut cycle = 0usize;
+    loop {
+        cycle += 1;
+        match ledger.sync_telegram_once(config, transport, max_dispatch) {
+            Ok(report) => {
+                if let Ok(line) = serde_json::to_string(&report) {
+                    println!("{line}");
+                }
+                reports.push(report);
+            }
+            Err(err) => {
+                let safe_err = redact_diagnostic_text(&err.to_string())
+                    .unwrap_or_else(|| "telegram daemon sync error".to_string());
+                eprintln!("telegram-daemon cycle={cycle} error={safe_err}");
+            }
+        }
+        if let Some(limit) = max_cycles {
+            if cycle >= limit {
+                break;
+            }
+        }
+        if poll_interval_ms > 0 {
+            std::thread::sleep(Duration::from_millis(poll_interval_ms));
+        }
+    }
+    Ok(reports)
+}
+
+fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TelegramMessageRecord> {
+    Ok(TelegramMessageRecord {
+        id: row.get(0)?,
+        chat_id: row.get(1)?,
+        origin_message_id: row.get(2)?,
+        reply_target_message_id: row.get(3)?,
+        actor: row.get(4)?,
+        project_id: row.get(5)?,
+        command_name: row.get(6)?,
+        raw_text_hash: row.get(7)?,
+        redacted_summary: row.get(8)?,
+        request_hash: row.get(9)?,
+        linked_task_id: row.get(10)?,
+        status: row.get(11)?,
+        created_at: row.get(12)?,
+    })
+}
+
+fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TelegramOutboxRecord> {
+    Ok(TelegramOutboxRecord {
+        id: row.get(0)?,
+        inbound_message_id: row.get(1)?,
+        chat_id: row.get(2)?,
+        reply_to_message_id: row.get(3)?,
+        project_id: row.get(4)?,
+        body_text: row.get(5)?,
+        body_hash: row.get(6)?,
+        policy_state: row.get(7)?,
+        status: row.get(8)?,
+        approved_by: row.get(9)?,
+        receipt_id: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{EmployeeInput, ProjectInput};
+
+    fn seeded_ledger() -> Ledger {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("scout-alpha".to_string()),
+                name: "Scout Alpha".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "codex/alpha".to_string(),
+                summary: "Telegram gateway test".to_string(),
+                objective: "Secure Maria wall telemetry".to_string(),
+                scope: vec!["v2/**".to_string()],
+                prohibited_scope: vec!["main".to_string()],
+                constraints: vec!["no secrets".to_string()],
+                acceptance: vec!["tests pass".to_string()],
+            })
+            .expect("project");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "levi-dev".to_string(),
+                display_name: "Levi Dev".to_string(),
+                default_provider: "inferhub".to_string(),
+                default_model_id: "deepseek-v4.1-flash".to_string(),
+                default_reasoning_effort: "standard".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("employee");
+        ledger
+    }
+
+    #[test]
+    fn telegram_ingress_is_idempotent_and_requires_approval_before_send() {
+        let mut ledger = seeded_ledger();
+        let first = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "chat-101".to_string(),
+                origin_message_id: "msg-500".to_string(),
+                actor: "commander".to_string(),
+                text: "/summary scout-alpha".to_string(),
+            })
+            .expect("first");
+        assert!(!first.deduplicated);
+        assert_eq!(
+            first.message.reply_target_message_id.as_deref(),
+            Some("msg-500")
+        );
+        assert_eq!(first.outbox.reply_to_message_id, "msg-500");
+        assert_eq!(first.outbox.policy_state, "approval_pending");
+        assert_eq!(first.outbox.status, "pending_approval");
+        assert!(first.outbox.body_text.contains("Scout Alpha"));
+
+        // Replaying the same message creates ZERO duplicate messages or outbox items
+        let second = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "chat-101".to_string(),
+                origin_message_id: "msg-500".to_string(),
+                actor: "commander".to_string(),
+                text: "/summary scout-alpha".to_string(),
+            })
+            .expect("second");
+        assert!(second.deduplicated);
+        assert_eq!(second.message.id, first.message.id);
+        assert_eq!(second.outbox.id, first.outbox.id);
+        assert_eq!(ledger.list_telegram_outbox(10).expect("outbox").len(), 1);
+
+        // Sending before approval is policy-blocked
+        assert!(matches!(
+            ledger.record_telegram_outbox_sent(&first.outbox.id, "tg-rcpt-1"),
+            Err(CoreError::PolicyBlocked(_))
+        ));
+
+        let approved = ledger
+            .approve_telegram_outbox(&first.outbox.id, "elvin_gateway")
+            .expect("approve");
+        assert_eq!(approved.status, "approved");
+
+        let sent = ledger
+            .record_telegram_outbox_sent(&first.outbox.id, "tg-rcpt-1")
+            .expect("sent");
+        assert_eq!(sent.status, "sent");
+        assert_eq!(sent.receipt_id.as_deref(), Some("tg-rcpt-1"));
+    }
+
+    #[test]
+    fn telegram_supports_all_minimal_commands() {
+        let mut ledger = seeded_ledger();
+        for (idx, text) in [
+            "/projects",
+            "/goal scout-alpha",
+            "/runs scout-alpha",
+            "/logs scout-alpha",
+            "/assign scout-alpha levi-dev",
+            "/probe",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rep = ledger
+                .ingest_telegram_command(TelegramIngressInput {
+                    chat_id: "chat-101".to_string(),
+                    origin_message_id: format!("msg-{idx}"),
+                    actor: "commander".to_string(),
+                    text: (*text).to_string(),
+                })
+                .expect("ingest");
+            assert_eq!(rep.message.status, "processed", "failed for {text}");
+        }
+    }
+
+    struct MockTelegramTransport {
+        updates: std::sync::Mutex<Vec<TelegramIncomingUpdate>>,
+        sent: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl MockTelegramTransport {
+        fn new(updates: Vec<TelegramIncomingUpdate>) -> Self {
+            Self {
+                updates: std::sync::Mutex::new(updates),
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TelegramTransport for MockTelegramTransport {
+        fn get_updates(
+            &self,
+            _config: &TelegramBotConfig,
+            offset: Option<i64>,
+        ) -> CoreResult<Vec<TelegramIncomingUpdate>> {
+            let guard = self.updates.lock().expect("lock updates");
+            Ok(guard
+                .iter()
+                .filter(|u| offset.map(|off| u.update_id >= off).unwrap_or(true))
+                .cloned()
+                .collect())
+        }
+
+        fn send_message(
+            &self,
+            _config: &TelegramBotConfig,
+            chat_id: &str,
+            reply_to_message_id: &str,
+            text: &str,
+        ) -> CoreResult<String> {
+            let mut guard = self.sent.lock().expect("lock sent");
+            guard.push((
+                chat_id.to_string(),
+                reply_to_message_id.to_string(),
+                text.to_string(),
+            ));
+            Ok(format!("tg-msg-{}", 900 + guard.len()))
+        }
+    }
+
+    fn test_bot_config(auto_approve_actor: Option<&str>) -> TelegramBotConfig {
+        TelegramBotConfig {
+            bot_token: Some("123456:TEST_SECRET_TOKEN_VALUE".to_string()),
+            api_base: DEFAULT_TELEGRAM_API_BASE.to_string(),
+            allowed_chat_ids: vec!["777001".to_string()],
+            allow_group_chats: false,
+            poll_timeout_seconds: 1,
+            http_timeout_seconds: 10,
+            auto_approve_actor: auto_approve_actor.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn telegram_sync_enforces_approval_gate_allowlist_and_dispatches_approved() {
+        let mut ledger = seeded_ledger();
+        let config = test_bot_config(None);
+        let transport = MockTelegramTransport::new(vec![
+            TelegramIncomingUpdate {
+                update_id: 10,
+                chat_id: "777001".to_string(),
+                chat_type: "private".to_string(),
+                message_id: "501".to_string(),
+                actor: "@commander".to_string(),
+                text: Some("/summary scout-alpha".to_string()),
+            },
+            TelegramIncomingUpdate {
+                update_id: 11,
+                chat_id: "999999".to_string(),
+                chat_type: "private".to_string(),
+                message_id: "502".to_string(),
+                actor: "@intruder".to_string(),
+                text: Some("/projects".to_string()),
+            },
+            TelegramIncomingUpdate {
+                update_id: 12,
+                chat_id: "777001".to_string(),
+                chat_type: "group".to_string(),
+                message_id: "503".to_string(),
+                actor: "@commander".to_string(),
+                text: Some("/projects".to_string()),
+            },
+            TelegramIncomingUpdate {
+                update_id: 13,
+                chat_id: "777001".to_string(),
+                chat_type: "private".to_string(),
+                message_id: "504".to_string(),
+                actor: "@commander".to_string(),
+                text: None,
+            },
+        ]);
+
+        // Cycle 1: ingests authorized private command, skips unauthorized/group/non-text,
+        // and does NOT send pending_approval outbox item.
+        let cycle1 = ledger
+            .sync_telegram_once(&config, &transport, 10)
+            .expect("cycle1");
+        assert_eq!(cycle1.offset_before, None);
+        assert_eq!(cycle1.offset_after, Some(13));
+        assert_eq!(cycle1.ingested_new, 1);
+        assert_eq!(cycle1.skipped_unauthorized, 2);
+        assert_eq!(cycle1.skipped_non_text, 1);
+        assert_eq!(cycle1.dispatched_sent, 0);
+        assert!(transport.sent.lock().expect("sent").is_empty());
+
+        // Approve the pending outbox item explicitly
+        let outbox = ledger.list_telegram_outbox(10).expect("outbox");
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].status, "pending_approval");
+        ledger
+            .approve_telegram_outbox(&outbox[0].id, "operator")
+            .expect("approve");
+
+        // Cycle 2: offset advances past 13 (no duplicate fetch), approved outbox IS dispatched
+        let cycle2 = ledger
+            .sync_telegram_once(&config, &transport, 10)
+            .expect("cycle2");
+        assert_eq!(cycle2.offset_before, Some(13));
+        assert_eq!(cycle2.offset_after, Some(13));
+        assert_eq!(cycle2.updates_fetched, 0);
+        assert_eq!(cycle2.dispatched_sent, 1);
+        assert!(cycle2.dispatch_errors.is_empty());
+
+        let sent_calls = transport.sent.lock().expect("sent");
+        assert_eq!(sent_calls.len(), 1);
+        assert_eq!(sent_calls[0].0, "777001");
+        assert_eq!(sent_calls[0].1, "501");
+        assert!(sent_calls[0].2.contains("Scout Alpha"));
+
+        let outbox_after = ledger.list_telegram_outbox(10).expect("outbox_after");
+        assert_eq!(outbox_after[0].status, "sent");
+        assert_eq!(outbox_after[0].receipt_id.as_deref(), Some("tg-msg-901"));
+    }
+
+    #[test]
+    fn telegram_daemon_with_explicit_auto_approve_dispatches_and_redacts_token() {
+        let mut ledger = seeded_ledger();
+        let config = test_bot_config(Some("elvin_gateway"));
+        let debug_str = format!("{config:?}");
+        assert!(!debug_str.contains("TEST_SECRET_TOKEN_VALUE"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let readiness = config.readiness();
+        let readiness_json = serde_json::to_string(&readiness).expect("json");
+        assert_eq!(readiness.status, "ready");
+        assert!(!readiness_json.contains("TEST_SECRET_TOKEN_VALUE"));
+
+        let transport = MockTelegramTransport::new(vec![TelegramIncomingUpdate {
+            update_id: 21,
+            chat_id: "777001".to_string(),
+            chat_type: "private".to_string(),
+            message_id: "601".to_string(),
+            actor: "@commander".to_string(),
+            text: Some("/projects".to_string()),
+        }]);
+        let reports =
+            run_telegram_daemon(&mut ledger, &config, &transport, 0, 10, Some(2)).expect("daemon");
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].ingested_new, 1);
+        assert_eq!(reports[0].auto_approved, 1);
+        assert_eq!(reports[0].dispatched_sent, 1);
+        assert_eq!(reports[1].updates_fetched, 0);
+        assert_eq!(reports[1].dispatched_sent, 0);
+    }
+}

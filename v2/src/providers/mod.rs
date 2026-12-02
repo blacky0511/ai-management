@@ -1,0 +1,1196 @@
+//! Provider contracts and adapters used by the later model-backed gates.
+//!
+//! The Core Council depends only on the types and trait in this module. Each
+//! adapter owns its provider-specific transport and response parsing.
+
+#![allow(dead_code)]
+
+pub mod codex;
+pub mod codex_app_server;
+pub mod fixture;
+pub mod inferhub;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use std::path::Path;
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderError {
+    MissingConfiguration,
+    UnconfirmedModelId,
+    AuthenticationFailed,
+    PermissionDenied,
+    EndpointError,
+    ModelNotFound,
+    Timeout,
+    NetworkFailed,
+    ProviderError,
+    InvalidResponse,
+    ToolUnavailable,
+}
+
+impl ProviderError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingConfiguration => "missing_configuration",
+            Self::UnconfirmedModelId => "unconfirmed_model_id",
+            Self::AuthenticationFailed => "authentication_failed",
+            Self::PermissionDenied => "permission_denied",
+            Self::EndpointError => "endpoint_error",
+            Self::ModelNotFound => "model_not_found",
+            Self::Timeout => "timeout",
+            Self::NetworkFailed => "network_failed",
+            Self::ProviderError => "provider_error",
+            Self::InvalidResponse => "invalid_response",
+            Self::ToolUnavailable => "tool_unavailable",
+        }
+    }
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelResponseStatus {
+    Succeeded,
+    Blocked,
+    Failed,
+    Drift,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessStatus {
+    Ready,
+    Blocked,
+}
+
+/// Normalized provider token usage metadata.
+///
+/// Recording rules:
+/// - Provider-reported `total_tokens` is preserved verbatim and never overwritten.
+/// - `reasoning_tokens` may be a subset of `completion_tokens` (for example under
+///   `completion_tokens_details.reasoning_tokens`), so callers must never synthesize
+///   `total_tokens` by naively summing `prompt_tokens + completion_tokens + reasoning_tokens`.
+/// - Raw provider responses, raw reasoning text, API keys, OAuth tokens, and
+///   Authorization headers are never stored here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub unattributed_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub fn from_json_value(value: &Value) -> Option<Self> {
+        let usage = value.get("usage")?.as_object()?;
+        let prompt_tokens = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64);
+        let completion_tokens = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_u64);
+        let reasoning_tokens = usage
+            .get("reasoning_tokens")
+            .or_else(|| {
+                usage
+                    .get("completion_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens"))
+            })
+            .or_else(|| {
+                usage
+                    .get("output_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens"))
+            })
+            .and_then(Value::as_u64);
+        let total_tokens = usage.get("total_tokens").and_then(Value::as_u64);
+        let unattributed_tokens = match (prompt_tokens, completion_tokens, total_tokens) {
+            (Some(prompt), Some(completion), Some(total)) => {
+                let base = prompt.saturating_add(completion);
+                if total <= base {
+                    Some(0)
+                } else if let Some(reasoning) = reasoning_tokens {
+                    let with_reasoning = base.saturating_add(reasoning);
+                    if with_reasoning <= total {
+                        Some(total - with_reasoning)
+                    } else {
+                        Some(total.saturating_sub(base))
+                    }
+                } else {
+                    Some(total - base)
+                }
+            }
+            _ => None,
+        };
+        let parsed = Self {
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            total_tokens,
+            unattributed_tokens,
+        };
+        (parsed.prompt_tokens.is_some()
+            || parsed.completion_tokens.is_some()
+            || parsed.reasoning_tokens.is_some()
+            || parsed.total_tokens.is_some())
+        .then_some(parsed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    CouncilReview,
+    #[default]
+    WorkerRun,
+    WorkerExecution,
+}
+
+impl ExecutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CouncilReview => "council_review",
+            Self::WorkerRun => "worker_run",
+            Self::WorkerExecution => "worker_execution",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelRequest {
+    pub provider_id: String,
+    pub model_id: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub frozen_packet_hash: String,
+    pub timeout_seconds: u64,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubprocessDiagnostic {
+    pub command_basename: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stderr_summary: Option<String>,
+    pub stdout_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelIdentityStatus {
+    Verified,
+    Mismatch,
+    Unobserved,
+}
+
+impl ModelIdentityStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Mismatch => "mismatch",
+            Self::Unobserved => "unobserved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedObservedModel {
+    pub normalized_observed_model_id: Option<String>,
+    pub served_upstream: Option<String>,
+    pub model_identity_status: ModelIdentityStatus,
+    pub model_drift: Option<bool>,
+}
+
+pub fn normalize_exact_observed_model(
+    requested_model_id: &str,
+    observed_model_id: Option<&str>,
+) -> NormalizedObservedModel {
+    let Some(observed) = observed_model_id else {
+        return NormalizedObservedModel {
+            normalized_observed_model_id: None,
+            served_upstream: None,
+            model_identity_status: ModelIdentityStatus::Unobserved,
+            model_drift: None,
+        };
+    };
+    let matches = observed == requested_model_id;
+    NormalizedObservedModel {
+        normalized_observed_model_id: Some(observed.to_string()),
+        served_upstream: None,
+        model_identity_status: if matches {
+            ModelIdentityStatus::Verified
+        } else {
+            ModelIdentityStatus::Mismatch
+        },
+        model_drift: Some(!matches),
+    }
+}
+
+pub fn normalize_inferhub_observed_model(
+    requested_model_id: &str,
+    observed_model_id: Option<&str>,
+) -> NormalizedObservedModel {
+    let Some(raw) = observed_model_id else {
+        return NormalizedObservedModel {
+            normalized_observed_model_id: None,
+            served_upstream: None,
+            model_identity_status: ModelIdentityStatus::Unobserved,
+            model_drift: None,
+        };
+    };
+
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.split('/').any(str::is_empty)
+    {
+        return NormalizedObservedModel {
+            normalized_observed_model_id: None,
+            served_upstream: None,
+            model_identity_status: ModelIdentityStatus::Mismatch,
+            model_drift: Some(true),
+        };
+    }
+
+    if raw == requested_model_id {
+        let served_upstream = raw
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix.to_string())
+            .filter(|prefix| !prefix.is_empty());
+        return NormalizedObservedModel {
+            normalized_observed_model_id: Some(raw.to_string()),
+            served_upstream,
+            model_identity_status: ModelIdentityStatus::Verified,
+            model_drift: Some(false),
+        };
+    }
+
+    let suffix_pattern = format!("/{requested_model_id}");
+    if let Some(upstream) = raw.strip_suffix(&suffix_pattern) {
+        if !upstream.is_empty() {
+            return NormalizedObservedModel {
+                normalized_observed_model_id: Some(requested_model_id.to_string()),
+                served_upstream: Some(upstream.to_string()),
+                model_identity_status: ModelIdentityStatus::Verified,
+                model_drift: Some(false),
+            };
+        }
+    }
+
+    if let Some((upstream, model_part)) = raw.rsplit_once('/') {
+        let matches = model_part == requested_model_id;
+        return NormalizedObservedModel {
+            normalized_observed_model_id: Some(model_part.to_string()),
+            served_upstream: Some(upstream.to_string()),
+            model_identity_status: if matches {
+                ModelIdentityStatus::Verified
+            } else {
+                ModelIdentityStatus::Mismatch
+            },
+            model_drift: Some(!matches),
+        };
+    }
+
+    NormalizedObservedModel {
+        normalized_observed_model_id: Some(raw.to_string()),
+        served_upstream: None,
+        model_identity_status: ModelIdentityStatus::Mismatch,
+        model_drift: Some(true),
+    }
+}
+
+pub fn command_basename(command: &str) -> String {
+    Path::new(command)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| command.to_string())
+}
+
+pub fn redact_diagnostic_text(raw: &str) -> Option<String> {
+    let mut filtered_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_reasoning_json_line(trimmed) {
+            continue;
+        }
+        filtered_lines.push(trimmed);
+    }
+    if filtered_lines.is_empty() {
+        return None;
+    }
+
+    let mut sanitized = filtered_lines.join(" | ");
+    for secret_env in [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "V2_INFERHUB_API_KEY",
+        "INFERHUB_API_KEY",
+        "DSH_INFERHUB_API_KEY",
+    ] {
+        if let Ok(secret) = std::env::var(secret_env) {
+            let secret = secret.trim();
+            if !secret.is_empty() {
+                sanitized = sanitized.replace(secret, "[REDACTED]");
+            }
+        }
+    }
+
+    sanitized = redact_header_values(&sanitized, "authorization");
+    sanitized = redact_header_values(&sanitized, "cookie");
+    sanitized = redact_header_values(&sanitized, "set-cookie");
+    sanitized = redact_bearer_tokens(&sanitized);
+    sanitized = redact_key_value_secrets(&sanitized);
+    sanitized = redact_secret_prefixes(&sanitized);
+
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed.chars().take(200).collect())
+    }
+}
+
+fn is_reasoning_json_line(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    json_value_contains_reasoning(&value)
+}
+
+fn json_value_contains_reasoning(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("reasoning")
+                || object.contains_key("reasoning_content")
+                || object.contains_key("thinking")
+                || object.contains_key("thought")
+            {
+                return true;
+            }
+            if object
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|kind| {
+                    let lower = kind.to_ascii_lowercase();
+                    lower.contains("reasoning") || lower.contains("thinking")
+                })
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            object.values().any(json_value_contains_reasoning)
+        }
+        Value::Array(items) => items.iter().any(json_value_contains_reasoning),
+        _ => false,
+    }
+}
+
+pub fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        if let Some(rel_pos) = lower[cursor..].find("bearer") {
+            let pos = cursor + rel_pos;
+            let boundary_before = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let after_keyword = pos + "bearer".len();
+            let ws_len: usize = input[after_keyword..]
+                .chars()
+                .take_while(|ch| ch.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+
+            if boundary_before && ws_len > 0 {
+                let token_start = after_keyword + ws_len;
+                let token_len: usize = input[token_start..]
+                    .chars()
+                    .take_while(|ch| {
+                        !ch.is_whitespace() && !matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}')
+                    })
+                    .map(char::len_utf8)
+                    .sum();
+                if token_len > 0 {
+                    output.push_str(&input[cursor..pos]);
+                    output.push_str("Bearer [REDACTED]");
+                    cursor = token_start + token_len;
+                    continue;
+                }
+            }
+            output.push_str(&input[cursor..after_keyword]);
+            cursor = after_keyword;
+        } else {
+            output.push_str(&input[cursor..]);
+            break;
+        }
+    }
+
+    output
+}
+
+fn redact_header_values(input: &str, header_name: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = format!("{header_name}:");
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        if let Some(rel_pos) = lower[cursor..].find(&needle) {
+            let pos = cursor + rel_pos;
+            let boundary_before =
+                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'-');
+            let after_colon = pos + needle.len();
+            if boundary_before {
+                let val_end = input[after_colon..]
+                    .find(['|', '\n', '\r', ';', '"', '}'])
+                    .map(|offset| after_colon + offset)
+                    .unwrap_or(input.len());
+                output.push_str(&input[cursor..after_colon]);
+                output.push_str(" [REDACTED]");
+                cursor = val_end;
+                continue;
+            }
+            output.push_str(&input[cursor..after_colon]);
+            cursor = after_colon;
+        } else {
+            output.push_str(&input[cursor..]);
+            break;
+        }
+    }
+
+    output
+}
+
+fn redact_key_value_secrets(input: &str) -> String {
+    let mut result = input.to_string();
+    for key in [
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "token",
+        "secret",
+        "password",
+    ] {
+        result = redact_kv_key(&result, key);
+    }
+    result
+}
+
+fn redact_kv_key(input: &str, key: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        if let Some(rel_pos) = lower[cursor..].find(key) {
+            let pos = cursor + rel_pos;
+            let boundary_before =
+                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            let after_key = pos + key.len();
+            let rest = &input[after_key..];
+            let sep_len = if rest.starts_with('=') || rest.starts_with(':') {
+                1
+            } else if rest.starts_with("\":") {
+                2
+            } else {
+                0
+            };
+            if boundary_before && sep_len > 0 {
+                let mut val_start = after_key + sep_len;
+                let ws_and_quote: usize = input[val_start..]
+                    .chars()
+                    .take_while(|ch| ch.is_whitespace() || *ch == '"' || *ch == '\'')
+                    .map(char::len_utf8)
+                    .sum();
+                val_start += ws_and_quote;
+                let val_len: usize = input[val_start..]
+                    .chars()
+                    .take_while(|ch| {
+                        !ch.is_whitespace()
+                            && !matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}' | '|')
+                    })
+                    .map(char::len_utf8)
+                    .sum();
+                if val_len > 0 {
+                    output.push_str(&input[cursor..val_start]);
+                    output.push_str("[REDACTED]");
+                    cursor = val_start + val_len;
+                    continue;
+                }
+            }
+            output.push_str(&input[cursor..after_key]);
+            cursor = after_key;
+        } else {
+            output.push_str(&input[cursor..]);
+            break;
+        }
+    }
+
+    output
+}
+
+fn redact_secret_prefixes(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|word| {
+            let trimmed = word.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+                )
+            });
+            let looks_secret = (trimmed.starts_with("sk-") && trimmed.len() > 8)
+                || (trimmed.starts_with("ghp_") && trimmed.len() > 8)
+                || (trimmed.starts_with("xoxb-") && trimmed.len() > 8)
+                || (trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2);
+            if looks_secret {
+                "[REDACTED]".to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelResponse {
+    pub provider_id: String,
+    pub requested_model_id: String,
+    pub observed_model_id: Option<String>,
+    pub normalized_observed_model_id: Option<String>,
+    pub served_upstream: Option<String>,
+    pub model_identity_status: ModelIdentityStatus,
+    pub text: String,
+    pub structured_json: Option<Value>,
+    pub request_id: Option<String>,
+    pub usage: Option<Usage>,
+    pub latency_ms: u128,
+    pub status: ModelResponseStatus,
+    pub error_type: Option<ProviderError>,
+    pub error_message: Option<String>,
+    pub model_drift: Option<bool>,
+    pub diagnostic: Option<SubprocessDiagnostic>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderCapability {
+    pub supports_structured_json: bool,
+    pub supports_tools: bool,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Readiness {
+    pub provider_id: String,
+    pub model_display_name: String,
+    pub requested_model_id: Option<String>,
+    pub observed_model_id: Option<String>,
+    pub status: ReadinessStatus,
+    pub error_type: Option<ProviderError>,
+    pub message: Option<String>,
+}
+
+pub trait ModelProvider: Send + Sync {
+    fn provider_id(&self) -> &str;
+    fn model_id(&self) -> Option<&str>;
+    fn capability(&self) -> ProviderCapability;
+    fn complete(&self, request: &ModelRequest) -> ModelResponse;
+    fn readiness(&self) -> Readiness;
+}
+
+pub(crate) fn ready_readiness(
+    provider_id: &str,
+    model_display_name: &str,
+    requested_model_id: Option<&str>,
+) -> Readiness {
+    Readiness {
+        provider_id: provider_id.to_string(),
+        model_display_name: model_display_name.to_string(),
+        requested_model_id: requested_model_id.map(str::to_string),
+        observed_model_id: None,
+        status: ReadinessStatus::Ready,
+        error_type: None,
+        message: None,
+    }
+}
+
+pub(crate) fn blocked_readiness(
+    provider_id: &str,
+    model_display_name: &str,
+    requested_model_id: Option<&str>,
+    error_type: ProviderError,
+    message: &str,
+) -> Readiness {
+    Readiness {
+        provider_id: provider_id.to_string(),
+        model_display_name: model_display_name.to_string(),
+        requested_model_id: requested_model_id.map(str::to_string),
+        observed_model_id: None,
+        status: ReadinessStatus::Blocked,
+        error_type: Some(error_type),
+        message: Some(message.to_string()),
+    }
+}
+
+pub(crate) fn blocked_response(
+    provider_id: &str,
+    requested_model_id: &str,
+    error_type: ProviderError,
+    message: &str,
+    latency_ms: u128,
+) -> ModelResponse {
+    ModelResponse {
+        provider_id: provider_id.to_string(),
+        requested_model_id: requested_model_id.to_string(),
+        observed_model_id: None,
+        normalized_observed_model_id: None,
+        served_upstream: None,
+        model_identity_status: ModelIdentityStatus::Unobserved,
+        text: String::new(),
+        structured_json: None,
+        request_id: None,
+        usage: None,
+        latency_ms,
+        status: ModelResponseStatus::Blocked,
+        error_type: Some(error_type),
+        error_message: Some(message.to_string()),
+        model_drift: None,
+        diagnostic: None,
+    }
+}
+
+pub(crate) fn failed_response(
+    provider_id: &str,
+    requested_model_id: &str,
+    error_type: ProviderError,
+    message: &str,
+    latency_ms: u128,
+) -> ModelResponse {
+    ModelResponse {
+        provider_id: provider_id.to_string(),
+        requested_model_id: requested_model_id.to_string(),
+        observed_model_id: None,
+        normalized_observed_model_id: None,
+        served_upstream: None,
+        model_identity_status: ModelIdentityStatus::Unobserved,
+        text: String::new(),
+        structured_json: None,
+        request_id: None,
+        usage: None,
+        latency_ms,
+        status: ModelResponseStatus::Failed,
+        error_type: Some(error_type),
+        error_message: Some(message.to_string()),
+        model_drift: None,
+        diagnostic: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn success_response(
+    provider_id: &str,
+    requested_model_id: &str,
+    observed_model_id: Option<String>,
+    text: String,
+    structured_json: Option<Value>,
+    request_id: Option<String>,
+    usage: Option<Usage>,
+    latency_ms: u128,
+) -> ModelResponse {
+    let normalized = if provider_id == "inferhub" {
+        normalize_inferhub_observed_model(requested_model_id, observed_model_id.as_deref())
+    } else {
+        normalize_exact_observed_model(requested_model_id, observed_model_id.as_deref())
+    };
+    ModelResponse {
+        provider_id: provider_id.to_string(),
+        requested_model_id: requested_model_id.to_string(),
+        observed_model_id,
+        normalized_observed_model_id: normalized.normalized_observed_model_id,
+        served_upstream: normalized.served_upstream,
+        model_identity_status: normalized.model_identity_status,
+        text,
+        structured_json,
+        request_id,
+        usage,
+        latency_ms,
+        status: if normalized.model_drift == Some(true) {
+            ModelResponseStatus::Drift
+        } else {
+            ModelResponseStatus::Succeeded
+        },
+        error_type: None,
+        error_message: None,
+        model_drift: normalized.model_drift,
+        diagnostic: None,
+    }
+}
+
+pub(crate) fn first_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+pub const INITIAL_CODEX_TIMEOUT_SECONDS: u64 = 90;
+pub const INITIAL_DEEPSEEK_TIMEOUT_SECONDS: u64 = 60;
+pub const INITIAL_KIMI_TIMEOUT_SECONDS: u64 = 120;
+pub const INITIAL_GLOBAL_TIMEOUT_SECONDS: u64 = 60;
+
+/// Explicit layered timeout overrides evaluated in strict precedence order:
+/// 1. `run_override_seconds` (Run override)
+/// 2. `project_override_seconds` (Project override)
+/// 3. `profile_timeout_seconds` / `TimeoutPolicy` Employee/Provider profile default
+/// 4. `global_default_seconds` / `TimeoutPolicy` global default
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimeoutOverrides {
+    pub run_override_seconds: Option<u64>,
+    pub project_override_seconds: Option<u64>,
+    pub profile_timeout_seconds: Option<u64>,
+    pub global_default_seconds: Option<u64>,
+}
+
+impl TimeoutOverrides {
+    pub fn from_env() -> Self {
+        Self {
+            run_override_seconds: first_positive_u64_env(&[
+                "V2_RUN_TIMEOUT_SECONDS",
+                "V2_COUNCIL_TIMEOUT_SECONDS",
+                "V2_PROBE_TIMEOUT_SECONDS",
+            ]),
+            project_override_seconds: first_positive_u64_env(&["V2_PROJECT_TIMEOUT_SECONDS"]),
+            profile_timeout_seconds: None,
+            global_default_seconds: None,
+        }
+    }
+}
+
+/// Configurable timeout defaults per Employee/Provider profile plus a global fallback.
+///
+/// Initial defaults:
+/// - `openai-codex` / `gpt-6.1-sol`: 90s
+/// - `inferhub` / `deepseek-v4.1-flash`: 60s
+/// - `inferhub` / `kimi-k3.1-pro`: 120s
+/// - global default: 60s
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeoutPolicy {
+    pub codex_gpt_6_1_sol_seconds: u64,
+    pub inferhub_deepseek_v4_1_flash_seconds: u64,
+    pub inferhub_kimi_k3_1_pro_seconds: u64,
+    pub global_default_seconds: u64,
+}
+
+impl Default for TimeoutPolicy {
+    fn default() -> Self {
+        Self {
+            codex_gpt_6_1_sol_seconds: INITIAL_CODEX_TIMEOUT_SECONDS,
+            inferhub_deepseek_v4_1_flash_seconds: INITIAL_DEEPSEEK_TIMEOUT_SECONDS,
+            inferhub_kimi_k3_1_pro_seconds: INITIAL_KIMI_TIMEOUT_SECONDS,
+            global_default_seconds: INITIAL_GLOBAL_TIMEOUT_SECONDS,
+        }
+    }
+}
+
+impl TimeoutPolicy {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        Self {
+            codex_gpt_6_1_sol_seconds: first_positive_u64_env(&[
+                "V2_ELVIN_TIMEOUT_SECONDS",
+                "V2_CODEX_TIMEOUT_SECONDS",
+            ])
+            .unwrap_or(defaults.codex_gpt_6_1_sol_seconds),
+            inferhub_deepseek_v4_1_flash_seconds: first_positive_u64_env(&[
+                "V2_LEVI_TIMEOUT_SECONDS",
+                "V2_DEEPSEEK_TIMEOUT_SECONDS",
+            ])
+            .unwrap_or(defaults.inferhub_deepseek_v4_1_flash_seconds),
+            inferhub_kimi_k3_1_pro_seconds: first_positive_u64_env(&[
+                "V2_HANGE_TIMEOUT_SECONDS",
+                "V2_KIMI_TIMEOUT_SECONDS",
+            ])
+            .unwrap_or(defaults.inferhub_kimi_k3_1_pro_seconds),
+            global_default_seconds: first_positive_u64_env(&[
+                "V2_GLOBAL_TIMEOUT_SECONDS",
+                "V2_TIMEOUT_SECONDS",
+            ])
+            .unwrap_or(defaults.global_default_seconds),
+        }
+    }
+
+    pub fn profile_default(&self, provider_id: &str, model_id: Option<&str>) -> Option<u64> {
+        match (provider_id, model_id) {
+            ("openai-codex", Some("gpt-6.1-sol")) | ("openai-codex", None) => {
+                Some(self.codex_gpt_6_1_sol_seconds)
+            }
+            ("inferhub", Some("deepseek-v4.1-flash")) => {
+                Some(self.inferhub_deepseek_v4_1_flash_seconds)
+            }
+            ("inferhub", Some("kimi-k3.1-pro")) => Some(self.inferhub_kimi_k3_1_pro_seconds),
+            _ => None,
+        }
+        .filter(|value| *value > 0)
+    }
+
+    pub fn resolve(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        overrides: &TimeoutOverrides,
+    ) -> u64 {
+        if let Some(run_override) = overrides.run_override_seconds.filter(|value| *value > 0) {
+            return run_override;
+        }
+        if let Some(project_override) = overrides
+            .project_override_seconds
+            .filter(|value| *value > 0)
+        {
+            return project_override;
+        }
+        if let Some(profile_override) = overrides.profile_timeout_seconds.filter(|value| *value > 0)
+        {
+            return profile_override;
+        }
+        if let Some(profile_default) = self.profile_default(provider_id, model_id) {
+            return profile_default;
+        }
+        overrides
+            .global_default_seconds
+            .filter(|value| *value > 0)
+            .unwrap_or(self.global_default_seconds.max(1))
+    }
+}
+
+pub fn resolve_timeout_from_env(provider_id: &str, model_id: Option<&str>) -> u64 {
+    let policy = TimeoutPolicy::from_env();
+    let overrides = TimeoutOverrides::from_env();
+    policy.resolve(provider_id, model_id, &overrides)
+}
+
+fn first_positive_u64_env(names: &[&str]) -> Option<u64> {
+    first_env(names)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::codex::CodexAdapter;
+    use crate::providers::fixture::FixtureProvider;
+    use crate::providers::inferhub::InferHubAdapter;
+
+    fn accepts_provider<P: ModelProvider>(_provider: &P) {}
+
+    #[test]
+    fn provider_adapters_use_the_common_contract() {
+        accepts_provider(&FixtureProvider);
+        accepts_provider(&CodexAdapter::from_env());
+        accepts_provider(&codex_app_server::CodexAppServerAdapter::from_env());
+        accepts_provider(&InferHubAdapter::deepseek_from_env());
+    }
+
+    #[test]
+    fn usage_preserves_total_reasoning_and_unattributed_tokens() {
+        let implicit_gap = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 26,
+                "completion_tokens": 2,
+                "total_tokens": 87
+            }
+        });
+        let parsed_gap = Usage::from_json_value(&implicit_gap).expect("gap usage");
+        assert_eq!(parsed_gap.prompt_tokens, Some(26));
+        assert_eq!(parsed_gap.completion_tokens, Some(2));
+        assert_eq!(parsed_gap.reasoning_tokens, None);
+        assert_eq!(parsed_gap.total_tokens, Some(87));
+        assert_eq!(parsed_gap.unattributed_tokens, Some(59));
+
+        let explicit_reasoning = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 26,
+                "completion_tokens": 2,
+                "reasoning_tokens": 59,
+                "total_tokens": 87
+            }
+        });
+        let parsed_reasoning =
+            Usage::from_json_value(&explicit_reasoning).expect("reasoning usage");
+        assert_eq!(parsed_reasoning.reasoning_tokens, Some(59));
+        assert_eq!(parsed_reasoning.total_tokens, Some(87));
+        assert_eq!(parsed_reasoning.unattributed_tokens, Some(0));
+
+        let nested_details = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 50,
+                "completion_tokens_details": { "reasoning_tokens": 30 },
+                "total_tokens": 70
+            }
+        });
+        let parsed_nested = Usage::from_json_value(&nested_details).expect("nested usage");
+        assert_eq!(parsed_nested.reasoning_tokens, Some(30));
+        assert_eq!(parsed_nested.total_tokens, Some(70));
+        assert_eq!(parsed_nested.unattributed_tokens, Some(0));
+    }
+
+    #[test]
+    fn drift_is_recorded_without_fallback() {
+        let response = success_response(
+            "fixture",
+            "requested-model",
+            Some("observed-model".to_string()),
+            "ok".to_string(),
+            None,
+            None,
+            None,
+            1,
+        );
+        assert_eq!(response.status, ModelResponseStatus::Drift);
+        assert_eq!(
+            response.model_identity_status,
+            ModelIdentityStatus::Mismatch
+        );
+        assert_eq!(response.model_drift, Some(true));
+        assert_eq!(response.requested_model_id, "requested-model");
+        assert_eq!(
+            response.observed_model_id.as_deref(),
+            Some("observed-model")
+        );
+
+        let unobserved = success_response(
+            "openai-codex",
+            "gpt-6.1-sol",
+            None,
+            "OK".to_string(),
+            None,
+            None,
+            None,
+            1,
+        );
+        assert_eq!(unobserved.status, ModelResponseStatus::Succeeded);
+        assert_eq!(
+            unobserved.model_identity_status,
+            ModelIdentityStatus::Unobserved
+        );
+        assert_eq!(unobserved.model_drift, None);
+    }
+
+    #[test]
+    fn inferhub_prefix_normalization_handles_match_mismatch_and_malformed() {
+        let ds = normalize_inferhub_observed_model(
+            "deepseek-v4.1-flash",
+            Some("cb/deepseek-v4.1-flash"),
+        );
+        assert_eq!(
+            ds.normalized_observed_model_id.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(ds.served_upstream.as_deref(), Some("cb"));
+        assert_eq!(ds.model_identity_status, ModelIdentityStatus::Verified);
+        assert_eq!(ds.model_drift, Some(false));
+
+        let kimi = normalize_inferhub_observed_model("kimi-k3.1-pro", Some("alicn/kimi-k3.1-pro"));
+        assert_eq!(
+            kimi.normalized_observed_model_id.as_deref(),
+            Some("kimi-k3.1-pro")
+        );
+        assert_eq!(kimi.served_upstream.as_deref(), Some("alicn"));
+        assert_eq!(kimi.model_identity_status, ModelIdentityStatus::Verified);
+        assert_eq!(kimi.model_drift, Some(false));
+
+        let mismatch =
+            normalize_inferhub_observed_model("deepseek-v4.1-flash", Some("cb/deepseek-v4-pro"));
+        assert_eq!(
+            mismatch.normalized_observed_model_id.as_deref(),
+            Some("deepseek-v4-pro")
+        );
+        assert_eq!(mismatch.served_upstream.as_deref(), Some("cb"));
+        assert_eq!(
+            mismatch.model_identity_status,
+            ModelIdentityStatus::Mismatch
+        );
+        assert_eq!(mismatch.model_drift, Some(true));
+
+        let malformed = normalize_inferhub_observed_model("kimi-k3.1-pro", Some("alicn/"));
+        assert_eq!(malformed.normalized_observed_model_id, None);
+        assert_eq!(malformed.served_upstream, None);
+        assert_eq!(
+            malformed.model_identity_status,
+            ModelIdentityStatus::Mismatch
+        );
+        assert_eq!(malformed.model_drift, Some(true));
+
+        let unobserved = normalize_inferhub_observed_model("kimi-k3.1-pro", None);
+        assert_eq!(
+            unobserved.model_identity_status,
+            ModelIdentityStatus::Unobserved
+        );
+        assert_eq!(unobserved.model_drift, None);
+    }
+
+    #[test]
+    fn diagnostic_redaction_strips_secrets_and_raw_reasoning() {
+        let raw = concat!(
+            r#"{"type":"reasoning","reasoning":"internal chain of thought"}"#,
+            "\n",
+            "Authorization: Bearer sk-live1234567890 | Cookie: session=abc123 | api_key=mysecret | eyJhbGciOiJIUzI1NiJ9.payload.sig\n",
+            "error: unexpected argument"
+        );
+        let summary = redact_diagnostic_text(raw).expect("redacted summary");
+        assert!(!summary.contains("internal chain of thought"));
+        assert!(!summary.contains("sk-live1234567890"));
+        assert!(!summary.contains("session=abc123"));
+        assert!(!summary.contains("mysecret"));
+        assert!(!summary.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(summary.contains("[REDACTED]"));
+        assert!(summary.contains("unexpected argument"));
+    }
+
+    #[test]
+    fn timeout_policy_resolves_run_project_profile_then_global_precedence() {
+        let policy = TimeoutPolicy::default();
+        let none = TimeoutOverrides::default();
+
+        // Configurable initial profile defaults.
+        assert_eq!(
+            policy.resolve("openai-codex", Some("gpt-6.1-sol"), &none),
+            90
+        );
+        assert_eq!(
+            policy.resolve("inferhub", Some("deepseek-v4.1-flash"), &none),
+            60
+        );
+        assert_eq!(
+            policy.resolve("inferhub", Some("kimi-k3.1-pro"), &none),
+            120
+        );
+        // Unknown profile falls back to global default.
+        assert_eq!(policy.resolve("custom", Some("model-x"), &none), 60);
+
+        // Profile override beats policy profile default; global override applies only when no profile exists.
+        let with_profile_and_global = TimeoutOverrides {
+            run_override_seconds: None,
+            project_override_seconds: None,
+            profile_timeout_seconds: Some(150),
+            global_default_seconds: Some(45),
+        };
+        assert_eq!(
+            policy.resolve(
+                "openai-codex",
+                Some("gpt-6.1-sol"),
+                &with_profile_and_global
+            ),
+            150
+        );
+        let global_only = TimeoutOverrides {
+            global_default_seconds: Some(45),
+            ..TimeoutOverrides::default()
+        };
+        assert_eq!(policy.resolve("custom", Some("model-x"), &global_only), 45);
+        assert_eq!(
+            policy.resolve("openai-codex", Some("gpt-6.1-sol"), &global_only),
+            90
+        );
+
+        // Project override beats profile default/override.
+        let with_project = TimeoutOverrides {
+            run_override_seconds: None,
+            project_override_seconds: Some(75),
+            profile_timeout_seconds: Some(150),
+            global_default_seconds: Some(45),
+        };
+        assert_eq!(
+            policy.resolve("inferhub", Some("kimi-k3.1-pro"), &with_project),
+            75
+        );
+
+        // Run override has highest precedence.
+        let with_run = TimeoutOverrides {
+            run_override_seconds: Some(180),
+            project_override_seconds: Some(75),
+            profile_timeout_seconds: Some(150),
+            global_default_seconds: Some(45),
+        };
+        assert_eq!(
+            policy.resolve("inferhub", Some("deepseek-v4.1-flash"), &with_run),
+            180
+        );
+
+        // Policy defaults themselves are configurable, not rigid constants.
+        let custom_policy = TimeoutPolicy {
+            codex_gpt_6_1_sol_seconds: 105,
+            inferhub_deepseek_v4_1_flash_seconds: 70,
+            inferhub_kimi_k3_1_pro_seconds: 140,
+            global_default_seconds: 50,
+        };
+        assert_eq!(
+            custom_policy.resolve("openai-codex", Some("gpt-6.1-sol"), &none),
+            105
+        );
+        assert_eq!(
+            custom_policy.resolve("inferhub", Some("kimi-k3.1-pro"), &none),
+            140
+        );
+    }
+
+    #[test]
+    fn usage_never_overwrites_provider_total_or_naively_sums_reasoning_tokens() {
+        // Mirrors Kimi 3.1 Pro where reasoning_tokens is a subset of completion_tokens.
+        let kimi_usage = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 1181,
+                "completion_tokens": 3082,
+                "completion_tokens_details": { "reasoning_tokens": 2744 },
+                "total_tokens": 4322
+            }
+        });
+        let parsed = Usage::from_json_value(&kimi_usage).expect("kimi usage");
+        assert_eq!(parsed.prompt_tokens, Some(1181));
+        assert_eq!(parsed.completion_tokens, Some(3082));
+        assert_eq!(parsed.reasoning_tokens, Some(2744));
+        assert_eq!(parsed.total_tokens, Some(4322));
+        assert_eq!(parsed.unattributed_tokens, Some(59));
+
+        // When provider omits total_tokens (e.g. Codex turn.completed), do not synthesize sum.
+        let codex_usage = serde_json::json!({
+            "usage": {
+                "input_tokens": 21003,
+                "output_tokens": 704,
+                "output_tokens_details": { "reasoning_tokens": 400 }
+            }
+        });
+        let parsed_codex = Usage::from_json_value(&codex_usage).expect("codex usage");
+        assert_eq!(parsed_codex.prompt_tokens, Some(21003));
+        assert_eq!(parsed_codex.completion_tokens, Some(704));
+        assert_eq!(parsed_codex.reasoning_tokens, Some(400));
+        assert_eq!(parsed_codex.total_tokens, None);
+        assert_eq!(parsed_codex.unattributed_tokens, None);
+    }
+}

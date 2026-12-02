@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="조사병단 지휘소 문장">
+  <defs>
+    <linearGradient id="shieldBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1d3b2c"/>
+      <stop offset="100%" stop-color="#132230"/>
+    </linearGradient>
+    <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d7b365"/>
+      <stop offset="100%" stop-color="#9e742c"/>
+    </linearGradient>
+  </defs>
+  <path d="M60 8 L104 22 V62 C104 88 83 105 60 112 C37 105 16 88 16 62 V22 Z" fill="url(#shieldBg)" stroke="url(#brass)" stroke-width="4"/>
+  <path d="M60 28 C48 34 36 46 32 62 C41 58 50 58 56 64 C52 72 52 82 58 92 C58 76 60 66 60 28 Z" fill="#f3ead8"/>
+  <path d="M60 28 C72 34 84 46 88 62 C79 58 70 58 64 64 C68 72 68 82 62 92 C62 76 60 66 60 28 Z" fill="#2c5370" stroke="#f3ead8" stroke-width="1.5"/>
+  <circle cx="60" cy="24" r="4" fill="url(#brass)"/>
+</svg>

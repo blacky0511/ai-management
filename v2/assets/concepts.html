@@ -1,0 +1,1950 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>조사병단 사령부 · 무인 실물 배경 5종 & 입체기동 거인 토벌</title>
+  <style>
+    :root {
+      --bg: #0c1310;
+      --panel: #13211a;
+      --parchment: #f4ebd8;
+      --parchment-2: #e6d7bc;
+      --green: #1e4230;
+      --brass: #c99b44;
+      --brass-hi: #f0cb7a;
+      --ink: #1b221e;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow-x: hidden;
+      font-family: "Pretendard", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--parchment);
+    }
+
+    /* 슬림 상단 지휘 헤더 */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      padding: 0.45rem 1rem;
+      background: linear-gradient(180deg, #182e23 0%, #112119 100%);
+      border-bottom: 1.5px solid var(--brass);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 0.98rem;
+      letter-spacing: -0.01em;
+      color: #fff8ea;
+    }
+    .brand .sub {
+      font-size: 0.74rem;
+      color: var(--brass-hi);
+      opacity: 0.92;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+    .btn {
+      background: #224634;
+      color: var(--parchment);
+      border: 1px solid rgba(201, 155, 68, 0.75);
+      border-radius: 6px;
+      padding: 0.36rem 0.72rem;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      text-decoration: none;
+      transition: background 0.14s, transform 0.1s;
+    }
+    .btn:hover { background: #2d5d45; }
+    .btn:active { transform: translateY(1px); }
+    .btn-brass {
+      background: linear-gradient(180deg, #dfb45e 0%, #bd8b34 100%);
+      color: #171208;
+      border-color: #f6dc9b;
+      font-weight: 700;
+    }
+    .btn-brass:hover { filter: brightness(1.08); }
+    .btn-danger {
+      background: linear-gradient(180deg, #9c2727 0%, #6f1919 100%);
+      border-color: #e57c7c;
+      color: #fff;
+    }
+    .btn-danger:hover { filter: brightness(1.1); }
+
+    /* 시안 선택 탭 바 — 가로 100% 풀폭 */
+    .tabs {
+      display: flex;
+      align-items: stretch;
+      gap: 0.38rem;
+      padding: 0.42rem 1rem;
+      background: #0d1713;
+      border-bottom: 1px solid rgba(201, 155, 68, 0.28);
+      overflow-x: auto;
+    }
+    .tab {
+      flex: 1 0 185px;
+      background: rgba(244, 235, 216, 0.05);
+      color: #cfc4ad;
+      border: 1px solid rgba(201, 155, 68, 0.28);
+      border-radius: 7px;
+      padding: 0.4rem 0.72rem;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.83rem;
+      font-weight: 700;
+      text-align: left;
+      transition: all 0.14s;
+    }
+    .tab small {
+      display: block;
+      font-weight: 400;
+      font-size: 0.7rem;
+      opacity: 0.8;
+      margin-top: 1px;
+    }
+    .tab:hover { background: rgba(30, 66, 48, 0.45); color: #fff8ea; }
+    .tab.active {
+      background: linear-gradient(180deg, #214a35 0%, #163324 100%);
+      color: #fff8ea;
+      border-color: var(--brass-hi);
+      box-shadow: 0 0 0 1.5px rgba(240, 203, 122, 0.32);
+    }
+
+    /* 풀와이드 100% 스테이지 (사이드바 제거!) */
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      background: #070b09;
+    }
+    .stage-hud-top {
+      position: absolute;
+      top: 10px;
+      left: 14px;
+      right: 14px;
+      z-index: 10;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.6rem;
+      pointer-events: none;
+    }
+    .hud-chip {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.48rem;
+      padding: 0.34rem 0.78rem;
+      border-radius: 999px;
+      background: rgba(12, 22, 17, 0.84);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(201, 155, 68, 0.65);
+      color: #fff5df;
+      font-size: 0.82rem;
+      font-weight: 700;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+    }
+    .hud-chip .badge {
+      font-size: 0.7rem;
+      padding: 0.12rem 0.46rem;
+      border-radius: 999px;
+      background: rgba(66, 214, 124, 0.22);
+      color: #88f7b6;
+      border: 1px solid rgba(94, 227, 154, 0.55);
+    }
+    .mode-pill {
+      pointer-events: auto;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.34rem 0.82rem;
+      border-radius: 999px;
+      border: 1px solid var(--brass);
+      background: rgba(16, 26, 20, 0.88);
+      backdrop-filter: blur(6px);
+      color: var(--brass-hi);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+    }
+    .mode-pill.combat {
+      background: rgba(20, 74, 44, 0.92);
+      border-color: #66f0a5;
+      color: #c3ffde;
+    }
+    .mode-pill.alert {
+      background: rgba(132, 24, 24, 0.94);
+      border-color: #ff8c8c;
+      color: #ffe2e2;
+    }
+
+    /* 광활한 풀와이드 캔버스 뷰포트 */
+    .canvas-viewport {
+      position: relative;
+      width: 100%;
+      height: calc(100vh - 166px);
+      min-height: 540px;
+      overflow: hidden;
+      background: #080d0b;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .canvas-viewport.pan-mode {
+      overflow: auto;
+      display: block;
+      cursor: grab;
+    }
+    .canvas-viewport.pan-mode.dragging { cursor: grabbing; }
+
+    canvas#hqCanvas {
+      display: block;
+      background: #0b110e;
+    }
+    /* 기본: 가로 100% 꽉 차는 풀와이드 극장 뷰 */
+    .canvas-viewport.fit-mode canvas#hqCanvas {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    /* 확대 팬 모드: 1920x1080 1:1 픽셀 */
+    .canvas-viewport.pan-mode canvas#hqCanvas {
+      width: 1920px;
+      height: 1080px;
+    }
+
+    /* 하단 작전 명령 바 — 슬림 풀와이드 */
+    .cmd-bar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.52rem 1rem;
+      background: #122019;
+      border-top: 1.5px solid rgba(201, 155, 68, 0.5);
+      flex-wrap: wrap;
+    }
+    .cmd-bar input {
+      flex: 1 1 320px;
+      background: var(--parchment);
+      color: var(--ink);
+      border: 1.5px solid #755622;
+      border-radius: 7px;
+      padding: 0.48rem 0.85rem;
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    /* 필요할 때만 여는 슬라이드 작전 일지 드로어 (평소엔 맵 폭 100% 방해 안 함!) */
+    .drawer {
+      position: fixed;
+      top: 52px;
+      right: 12px;
+      width: 350px;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 120px);
+      overflow-y: auto;
+      z-index: 40;
+      display: none;
+      flex-direction: column;
+      gap: 0.6rem;
+      background: rgba(15, 26, 20, 0.96);
+      border: 1.5px solid var(--brass);
+      border-radius: 12px;
+      padding: 0.8rem;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
+    }
+    .drawer.open { display: flex; }
+    .paper {
+      background: var(--parchment);
+      color: var(--ink);
+      border: 1px solid #6b4e2b;
+      border-top: 4px solid var(--green);
+      border-radius: 9px;
+      padding: 0.72rem 0.85rem;
+    }
+    .paper h3 { margin: 0 0 0.35rem; font-size: 0.92rem; color: #162b20; }
+    .paper p { margin: 0.25rem 0; font-size: 0.8rem; line-height: 1.45; }
+    .log-list {
+      max-height: 220px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      font-size: 0.76rem;
+    }
+    .log-item {
+      background: var(--parchment-2);
+      border-left: 3px solid var(--green);
+      padding: 0.3rem 0.48rem;
+      border-radius: 4px;
+    }
+    .mini-sprites { display: flex; gap: 0.25rem; align-items: flex-end; margin-top: 0.35rem; }
+    .mini-sprites img { height: 42px; width: auto; image-rendering: pixelated; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>조사병단 사령부 · 무인 실물 배경 5종 & 입체기동 거인 토벌</h1>
+      <span class="sub">배경 인물 0명(무인 원화) · 풀와이드 16:9 · 평상복 대기 ↔ 초대형/기행종/갑옷 거인 입체기동 토벌</span>
+    </div>
+    <div class="top-actions">
+      <span id="liveSyncBadge" class="badge" title="V2 실시간 API 연동 상태">LIVE 대기</span>
+      <button type="button" class="btn" id="liveSyncBtn">⚡ V2 실시간 동기화</button>
+      <a class="btn" href="/">← V2 홈</a>
+      <button id="zoomToggleBtn" class="btn" type="button">🔍 1:1 확대 드래그</button>
+      <button id="returnIdleBtn" class="btn" type="button">🏡 성 안 귀환 (평상복)</button>
+      <button id="demoDispatchBtn" class="btn btn-brass" type="button">⚔ 일 시키기 (거인 출현·입체기동 토벌!)</button>
+      <button id="drawerToggleBtn" class="btn" type="button">📋 작전 일지</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="conceptTabs" role="tablist"></nav>
+
+  <section class="stage-wrap">
+    <div class="stage-hud-top">
+      <div class="hud-chip">
+        <span id="stageTitle">시안</span>
+        <span class="badge">무인 원화 100%</span>
+      </div>
+      <span class="mode-pill" id="stageStatus">평상시 · 성 안에서 평상복 휴식 중</span>
+    </div>
+
+    <div class="canvas-viewport fit-mode" id="viewport">
+      <canvas id="hqCanvas" width="1920" height="1080"></canvas>
+    </div>
+
+    <form class="cmd-bar" id="cmdForm">
+      <input id="cmdInput" type="text" value="쿠파스 상품 수집 버그(15m 기행종 + 60m 초대형 거인) 토벌해줘" placeholder="엘빈에게 토벌시킬 업무(거인)를 입력하세요...">
+      <button class="btn btn-brass" type="submit">⚔ 거인 토벌 출격 (입체기동 + 초대형 거인)</button>
+      <button class="btn btn-danger" type="button" id="failToggleBtn">⚫ 갑옷·기행종 차단 (적·흑색 신호탄)</button>
+    </form>
+  </section>
+
+  <aside class="drawer" id="infoDrawer">
+    <article class="paper" id="v2-live-api-panel">
+      <h3>V2 실시간 지휘소 연동</h3>
+      <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.4rem;">
+        <select id="liveProjectSelect" style="flex:1;min-width:120px;padding:0.25rem;border-radius:6px;border:1px solid #9a8866;background:#fbf7ea;color:#1d261f;"></select>
+        <button type="button" class="btn" id="liveRefreshBtn" style="padding:0.25rem 0.5rem;">새로고침</button>
+      </div>
+      <div id="liveSummaryBox" style="font-size:0.78rem;line-height:1.4;color:#27352c;">토큰 연결 확인 중...</div>
+      <div id="liveRunsBox" style="margin-top:0.35rem;font-size:0.74rem;color:#3c4b41;"></div>
+    </article>
+    <article class="paper">
+      <h3 id="infoTitle"></h3>
+      <p id="infoDesc"></p>
+      <p><strong>성 안 ↔ 토벌 동선:</strong> <span id="infoFlow"></span></p>
+      <div class="mini-sprites">
+        <img src="/sprites/erwin.png" alt="엘빈">
+        <img src="/sprites/levi.png" alt="리바이">
+        <img src="/sprites/hange.png" alt="한지">
+        <img src="/sprites/armin.png" alt="아르민">
+        <img src="/sprites/eren.png" alt="에렌">
+        <img src="/sprites/mikasa.png" alt="미카사">
+      </div>
+    </article>
+    <article class="paper">
+      <h3>실시간 작전 · 신호탄 로그</h3>
+      <div class="log-list" id="logList"></div>
+    </article>
+  </aside>
+
+  <script>
+    const spriteUrls = {
+      // 아군 캐릭터 (우리 직접 배치 전용 투명 픽셀 스프라이트)
+      erwin: "/sprites/erwin.png",
+      levi: "/sprites/levi.png",
+      hange: "/sprites/hange.png",
+      armin: "/sprites/armin.png",
+      moblit: "/sprites/moblit.png",
+      jean: "/sprites/jean.png",
+      sasha: "/sprites/sasha.png",
+      connie: "/sprites/connie.png",
+      petra: "/sprites/petra.png",
+      eren: "/sprites/eren.png",
+      mikasa: "/sprites/mikasa.png",
+      reiner: "/sprites/reiner.png",
+      historia: "/sprites/historia.png",
+      ymir: "/sprites/ymir.png",
+      // 100% 무인(사람 0명!) 고퀄리티 실물 배경 5종
+      bgScoutYard: "/sprites/scout-yard.webp",
+      bgVillage: "/sprites/village.webp",
+      bgCadetField: "/sprites/cadet-field.webp",
+      bgPlazaEmpty: "/sprites/plaza-empty.webp",
+      bgForestOutpost: "/sprites/forest-outpost.webp"
+    };
+    const images = {};
+    Object.entries(spriteUrls).forEach(([k, url]) => {
+      const img = new Image();
+      img.src = url;
+      images[k] = img;
+    });
+
+    // 5종 시안 — 전부 사람 0명 무인 실물 16-bit 원화!
+    const CONCEPTS = [
+      {
+        id: "scout_yard",
+        short: "시안 1 · 조사병단 사령부 연병장 ★",
+        sub: "무인 원화 · 50m 월 마리아 + 자유의 날개 본부",
+        bgKey: "bgScoutYard",
+        wallTopY: 165, // 배경 속 실제 50m 거대 성벽 꼭대기 Y (초대형 거인이 여기를 움켜잡고 등장!)
+        title: "시안 1 · 조사병단 사령부 연병장 (50m 월 마리아 성벽 · 무인 원화)",
+        desc: "사람이 한 명도 없는 순수 16-bit 무인 원화입니다. 정면 조사병단 본부(자유의 날개 깃발), 좌측 초경질 칼날 대장간, 우측 원정 마구간·천막, 그리고 뒤편 거대한 50m 월 마리아 성벽 너머로 초대형 거인이 솟아오릅니다.",
+        flow: "평상시: 연병장·대장간 평상복 대기 → 출격 시: 성벽 너머 60m 초대형 거인 & 연병장 15m 거인 출현 → 입체기동 와이어·리바이 회전 베기로 목덜미 토벌!",
+        zones: {
+          command: { x: 960, y: 540, label: "조사병단 본부 · 엘빈 지휘소" },
+          townHome: { x: 420, y: 840, label: "연병장 서측 · 평상복 휴식지" },
+          basement: { x: 1520, y: 740, label: "원정 천막·마구간 (기억·보급)" },
+          gate: { x: 960, y: 690, label: "중앙 계단 · 리바이 검수선" },
+          colossal: { x: 960, y: 165 },
+          titan1: { x: 540, y: 640 },
+          titan2: { x: 1410, y: 645 }
+        }
+      },
+      {
+        id: "shiganshina",
+        short: "시안 2 · 시간시나 구 광장 ★ (확정 기본)",
+        sub: "무인 원화 · 월 마리아 성벽 + 시계탑 + 수로",
+        bgKey: "bgVillage",
+        wallTopY: 158,
+        title: "시안 2 · 시간시나 구 시계탑 광장 (월 마리아 최남단 · 무인 원화)",
+        desc: "원작 1화의 시작점인 시간시나 구 무인 원화입니다. 위에 어색한 녹색 네모를 붙이지 않고 16:9 풀스크린 그대로 사용하며, 일 시키면 그림 속 실제 50m 월 마리아 성벽 너머로 초대형 거인이 고개를 내밀며 전투가 시작됩니다.",
+        flow: "평상시: 시계탑·광장 평상복 대기 → 출격 시: 월 마리아 너머 초대형 거인 + 광장 외곽 15m 기행종 침투 → 입체기동 토벌 후 귀환!",
+        zones: {
+          command: { x: 960, y: 575, label: "중앙 시계탑 · 엘빈 원탁" },
+          townHome: { x: 460, y: 830, label: "성벽 안 광장 · 평상복 휴게지" },
+          basement: { x: 1520, y: 785, label: "예거가 공방·지하실 (기억 원장)" },
+          gate: { x: 960, y: 735, label: "중앙 원형광장 · 리바이 검수소" },
+          colossal: { x: 960, y: 158 },
+          titan1: { x: 520, y: 620 },
+          titan2: { x: 1420, y: 615 }
+        }
+      },
+      {
+        id: "cadet_field",
+        short: "시안 3 · 104기 훈련장 & 벽 외 전선",
+        sub: "무인 원화 · 50m 방벽 + 입체기동 훈련 평원",
+        bgKey: "bgCadetField",
+        wallTopY: 220,
+        title: "시안 3 · 제104기 훈련병단 연병장 & 방벽 전선 (무인 원화)",
+        desc: "광활한 흙 연병장과 목조 입체기동 훈련 기구, 뒤편에 펼쳐진 거대한 50m 방벽이 한눈에 들어오는 100% 무인 야외 전장입니다. 대원들이 넓게 뛰어다니며 거인을 포위·토벌하기에 가장 시원한 구도입니다.",
+        flow: "평상시: 병영·훈련장 평상복 대기 → 출격 시: 방벽 너머 초대형 거인 & 평원 중앙 거인 2체 출현 → 전방위 입체기동 토벌!",
+        zones: {
+          command: { x: 340, y: 630, label: "병영 지휘소 · 엘빈 원탁" },
+          townHome: { x: 460, y: 865, label: "훈련장 남측 · 평상복 대기" },
+          basement: { x: 1620, y: 640, label: "훈련병단 깃발 · 한지 분석" },
+          gate: { x: 960, y: 800, label: "연병장 중앙 · 리바이 검수" },
+          colossal: { x: 1020, y: 220 },
+          titan1: { x: 640, y: 625 },
+          titan2: { x: 1360, y: 625 }
+        }
+      },
+      {
+        id: "plaza_hq",
+        short: "시안 4 · 성벽광장 사령부 본관",
+        sub: "무인 원화 · 대표님 승인 광장 + 돌다리 수로",
+        bgKey: "bgPlazaEmpty",
+        wallTopY: 225,
+        title: "시안 4 · 성벽광장 사령부 본관 & 돌다리 수로 (무인 원화)",
+        desc: "기존 대표님 지정 미술 기준 원화의 완전 무인(사람 0명) 버전입니다. 초록 깃발이 휘날리는 석조 본관, 수로 돌다리, 뒤편 50m 성벽 위에서 우리의 픽셀 대원들만 살아 움직입니다.",
+        flow: "평상시: 수로·돌다리·본관 앞 평상복 휴식 → 출격 시: 성벽 뒤 초대형 거인 + 광장 거인 출현 → 입체기동 토벌 & 검수!",
+        zones: {
+          command: { x: 1065, y: 605, label: "사령부 본관 현관 · 엘빈 지휘" },
+          townHome: { x: 430, y: 855, label: "큰 나무 광장 · 평상복 휴식" },
+          basement: { x: 1525, y: 745, label: "석조 다리 · 기억 보급로" },
+          gate: { x: 860, y: 745, label: "광장 중앙 · 리바이 검수선" },
+          colossal: { x: 1360, y: 225 },
+          titan1: { x: 560, y: 650 },
+          titan2: { x: 1450, y: 640 }
+        }
+      },
+      {
+        id: "forest_outpost",
+        short: "시안 5 · 거대나무 숲 전망 초소",
+        sub: "무인 원화 · 거목 전망대 (캐릭터 0명!)",
+        bgKey: "bgForestOutpost",
+        wallTopY: 360,
+        title: "시안 5 · 거대나무 숲 원정 전망 초소 (캐릭터 0명 무인 원화)",
+        desc: "이전 시안처럼 배경에 NPC가 그려져 있지 않은 100% 무인 거대나무 숲 초소입니다. 망원경 너머로 멀리 성벽 도시가 보이고, 거대한 침엽수 숲 사이로 거인이 출현하면 대원들이 전망대에서 뛰어내려 입체기동으로 토벌합니다.",
+        flow: "평상시: 목조 전망대 데크에서 평상복 관측 → 출격 시: 원거리 성벽/숲 거인 포착 → 전망대 발판에서 입체기동 급강하 토벌!",
+        zones: {
+          command: { x: 960, y: 780, label: "전망대 중앙 관측소 · 엘빈" },
+          townHome: { x: 450, y: 870, label: "서쪽 목조 데크 · 평상복 휴식" },
+          basement: { x: 1470, y: 815, label: "채집·관측 기록탁 · 한지" },
+          gate: { x: 960, y: 880, label: "전망대 출격갑판 · 리바이 검수" },
+          colossal: { x: 1180, y: 360 },
+          titan1: { x: 590, y: 640 },
+          titan2: { x: 1350, y: 635 }
+        }
+      }
+    ];
+
+    const canvas = document.getElementById("hqCanvas");
+    const ctx = canvas.getContext("2d");
+    const viewport = document.getElementById("viewport");
+    const tabsEl = document.getElementById("conceptTabs");
+    const logListEl = document.getElementById("logList");
+    const drawer = document.getElementById("infoDrawer");
+
+    let currentConcept = CONCEPTS[0];
+    let isPanMode = false;
+    let simPhase = "idle"; // idle | transforming | hunting | review | ready | blocked
+    let simTimer = 0;
+    let simTaskName = "";
+    let forceBlocked = false;
+    let tick = 0;
+    let screenShake = 0;
+    let flashAlpha = 0;
+
+    let lightningBolts = [];
+    let flares = [];
+    let slashFx = [];
+    let steamFx = [];
+    let sparkFx = [];
+    let gasFx = [];
+    let debrisFx = [];
+
+    const FIXED_SPRITE_H = 88;
+
+    // 우리 대원 8명 (전원 투명 픽셀 스프라이트 직접 배치!)
+    const agents = [
+      { id: "elvin",  idleSprite: "erwin",    combatSprite: "erwin",  name: "엘빈",   role: "총괄", x: 960,  y: 540, tx: 960,  ty: 540, facing: 1,  bubble: "성 안 대기", odm: false, anchors: [], targetTitan: null, trail: [], spin: 0 },
+      { id: "levi",   idleSprite: "levi",     combatSprite: "levi",   name: "리바이", role: "검증", x: 840,  y: 565, tx: 840,  ty: 565, facing: 1,  bubble: "홍차 타임", odm: false, anchors: [], targetTitan: 0,    trail: [], spin: 0 },
+      { id: "hange",  idleSprite: "hange",    combatSprite: "hange",  name: "한지",   role: "분석", x: 1080, y: 565, tx: 1080, ty: 565, facing: -1, bubble: "거인 연구 기록", odm: false, anchors: [], targetTitan: null, trail: [], spin: 0 },
+      { id: "armin",  idleSprite: "armin",    combatSprite: "armin",  name: "아르민", role: "전략", x: 1170, y: 590, tx: 1170, ty: 590, facing: -1, bubble: "작전도 검토", odm: false, anchors: [], targetTitan: null, trail: [], spin: 0 },
+      { id: "jean",   idleSprite: "jean",     combatSprite: "reiner", name: "장",     role: "개발", x: 320,  y: 840, tx: 320,  ty: 840, facing: 1,  bubble: "평상복 휴식", odm: false, anchors: [], targetTitan: 0,    trail: [], spin: 0 },
+      { id: "sasha",  idleSprite: "sasha",    combatSprite: "petra",  name: "사샤",   role: "테스트", x: 420, y: 860, tx: 420,  ty: 860, facing: -1, bubble: "감자 먹는 중", odm: false, anchors: [], targetTitan: 1,    trail: [], spin: 0 },
+      { id: "connie", idleSprite: "connie",   combatSprite: "eren",   name: "에렌",   role: "선봉", x: 520,  y: 845, tx: 520,  ty: 845, facing: 1,  bubble: "성 안 대기", odm: false, anchors: [], targetTitan: 2,    trail: [], spin: 0 },
+      { id: "mikasa", idleSprite: "historia", combatSprite: "mikasa", name: "미카사", role: "정예", x: 615,  y: 855, tx: 615,  ty: 855, facing: -1, bubble: "휴식 중", odm: false, anchors: [], targetTitan: 2,    trail: [], spin: 0 }
+    ];
+
+    // 실제 진격의 거인 3종:
+    // [0] 15m 기행종/무지성 거인 (또는 차단 시 갑옷 거인!)
+    // [1] 15m 무지성 거인 (테스트/검증 타겟)
+    // [2] 60m 초대형 거인 (성벽 너머에서 등장하는 보스 거인!)
+    const titans = [
+      { id: 0, kind: "aberrant", name: "15m 기행종 거인", x: 540, y: 640, hp: 100, maxHp: 100, alive: false, dying: 0, emerge: 0, scale: 1.08, hitFlash: 0 },
+      { id: 1, kind: "pure",     name: "12m 무지성 거인", x: 1410, y: 645, hp: 100, maxHp: 100, alive: false, dying: 0, emerge: 0, scale: 0.96, hitFlash: 0 },
+      { id: 2, kind: "colossal", name: "60m 초대형 거인", x: 960, y: 165, hp: 100, maxHp: 100, alive: false, dying: 0, emerge: 0, scale: 1.0,  hitFlash: 0 }
+    ];
+
+    function addLog(text) {
+      const div = document.createElement("div");
+      div.className = "log-item";
+      const ts = new Date().toTimeString().slice(0, 8);
+      div.textContent = `[${ts}] ${text}`;
+      logListEl.prepend(div);
+      while (logListEl.children.length > 24) logListEl.lastChild.remove();
+    }
+
+    function setStatus(text, kind = "") {
+      const el = document.getElementById("stageStatus");
+      el.textContent = text;
+      el.className = "mode-pill" + (kind ? " " + kind : "");
+    }
+
+    function selectConcept(concept) {
+      currentConcept = concept;
+      document.getElementById("stageTitle").textContent = concept.title;
+      document.getElementById("infoTitle").textContent = concept.title;
+      document.getElementById("infoDesc").textContent = concept.desc;
+      document.getElementById("infoFlow").textContent = concept.flow;
+      Array.from(tabsEl.children).forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.id === concept.id);
+      });
+      titans[0].x = concept.zones.titan1.x; titans[0].y = concept.zones.titan1.y;
+      titans[1].x = concept.zones.titan2.x; titans[1].y = concept.zones.titan2.y;
+      titans[2].x = concept.zones.colossal.x; titans[2].y = concept.zones.colossal.y;
+      placeAgentsForPhase(true);
+    }
+
+    function placeAgentsForPhase(snap = false) {
+      const z = currentConcept.zones;
+      const [elvin, levi, hange, armin, jean, sasha, connie, mikasa] = agents;
+      agents.forEach(a => { a.anchors = []; a.spin = 0; });
+
+      if (simPhase === "idle") {
+        titans.forEach(t => { t.alive = false; t.dying = 0; t.hp = 100; t.emerge = 0; });
+        agents.forEach(a => { a.odm = false; a.trail = []; });
+        elvin.tx = z.command.x; elvin.ty = z.command.y; elvin.bubble = "성 안 대기 (평상복)";
+        levi.tx = z.command.x - 110; levi.ty = z.command.y + 22; levi.bubble = "홍차 타임";
+        hange.tx = z.command.x + 110; hange.ty = z.command.y + 22; hange.bubble = "연구 정리";
+        armin.tx = z.command.x + 205; armin.ty = z.command.y + 42; armin.bubble = "지도 검토";
+        jean.tx = z.townHome.x - 115; jean.ty = z.townHome.y; jean.bubble = "평상복 휴식";
+        sasha.tx = z.townHome.x - 20; sasha.ty = z.townHome.y + 18; sasha.bubble = "감자 먹는 중";
+        connie.tx = z.townHome.x + 80; connie.ty = z.townHome.y + 4; connie.bubble = "성 안 대기";
+        mikasa.tx = z.townHome.x + 175; mikasa.ty = z.townHome.y + 14; mikasa.bubble = "평상복";
+      } else if (simPhase === "transforming") {
+        agents.forEach(a => { a.odm = false; });
+        elvin.tx = z.command.x; elvin.ty = z.command.y; elvin.bubble = "⚡ 거인 출현!! 전원 입체기동 장착!";
+        levi.tx = z.gate.x - 110; levi.ty = z.gate.y; levi.bubble = "블레이드 장전 완료";
+        hange.tx = z.basement.x; hange.ty = z.basement.y; hange.bubble = "거인 종별 식별 중!";
+        armin.tx = z.command.x + 135; armin.ty = z.command.y + 25; armin.bubble = "목덜미 공략 루트 산출!";
+        jean.tx = z.gate.x - 180; jean.ty = z.gate.y + 60; jean.bubble = "입체기동 장착!";
+        sasha.tx = z.gate.x - 60; sasha.ty = z.gate.y + 72; sasha.bubble = "가스 압력 최대!";
+        connie.tx = z.gate.x + 65; connie.ty = z.gate.y + 60; connie.bubble = "구축해주마!!";
+        mikasa.tx = z.gate.x + 185; mikasa.ty = z.gate.y + 68; mikasa.bubble = "전투 준비 완료";
+      } else if (simPhase === "hunting") {
+        elvin.odm = true; elvin.tx = z.command.x; elvin.ty = z.command.y + 20; elvin.bubble = "심장을 바쳐라!! 목덜미를 베어라!";
+        hange.odm = false; hange.tx = z.basement.x; hange.ty = z.basement.y; hange.bubble = "전투·증기 데이터 기록!";
+        armin.odm = false; armin.tx = z.command.x + 140; armin.ty = z.command.y + 35; armin.bubble = "초대형 거인 증기 경계!";
+        levi.odm = true; levi.bubble = "회전 베기!! 목덜미 절단!";
+        jean.odm = true; jean.bubble = "입체기동! 발목 제압!";
+        sasha.odm = true; sasha.bubble = "우측 거인 포위!";
+        connie.odm = true; connie.bubble = "초대형 거인 목덜미 돌격!";
+        mikasa.odm = true; mikasa.bubble = "쌍칼날 X참격!!";
+      } else if (simPhase === "review") {
+        elvin.odm = true; levi.odm = true; hange.odm = false; armin.odm = false;
+        jean.odm = true; sasha.odm = true; connie.odm = true; mikasa.odm = true;
+        elvin.tx = z.command.x; elvin.ty = z.command.y; elvin.bubble = "거인 전멸 확인! 검수 개시";
+        levi.tx = z.gate.x; levi.ty = z.gate.y; levi.bubble = "해시·테스트 최종 검수 중";
+        hange.tx = z.basement.x; hange.ty = z.basement.y; hange.bubble = "기억 원장 기록 완료";
+        armin.tx = z.command.x + 135; armin.ty = z.command.y + 24; armin.bubble = "보고서 정리 중";
+        jean.tx = z.gate.x - 135; jean.ty = z.gate.y + 30; jean.bubble = "토벌 증거 제출!";
+        sasha.tx = z.gate.x + 135; sasha.ty = z.gate.y + 30; sasha.bubble = "cargo test PASS!";
+        connie.tx = z.townHome.x; connie.ty = z.townHome.y; connie.bubble = "가스 보급 완료";
+        mikasa.tx = z.townHome.x + 115; mikasa.ty = z.townHome.y + 10; mikasa.bubble = "귀환 완료";
+      } else if (simPhase === "ready") {
+        titans.forEach(t => { t.alive = false; t.dying = 0; });
+        agents.forEach(a => { a.odm = false; a.trail = []; });
+        elvin.tx = z.command.x; elvin.ty = z.command.y; elvin.bubble = "토벌 완료! 대표 최종 승인 대기";
+        levi.tx = z.gate.x; levi.ty = z.gate.y; levi.bubble = "검수 PASS (승인 대기)";
+        hange.tx = z.basement.x; hange.ty = z.basement.y; hange.bubble = "지하실 아카이브 저장";
+        armin.tx = z.command.x + 145; armin.ty = z.command.y + 25; armin.bubble = "안전 확인 완료";
+        jean.tx = z.townHome.x - 115; jean.ty = z.townHome.y; jean.bubble = "평상복 복귀! 수고!";
+        sasha.tx = z.townHome.x - 20; sasha.ty = z.townHome.y + 18; sasha.bubble = "고기 먹자!!";
+        connie.tx = z.townHome.x + 80; connie.ty = z.townHome.y + 4; connie.bubble = "성 안 휴식";
+        mikasa.tx = z.townHome.x + 175; mikasa.ty = z.townHome.y + 14; mikasa.bubble = "평상복 대기";
+      } else if (simPhase === "blocked") {
+        elvin.odm = true; levi.odm = true;
+        elvin.tx = z.command.x; elvin.ty = z.command.y; elvin.bubble = "⚫ 흑색 신호탄! 갑옷 거인(차단) 감지!";
+        levi.tx = z.gate.x - 95; levi.ty = z.gate.y; levi.bubble = "경질화 방어! 자동 병합 중단!";
+        hange.tx = z.basement.x; hange.ty = z.basement.y; hange.bubble = "실패 로그 원장 보존";
+        armin.tx = z.command.x + 135; armin.ty = z.command.y + 25; armin.bubble = "대표 판단 요청!";
+        jean.tx = z.gate.x - 190; jean.ty = z.gate.y + 65; jean.bubble = "후퇴! 대책 필요!";
+        sasha.tx = z.gate.x + 145; sasha.ty = z.gate.y + 65; sasha.bubble = "경계 태세 유지";
+        connie.tx = z.townHome.x; connie.ty = z.townHome.y; connie.bubble = "대기";
+        mikasa.tx = z.townHome.x + 110; mikasa.ty = z.townHome.y + 12; mikasa.bubble = "엄호 중";
+      }
+
+      if (snap) agents.forEach(a => { a.x = a.tx; a.y = a.ty; });
+    }
+
+    function spawnLightning(x, targetY) {
+      const pts = [];
+      let cx = x + (Math.random() - 0.5) * 90;
+      const steps = 11;
+      for (let i = 0; i <= steps; i++) {
+        const y = (targetY / steps) * i;
+        pts.push({ x: cx + (i === steps ? 0 : (Math.random() - 0.5) * 65), y });
+      }
+      lightningBolts.push({ pts, life: 28, maxLife: 28 });
+      flashAlpha = 0.72;
+      screenShake = 18;
+      spawnSteam(x, targetY, 26, 2.2);
+    }
+
+    function spawnFlare(color, x, y) {
+      for (let i = 0; i < 48; i++) {
+        flares.push({
+          x: x + (Math.random() - 0.5) * 28,
+          y: y - 48,
+          vx: (Math.random() - 0.5) * 1.4 + 0.35,
+          vy: -3.2 - Math.random() * 3.8,
+          r: 7 + Math.random() * 11,
+          life: 135 + Math.random() * 65,
+          maxLife: 200,
+          color
+        });
+      }
+    }
+
+    function spawnSteam(x, y, count = 16, speedMul = 1.0) {
+      for (let i = 0; i < count; i++) {
+        steamFx.push({
+          x: x + (Math.random() - 0.5) * 110,
+          y: y - Math.random() * 90,
+          vx: (Math.random() - 0.5) * 1.6 * speedMul,
+          vy: (-1.1 - Math.random() * 2.2) * speedMul,
+          r: 14 + Math.random() * 24,
+          life: 65 + Math.random() * 55,
+          maxLife: 120
+        });
+      }
+    }
+
+    function spawnSparks(x, y, color = "#fff4c2", count = 10) {
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 2.2 + Math.random() * 5.5;
+        sparkFx.push({
+          x, y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          life: 16 + Math.random() * 14,
+          color
+        });
+      }
+    }
+
+    function startMission(taskText, blockedMode = false) {
+      simTaskName = taskText.trim() || "15m 기행종 거인 토벌";
+      forceBlocked = blockedMode;
+      simPhase = "transforming";
+      simTimer = 0;
+
+      // 거인 3체 세팅: 차단 시나리오는 '갑옷 거인' 출현!
+      titans[0].kind = blockedMode ? "armored" : "aberrant";
+      titans[0].name = blockedMode ? "15m 갑옷 거인 (차단 경보)" : `15m 기행종 · ${simTaskName.slice(0, 10)}`;
+      titans[0].hp = 100; titans[0].alive = true; titans[0].dying = 0; titans[0].emerge = 0;
+
+      titans[1].kind = "pure";
+      titans[1].name = "12m 무지성 거인 (테스트)";
+      titans[1].hp = 100; titans[1].alive = true; titans[1].dying = 0; titans[1].emerge = 0;
+
+      titans[2].kind = "colossal";
+      titans[2].name = "60m 초대형 거인 (성벽 위협)";
+      titans[2].hp = 100; titans[2].alive = true; titans[2].dying = 0; titans[2].emerge = 0;
+
+      spawnLightning(titans[2].x, titans[2].y + 20);
+      setTimeout(() => spawnLightning(titans[0].x, titans[0].y - 50), 220);
+      setTimeout(() => spawnLightning(titans[1].x, titans[1].y - 50), 420);
+
+      setStatus(`⚡ 거인화 번개 포착! 입체기동 장착 & 출격 준비 (${simTaskName.slice(0, 18)})`, "combat");
+      addLog(`⚡ 황금 거인화 번개! 성벽 너머 60m 초대형 거인 & ${blockedMode ? "15m 갑옷 거인" : "15m 기행종"} 출현!`);
+      placeAgentsForPhase(false);
+    }
+
+    function returnToTown() {
+      simPhase = "idle";
+      simTimer = 0;
+      setStatus("평상시 · 성 안에서 평상복 휴식 중", "");
+      addLog("전 대원 성 안 귀환 → 입체기동 해제 후 평상복 휴식 모드");
+      placeAgentsForPhase(false);
+    }
+
+    function updateSim() {
+      tick++;
+      if (screenShake > 0) screenShake *= 0.88;
+      if (screenShake < 0.3) screenShake = 0;
+      if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - 0.035);
+
+      // 거인 등장/증기/소멸 애니메이션 업데이트
+      titans.forEach(t => {
+        if (t.alive && t.emerge < 1) t.emerge = Math.min(1, t.emerge + 0.025);
+        if (t.hitFlash > 0) t.hitFlash--;
+        if (t.alive && t.kind === "colossal" && tick % 7 === 0) {
+          spawnSteam(t.x + (Math.random() - 0.5) * 260, t.y - 30, 2, 0.8);
+        }
+        if (t.alive && t.kind !== "colossal" && tick % 24 === 0) {
+          spawnSteam(t.x, t.y - 120, 1, 0.5);
+        }
+        if (t.dying > 0) {
+          t.dying++;
+          if (t.dying % 3 === 0) spawnSteam(t.x, t.y - (t.kind === "colossal" ? 40 : 110), 4, 1.3);
+          if (t.dying > 72) { t.alive = false; t.dying = 0; }
+        }
+      });
+
+      // 입체기동 전투 궤적 — 실제 진격거식 쌍와이어 + 고속 곡선 돌입 + 목덜미 참격!
+      if (simPhase === "hunting") {
+        const fighters = [
+          { agent: agents[1], titanIdx: 0, speed: 0.095, rx: 175, ry: 95, isLevi: true },  // 리바이 회전 베기!
+          { agent: agents[4], titanIdx: 0, speed: 0.068, rx: 195, ry: 105, isLevi: false }, // 장
+          { agent: agents[5], titanIdx: 1, speed: 0.074, rx: 185, ry: 95, isLevi: false },  // 사샤
+          { agent: agents[6], titanIdx: 2, speed: 0.064, rx: 280, ry: 110, isLevi: false }, // 에렌 -> 초대형 거인!
+          { agent: agents[7], titanIdx: 2, speed: 0.088, rx: 245, ry: 100, isLevi: true }   // 미카사 -> 초대형 거인!
+        ];
+        fighters.forEach((f, idx) => {
+          const a = f.agent;
+          const t = titans[f.titanIdx];
+          if (!t || !t.alive || t.dying > 0) {
+            a.anchors = [];
+            return;
+          }
+          const isColossal = t.kind === "colossal";
+          const centerY = isColossal ? (t.y - 45) : (t.y - 145);
+          const ang = tick * f.speed + idx * 1.65;
+          const swoop = Math.sin(tick * 0.12 + idx) * 34;
+
+          a.tx = t.x + Math.cos(ang) * (f.rx + swoop);
+          a.ty = centerY + Math.sin(ang * 1.2) * f.ry;
+          a.spin = f.isLevi ? (tick * 0.42) : 0;
+
+          // 쌍와이어 앵커: 1줄은 거인 어깨/목, 1줄은 성벽 상단 또는 거인 반대쪽 어깨!
+          const anchor1 = isColossal
+            ? { x: t.x - 135, y: t.y - 60 }
+            : { x: t.x - 42, y: t.y - 175 };
+          const anchor2 = isColossal
+            ? { x: t.x + 135, y: t.y - 60 }
+            : { x: t.x + 42, y: t.y - 175 };
+          a.anchors = [anchor1, anchor2];
+
+          // 고압 가스 분사 제트 파티클
+          if (tick % 2 === 0) {
+            gasFx.push({
+              x: a.x - a.facing * 12,
+              y: a.y - 30,
+              vx: -a.facing * (2.2 + Math.random() * 2.4) + (Math.random() - 0.5),
+              vy: 0.4 + (Math.random() - 0.5) * 1.4,
+              r: 5 + Math.random() * 5,
+              life: 18
+            });
+          }
+          // 고속 잔상 기록
+          a.trail.push({ x: a.x, y: a.y, facing: a.facing, alpha: 0.55 });
+          if (a.trail.length > 6) a.trail.shift();
+
+          // 목덜미 참격 이펙트!
+          if ((tick + idx * 19) % 24 === 0 && t.hp > 0) {
+            const napeX = t.x + (Math.random() - 0.5) * (isColossal ? 90 : 34);
+            const napeY = isColossal ? (t.y - 55) : (t.y - 172);
+            slashFx.push({
+              x: napeX,
+              y: napeY,
+              life: 18,
+              maxLife: 18,
+              ang: (Math.random() - 0.5) * 1.6,
+              isSpin: f.isLevi
+            });
+            spawnSparks(napeX, napeY, f.isLevi ? "#8ef8ff" : "#ffe9a6", 12);
+            spawnSteam(napeX, napeY, 6, 1.2);
+            t.hitFlash = 6;
+            screenShake = Math.max(screenShake, f.isLevi ? 7 : 4);
+          }
+        });
+      } else {
+        agents.forEach(a => { if (a.trail.length > 0) a.trail.shift(); });
+      }
+
+      // 에이전트 이동
+      for (const a of agents) {
+        const dx = a.tx - a.x;
+        const dy = a.ty - a.y;
+        const dist = Math.hypot(dx, dy);
+        const speed = a.odm ? 11.5 : 3.8;
+        if (dist > 2.5) {
+          if (Math.abs(dx) > 0.6) a.facing = dx > 0 ? 1 : -1;
+          a.x += (dx / dist) * Math.min(speed, dist);
+          a.y += (dy / dist) * Math.min(speed, dist);
+          a.walking = true;
+        } else {
+          a.walking = false;
+        }
+      }
+
+      // 상태 전환 타임라인
+      if (simPhase === "transforming") {
+        simTimer++;
+        if (simTimer === 28) {
+          spawnFlare("#42e385", currentConcept.zones.command.x, currentConcept.zones.command.y);
+          addLog("🟢 녹색 신호탄 발사! (전 대원 입체기동 전개 · 거인 토벌 개시)");
+        }
+        if (simTimer > 105) {
+          simPhase = "hunting";
+          simTimer = 0;
+          setStatus("⚔ 2단계 · 입체기동 전개! 초대형 거인·15m 거인 목덜미 토벌 중", "combat");
+          addLog("⚔ 리바이 회전 베기 & 미카사·에렌·장·사샤 입체기동 목덜미 타격 개시!");
+          placeAgentsForPhase(false);
+        }
+      } else if (simPhase === "hunting") {
+        simTimer++;
+        if (!forceBlocked) {
+          titans[0].hp = Math.max(0, 100 - Math.floor((simTimer / 195) * 100));
+          titans[1].hp = Math.max(0, 100 - Math.floor((simTimer / 185) * 100));
+          titans[2].hp = Math.max(0, 100 - Math.floor((simTimer / 230) * 100));
+          titans.forEach(t => {
+            if (t.hp === 0 && t.alive && t.dying === 0) {
+              t.dying = 1;
+              screenShake = 14;
+              spawnSteam(t.x, t.y - 60, 32, 1.5);
+              addLog(`💥 ${t.name} 목덜미 절단 성공! 고온 증기로 증발 소멸 중!`);
+            }
+          });
+          if (simTimer > 275) {
+            simPhase = "review";
+            simTimer = 0;
+            setStatus("🛡 3단계 · 거인 전멸! 리바이 병장 최종 검수 진행 중", "combat");
+            addLog("🛡 모든 거인 토벌 완료 → 리바이 병장 해시·테스트 최종 검수 진입");
+            placeAgentsForPhase(false);
+          }
+        } else {
+          titans[0].hp = Math.max(62, 100 - Math.floor((simTimer / 160) * 38));
+          if (simTimer > 135) {
+            simPhase = "blocked";
+            setStatus("⚫ 차단됨 · 갑옷 거인(테스트 실패) 감지 — 적·흑색 신호탄 발사 (자동 병합 금지)", "alert");
+            spawnFlare("#e83e3e", titans[0].x, titans[0].y - 120);
+            spawnFlare("#1e1e24", currentConcept.zones.command.x, currentConcept.zones.command.y);
+            addLog("⚫ 흑색·적색 신호탄 발사! 갑옷 거인 경질화(테스트 실패) → 자동 병합 차단, 대표 판단 대기!");
+            placeAgentsForPhase(false);
+          }
+        }
+      } else if (simPhase === "review") {
+        simTimer++;
+        if (simTimer > 140) {
+          simPhase = "ready";
+          setStatus("🟢 토벌 완료 · Merge Queue 승인 대기 (전 대원 평상복 귀환)", "combat");
+          spawnFlare("#42e385", currentConcept.zones.gate.x, currentConcept.zones.gate.y);
+          addLog("🟢 검수 PASS! Merge Queue 등록 완료(사람 승인 대기) → 성 안 평상복 복귀!");
+          placeAgentsForPhase(false);
+        }
+      }
+
+      // 파티클 업데이트
+      lightningBolts.forEach(b => b.life--);
+      lightningBolts = lightningBolts.filter(b => b.life > 0);
+      flares.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy *= 0.985; p.r += 0.14; p.life--; });
+      flares = flares.filter(p => p.life > 0);
+      slashFx.forEach(s => s.life--);
+      slashFx = slashFx.filter(s => s.life > 0);
+      steamFx.forEach(s => { s.x += s.vx; s.y += s.vy; s.r += 0.24; s.life--; });
+      steamFx = steamFx.filter(s => s.life > 0);
+      sparkFx.forEach(s => { s.x += s.vx; s.y += s.vy; s.vy += 0.18; s.life--; });
+      sparkFx = sparkFx.filter(s => s.life > 0);
+      gasFx.forEach(g => { g.x += g.vx; g.y += g.vy; g.r += 0.35; g.life--; });
+      gasFx = gasFx.filter(g => g.life > 0);
+    }
+
+    // =========================================================================
+    // 진짜 진격의 거인 아트워크 렌더러 (네모 박스 금지! 해부학·근섬유·경질화·표정·증기)
+    // =========================================================================
+
+    function drawColossalTitan(t) {
+      if (!t.alive) return;
+      const wallY = t.y;
+      const emerge = t.emerge;
+      const dieFade = t.dying > 0 ? Math.max(0, 1 - t.dying / 70) : 1;
+      const riseOffset = (1 - emerge) * 210 + (t.dying > 0 ? t.dying * 2.2 : 0);
+      const breath = Math.sin(tick * 0.05) * 5;
+      const cx = t.x;
+
+      ctx.save();
+      ctx.globalAlpha = dieFade;
+
+      // 1) 성벽 상단까지만 보이도록 정교하게 클리핑 (실제 성벽 뒤에서 솟아오르는 연출!)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, 1920, wallY + 8);
+      ctx.clip();
+
+      const ty = wallY + riseOffset + breath;
+
+      // 거대 증기 후광 (뒤쪽 붉은 열기 + 백색 증기)
+      const aura = ctx.createRadialGradient(cx, ty - 60, 20, cx, ty - 60, 320);
+      aura.addColorStop(0, "rgba(255, 225, 205, 0.55)");
+      aura.addColorStop(0.45, "rgba(210, 65, 45, 0.24)");
+      aura.addColorStop(1, "rgba(210, 65, 45, 0)");
+      ctx.fillStyle = aura;
+      ctx.beginPath(); ctx.arc(cx, ty - 60, 320, 0, Math.PI * 2); ctx.fill();
+
+      // 거대 어깨 & 승모근 (노출된 붉은 근섬유 + 흰 근막 띠)
+      const muscleGrad = ctx.createLinearGradient(cx, ty - 160, cx, ty + 20);
+      muscleGrad.addColorStop(0, t.hitFlash > 0 ? "#ff9e8f" : "#c7342b");
+      muscleGrad.addColorStop(0.5, "#9c221d");
+      muscleGrad.addColorStop(1, "#5c110f");
+      ctx.fillStyle = muscleGrad;
+      ctx.strokeStyle = "#2b0908";
+      ctx.lineWidth = 4;
+
+      ctx.beginPath();
+      ctx.moveTo(cx - 290, ty + 30);
+      ctx.bezierCurveTo(cx - 270, ty - 55, cx - 165, ty - 95, cx - 82, ty - 95);
+      ctx.lineTo(cx + 82, ty - 95);
+      ctx.bezierCurveTo(cx + 165, ty - 95, cx + 270, ty - 55, cx + 290, ty + 30);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 어깨 붉은 근섬유 결 & 흰 힘줄 스트라이프
+      ctx.strokeStyle = "rgba(245, 218, 200, 0.52)";
+      ctx.lineWidth = 4;
+      for (let side of [-1, 1]) {
+        for (let i = 0; i < 6; i++) {
+          ctx.beginPath();
+          ctx.moveTo(cx + side * (55 + i * 16), ty - 90 + i * 8);
+          ctx.quadraticCurveTo(cx + side * (130 + i * 22), ty - 55 + i * 10, cx + side * (220 + i * 10), ty + 18);
+          ctx.stroke();
+        }
+      }
+      // 쇄골 골격 라인
+      ctx.strokeStyle = "#e8d3be";
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(cx - 190, ty - 18);
+      ctx.quadraticCurveTo(cx - 75, ty - 34, cx - 12, ty - 12);
+      ctx.moveTo(cx + 190, ty - 18);
+      ctx.quadraticCurveTo(cx + 75, ty - 34, cx + 12, ty - 12);
+      ctx.stroke();
+
+      // 굵은 목 근섬유 (흉쇄유돌근)
+      ctx.fillStyle = "#a82620";
+      ctx.strokeStyle = "#2b0908";
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(cx - 62, ty - 82);
+      ctx.lineTo(cx - 52, ty - 148);
+      ctx.lineTo(cx + 52, ty - 148);
+      ctx.lineTo(cx + 62, ty - 82);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // 목 힘줄 세로 결
+      ctx.strokeStyle = "#f0dac6";
+      ctx.lineWidth = 3;
+      [-34, -18, 0, 18, 34].forEach(ox => {
+        ctx.beginPath(); ctx.moveTo(cx + ox, ty - 142); ctx.lineTo(cx + ox * 1.15, ty - 75); ctx.stroke();
+      });
+
+      // 초대형 거인 머리 (피부 없는 붉은 두개골 근육 + 흰 광대/턱 힘줄!)
+      const headY = ty - 196;
+      ctx.fillStyle = t.hitFlash > 0 ? "#ffb0a3" : "#bd2e26";
+      ctx.strokeStyle = "#260706";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(cx - 64, headY - 8);
+      ctx.bezierCurveTo(cx - 70, headY - 76, cx - 38, headY - 105, cx, headY - 106);
+      ctx.bezierCurveTo(cx + 38, headY - 105, cx + 70, headY - 76, cx + 64, headY - 8);
+      ctx.bezierCurveTo(cx + 58, headY + 42, cx + 38, headY + 68, cx, headY + 72);
+      ctx.bezierCurveTo(cx - 38, headY + 68, cx - 58, headY + 42, cx - 64, headY - 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 이마·두정 근섬유 결
+      ctx.strokeStyle = "rgba(84, 15, 12, 0.72)";
+      ctx.lineWidth = 2.5;
+      for (let i = -42; i <= 42; i += 12) {
+        ctx.beginPath();
+        ctx.moveTo(cx + i, headY - 96);
+        ctx.quadraticCurveTo(cx + i * 1.1, headY - 62, cx + i * 0.9, headY - 36);
+        ctx.stroke();
+      }
+      // 흰 힘줄 광대/턱 띠 (초대형 거인의 시그니처!)
+      ctx.fillStyle = "#e6d2be";
+      ctx.beginPath();
+      ctx.moveTo(cx - 60, headY - 8);
+      ctx.quadraticCurveTo(cx - 32, headY + 2, cx - 18, headY + 18);
+      ctx.lineTo(cx - 28, headY + 46);
+      ctx.quadraticCurveTo(cx - 52, headY + 28, cx - 60, headY - 8);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(cx + 60, headY - 8);
+      ctx.quadraticCurveTo(cx + 32, headY + 2, cx + 18, headY + 18);
+      ctx.lineTo(cx + 28, headY + 46);
+      ctx.quadraticCurveTo(cx + 52, headY + 28, cx + 60, headY - 8);
+      ctx.fill();
+
+      // 깊게 패인 눈구멍 + 매섭고 작은 빛나는 눈동자
+      ctx.fillStyle = "#1c0807";
+      ctx.beginPath(); ctx.ellipse(cx - 25, headY - 22, 17, 10, 0.14, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(cx + 25, headY - 22, 17, 10, -0.14, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#f7eee1";
+      ctx.beginPath(); ctx.ellipse(cx - 24, headY - 21, 9, 5, 0.08, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(cx + 24, headY - 21, 9, 5, -0.08, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#211510";
+      ctx.beginPath(); ctx.arc(cx - 23, headY - 21, 3.6, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(cx + 23, headY - 21, 3.6, 0, Math.PI * 2); ctx.fill();
+
+      // 코 뼈/비강 구멍
+      ctx.fillStyle = "#3b0c0a";
+      ctx.beginPath();
+      ctx.moveTo(cx, headY - 12);
+      ctx.lineTo(cx - 8, headY + 6);
+      ctx.lineTo(cx + 8, headY + 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // 입술 없는 노출 치아 + 붉은 턱 근섬유 (소름 돋는 원작 디테일!)
+      ctx.fillStyle = "#2b0807";
+      ctx.beginPath();
+      ctx.roundRect(cx - 34, headY + 18, 68, 28, 7);
+      ctx.fill();
+      // 윗니 & 아랫니
+      ctx.fillStyle = "#f2e6d5";
+      ctx.strokeStyle = "#4d231b";
+      ctx.lineWidth = 1.4;
+      for (let i = 0; i < 8; i++) {
+        const tx = cx - 30 + i * 7.6;
+        ctx.fillRect(tx, headY + 20, 6.6, 11);
+        ctx.strokeRect(tx, headY + 20, 6.6, 11);
+        ctx.fillRect(tx, headY + 33, 6.6, 10);
+        ctx.strokeRect(tx, headY + 33, 6.6, 10);
+      }
+      // 턱 양옆 세로 근육 띠
+      ctx.strokeStyle = "#8a1b16";
+      ctx.lineWidth = 3;
+      [-40, -34, 34, 40].forEach(ox => {
+        ctx.beginPath(); ctx.moveTo(cx + ox, headY + 6); ctx.lineTo(cx + ox * 0.85, headY + 52); ctx.stroke();
+      });
+
+      ctx.restore(); // 클리핑 해제!
+
+      // 2) 성벽 꼭대기를 꽉 움켜쥔 거대한 두 손 (성벽 앞쪽으로 돌출되어 잡힘!)
+      if (emerge > 0.35) {
+        const handAlpha = Math.min(1, (emerge - 0.35) / 0.45) * dieFade;
+        ctx.save();
+        ctx.globalAlpha = handAlpha;
+        for (let side of [-1, 1]) {
+          const hx = cx + side * 245;
+          const hy = wallY + 4;
+          ctx.fillStyle = "#b82d25";
+          ctx.strokeStyle = "#2b0908";
+          ctx.lineWidth = 3.5;
+          // 손등 + 손가락 4개 마디가 성벽을 움켜쥔 형태
+          for (let f = 0; f < 4; f++) {
+            const fx = hx + (f - 1.5) * 20;
+            const fh = 38 + (f === 1 || f === 2 ? 12 : 0);
+            ctx.beginPath();
+            ctx.roundRect(fx - 8, hy - 10, 17, fh, 6);
+            ctx.fill();
+            ctx.stroke();
+            // 흰 힘줄 하이라이트
+            ctx.strokeStyle = "rgba(242, 222, 205, 0.55)";
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(fx, hy - 2); ctx.lineTo(fx, hy + fh - 16); ctx.stroke();
+            ctx.strokeStyle = "#2b0908"; ctx.lineWidth = 3.5;
+          }
+        }
+        ctx.restore();
+      }
+
+      // 초대형 거인 이름표 + HP 바 + 목덜미 조준점
+      if (t.dying === 0) {
+        drawTitanHud(cx, wallY - 235 + riseOffset, t, 220);
+        if (simPhase === "hunting") {
+          drawNapeReticle(cx, wallY - 58 + riseOffset, 22);
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawFieldTitan(t) {
+      if (!t.alive) return;
+      const isArmored = t.kind === "armored";
+      const isAberrant = t.kind === "aberrant";
+      const dieFade = t.dying > 0 ? Math.max(0, 1 - t.dying / 65) : 1;
+      const sc = t.scale * (0.45 + 0.55 * t.emerge);
+      const stride = Math.sin(tick * (isAberrant ? 0.14 : 0.08) + t.id * 2.1);
+      const sway = stride * (isAberrant ? 10 : 5);
+      const kneel = t.dying > 0 ? Math.min(55, t.dying * 1.4) : 0;
+
+      const x = Math.round(t.x + sway);
+      const y = Math.round(t.y + kneel);
+
+      ctx.save();
+      ctx.globalAlpha = dieFade;
+
+      // 바닥 그림자 + 위협 오라
+      ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+      ctx.beginPath(); ctx.ellipse(x, t.y + 14, 72 * sc, 20 * sc, 0, 0, Math.PI * 2); ctx.fill();
+      if (isArmored) {
+        ctx.strokeStyle = "rgba(255, 80, 60, 0.78)";
+        ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.ellipse(x, t.y + 14, (84 + Math.sin(tick * 0.2) * 8) * sc, 24 * sc, 0, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      ctx.translate(x, y);
+      ctx.scale(sc, sc);
+
+      // 팔레트: 일반/기행종(해부학적 살색+음영) vs 갑옷 거인(붉은 근섬유+백색 경질화 장갑!)
+      const baseColor = t.hitFlash > 0 ? "#ffd0c4" : (isArmored ? "#9e231e" : (isAberrant ? "#dfb299" : "#d9a98e"));
+      const shadeColor = isArmored ? "#661411" : "#9c6d56";
+      const armorColor = "#e6d8be";
+      const armorShade = "#b8a382";
+      const outline = "#231410";
+
+      // 1) 근육질 다리 (좌우 교차 보행)
+      const legL = stride * 12;
+      const legR = -stride * 12;
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = outline;
+
+      // 왼다리
+      ctx.fillStyle = shadeColor;
+      ctx.beginPath();
+      ctx.moveTo(-36, -96); ctx.quadraticCurveTo(-48, -48, -36 + legL * 0.4, 8);
+      ctx.lineTo(-10 + legL * 0.4, 8); ctx.quadraticCurveTo(-8, -46, -6, -96);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      // 오른다리
+      ctx.fillStyle = baseColor;
+      ctx.beginPath();
+      ctx.moveTo(6, -96); ctx.quadraticCurveTo(8, -46, 12 + legR * 0.4, 8);
+      ctx.lineTo(38 + legR * 0.4, 8); ctx.quadraticCurveTo(48, -48, 36, -96);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+
+      if (isArmored) {
+        // 정강이·허벅지 경질화 장갑판
+        ctx.fillStyle = armorColor;
+        ctx.beginPath(); ctx.roundRect(-40, -86, 28, 36, 6); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(12, -86, 28, 36, 6); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(-36 + legL * 0.3, -42, 24, 42, 5); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(14 + legR * 0.3, -42, 24, 42, 5); ctx.fill(); ctx.stroke();
+      }
+
+      // 2) 해부학적 상체 (역삼각형 흉곽 + 허리 + 쇄골·갈비뼈·복근 음영)
+      const torsoGrad = ctx.createLinearGradient(-56, -205, 56, -85);
+      torsoGrad.addColorStop(0, baseColor);
+      torsoGrad.addColorStop(1, shadeColor);
+      ctx.fillStyle = torsoGrad;
+      ctx.beginPath();
+      ctx.moveTo(-58, -196);
+      ctx.quadraticCurveTo(-64, -148, -40, -90);
+      ctx.lineTo(40, -90);
+      ctx.quadraticCurveTo(64, -148, 58, -196);
+      ctx.quadraticCurveTo(0, -214, -58, -196);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      if (isArmored) {
+        // 갑옷 거인 흉갑·복부 장갑판 (붉은 근육 틈새 노출!)
+        ctx.fillStyle = armorColor;
+        ctx.beginPath();
+        ctx.moveTo(-54, -196); ctx.lineTo(-4, -188); ctx.lineTo(-6, -150); ctx.lineTo(-46, -156); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(54, -196); ctx.lineTo(4, -188); ctx.lineTo(6, -150); ctx.lineTo(46, -156); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        // 복부 가로 장갑 3단
+        for (let r = 0; r < 3; r++) {
+          ctx.fillStyle = r % 2 === 0 ? armorColor : armorShade;
+          ctx.beginPath(); ctx.roundRect(-32 + r * 3, -144 + r * 17, 64 - r * 6, 13, 4); ctx.fill(); ctx.stroke();
+        }
+      } else {
+        // 일반/기행종 흉근·갈비뼈·복근 음영 디테일
+        ctx.strokeStyle = "rgba(92, 52, 38, 0.55)";
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-42, -182); ctx.quadraticCurveTo(-20, -172, -3, -180);
+        ctx.moveTo(42, -182); ctx.quadraticCurveTo(20, -172, 3, -180);
+        ctx.stroke();
+        // 갈비뼈 라인
+        for (let r = 0; r < 3; r++) {
+          ctx.beginPath();
+          ctx.moveTo(-42, -156 + r * 13); ctx.quadraticCurveTo(-22, -150 + r * 13, -10, -158 + r * 13);
+          ctx.moveTo(42, -156 + r * 13); ctx.quadraticCurveTo(22, -150 + r * 13, 10, -158 + r * 13);
+          ctx.stroke();
+        }
+        // 복근 중앙선
+        ctx.beginPath(); ctx.moveTo(0, -172); ctx.lineTo(0, -102); ctx.stroke();
+      }
+
+      // 3) 길고 위협적인 팔 + 손 (입체기동 대원을 잡으려 휘두르는 모션!)
+      const armSwing = Math.sin(tick * 0.11 + t.id) * 18;
+      ctx.strokeStyle = outline; ctx.lineWidth = 3.2;
+      for (let side of [-1, 1]) {
+        const lift = side === -1 ? armSwing : -armSwing;
+        ctx.fillStyle = side === -1 ? shadeColor : baseColor;
+        ctx.beginPath();
+        ctx.moveTo(side * 54, -194);
+        ctx.quadraticCurveTo(side * 86, -154 + lift * 0.5, side * 78, -90 + lift);
+        ctx.lineTo(side * 56, -86 + lift);
+        ctx.quadraticCurveTo(side * 62, -142 + lift * 0.4, side * 44, -168);
+        ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        // 손가락 3~4개 펼친 손
+        ctx.beginPath(); ctx.arc(side * 67, -80 + lift, 13, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+        if (isArmored) {
+          // 어깨 + 팔뚝 경질화 장갑
+          ctx.fillStyle = armorColor;
+          ctx.beginPath(); ctx.ellipse(side * 60, -188, 22, 16, side * 0.35, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          ctx.beginPath(); ctx.roundRect(side === -1 ? -86 : 56, -138 + lift * 0.7, 26, 46, 7); ctx.fill(); ctx.stroke();
+        }
+      }
+
+      // 4) 목 + 머리 (진격의 거인 특유의 소름 돋는 얼굴!)
+      const headTilt = Math.sin(tick * 0.09 + t.id) * (isAberrant ? 0.13 : 0.05);
+      ctx.save();
+      ctx.translate(0, -202);
+      ctx.rotate(headTilt);
+
+      // 굵은 목 + 힘줄
+      ctx.fillStyle = shadeColor;
+      ctx.fillRect(-18, -12, 36, 22);
+
+      // 두상 윤곽
+      ctx.fillStyle = isArmored ? armorColor : baseColor;
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.moveTo(-34, -46);
+      ctx.bezierCurveTo(-38, -86, -24, -104, 0, -104);
+      ctx.bezierCurveTo(24, -104, 38, -86, 34, -46);
+      ctx.bezierCurveTo(32, -16, 22, 2, 0, 5);
+      ctx.bezierCurveTo(-22, 2, -32, -16, -34, -46);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 머리카락 (갑옷 거인: 뾰족 은금발 / 기행종: 헝클어진 거친 흑발)
+      if (isArmored) {
+        ctx.fillStyle = "#e6ddcc";
+        ctx.beginPath();
+        ctx.moveTo(-35, -72);
+        ctx.lineTo(-42, -96); ctx.lineTo(-24, -92); ctx.lineTo(-18, -114);
+        ctx.lineTo(-4, -98); ctx.lineTo(8, -116); ctx.lineTo(20, -96);
+        ctx.lineTo(38, -102); ctx.lineTo(35, -72);
+        ctx.quadraticCurveTo(0, -86, -35, -72);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      } else {
+        ctx.fillStyle = isAberrant ? "#2a1b14" : "#3d281c";
+        ctx.beginPath();
+        ctx.moveTo(-36, -54);
+        ctx.bezierCurveTo(-44, -92, -26, -114, 0, -112);
+        ctx.bezierCurveTo(28, -114, 46, -90, 36, -54);
+        ctx.lineTo(28, -74); ctx.lineTo(14, -64); ctx.lineTo(2, -78);
+        ctx.lineTo(-12, -62); ctx.lineTo(-26, -74);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      }
+
+      // 깊게 패인 눈 + 눈동자 (갑옷 거인: 호박색 발광 / 무지성: 퀭하게 크게 뜬 기괴한 눈!)
+      if (isArmored) {
+        ctx.fillStyle = "#26100d";
+        ctx.fillRect(-26, -64, 20, 11); ctx.fillRect(6, -64, 20, 11);
+        ctx.fillStyle = "#ffcb47";
+        ctx.beginPath(); ctx.ellipse(-16, -58, 7, 3.8, 0.12, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(16, -58, 7, 3.8, -0.12, 0, Math.PI * 2); ctx.fill();
+      } else {
+        // 퀭한 다크서클 눈구멍
+        ctx.fillStyle = "rgba(68, 34, 24, 0.55)";
+        ctx.beginPath(); ctx.ellipse(-15, -56, 12, 10, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(15, -56, 12, 10, 0, 0, Math.PI * 2); ctx.fill();
+        // 크게 뜬 흰자 + 초점 없는 작은 흑동자
+        ctx.fillStyle = "#fff8ef";
+        ctx.strokeStyle = outline; ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.ellipse(-15, -56, 9, 7.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(15, -56, 9, 7.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = "#111";
+        ctx.beginPath(); ctx.arc(-14, -56, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(14, -56, 2.8, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // 코 음영 + 광대 주름
+      ctx.strokeStyle = "#5c3424"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, -52); ctx.lineTo(-4, -38); ctx.lineTo(4, -38); ctx.stroke();
+
+      // 입: 갑옷 거인(장갑 턱+열기) vs 기행종/무지성(볼까지 찢어지는 치아 미소!)
+      if (isArmored) {
+        ctx.fillStyle = "#4d0f0d";
+        ctx.beginPath(); ctx.roundRect(-18, -24, 36, 14, 4); ctx.fill();
+        ctx.fillStyle = "#f2e8d5";
+        for (let i = 0; i < 5; i++) ctx.fillRect(-15 + i * 6.5, -22, 5.2, 10);
+      } else {
+        const jawOpen = 15 + Math.sin(tick * 0.12 + t.id) * 4;
+        ctx.fillStyle = "#4a0e10";
+        ctx.strokeStyle = outline; ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-25, -28);
+        ctx.quadraticCurveTo(0, -34, 25, -28);
+        ctx.quadraticCurveTo(22, -28 + jawOpen + 8, 0, -28 + jawOpen + 10);
+        ctx.quadraticCurveTo(-22, -28 + jawOpen + 8, -25, -28);
+        ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        // 촘촘한 하얀 치아 줄
+        ctx.fillStyle = "#fff4e4";
+        ctx.strokeStyle = "#592b24"; ctx.lineWidth = 1;
+        for (let i = 0; i < 7; i++) {
+          const tx = -21 + i * 6;
+          ctx.fillRect(tx, -28, 5.4, 7.5); ctx.strokeRect(tx, -28, 5.4, 7.5);
+          ctx.fillRect(tx, -28 + jawOpen + 1, 5.4, 6.5); ctx.strokeRect(tx, -28 + jawOpen + 1, 5.4, 6.5);
+        }
+      }
+      ctx.restore(); // 머리 종료
+      ctx.restore(); // 스케일/이동 종료
+
+      // HUD + 목덜미 급소 타겟
+      if (t.dying === 0) {
+        drawTitanHud(x, y - 340 * sc, t, 175);
+        if (simPhase === "hunting") {
+          drawNapeReticle(x, y - 196 * sc, 17);
+        }
+      }
+    }
+
+    function drawNapeReticle(x, y, r) {
+      const pulse = Math.sin(tick * 0.25) * 4;
+      ctx.save();
+      ctx.strokeStyle = "#ff4d4d";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.arc(x, y, r + pulse, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = "#fff1c2";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(x - r - 8, y); ctx.lineTo(x - r + 5, y);
+      ctx.moveTo(x + r - 5, y); ctx.lineTo(x + r + 8, y);
+      ctx.moveTo(x, y - r - 8); ctx.lineTo(x, y - r + 5);
+      ctx.moveTo(x, y + r - 5); ctx.lineTo(x, y + r + 8);
+      ctx.stroke();
+      ctx.fillStyle = "#ffdede";
+      ctx.font = "bold 11px Pretendard, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("목덜미 급소", x, y - r - 10);
+      ctx.restore();
+    }
+
+    function drawTitanHud(x, y, t, w) {
+      const safeY = Math.max(58, y);
+      ctx.save();
+      ctx.fillStyle = "rgba(18, 10, 10, 0.9)";
+      ctx.strokeStyle = t.kind === "armored" ? "#ff5757" : (t.kind === "colossal" ? "#ff9248" : "#d9a248");
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.roundRect(x - w / 2, safeY, w, 36, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#fff7e8";
+      ctx.font = "bold 13px Pretendard, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`${t.name} (${t.hp}%)`, x, safeY + 17);
+      ctx.fillStyle = "#3a1818";
+      ctx.fillRect(x - w / 2 + 12, safeY + 23, w - 24, 7);
+      const hpGrad = ctx.createLinearGradient(x - w / 2 + 12, 0, x + w / 2 - 12, 0);
+      hpGrad.addColorStop(0, t.kind === "armored" ? "#ff3838" : "#e84a27");
+      hpGrad.addColorStop(1, "#ff9933");
+      ctx.fillStyle = hpGrad;
+      ctx.fillRect(x - w / 2 + 12, safeY + 23, Math.round((w - 24) * (t.hp / t.maxHp)), 7);
+      ctx.restore();
+    }
+
+    function drawZoneSign(x, y, label, active) {
+      ctx.save();
+      ctx.font = "bold 13px Pretendard, sans-serif";
+      const w = ctx.measureText(label).width + 24;
+      ctx.fillStyle = active ? "rgba(22, 82, 50, 0.92)" : "rgba(14, 24, 19, 0.78)";
+      ctx.strokeStyle = active ? "#f7d582" : "rgba(201, 155, 68, 0.65)";
+      ctx.lineWidth = active ? 2 : 1.2;
+      ctx.beginPath(); ctx.roundRect(x - w / 2, y - 112, w, 26, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#fff6e3"; ctx.textAlign = "center";
+      ctx.fillText(label, x, y - 95);
+      ctx.restore();
+    }
+
+    function drawBackground() {
+      ctx.clearRect(0, 0, 1920, 1080);
+      const bg = images[currentConcept.bgKey];
+      if (bg && bg.complete && bg.naturalWidth > 0) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(bg, 0, 0, 1920, 1080);
+      } else {
+        ctx.fillStyle = "#16241d";
+        ctx.fillRect(0, 0, 1920, 1080);
+      }
+
+      // 전투·거인 출현 시 진격거 특유의 석양/긴장감 붉은 대기 톤 오버레이!
+      if (simPhase === "transforming" || simPhase === "hunting" || simPhase === "blocked") {
+        const tint = ctx.createLinearGradient(0, 0, 0, 1080);
+        tint.addColorStop(0, simPhase === "blocked" ? "rgba(120, 16, 16, 0.34)" : "rgba(145, 58, 22, 0.24)");
+        tint.addColorStop(0.5, "rgba(40, 20, 16, 0.08)");
+        tint.addColorStop(1, "rgba(10, 14, 12, 0.22)");
+        ctx.fillStyle = tint;
+        ctx.fillRect(0, 0, 1920, 1080);
+      }
+
+      // 성벽 너머 60m 초대형 거인 먼저 그리기 (실제 50m 성벽 라인 위에 걸치도록!)
+      drawColossalTitan(titans[2]);
+
+      // 구역 표지판 (깔끔하게 핵심 거점만)
+      const z = currentConcept.zones;
+      ["command", "townHome", "basement", "gate"].forEach(k => {
+        const zone = z[k];
+        if (!zone) return;
+        const hot = (simPhase === "transforming" && k === "command") || (simPhase === "review" && k === "gate");
+        drawZoneSign(zone.x, zone.y, zone.label, hot);
+      });
+    }
+
+    function drawAgent(a) {
+      const flying = a.odm && simPhase === "hunting" && a.anchors.length > 0;
+      const hover = flying ? (24 + Math.sin(tick * 0.28 + a.x) * 10) : 0;
+      const bob = flying ? hover : (a.walking ? Math.abs(Math.sin(tick * 0.34)) * 7 : Math.sin(tick * 0.08 + a.x) * 1.4);
+      const tilt = flying ? (a.spin > 0 ? a.spin : a.facing * 0.28) : (a.walking ? Math.sin(tick * 0.34) * 0.05 : 0);
+      const x = Math.round(a.x);
+      const y = Math.round(a.y);
+
+      // 1) 쌍와이어(입체기동 앵커선 2줄)
+      if (flying) {
+        ctx.save();
+        a.anchors.forEach((anc, idx) => {
+          ctx.strokeStyle = idx === 0 ? "rgba(235, 248, 255, 0.9)" : "rgba(180, 215, 235, 0.65)";
+          ctx.lineWidth = idx === 0 ? 2.1 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(x + (idx === 0 ? -6 : 6), y - bob - 28);
+          ctx.lineTo(anc.x, anc.y);
+          ctx.stroke();
+          // 앵커 끝 작은 금속 갈고리 점
+          ctx.fillStyle = "#fff5cc";
+          ctx.beginPath(); ctx.arc(anc.x, anc.y, 3.2, 0, Math.PI * 2); ctx.fill();
+        });
+        ctx.restore();
+      }
+
+      // 2) 고속 기동 잔상(Afterimage) + 리바이 회전 베기 칼날 소용돌이!
+      const spriteKey = a.odm ? a.combatSprite : a.idleSprite;
+      const img = images[spriteKey];
+
+      if (flying && a.trail.length > 1 && img && img.complete && img.naturalWidth > 0) {
+        const sw = Math.round((img.naturalWidth / img.naturalHeight) * FIXED_SPRITE_H);
+        a.trail.forEach((tr, i) => {
+          ctx.save();
+          ctx.globalAlpha = ((i + 1) / a.trail.length) * 0.26;
+          ctx.translate(tr.x, tr.y - hover);
+          ctx.scale(tr.facing, 1);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(img, -sw / 2, -FIXED_SPRITE_H + 8, sw, FIXED_SPRITE_H);
+          ctx.restore();
+        });
+      }
+
+      // 바닥 그림자
+      ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
+      ctx.beginPath(); ctx.ellipse(x, y + 7, flying ? 15 : 22, 7, 0, 0, Math.PI * 2); ctx.fill();
+
+      // 3) 본체 픽셀 스프라이트 + 입체기동 초록 망토/쌍칼날
+      if (img && img.complete && img.naturalWidth > 0) {
+        const sw = Math.round((img.naturalWidth / img.naturalHeight) * FIXED_SPRITE_H);
+        ctx.save();
+        ctx.translate(x, y - bob);
+
+        // 리바이·미카사 고속 회전 베기 칼날 이펙트!
+        if (flying && a.spin > 0) {
+          ctx.save();
+          ctx.translate(0, -34);
+          ctx.strokeStyle = "rgba(165, 245, 255, 0.85)";
+          ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.arc(0, 0, 44, a.spin, a.spin + Math.PI * 1.35); ctx.stroke();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+          ctx.lineWidth = 2.4;
+          ctx.beginPath(); ctx.arc(0, 0, 34, a.spin + 1.8, a.spin + 1.8 + Math.PI * 1.1); ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.rotate(tilt);
+        ctx.scale(a.facing, 1);
+
+        if (a.odm) {
+          // 휘날리는 조사병단 자유의 날개 초록 망토
+          ctx.fillStyle = "#194d31";
+          ctx.strokeStyle = "#0d2618";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(-4, -62);
+          ctx.lineTo(-34 - Math.sin(tick * 0.35) * 8, -20);
+          ctx.lineTo(-10, -14);
+          ctx.closePath();
+          ctx.fill(); ctx.stroke();
+          // 초경질 쌍검 블레이드
+          ctx.strokeStyle = "#eef9ff";
+          ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.moveTo(12, -34); ctx.lineTo(42, -52); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(-8, -32); ctx.lineTo(-32, -46); ctx.stroke();
+        }
+
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(img, -sw / 2, -FIXED_SPRITE_H + 8, sw, FIXED_SPRITE_H);
+        ctx.restore();
+      }
+
+      // 4) 이름표
+      const label = a.odm ? `⚔ ${a.name}` : a.name;
+      ctx.font = "bold 13px Pretendard, sans-serif";
+      const nw = ctx.measureText(label).width + 18;
+      ctx.fillStyle = a.odm ? "rgba(18, 68, 42, 0.95)" : "rgba(38, 30, 21, 0.9)";
+      ctx.strokeStyle = a.odm ? "#6df0a4" : "#d9ac52";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.roundRect(x - nw / 2, y + 10, nw, 21, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#fff6e5"; ctx.textAlign = "center";
+      ctx.fillText(label, x, y + 25);
+
+      // 5) 말풍선
+      if (a.bubble) {
+        ctx.font = "bold 12px Pretendard, sans-serif";
+        const bw = ctx.measureText(a.bubble).width + 20;
+        const by = y - bob - FIXED_SPRITE_H - 22;
+        const isAlert = simPhase === "blocked" && a.id === "elvin";
+        ctx.fillStyle = isAlert ? "#9c1d1d" : "#fffaf0";
+        ctx.strokeStyle = "#3f2e1a"; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.roundRect(x - bw / 2, by, bw, 24, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = isAlert ? "#fff" : "#1a211d";
+        ctx.fillText(a.bubble, x, by + 16);
+      }
+    }
+
+    function drawFx() {
+      // 입체기동 고압 가스 제트
+      for (const g of gasFx) {
+        ctx.fillStyle = `rgba(238, 248, 255, ${(g.life / 18) * 0.55})`;
+        ctx.beginPath(); ctx.arc(g.x, g.y, g.r, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // 거인 증기 (고온 백색 증기 구름)
+      for (const s of steamFx) {
+        const a = Math.min(0.62, (s.life / s.maxLife) * 0.72);
+        const grad = ctx.createRadialGradient(s.x, s.y, 2, s.x, s.y, s.r);
+        grad.addColorStop(0, `rgba(255, 250, 245, ${a})`);
+        grad.addColorStop(1, "rgba(235, 240, 245, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // 목덜미 X자 참격 + 리바이 회전 베기
+      for (const s of slashFx) {
+        const ratio = s.life / s.maxLife;
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate(s.ang);
+        ctx.strokeStyle = s.isSpin ? `rgba(145, 245, 255, ${ratio})` : `rgba(255, 242, 185, ${ratio})`;
+        ctx.lineWidth = 7 * ratio;
+        ctx.beginPath(); ctx.moveTo(-58, 0); ctx.lineTo(58, 0); ctx.stroke();
+        ctx.rotate(Math.PI * 0.45);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${ratio})`;
+        ctx.lineWidth = 5 * ratio;
+        ctx.beginPath(); ctx.moveTo(-48, 0); ctx.lineTo(48, 0); ctx.stroke();
+        ctx.restore();
+      }
+
+      // 금속 스파크
+      for (const p of sparkFx) {
+        ctx.fillStyle = p.color;
+        ctx.globalAlpha = Math.min(1, p.life / 15);
+        ctx.fillRect(p.x - 2, p.y - 2, 4.5, 4.5);
+      }
+      ctx.globalAlpha = 1;
+
+      // 조사병단 신호탄 (녹/적/흑)
+      for (const p of flares) {
+        ctx.fillStyle = p.color;
+        ctx.globalAlpha = Math.max(0, (p.life / p.maxLife) * 0.85);
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // 거인화 황금 번개!!
+      for (const b of lightningBolts) {
+        const ratio = b.life / b.maxLife;
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 212, 66, ${ratio * 0.55})`;
+        ctx.lineWidth = 28 * ratio;
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        b.pts.forEach((pt, i) => i === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y));
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(255, 252, 224, ${ratio})`;
+        ctx.lineWidth = 8 * ratio;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 번개 화면 플래시
+      if (flashAlpha > 0) {
+        ctx.fillStyle = `rgba(255, 240, 175, ${flashAlpha * 0.55})`;
+        ctx.fillRect(0, 0, 1920, 1080);
+      }
+    }
+
+    function loop() {
+      updateSim();
+      ctx.save();
+      if (screenShake > 0) {
+        ctx.translate((Math.random() - 0.5) * screenShake, (Math.random() - 0.5) * screenShake);
+      }
+      drawBackground();
+
+      // 깊이(Y) 순 정렬: 필드 거인 2체 + 대원 8명
+      const renderables = [
+        { y: titans[0].y, draw: () => drawFieldTitan(titans[0]) },
+        { y: titans[1].y, draw: () => drawFieldTitan(titans[1]) },
+        ...agents.map(a => ({ y: a.y, draw: () => drawAgent(a) }))
+      ];
+      renderables.sort((a, b) => a.y - b.y).forEach(r => r.draw());
+
+      drawFx();
+      ctx.restore();
+      requestAnimationFrame(loop);
+    }
+
+    // 드래그 팬 (1:1 확대 모드)
+    let isDragging = false, startX = 0, startY = 0, scrollL = 0, scrollT = 0;
+    viewport.addEventListener("mousedown", e => {
+      if (!isPanMode) return;
+      isDragging = true; viewport.classList.add("dragging");
+      startX = e.pageX - viewport.offsetLeft; startY = e.pageY - viewport.offsetTop;
+      scrollL = viewport.scrollLeft; scrollT = viewport.scrollTop;
+    });
+    window.addEventListener("mouseup", () => { isDragging = false; viewport.classList.remove("dragging"); });
+    viewport.addEventListener("mousemove", e => {
+      if (!isDragging) return;
+      e.preventDefault();
+      viewport.scrollLeft = scrollL - (e.pageX - viewport.offsetLeft - startX);
+      viewport.scrollTop = scrollT - (e.pageY - viewport.offsetTop - startY);
+    });
+
+    document.getElementById("zoomToggleBtn").addEventListener("click", () => {
+      isPanMode = !isPanMode;
+      viewport.classList.toggle("pan-mode", isPanMode);
+      viewport.classList.toggle("fit-mode", !isPanMode);
+      document.getElementById("zoomToggleBtn").textContent = isPanMode
+        ? "🖥 풀와이드 전체 보기"
+        : "🔍 1:1 확대 드래그";
+      if (isPanMode) {
+        viewport.scrollLeft = Math.max(0, (1920 - viewport.clientWidth) / 2);
+        viewport.scrollTop = Math.max(0, (1080 - viewport.clientHeight) / 2);
+      }
+    });
+
+    document.getElementById("drawerToggleBtn").addEventListener("click", () => {
+      drawer.classList.toggle("open");
+    });
+
+    CONCEPTS.forEach(c => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab";
+      btn.dataset.id = c.id;
+      btn.innerHTML = `${c.short}<small>${c.sub}</small>`;
+      btn.addEventListener("click", () => selectConcept(c));
+      tabsEl.appendChild(btn);
+    });
+
+    document.getElementById("cmdForm").addEventListener("submit", e => {
+      e.preventDefault();
+      startMission(document.getElementById("cmdInput").value, false);
+    });
+    document.getElementById("demoDispatchBtn").addEventListener("click", () => {
+      startMission(document.getElementById("cmdInput").value, false);
+    });
+    document.getElementById("failToggleBtn").addEventListener("click", () => {
+      startMission("갑옷 거인 경질화 차단 테스트", true);
+    });
+    document.getElementById("returnIdleBtn").addEventListener("click", returnToTown);
+
+    addLog("기본 시안: 시안 2(시간시나 구 광장) 고정 · 기능 구현 우선 모드 준비 완료!");
+    selectConcept(CONCEPTS[1]);
+    loop();
+  
+    // === V2 Live API Tactical View Integration ===
+    (function initV2LiveTacticalBridge() {
+      const TOKEN_KEY = "v2_api_token";
+      const badgeEl = document.getElementById("liveSyncBadge");
+      const syncBtn = document.getElementById("liveSyncBtn");
+      const refreshBtn = document.getElementById("liveRefreshBtn");
+      const projSelect = document.getElementById("liveProjectSelect");
+      const summaryBox = document.getElementById("liveSummaryBox");
+      const runsBox = document.getElementById("liveRunsBox");
+
+      let liveEnabled = true;
+      let liveProjectId = localStorage.getItem("v2_tactical_project_id") || "";
+      let liveProjects = [];
+      let lastLivePhase = "";
+
+      function getToken() {
+        return (
+          localStorage.getItem(TOKEN_KEY) ||
+          localStorage.getItem("v2_token") ||
+          ""
+        ).trim();
+      }
+
+      async function v2Fetch(path, options = {}) {
+        const headers = Object.assign(
+          { "Content-Type": "application/json" },
+          options.headers || {}
+        );
+        const token = getToken();
+        if (token) {
+          headers["Authorization"] = `Bearer ${token}`;
+        }
+        const res = await fetch(path, Object.assign({}, options, { headers }));
+        const text = await res.text();
+        let data = {};
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch (_) {
+          data = { raw: text };
+        }
+        if (!res.ok) {
+          const msg = data.error || data.message || `HTTP ${res.status}`;
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      function setBadge(text, bg) {
+        if (!badgeEl) return;
+        badgeEl.textContent = text;
+        if (bg) badgeEl.style.background = bg;
+      }
+
+      function applyLiveTelemetryToCanvas(dash, summary, runs) {
+        const blockedCount = (runs || []).filter((r) =>
+          ["blocked", "failed", "paused"].includes(String(r.status || "").toLowerCase())
+        ).length;
+        const activeCount = (runs || []).filter((r) =>
+          ["running", "in_progress", "queued", "pending"].includes(String(r.status || "").toLowerCase())
+        ).length;
+        const completedCount = (runs || []).filter((r) =>
+          ["completed", "succeeded", "merged"].includes(String(r.status || "").toLowerCase())
+        ).length;
+
+        const nextPhase =
+          blockedCount > 0 ? "blocked" : activeCount > 0 ? "hunting" : "idle";
+
+        if (typeof startMission === "function" && nextPhase !== lastLivePhase) {
+          const label =
+            (summary && summary.project && summary.project.name) ||
+            "V2 실시간 작전";
+          if (nextPhase === "blocked") {
+            startMission(`[LIVE 차단 ${blockedCount}건] ${label}`, true);
+          } else if (nextPhase === "hunting") {
+            startMission(`[LIVE 진행 ${activeCount}건] ${label}`, false);
+          }
+          lastLivePhase = nextPhase;
+        }
+
+        if (summaryBox) {
+          const projName =
+            (summary && summary.project && summary.project.name) ||
+            (liveProjects[0] && liveProjects[0].name) ||
+            "등록 프로젝트 없음";
+          const goalText =
+            (summary && summary.active_goal && summary.active_goal.objective) ||
+            "활성 Goal 미설정";
+          const pendingTg = dash && dash.pending_telegram_outbox != null
+            ? dash.pending_telegram_outbox
+            : 0;
+          summaryBox.innerHTML =
+            `<div><strong>프로젝트:</strong> ${projName}</div>` +
+            `<div><strong>활성 Goal:</strong> ${goalText}</div>` +
+            `<div><strong>Run 현황:</strong> 진행 ${activeCount} · 차단 ${blockedCount} · 완료 ${completedCount} · 텔레그램 승인대기 ${pendingTg}</div>`;
+        }
+
+        if (runsBox) {
+          const topRuns = (runs || []).slice(0, 5);
+          runsBox.innerHTML = topRuns.length
+            ? topRuns
+                .map(
+                  (r) =>
+                    `<div style="padding:2px 0;border-top:1px dashed rgba(60,75,65,0.25);">` +
+                    `<strong>${r.status || "unknown"}</strong> · ${r.employee_id || "-"} · ` +
+                    `${r.resolved_provider || "-"}/${r.resolved_model_id || "-"}</div>`
+                )
+                .join("")
+            : "<div>기록된 Run이 없습니다.</div>";
+        }
+      }
+
+      async function syncLiveV2() {
+        if (!liveEnabled) return;
+        try {
+          const [dash, projects] = await Promise.all([
+            v2Fetch("/api/v1/dashboard"),
+            v2Fetch("/api/v1/projects"),
+          ]);
+          liveProjects = Array.isArray(projects) ? projects : [];
+          if (!liveProjectId && liveProjects.length) {
+            liveProjectId = liveProjects[0].id;
+          }
+          if (projSelect) {
+            projSelect.innerHTML = liveProjects.length
+              ? liveProjects
+                  .map(
+                    (p) =>
+                      `<option value="${p.id}" ${
+                        p.id === liveProjectId ? "selected" : ""
+                      }>${p.name}</option>`
+                  )
+                  .join("")
+              : '<option value="">프로젝트 없음</option>';
+          }
+          let summary = null;
+          let runs = [];
+          if (liveProjectId) {
+            const [s, r] = await Promise.all([
+              v2Fetch(`/api/v1/projects/${encodeURIComponent(liveProjectId)}/summary`),
+              v2Fetch(`/api/v1/projects/${encodeURIComponent(liveProjectId)}/runs`),
+            ]);
+            summary = s;
+            runs = Array.isArray(r) ? r : [];
+          }
+          applyLiveTelemetryToCanvas(dash, summary, runs);
+          setBadge(`LIVE 연동 · ${liveProjects.length}P`, "#1f5a38");
+        } catch (err) {
+          setBadge("LIVE 오프라인/미인증", "#6b3e26");
+          if (summaryBox) {
+            summaryBox.innerHTML =
+              `<div>실시간 V2 API 연결 대기: ${String(err.message || err)}</div>` +
+              `<div style="opacity:0.85;">V2 홈(/)에서 API 토큰을 저장하면 자동 연동됩니다.</div>`;
+          }
+        }
+      }
+
+      if (projSelect) {
+        projSelect.addEventListener("change", () => {
+          liveProjectId = projSelect.value;
+          localStorage.setItem("v2_tactical_project_id", liveProjectId);
+          lastLivePhase = "";
+          syncLiveV2();
+        });
+      }
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => syncLiveV2());
+      }
+      if (syncBtn) {
+        syncBtn.addEventListener("click", () => {
+          liveEnabled = !liveEnabled;
+          syncBtn.textContent = liveEnabled
+            ? "⚡ V2 실시간 동기화"
+            : "⏸ 실시간 동기화 일시정지";
+          if (liveEnabled) {
+            syncLiveV2();
+          } else {
+            setBadge("LIVE 일시정지", "#555");
+          }
+        });
+      }
+
+      // Wire bottom tactical command bar to also create a V2 Task when connected
+      const cmdFormEl = document.getElementById("cmdForm");
+      const cmdInputEl = document.getElementById("cmdInput");
+      if (cmdFormEl && cmdInputEl) {
+        cmdFormEl.addEventListener("submit", async () => {
+          const text = (cmdInputEl.value || "").trim();
+          if (!liveEnabled || !liveProjectId || !text || !getToken()) return;
+          try {
+            await v2Fetch(
+              `/api/v1/projects/${encodeURIComponent(liveProjectId)}/tasks`,
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  title: text,
+                  description: "전술 뷰 명령 바에서 생성된 작업",
+                }),
+              }
+            );
+            setTimeout(syncLiveV2, 300);
+          } catch (_) {
+            // Keep local tactical simulation running even if API task creation fails
+          }
+        });
+      }
+
+      syncLiveV2();
+      setInterval(syncLiveV2, 8000);
+    })();
+</script>
+</body>
+</html>

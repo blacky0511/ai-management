@@ -1,0 +1,26 @@
+mod channels;
+mod cli;
+mod core;
+mod council;
+mod errors;
+mod isolation;
+mod memory;
+mod probe;
+mod providers;
+mod recovery;
+mod server;
+mod worker;
+
+use clap::Parser;
+
+fn main() {
+    let cli = cli::Cli::parse();
+    match cli::run(cli) {
+        Ok(0) => {}
+        Ok(exit_code) => std::process::exit(exit_code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    }
+}

@@ -1,0 +1,1585 @@
+//! Phase 5 (Gate F) Authenticated local HTTP/1.1 JSON API and Survey Corps themed PWA server.
+//!
+//! Zero external HTTP crate dependencies (`std::net::TcpListener`), keeping `Cargo.lock`
+//! offline-locked. Design code (`v2/assets/**`) never calls business logic directly — all reads
+//! and mutations pass through authenticated `/api/v1/**` endpoints.
+
+use crate::channels::{ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput};
+use crate::core::{
+    ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
+    GoalRevisionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
+};
+use crate::council::run_live_council_dry_run;
+use crate::errors::{CoreError, CoreResult};
+use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
+use crate::memory::{ExplicitMemoryInput, MemoryReviseInput};
+use crate::probe::{run_all as run_all_probes, run_selected as run_selected_probe, ProbeSelection};
+use crate::providers::{
+    codex::CodexExecAdapter, inferhub::InferHubAdapter, ModelProvider, TimeoutPolicy,
+};
+use crate::worker::{
+    execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+const ASSET_INDEX_HTML: &str = include_str!("../assets/index.html");
+const ASSET_STYLES_CSS: &str = include_str!("../assets/styles.css");
+const ASSET_APP_JS: &str = include_str!("../assets/app.js");
+const ASSET_MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
+const ASSET_SW_JS: &str = include_str!("../assets/sw.js");
+const ASSET_CREST_SVG: &str = include_str!("../assets/crest.svg");
+const ASSET_CONCEPTS_HTML: &str = include_str!("../assets/concepts.html");
+const SPRITE_ERWIN: &[u8] = include_bytes!("../assets/sprites/erwin.png");
+const SPRITE_LEVI: &[u8] = include_bytes!("../assets/sprites/levi.png");
+const SPRITE_PETRA: &[u8] = include_bytes!("../assets/sprites/petra.png");
+const SPRITE_JEAN: &[u8] = include_bytes!("../assets/sprites/jean.png");
+const SPRITE_SASHA: &[u8] = include_bytes!("../assets/sprites/sasha.png");
+const SPRITE_MOBLIT: &[u8] = include_bytes!("../assets/sprites/moblit.png");
+const SPRITE_EREN: &[u8] = include_bytes!("../assets/sprites/eren.png");
+const SPRITE_MIKASA: &[u8] = include_bytes!("../assets/sprites/mikasa.png");
+const SPRITE_CONNIE: &[u8] = include_bytes!("../assets/sprites/connie.png");
+const SPRITE_HISTORIA: &[u8] = include_bytes!("../assets/sprites/historia.png");
+const SPRITE_REINER: &[u8] = include_bytes!("../assets/sprites/reiner.png");
+const SPRITE_YMIR: &[u8] = include_bytes!("../assets/sprites/ymir.png");
+const SPRITE_HANGE: &[u8] = include_bytes!("../assets/sprites/hange.png");
+const SPRITE_ARMIN: &[u8] = include_bytes!("../assets/sprites/armin.png");
+const BG_VILLAGE: &[u8] = include_bytes!("../assets/sprites/village.webp");
+const BG_FOREST: &[u8] = include_bytes!("../assets/sprites/forest.png");
+const BG_SCOUT_YARD: &[u8] = include_bytes!("../assets/sprites/scout-yard.webp");
+const BG_CADET_FIELD: &[u8] = include_bytes!("../assets/sprites/cadet-field.webp");
+const BG_PLAZA_EMPTY: &[u8] = include_bytes!("../assets/sprites/plaza-empty.webp");
+const BG_FOREST_OUTPOST: &[u8] = include_bytes!("../assets/sprites/forest-outpost.webp");
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub db_path: PathBuf,
+    pub api_token: String,
+}
+
+impl ServerConfig {
+    pub fn from_args(bind_addr: String, db_path: PathBuf, token_arg: Option<String>) -> Self {
+        let api_token = token_arg
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("V2_API_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        Self {
+            bind_addr,
+            db_path,
+            api_token,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn ok_static(content_type: &'static str, body: &'static str) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn ok_bytes(content_type: &'static str, body: &'static [u8]) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            body: body.to_vec(),
+        }
+    }
+
+    fn json(status: u16, value: &Value) -> Self {
+        let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: bytes,
+        }
+    }
+
+    fn error(status: u16, message: impl Into<String>) -> Self {
+        Self::json(status, &json!({ "error": message.into() }))
+    }
+
+    fn status_text(code: u16) -> &'static str {
+        match code {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            _ => "Internal Server Error",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveBody {
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordMergedBody {
+    merge_commit: String,
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcceptHandoverBody {
+    #[serde(default = "default_actor")]
+    actor: String,
+    #[serde(default = "default_accept_note")]
+    note: String,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_override: Option<String>,
+}
+
+fn default_accept_note() -> String {
+    "accepted via PWA".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct RememberBody {
+    content: String,
+    #[serde(default = "default_scope")]
+    scope: String,
+    project_id: Option<String>,
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+fn default_scope() -> String {
+    "global".to_string()
+}
+
+fn default_actor() -> String {
+    "operator".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalReviseBody {
+    change_type: String,
+    objective: Option<String>,
+    scope: Option<Vec<String>>,
+    prohibited_scope: Option<Vec<String>>,
+    constraints: Option<Vec<String>>,
+    acceptance: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectCreateBody {
+    project_id: Option<String>,
+    name: String,
+    #[serde(default = "default_repo_root")]
+    repository_root: String,
+    #[serde(default = "default_base_branch")]
+    base_branch: String,
+    #[serde(default = "default_dev_branch")]
+    development_branch: String,
+    #[serde(default)]
+    summary: String,
+    objective: String,
+    #[serde(default)]
+    scope: Vec<String>,
+    #[serde(default)]
+    prohibited_scope: Vec<String>,
+    #[serde(default)]
+    constraints: Vec<String>,
+    #[serde(default)]
+    acceptance: Vec<String>,
+}
+
+fn default_repo_root() -> String {
+    ".".to_string()
+}
+fn default_base_branch() -> String {
+    "main".to_string()
+}
+fn default_dev_branch() -> String {
+    "development".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskCreateBody {
+    title: String,
+    #[serde(default)]
+    description: String,
+    goal_version_id: Option<String>,
+    #[serde(default = "default_pwa_origin")]
+    origin: String,
+    request_hash: Option<String>,
+    #[serde(default = "default_policy_state")]
+    policy_state: String,
+}
+
+fn default_pwa_origin() -> String {
+    "pwa".to_string()
+}
+fn default_policy_state() -> String {
+    "auto_allowed".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct CouncilRunBody {
+    #[serde(default = "default_council_mode")]
+    mode: String,
+}
+
+fn default_council_mode() -> String {
+    "agree".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct EmployeeCreateBody {
+    employee_id: String,
+    display_name: String,
+    default_provider: String,
+    default_model_id: String,
+    #[serde(default = "default_reasoning")]
+    default_reasoning_effort: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default = "default_availability")]
+    availability: String,
+}
+
+fn default_reasoning() -> String {
+    "medium".to_string()
+}
+fn default_availability() -> String {
+    "available".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct EmployeeUpdateBody {
+    display_name: Option<String>,
+    default_provider: Option<String>,
+    default_model_id: Option<String>,
+    default_reasoning_effort: Option<String>,
+    availability: Option<String>,
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignmentCreateBody {
+    #[serde(default)]
+    project_id: String,
+    employee_id: String,
+    task_id: Option<String>,
+    #[serde(default = "default_reviewer")]
+    reviewer: String,
+    #[serde(default)]
+    scope: Vec<String>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_override: Option<String>,
+}
+
+fn default_reviewer() -> String {
+    "levi".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct RunCreateBody {
+    employee_id: String,
+    parent_run_id: Option<String>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_override: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerExecuteBody {
+    employee_id: Option<String>,
+    #[serde(default = "default_executor_kind")]
+    executor: String,
+    #[serde(default)]
+    instruction: String,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_override: Option<String>,
+    #[serde(default = "default_reviewer")]
+    reviewer: String,
+    #[serde(default = "default_true")]
+    enqueue_merge_queue: bool,
+    #[serde(default = "default_true")]
+    cleanup_worktree: bool,
+    #[serde(default = "default_true")]
+    run_cargo_checks: bool,
+}
+
+fn default_executor_kind() -> String {
+    "deterministic".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactCreateBody {
+    #[serde(default = "default_test_command")]
+    test_command: String,
+    #[serde(default)]
+    test_exit_code: i64,
+    #[serde(default = "default_test_output")]
+    test_output: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    fixture_payload: Value,
+}
+
+fn default_test_command() -> String {
+    "cargo test --locked".to_string()
+}
+fn default_test_output() -> String {
+    "ok".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewCreateBody {
+    artifact_id: String,
+    verdict: String,
+    #[serde(default = "default_reviewer")]
+    reviewer: String,
+    checked_artifact_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HandoverCreateBody {
+    from_run_id: String,
+    to_employee_id: String,
+    #[serde(default)]
+    pending_items: Vec<String>,
+    failure_reason: Option<String>,
+    #[serde(default = "default_next_command")]
+    next_command: String,
+}
+
+fn default_next_command() -> String {
+    "cargo test --locked".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramIngestBody {
+    #[serde(default = "default_chat_id")]
+    chat_id: String,
+    #[serde(alias = "message_id")]
+    origin_message_id: String,
+    #[serde(default = "default_actor")]
+    actor: String,
+    text: String,
+}
+
+fn default_chat_id() -> String {
+    "pwa-console".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramSentBody {
+    receipt_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaseAcquireBody {
+    #[serde(default = "default_holder_id")]
+    holder_id: String,
+    #[serde(default = "default_lease_ttl")]
+    ttl_seconds: u64,
+}
+
+fn default_holder_id() -> String {
+    "pwa-worker".to_string()
+}
+
+fn default_lease_ttl() -> u64 {
+    300
+}
+
+#[derive(Debug, Deserialize)]
+struct RecoverRunBody {
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryReviseBody {
+    #[serde(alias = "content")]
+    new_content: String,
+    #[serde(default = "default_actor")]
+    actor: String,
+    #[serde(default = "default_verified")]
+    verification_status: String,
+}
+
+fn default_verified() -> String {
+    "confirmed".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeBody {
+    #[serde(default = "default_probe_only")]
+    only: String,
+}
+
+fn default_probe_only() -> String {
+    "all".to_string()
+}
+
+pub fn run_server(config: ServerConfig) -> CoreResult<()> {
+    let listener = TcpListener::bind(&config.bind_addr)?;
+    println!("v2-core PWA & API listening on http://{}", config.bind_addr);
+    println!("V2_API_TOKEN={}", config.api_token);
+    for stream in listener.incoming().flatten() {
+        let cfg = config.clone();
+        std::thread::spawn(move || {
+            let _ = handle_connection(stream, &cfg);
+        });
+    }
+    Ok(())
+}
+
+fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult<()> {
+    let Some(req) = read_http_request(&mut stream)? else {
+        return Ok(());
+    };
+    let mut ledger = Ledger::open(&config.db_path)?;
+    let resp = route_request(&mut ledger, &req, &config.api_token);
+    write_http_response(&mut stream, &resp)?;
+    Ok(())
+}
+
+pub fn route_request(ledger: &mut Ledger, req: &HttpRequest, api_token: &str) -> HttpResponse {
+    let path = req.path.split('?').next().unwrap_or("/");
+    match (req.method.as_str(), path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            return HttpResponse::ok_static("text/html; charset=utf-8", ASSET_INDEX_HTML);
+        }
+        ("GET", "/styles.css") => {
+            return HttpResponse::ok_static("text/css; charset=utf-8", ASSET_STYLES_CSS);
+        }
+        ("GET", "/app.js") => {
+            return HttpResponse::ok_static("application/javascript; charset=utf-8", ASSET_APP_JS);
+        }
+        ("GET", "/manifest.webmanifest") => {
+            return HttpResponse::ok_static(
+                "application/manifest+json; charset=utf-8",
+                ASSET_MANIFEST,
+            );
+        }
+        ("GET", "/sw.js") => {
+            return HttpResponse::ok_static("application/javascript; charset=utf-8", ASSET_SW_JS);
+        }
+        ("GET", "/crest.svg") => {
+            return HttpResponse::ok_static("image/svg+xml; charset=utf-8", ASSET_CREST_SVG);
+        }
+        ("GET", "/concepts") | ("GET", "/concepts.html") => {
+            return HttpResponse::ok_static("text/html; charset=utf-8", ASSET_CONCEPTS_HTML);
+        }
+        ("GET", "/sprites/erwin.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ERWIN),
+        ("GET", "/sprites/levi.png") => return HttpResponse::ok_bytes("image/png", SPRITE_LEVI),
+        ("GET", "/sprites/petra.png") => return HttpResponse::ok_bytes("image/png", SPRITE_PETRA),
+        ("GET", "/sprites/jean.png") => return HttpResponse::ok_bytes("image/png", SPRITE_JEAN),
+        ("GET", "/sprites/sasha.png") => return HttpResponse::ok_bytes("image/png", SPRITE_SASHA),
+        ("GET", "/sprites/moblit.png") => {
+            return HttpResponse::ok_bytes("image/png", SPRITE_MOBLIT)
+        }
+        ("GET", "/sprites/eren.png") => return HttpResponse::ok_bytes("image/png", SPRITE_EREN),
+        ("GET", "/sprites/mikasa.png") => {
+            return HttpResponse::ok_bytes("image/png", SPRITE_MIKASA)
+        }
+        ("GET", "/sprites/connie.png") => {
+            return HttpResponse::ok_bytes("image/png", SPRITE_CONNIE)
+        }
+        ("GET", "/sprites/historia.png") => {
+            return HttpResponse::ok_bytes("image/png", SPRITE_HISTORIA)
+        }
+        ("GET", "/sprites/reiner.png") => {
+            return HttpResponse::ok_bytes("image/png", SPRITE_REINER)
+        }
+        ("GET", "/sprites/ymir.png") => return HttpResponse::ok_bytes("image/png", SPRITE_YMIR),
+        ("GET", "/sprites/hange.png") => return HttpResponse::ok_bytes("image/png", SPRITE_HANGE),
+        ("GET", "/sprites/armin.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ARMIN),
+        ("GET", "/sprites/village.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_VILLAGE);
+        }
+        ("GET", "/sprites/forest.png") => return HttpResponse::ok_bytes("image/png", BG_FOREST),
+        ("GET", "/sprites/scout-yard.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_SCOUT_YARD);
+        }
+        ("GET", "/sprites/cadet-field.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_CADET_FIELD);
+        }
+        ("GET", "/sprites/plaza-empty.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_PLAZA_EMPTY);
+        }
+        ("GET", "/sprites/forest-outpost.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_FOREST_OUTPOST);
+        }
+        ("GET", "/health") => {
+            return HttpResponse::json(200, &json!({ "status": "ok", "service": "v2-core" }));
+        }
+        _ => {}
+    }
+
+    if path.starts_with("/api/v1/") {
+        if !is_authorized(req, api_token) {
+            return HttpResponse::error(401, "missing or invalid bearer token");
+        }
+        return match dispatch_api(ledger, &req.method, path, &req.body) {
+            Ok(resp) => resp,
+            Err(CoreError::NotFound(msg)) => HttpResponse::error(404, msg),
+            Err(CoreError::PolicyBlocked(msg)) => HttpResponse::error(403, msg),
+            Err(CoreError::InvalidState(msg)) => HttpResponse::error(400, msg),
+            Err(err) => HttpResponse::error(500, err.to_string()),
+        };
+    }
+
+    HttpResponse::error(404, format!("route not found: {path}"))
+}
+
+fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
+    if let Some(auth) = req.headers.get("authorization") {
+        if let Some(bearer) = auth.strip_prefix("Bearer ") {
+            return bearer.trim() == expected_token;
+        }
+    }
+    if let Some(custom) = req.headers.get("x-v2-token") {
+        return custom.trim() == expected_token;
+    }
+    false
+}
+
+fn dispatch_api(
+    ledger: &mut Ledger,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> CoreResult<HttpResponse> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["api", "v1", "dashboard"]) => {
+            let projects = ledger.list_projects()?;
+            let employees = ledger.list_employees()?;
+            let merge_queue = ledger.list_merge_queue(None)?;
+            let outbox = ledger.list_telegram_outbox(50)?;
+            let handovers = ledger.list_handovers(None)?;
+            let mut blocked_runs = Vec::new();
+            let mut total_tasks = 0usize;
+            let mut total_runs = 0usize;
+            for p in &projects {
+                total_tasks += ledger.list_tasks_for_project(&p.id)?.len();
+                for r in ledger.list_runs_for_project(&p.id)? {
+                    total_runs += 1;
+                    if r.state == "blocked" || r.policy_state == "blocked" {
+                        blocked_runs.push(r);
+                    }
+                }
+            }
+            let pending_outbox_count = outbox
+                .iter()
+                .filter(|o| o.status == "pending_approval")
+                .count();
+            let pending_handovers_count = handovers
+                .iter()
+                .filter(|h| h.status == "pending_acceptance")
+                .count();
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "default_concept": "shiganshina",
+                    "projects": projects,
+                    "employee_count": employees.len(),
+                    "task_count": total_tasks,
+                    "run_count": total_runs,
+                    "merge_queue_count": merge_queue.len(),
+                    "pending_outbox_count": pending_outbox_count,
+                    "pending_handovers_count": pending_handovers_count,
+                    "blocked_runs": blocked_runs
+                }),
+            ))
+        }
+        ("GET", ["api", "v1", "projects"]) => {
+            Ok(HttpResponse::json(200, &json!(ledger.list_projects()?)))
+        }
+        ("POST", ["api", "v1", "projects"]) => {
+            let parsed: ProjectCreateBody = serde_json::from_slice(body)?;
+            let project = ledger.init_project(ProjectInput {
+                project_id: parsed.project_id.filter(|s| !s.trim().is_empty()),
+                name: parsed.name,
+                repository_root: parsed.repository_root,
+                base_branch: parsed.base_branch,
+                development_branch: parsed.development_branch,
+                summary: parsed.summary,
+                objective: parsed.objective,
+                scope: parsed.scope,
+                prohibited_scope: parsed.prohibited_scope,
+                constraints: parsed.constraints,
+                acceptance: parsed.acceptance,
+            })?;
+            Ok(HttpResponse::json(200, &json!(project)))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "summary"]) => {
+            let project = ledger
+                .get_project(project_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+            let active_goal = ledger.get_active_goal(project_id).ok();
+            let goals = ledger.list_goals(project_id)?;
+            let tasks = ledger.list_tasks_for_project(project_id)?;
+            let runs = ledger.list_runs_for_project(project_id)?;
+            let worktrees = ledger.list_worktrees(Some(project_id))?;
+            let merge_queue = ledger.list_merge_queue(Some(project_id))?;
+            let assignments = ledger.list_project_assignments(Some(project_id))?;
+            let handovers = ledger.list_handovers(Some(project_id))?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "project": project,
+                    "active_goal": active_goal,
+                    "goals": goals,
+                    "tasks": tasks,
+                    "runs": runs,
+                    "worktrees": worktrees,
+                    "merge_queue": merge_queue,
+                    "assignments": assignments,
+                    "handovers": handovers
+                }),
+            ))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "goals"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_goals(project_id)?),
+        )),
+        ("POST", ["api", "v1", "projects", project_id, "goals", "revise"]) => {
+            let parsed: GoalReviseBody = serde_json::from_slice(body)?;
+            let change_type = match parsed.change_type.to_ascii_lowercase().as_str() {
+                "compatible" => GoalChangeKind::Compatible,
+                "superseding" => GoalChangeKind::Superseding,
+                "ambiguous" => GoalChangeKind::Ambiguous,
+                other => {
+                    return Err(CoreError::InvalidState(format!(
+                        "unsupported change_type {other}"
+                    )))
+                }
+            };
+            let goal = ledger.revise_goal(GoalRevisionInput {
+                project_id: (*project_id).to_string(),
+                change_type,
+                objective: parsed.objective.filter(|s| !s.trim().is_empty()),
+                scope: parsed.scope.filter(|v| !v.is_empty()),
+                prohibited_scope: parsed.prohibited_scope.filter(|v| !v.is_empty()),
+                constraints: parsed.constraints.filter(|v| !v.is_empty()),
+                acceptance: parsed.acceptance.filter(|v| !v.is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(goal)))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "tasks"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_tasks_for_project(project_id)?),
+        )),
+        ("POST", ["api", "v1", "projects", project_id, "tasks"]) => {
+            let parsed: TaskCreateBody = serde_json::from_slice(body)?;
+            let task = ledger.create_task(TaskInput {
+                project_id: (*project_id).to_string(),
+                goal_version_id: parsed.goal_version_id.filter(|s| !s.trim().is_empty()),
+                origin: parsed.origin,
+                request_hash: parsed.request_hash.filter(|s| !s.trim().is_empty()),
+                title: parsed.title,
+                description: parsed.description,
+                policy_state: parsed.policy_state,
+            })?;
+            Ok(HttpResponse::json(200, &json!(task)))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "councils"]) => {
+            let sessions = ledger.list_council_sessions_for_project(project_id)?;
+            let mut enriched = Vec::with_capacity(sessions.len());
+            for s in sessions {
+                let opinions = ledger.list_council_opinions(&s.id)?;
+                let attempts = ledger.list_council_provider_attempts(&s.id)?;
+                enriched.push(json!({
+                    "id": s.id,
+                    "task_id": s.task_id,
+                    "packet_hash": s.packet_hash,
+                    "mode": s.mode,
+                    "hange_called": s.hange_called,
+                    "hange_rounds": s.hange_rounds,
+                    "final_decision_json": s.final_decision_json,
+                    "opinions": opinions,
+                    "attempts": attempts
+                }));
+            }
+            Ok(HttpResponse::json(200, &json!(enriched)))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "council", "dry-run"]) => {
+            let elvin = CodexExecAdapter::from_env();
+            let levi = InferHubAdapter::deepseek_from_env();
+            let hange = InferHubAdapter::kimi_from_env();
+            let report = run_live_council_dry_run(ledger, task_id, &elvin, &levi, &hange)?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "council"]) => {
+            let parsed: CouncilRunBody = serde_json::from_slice(body)?;
+            match parsed.mode.to_ascii_lowercase().as_str() {
+                "agree" => {
+                    let session = ledger.run_council(task_id, FixtureMode::Agree)?;
+                    Ok(HttpResponse::json(200, &json!(session)))
+                }
+                "disagree" => {
+                    let session = ledger.run_council(task_id, FixtureMode::Disagree)?;
+                    Ok(HttpResponse::json(200, &json!(session)))
+                }
+                "live" => {
+                    let elvin = CodexExecAdapter::from_env();
+                    let levi = InferHubAdapter::deepseek_from_env();
+                    let hange = InferHubAdapter::kimi_from_env();
+                    let report = run_live_council_dry_run(ledger, task_id, &elvin, &levi, &hange)?;
+                    Ok(HttpResponse::json(200, &json!(report)))
+                }
+                other => Err(CoreError::InvalidState(format!(
+                    "unsupported council mode {other} (use agree, disagree, or live)"
+                ))),
+            }
+        }
+        ("GET", ["api", "v1", "employees"]) => {
+            let employees = ledger.list_employees()?;
+            let mut enriched = Vec::with_capacity(employees.len());
+            for emp in employees {
+                let runs = ledger.list_runs_for_employee(&emp.id)?;
+                enriched.push(json!({
+                    "id": emp.id,
+                    "display_name": emp.display_name,
+                    "default_provider": emp.default_provider,
+                    "default_model_id": emp.default_model_id,
+                    "default_reasoning_effort": emp.default_reasoning_effort,
+                    "capabilities": emp.capabilities,
+                    "availability": emp.availability,
+                    "active_run_count": runs.iter().filter(|r| r.state == "running" || r.state == "queued").count(),
+                    "total_run_count": runs.len()
+                }));
+            }
+            Ok(HttpResponse::json(200, &json!(enriched)))
+        }
+        ("POST", ["api", "v1", "employees"]) => {
+            let parsed: EmployeeCreateBody = serde_json::from_slice(body)?;
+            let emp = ledger.seed_employee(EmployeeInput {
+                employee_id: parsed.employee_id,
+                display_name: parsed.display_name,
+                default_provider: parsed.default_provider,
+                default_model_id: parsed.default_model_id,
+                default_reasoning_effort: parsed.default_reasoning_effort,
+                capabilities: parsed.capabilities,
+                availability: parsed.availability,
+            })?;
+            Ok(HttpResponse::json(200, &json!(emp)))
+        }
+        ("POST", ["api", "v1", "employees", employee_id, "update"]) => {
+            let parsed: EmployeeUpdateBody = serde_json::from_slice(body)?;
+            let emp = ledger.update_employee_defaults(EmployeeUpdateInput {
+                employee_id: (*employee_id).to_string(),
+                display_name: parsed.display_name.filter(|s| !s.trim().is_empty()),
+                default_provider: parsed.default_provider.filter(|s| !s.trim().is_empty()),
+                default_model_id: parsed.default_model_id.filter(|s| !s.trim().is_empty()),
+                default_reasoning_effort: parsed
+                    .default_reasoning_effort
+                    .filter(|s| !s.trim().is_empty()),
+                availability: parsed.availability.filter(|s| !s.trim().is_empty()),
+                actor: parsed.actor,
+            })?;
+            Ok(HttpResponse::json(200, &json!(emp)))
+        }
+        ("GET", ["api", "v1", "assignments"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_project_assignments(None)?),
+        )),
+        ("GET", ["api", "v1", "projects", project_id, "assignments"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_project_assignments(Some(project_id))?),
+        )),
+        ("POST", ["api", "v1", "assignments"]) => {
+            let parsed: AssignmentCreateBody = serde_json::from_slice(body)?;
+            let record = ledger.create_project_assignment(ProjectAssignmentInput {
+                project_id: parsed.project_id,
+                task_id: parsed.task_id.filter(|s| !s.trim().is_empty()),
+                employee_id: parsed.employee_id,
+                reviewer: parsed.reviewer,
+                scope: parsed.scope,
+                provider_override: parsed.provider_override.filter(|s| !s.trim().is_empty()),
+                model_override: parsed.model_override.filter(|s| !s.trim().is_empty()),
+                reasoning_override: parsed.reasoning_override.filter(|s| !s.trim().is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(record)))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "assignments"]) => {
+            let parsed: AssignmentCreateBody = serde_json::from_slice(body)?;
+            let record = ledger.create_project_assignment(ProjectAssignmentInput {
+                project_id: (*project_id).to_string(),
+                task_id: parsed.task_id.filter(|s| !s.trim().is_empty()),
+                employee_id: parsed.employee_id,
+                reviewer: parsed.reviewer,
+                scope: parsed.scope,
+                provider_override: parsed.provider_override.filter(|s| !s.trim().is_empty()),
+                model_override: parsed.model_override.filter(|s| !s.trim().is_empty()),
+                reasoning_override: parsed.reasoning_override.filter(|s| !s.trim().is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(record)))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "runs"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_runs_for_project(project_id)?),
+        )),
+        ("POST", ["api", "v1", "tasks", task_id, "runs"]) => {
+            let parsed: RunCreateBody = serde_json::from_slice(body)?;
+            let run = ledger.create_run(RunInput {
+                task_id: (*task_id).to_string(),
+                employee_id: parsed.employee_id,
+                parent_run_id: parsed.parent_run_id.filter(|s| !s.trim().is_empty()),
+                provider_override: parsed.provider_override.filter(|s| !s.trim().is_empty()),
+                model_override: parsed.model_override.filter(|s| !s.trim().is_empty()),
+                reasoning_override: parsed.reasoning_override.filter(|s| !s.trim().is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(run)))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "execute"]) => {
+            let parsed: WorkerExecuteBody = serde_json::from_slice(body)?;
+            let mut req = WorkerRunRequest::for_task(*task_id);
+            req.employee_id = parsed.employee_id.filter(|s| !s.trim().is_empty());
+            req.provider_override = parsed.provider_override.filter(|s| !s.trim().is_empty());
+            req.model_override = parsed.model_override.filter(|s| !s.trim().is_empty());
+            req.reasoning_override = parsed.reasoning_override.filter(|s| !s.trim().is_empty());
+            req.reviewer = parsed.reviewer;
+            req.run_cargo_checks = parsed.run_cargo_checks;
+            req.cleanup_worktree = parsed.cleanup_worktree;
+            req.enqueue_merge_queue = parsed.enqueue_merge_queue;
+            let report = match parsed.executor.to_ascii_lowercase().as_str() {
+                "deterministic" => {
+                    execute_single_worker_run(ledger, &req, &ProviderContractTestWorker)?
+                }
+                "codex" => {
+                    let codex = CodexExecAdapter::from_env();
+                    let instruction = if parsed.instruction.trim().is_empty() {
+                        "Complete the approved task strictly inside v2/**.".to_string()
+                    } else {
+                        parsed.instruction
+                    };
+                    let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                    execute_single_worker_run(ledger, &req, &executor)?
+                }
+                other => {
+                    return Err(CoreError::InvalidState(format!(
+                        "unsupported executor {other} (use deterministic or codex)"
+                    )))
+                }
+            };
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("GET", ["api", "v1", "runs", run_id]) => {
+            let run = ledger
+                .get_run(run_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+            let artifacts = ledger.list_artifacts_for_run(run_id)?;
+            let reviews = ledger.list_reviews_for_run(run_id)?;
+            let tool_executions = ledger.list_tool_executions(Some(run_id), 50)?;
+            let lease = ledger.get_run_lease(run_id)?;
+            let merge_item = ledger.get_merge_queue_by_run(run_id)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "run": run,
+                    "artifacts": artifacts,
+                    "reviews": reviews,
+                    "tool_executions": tool_executions,
+                    "lease": lease,
+                    "merge_queue_item": merge_item
+                }),
+            ))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "artifacts"]) => {
+            let parsed: ArtifactCreateBody = serde_json::from_slice(body)?;
+            let payload = if parsed.fixture_payload.is_null() {
+                json!({ "summary": parsed.summary })
+            } else {
+                parsed.fixture_payload
+            };
+            let artifact = ledger.create_artifact(ArtifactInput {
+                run_id: (*run_id).to_string(),
+                fixture_payload: payload,
+                test_command: parsed.test_command,
+                test_exit_code: parsed.test_exit_code,
+                test_output: parsed.test_output,
+            })?;
+            Ok(HttpResponse::json(200, &json!(artifact)))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "reviews"]) => {
+            let parsed: ReviewCreateBody = serde_json::from_slice(body)?;
+            let review = ledger.create_review(ReviewInput {
+                run_id: (*run_id).to_string(),
+                artifact_id: parsed.artifact_id,
+                verdict: parsed.verdict,
+                reviewer: parsed.reviewer,
+                checked_artifact_hash: parsed
+                    .checked_artifact_hash
+                    .filter(|s| !s.trim().is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(review)))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "enqueue-merge"]) => {
+            let item = ledger.enqueue_for_merge(run_id)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "lease"]) => {
+            let parsed: LeaseAcquireBody = serde_json::from_slice(body)?;
+            let lease = ledger.acquire_run_lease(run_id, &parsed.holder_id, parsed.ttl_seconds)?;
+            Ok(HttpResponse::json(200, &json!(lease)))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "recover"]) => {
+            let parsed: RecoverRunBody = serde_json::from_slice(body)?;
+            let report = ledger.recover_run(run_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("POST", ["api", "v1", "recovery", "reap-leases"]) => {
+            let report = ledger.reap_expired_leases()?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("GET", ["api", "v1", "events"]) => {
+            let mut events = ledger.list_events(None, 200)?;
+            events.reverse();
+            Ok(HttpResponse::json(200, &json!(events)))
+        }
+        ("GET", ["api", "v1", "merge-queue"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_merge_queue(None)?),
+        )),
+        ("POST", ["api", "v1", "merge-queue", queue_id, "approve"]) => {
+            let parsed: ApproveBody = serde_json::from_slice(body)?;
+            let item = ledger.approve_merge_queue_item(queue_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("POST", ["api", "v1", "merge-queue", queue_id, "record-merged"]) => {
+            let parsed: RecordMergedBody = serde_json::from_slice(body)?;
+            let item = ledger.record_human_merge(queue_id, &parsed.merge_commit, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("GET", ["api", "v1", "handovers"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_handovers(None)?),
+        )),
+        ("POST", ["api", "v1", "handovers"]) => {
+            let parsed: HandoverCreateBody = serde_json::from_slice(body)?;
+            let record = ledger.create_handover(HandoverCreateInput {
+                from_run_id: parsed.from_run_id,
+                to_employee_id: parsed.to_employee_id,
+                pending_items: parsed.pending_items,
+                failure_reason: parsed.failure_reason.filter(|s| !s.trim().is_empty()),
+                next_command: parsed.next_command,
+            })?;
+            Ok(HttpResponse::json(200, &json!(record)))
+        }
+        ("POST", ["api", "v1", "handovers", handover_id, "accept"]) => {
+            let parsed: AcceptHandoverBody = serde_json::from_slice(body)?;
+            let res = ledger.accept_handover(HandoverAcceptInput {
+                handover_id: (*handover_id).to_string(),
+                actor: parsed.actor,
+                acceptance_note: parsed.note,
+                provider_override: parsed.provider_override.filter(|s| !s.trim().is_empty()),
+                model_override: parsed.model_override.filter(|s| !s.trim().is_empty()),
+                reasoning_override: parsed.reasoning_override.filter(|s| !s.trim().is_empty()),
+            })?;
+            Ok(HttpResponse::json(200, &json!(res)))
+        }
+        ("GET", ["api", "v1", "telegram", "outbox"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_telegram_outbox(50)?),
+        )),
+        ("GET", ["api", "v1", "telegram", "readiness"]) => {
+            let cfg = TelegramBotConfig::from_env();
+            let last_update_id = ledger.get_telegram_last_update_id(&cfg.bot_key())?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "readiness": cfg.readiness(),
+                    "last_update_id": last_update_id
+                }),
+            ))
+        }
+        ("POST", ["api", "v1", "telegram", "sync-once"]) => {
+            let cfg = TelegramBotConfig::from_env();
+            let report = ledger.sync_telegram_once(&cfg, &ReqwestTelegramTransport, 20)?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("POST", ["api", "v1", "telegram", "ingest"]) => {
+            let parsed: TelegramIngestBody = serde_json::from_slice(body)?;
+            let report = ledger.ingest_telegram_command(TelegramIngressInput {
+                chat_id: parsed.chat_id,
+                origin_message_id: parsed.origin_message_id,
+                actor: parsed.actor,
+                text: parsed.text,
+            })?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("POST", ["api", "v1", "telegram", "outbox", outbox_id, "approve"]) => {
+            let parsed: ApproveBody = serde_json::from_slice(body)?;
+            let item = ledger.approve_telegram_outbox(outbox_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("POST", ["api", "v1", "telegram", "outbox", outbox_id, "sent"]) => {
+            let parsed: TelegramSentBody = serde_json::from_slice(body)?;
+            let item = ledger.record_telegram_outbox_sent(outbox_id, &parsed.receipt_id)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("GET", ["api", "v1", "memory"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.query_memory(None, None, true)?),
+        )),
+        ("POST", ["api", "v1", "memory", "remember"]) => {
+            let parsed: RememberBody = serde_json::from_slice(body)?;
+            let res = ledger.remember_explicit(ExplicitMemoryInput {
+                source_message: format!("기억해: {}", parsed.content),
+                content: parsed.content,
+                scope: parsed.scope,
+                project_id: parsed.project_id.filter(|s| !s.trim().is_empty()),
+                actor: parsed.actor,
+                expires_at: None,
+            })?;
+            Ok(HttpResponse::json(200, &json!(res)))
+        }
+        ("POST", ["api", "v1", "memory", memory_id, "revise"]) => {
+            let parsed: MemoryReviseBody = serde_json::from_slice(body)?;
+            let item = ledger.revise_memory(MemoryReviseInput {
+                supersedes_memory_id: (*memory_id).to_string(),
+                new_content: parsed.new_content,
+                actor: parsed.actor,
+                verification_status: parsed.verification_status,
+            })?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        ("GET", ["api", "v1", "probe"]) => {
+            let results: Vec<Value> = run_all_probes()
+                .into_iter()
+                .map(|r| serde_json::from_str(&r.to_json()).unwrap_or_else(|_| json!({})))
+                .collect();
+            Ok(HttpResponse::json(200, &json!(results)))
+        }
+        ("POST", ["api", "v1", "probe"]) => {
+            let parsed: ProbeBody = if body.is_empty() {
+                ProbeBody {
+                    only: default_probe_only(),
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let selection = ProbeSelection::parse(&parsed.only).ok_or_else(|| {
+                CoreError::InvalidState(format!("unknown probe selection {}", parsed.only))
+            })?;
+            let raw_results = if selection == ProbeSelection::All {
+                run_all_probes()
+            } else {
+                vec![run_selected_probe(selection)]
+            };
+            let results: Vec<Value> = raw_results
+                .into_iter()
+                .map(|r| serde_json::from_str(&r.to_json()).unwrap_or_else(|_| json!({})))
+                .collect();
+            Ok(HttpResponse::json(200, &json!(results)))
+        }
+        ("GET", ["api", "v1", "settings"]) => {
+            let readiness = vec![
+                CodexExecAdapter::from_env().readiness(),
+                InferHubAdapter::deepseek_from_env().readiness(),
+                InferHubAdapter::kimi_from_env().readiness(),
+            ];
+            let policy = TimeoutPolicy::default();
+            let outbox = ledger.list_telegram_outbox(20)?;
+            let telegram_cfg = TelegramBotConfig::from_env();
+            let telegram_last_update_id =
+                ledger.get_telegram_last_update_id(&telegram_cfg.bot_key())?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "default_concept": "shiganshina",
+                    "readiness": readiness,
+                    "timeout_defaults_seconds": {
+                        "elvin_gpt_6_1_sol": policy.resolve("openai-codex", Some("gpt-6.1-sol"), &Default::default()),
+                        "levi_deepseek_v4_1_flash": policy.resolve("inferhub", Some("deepseek-v4.1-flash"), &Default::default()),
+                        "hange_kimi_k3_1_pro": policy.resolve("inferhub", Some("kimi-k3.1-pro"), &Default::default())
+                    },
+                    "telegram_bot_readiness": telegram_cfg.readiness(),
+                    "telegram_last_update_id": telegram_last_update_id,
+                    "telegram_outbox_recent": outbox
+                }),
+            ))
+        }
+        _ => Ok(HttpResponse::error(
+            404,
+            format!("unknown API route {path}"),
+        )),
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    let method = parts[0].to_string();
+    let path = parts[1].to_string();
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0).min(1_048_576);
+            }
+            headers.insert(key, val);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResult<()> {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        resp.status,
+        HttpResponse::status_text(resp.status),
+        resp.content_type,
+        resp.body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{EmployeeInput, ProjectInput};
+
+    fn make_req(method: &str, path: &str, token: Option<&str>, body: &[u8]) -> HttpRequest {
+        let mut headers = HashMap::new();
+        if let Some(t) = token {
+            headers.insert("authorization".to_string(), format!("Bearer {t}"));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn api_requires_auth_and_serves_scout_pwa_and_projections() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("wall-maria".to_string()),
+                name: "Wall Maria".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "codex/maria".to_string(),
+                summary: "PWA API test".to_string(),
+                objective: "Serve authenticated Scout HQ".to_string(),
+                scope: vec!["v2/**".to_string()],
+                prohibited_scope: vec!["main".to_string()],
+                constraints: vec!["SQLite".to_string()],
+                acceptance: vec!["tests".to_string()],
+            })
+            .expect("project");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "scout-01".to_string(),
+                display_name: "Scout 01".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.1-sol".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("emp");
+
+        let token = "test-session-token-123";
+
+        // Public PWA shell assets serve 200
+        let html = route_request(&mut ledger, &make_req("GET", "/", None, &[]), token);
+        assert_eq!(html.status, 200);
+        assert!(String::from_utf8_lossy(&html.body).contains("조사병단 지휘소"));
+
+        let svg = route_request(
+            &mut ledger,
+            &make_req("GET", "/crest.svg", None, &[]),
+            token,
+        );
+        assert_eq!(svg.status, 200);
+
+        // Unauthenticated API is rejected 401
+        let unauth = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/dashboard", None, &[]),
+            token,
+        );
+        assert_eq!(unauth.status, 401);
+
+        // Authenticated dashboard & summary & settings work
+        let dash = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/dashboard", Some(token), &[]),
+            token,
+        );
+        assert_eq!(dash.status, 200);
+        let dash_json: Value = serde_json::from_slice(&dash.body).expect("json");
+        assert_eq!(dash_json["employee_count"], 1);
+        assert_eq!(dash_json["projects"][0]["id"], "wall-maria");
+
+        let settings = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/settings", Some(token), &[]),
+            token,
+        );
+        assert_eq!(settings.status, 200);
+        let settings_text = String::from_utf8_lossy(&settings.body);
+        assert!(!settings_text.contains(token));
+        assert!(settings_text.contains("gpt-6.1-sol"));
+
+        // Memory secret guard works over authenticated API too
+        let secret_mem = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/memory/remember",
+                Some(token),
+                br#"{"content":"Bearer sk-secret-9999999","scope":"global","actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(secret_mem.status, 200);
+        let mem_json: Value = serde_json::from_slice(&secret_mem.body).expect("mem json");
+        assert_eq!(mem_json["saved"], false);
+        assert_eq!(mem_json["policy_state"], "ask_user");
+    }
+
+    #[test]
+    fn full_lifecycle_api_endpoints_work_end_to_end() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "e2e-full-token";
+
+        // 1. Create project & employee & update employee
+        let proj_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects",
+                Some(token),
+                br#"{"project_id":"shiganshina","name":"Shiganshina Ops","objective":"Ship full V2 features"}"#,
+            ),
+            token,
+        );
+        assert_eq!(proj_res.status, 200);
+
+        let emp_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/employees",
+                Some(token),
+                br#"{"employee_id":"jean","display_name":"Jean","default_provider":"fixture","default_model_id":"fixture-v1"}"#,
+            ),
+            token,
+        );
+        assert_eq!(emp_res.status, 200);
+
+        let emp_upd = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/employees/jean/update",
+                Some(token),
+                br#"{"default_model_id":"fixture-v2","availability":"available","actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(emp_upd.status, 200);
+        let emp_json: Value = serde_json::from_slice(&emp_upd.body).expect("emp");
+        assert_eq!(emp_json["default_model_id"], "fixture-v2");
+
+        // 2. Create task & run council (disagree -> hange called)
+        let task_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects/shiganshina/tasks",
+                Some(token),
+                br#"{"title":"Verify full flow","description":"End-to-end API flow"}"#,
+            ),
+            token,
+        );
+        assert_eq!(task_res.status, 200);
+        let task_json: Value = serde_json::from_slice(&task_res.body).expect("task");
+        let task_id = task_json["id"].as_str().expect("task_id");
+
+        let council_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/tasks/{task_id}/council"),
+                Some(token),
+                br#"{"mode":"disagree"}"#,
+            ),
+            token,
+        );
+        assert_eq!(council_res.status, 200);
+        let council_json: Value = serde_json::from_slice(&council_res.body).expect("council");
+        assert_eq!(council_json["hange_called"], true);
+
+        // 3. Create project assignment, run, artifact, review, merge-queue approve & record-merged
+        let assign_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects/shiganshina/assignments",
+                Some(token),
+                br#"{"employee_id":"jean","reviewer":"levi","scope":["v2/**"]}"#,
+            ),
+            token,
+        );
+        assert_eq!(assign_res.status, 200);
+
+        let run_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/tasks/{task_id}/runs"),
+                Some(token),
+                br#"{"employee_id":"jean"}"#,
+            ),
+            token,
+        );
+        assert_eq!(run_res.status, 200);
+        let run_json: Value = serde_json::from_slice(&run_res.body).expect("run");
+        let run_id = run_json["id"].as_str().expect("run_id");
+
+        let art_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/artifacts"),
+                Some(token),
+                br#"{"summary":"implemented feature","test_command":"cargo test","test_exit_code":0,"test_output":"ok"}"#,
+            ),
+            token,
+        );
+        assert_eq!(art_res.status, 200);
+        let art_json: Value = serde_json::from_slice(&art_res.body).expect("art");
+        let art_id = art_json["id"].as_str().expect("art_id");
+
+        let rev_res = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/reviews"),
+                Some(token),
+                format!(r#"{{"artifact_id":"{art_id}","verdict":"pass","reviewer":"levi"}}"#)
+                    .as_bytes(),
+            ),
+            token,
+        );
+        assert_eq!(rev_res.status, 200);
+
+        let mq_enq = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/runs/{run_id}/enqueue-merge"),
+                Some(token),
+                b"{}",
+            ),
+            token,
+        );
+        assert_eq!(mq_enq.status, 200);
+        let mq_json: Value = serde_json::from_slice(&mq_enq.body).expect("mq");
+        let mq_id = mq_json["id"].as_str().expect("mq_id");
+
+        let mq_app = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{mq_id}/approve"),
+                Some(token),
+                br#"{"actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(mq_app.status, 200);
+
+        let mq_merged = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{mq_id}/record-merged"),
+                Some(token),
+                br#"{"merge_commit":"abc1234def","actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(mq_merged.status, 200);
+        let merged_json: Value = serde_json::from_slice(&mq_merged.body).expect("merged");
+        assert_eq!(merged_json["status"], "merged");
+
+        // 4. Telegram ingest + outbox approve + sent
+        let tg_in = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/telegram/ingest",
+                Some(token),
+                br#"{"chat_id":"chat-1","message_id":"msg-1","actor":"operator","text":"/summary shiganshina"}"#,
+            ),
+            token,
+        );
+        assert_eq!(tg_in.status, 200);
+        let tg_json: Value = serde_json::from_slice(&tg_in.body).expect("tg");
+        let outbox_id = tg_json["outbox"]["id"].as_str().expect("outbox_id");
+
+        let tg_app = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/telegram/outbox/{outbox_id}/approve"),
+                Some(token),
+                br#"{"actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(tg_app.status, 200);
+
+        let tg_sent = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/telegram/outbox/{outbox_id}/sent"),
+                Some(token),
+                br#"{"receipt_id":"rcpt-001"}"#,
+            ),
+            token,
+        );
+        assert_eq!(tg_sent.status, 200);
+
+        // 5. Memory remember + revise
+        let mem_save = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/memory/remember",
+                Some(token),
+                br#"{"content":"Default stage uses Shiganshina plaza (Concept 2)","scope":"global","actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(mem_save.status, 200);
+        let mem_id = serde_json::from_slice::<Value>(&mem_save.body).expect("m")["item"]
+            ["memory_id"]
+            .as_str()
+            .expect("mem_id")
+            .to_string();
+
+        let mem_rev = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/memory/{mem_id}/revise"),
+                Some(token),
+                br#"{"content":"Default stage confirmed: Shiganshina plaza v2","actor":"operator","verification_status":"confirmed"}"#,
+            ),
+            token,
+        );
+        assert_eq!(mem_rev.status, 200);
+        let rev_m: Value = serde_json::from_slice(&mem_rev.body).expect("rev_m");
+        assert_eq!(rev_m["supersedes_memory_id"], mem_id);
+    }
+
+    #[test]
+    fn concepts_and_sw_assets_include_live_api_wiring() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let token = "test-secret";
+
+        let concepts_resp =
+            route_request(&mut ledger, &make_req("GET", "/concepts", None, &[]), token);
+        assert_eq!(concepts_resp.status, 200);
+        let concepts_html = String::from_utf8_lossy(&concepts_resp.body);
+        assert!(concepts_html.contains("/api/v1/dashboard"));
+        assert!(concepts_html.contains("/api/v1/projects"));
+        assert!(concepts_html.contains("v2-live-api-panel"));
+
+        let app_resp = route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token);
+        assert_eq!(app_resp.status, 200);
+        let app_js = String::from_utf8_lossy(&app_resp.body);
+        assert!(app_js.contains("/goals`"));
+
+        let sw_resp = route_request(&mut ledger, &make_req("GET", "/sw.js", None, &[]), token);
+        assert_eq!(sw_resp.status, 200);
+        let sw_js = String::from_utf8_lossy(&sw_resp.body);
+        assert!(sw_js.contains("v2-scout-hq-v2"));
+
+        let tg_ready = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/telegram/readiness", Some(token), &[]),
+            token,
+        );
+        assert_eq!(tg_ready.status, 200);
+        let ready_json: Value = serde_json::from_slice(&tg_ready.body).expect("ready_json");
+        assert!(ready_json["readiness"]["status"].is_string());
+    }
+}

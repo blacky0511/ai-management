@@ -1,0 +1,33 @@
+# Local secrets and runtime files
+.env
+.env.*
+!.env.example
+*.log
+*.err
+*.out
+*.probe.json
+*.probe.jsonl
+probes/out/
+
+# Python and local caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Rust build output
+/target/
+
+# Local SQLite and run data
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+data/
+runs/
+worktrees/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

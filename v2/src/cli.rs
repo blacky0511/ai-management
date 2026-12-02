@@ -1,0 +1,1202 @@
+use crate::channels::{
+    run_telegram_daemon, ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput,
+};
+use crate::core::{
+    ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind, GoalRevisionInput, Ledger,
+    ProjectInput, ReviewInput, RunInput, TaskInput,
+};
+use crate::council::run_live_council_dry_run;
+use crate::errors::{CoreError, CoreResult};
+use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
+use crate::memory::{AutoMemoryInput, ExplicitMemoryInput, MemoryReviseInput};
+use crate::probe::{run_all, run_selected, strict_exit_code, ProbeSelection};
+use crate::providers::{
+    codex::CodexExecAdapter, fixture::FixtureProvider, inferhub::InferHubAdapter, ModelProvider,
+};
+use crate::server::{run_server, ServerConfig};
+use crate::worker::{
+    execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
+};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(name = "v2-core", version, about = "Rust-first V2 Core MVP")]
+pub struct Cli {
+    #[arg(long, global = true, default_value = "v2-core.sqlite3")]
+    pub db_path: PathBuf,
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
+    Goal {
+        #[command(subcommand)]
+        command: GoalCommand,
+    },
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    Council {
+        #[command(subcommand)]
+        command: CouncilCommand,
+    },
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
+    Employee {
+        #[command(subcommand)]
+        command: EmployeeCommand,
+    },
+    Worker {
+        #[command(subcommand)]
+        command: WorkerCommand,
+    },
+    Assign {
+        #[command(subcommand)]
+        command: AssignCommand,
+    },
+    Handover {
+        #[command(subcommand)]
+        command: HandoverCommand,
+    },
+    Merge {
+        #[command(subcommand)]
+        command: MergeCommand,
+    },
+    Telegram {
+        #[command(subcommand)]
+        command: TelegramCommand,
+    },
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+    Recovery {
+        #[command(subcommand)]
+        command: RecoveryCommand,
+    },
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
+    Review {
+        #[command(subcommand)]
+        command: ReviewCommand,
+    },
+    Events {
+        #[command(subcommand)]
+        command: EventsCommand,
+    },
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    Serve(ServeArgs),
+    Probe(ProbeArgs),
+    Demo,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    Init(Box<ProjectInitArgs>),
+    Show(ProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectInitArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long)]
+    pub name: String,
+    #[arg(long, default_value = ".")]
+    pub repository_root: String,
+    #[arg(long, default_value = "main")]
+    pub base_branch: String,
+    #[arg(long, default_value = "development")]
+    pub development_branch: String,
+    #[arg(long, default_value = "development Core MVP")]
+    pub summary: String,
+    #[arg(long, default_value = "complete the project goal")]
+    pub objective: String,
+    #[arg(long, value_delimiter = ',')]
+    pub scope: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub prohibited_scope: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub constraints: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub acceptance: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectIdArgs {
+    #[arg(long)]
+    pub project_id: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GoalCommand {
+    Show(ProjectIdArgs),
+    Revise(GoalReviseArgs),
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+pub enum GoalChangeArg {
+    Compatible,
+    Superseding,
+    Ambiguous,
+}
+
+impl From<GoalChangeArg> for GoalChangeKind {
+    fn from(value: GoalChangeArg) -> Self {
+        match value {
+            GoalChangeArg::Compatible => Self::Compatible,
+            GoalChangeArg::Superseding => Self::Superseding,
+            GoalChangeArg::Ambiguous => Self::Ambiguous,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct GoalReviseArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long, value_enum)]
+    pub change_type: GoalChangeArg,
+    #[arg(long)]
+    pub objective: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub scope: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub prohibited_scope: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub constraints: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub acceptance: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    Create(TaskCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TaskCreateArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub title: String,
+    #[arg(long, default_value = "")]
+    pub description: String,
+    #[arg(long, default_value = "cli")]
+    pub origin: String,
+    #[arg(long)]
+    pub request_hash: Option<String>,
+    #[arg(long)]
+    pub goal_version_id: Option<String>,
+    #[arg(long, default_value = "auto_allowed")]
+    pub policy_state: String,
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+pub enum CouncilModeArg {
+    Agree,
+    Disagree,
+    Unresolved,
+}
+
+impl From<CouncilModeArg> for FixtureMode {
+    fn from(value: CouncilModeArg) -> Self {
+        match value {
+            CouncilModeArg::Agree => Self::Agree,
+            CouncilModeArg::Disagree => Self::Disagree,
+            CouncilModeArg::Unresolved => Self::Unresolved,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CouncilCommand {
+    Run(CouncilRunArgs),
+    DryRun(CouncilDryRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CouncilRunArgs {
+    #[arg(long)]
+    pub task_id: String,
+    #[arg(long, value_enum, default_value = "agree")]
+    pub mode: CouncilModeArg,
+}
+
+#[derive(Debug, Args)]
+pub struct CouncilDryRunArgs {
+    #[arg(long)]
+    pub task_id: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunCommand {
+    Create(RunCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunCreateArgs {
+    #[arg(long)]
+    pub task_id: String,
+    #[arg(long, default_value = "unassigned-dev")]
+    pub employee_id: String,
+    #[arg(long)]
+    pub parent_run_id: Option<String>,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub reasoning: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EmployeeCommand {
+    Seed(EmployeeSeedArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EmployeeSeedArgs {
+    #[arg(long)]
+    pub employee_id: String,
+    #[arg(long)]
+    pub display_name: String,
+    #[arg(long, default_value = "openai-codex")]
+    pub default_provider: String,
+    #[arg(long, default_value = "gpt-6.1-sol")]
+    pub default_model_id: String,
+    #[arg(long, default_value = "medium")]
+    pub default_reasoning_effort: String,
+    #[arg(long, value_delimiter = ',')]
+    pub capabilities: Vec<String>,
+    #[arg(long, default_value = "available")]
+    pub availability: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    Execute(WorkerExecuteArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum WorkerExecutorArg {
+    Deterministic,
+    Codex,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerExecuteArgs {
+    #[arg(long)]
+    pub task_id: String,
+    #[arg(long)]
+    pub employee_id: Option<String>,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub reasoning: Option<String>,
+    #[arg(long, default_value = "gate-c-verifier")]
+    pub reviewer: String,
+    #[arg(long, value_enum, default_value = "deterministic")]
+    pub executor: WorkerExecutorArg,
+    #[arg(long, default_value = "")]
+    pub instruction: String,
+    #[arg(long)]
+    pub cargo_target_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    pub keep_worktree: bool,
+    #[arg(long, default_value_t = false)]
+    pub enqueue_merge: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssignCommand {
+    Create(AssignCreateArgs),
+    List(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AssignCreateArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub task_id: Option<String>,
+    #[arg(long)]
+    pub employee_id: String,
+    #[arg(long, default_value = "elvin")]
+    pub reviewer: String,
+    #[arg(long, value_delimiter = ',')]
+    pub scope: Vec<String>,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub reasoning: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct OptionalProjectIdArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoverCommand {
+    Create(HandoverCreateArgs),
+    Accept(HandoverAcceptArgs),
+    List(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HandoverCreateArgs {
+    #[arg(long)]
+    pub from_run_id: String,
+    #[arg(long)]
+    pub to_employee_id: String,
+    #[arg(long, value_delimiter = ',')]
+    pub pending_items: Vec<String>,
+    #[arg(long)]
+    pub failure_reason: Option<String>,
+    #[arg(long, default_value = "cargo test --locked")]
+    pub next_command: String,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoverAcceptArgs {
+    #[arg(long)]
+    pub handover_id: String,
+    #[arg(long)]
+    pub actor: String,
+    #[arg(long, default_value = "handover package verified and accepted")]
+    pub note: String,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub reasoning: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MergeCommand {
+    Enqueue(MergeEnqueueArgs),
+    Approve(MergeApproveArgs),
+    RecordMerged(MergeRecordMergedArgs),
+    List(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MergeEnqueueArgs {
+    #[arg(long)]
+    pub run_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MergeApproveArgs {
+    #[arg(long)]
+    pub queue_id: String,
+    #[arg(long)]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MergeRecordMergedArgs {
+    #[arg(long)]
+    pub queue_id: String,
+    #[arg(long)]
+    pub merge_commit: String,
+    #[arg(long)]
+    pub actor: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TelegramCommand {
+    Ingest(TelegramIngestArgs),
+    ApproveOutbox(TelegramApproveArgs),
+    RecordSent(TelegramSentArgs),
+    Outbox(TelegramOutboxListArgs),
+    Readiness,
+    SyncOnce(TelegramSyncArgs),
+    Daemon(TelegramDaemonArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramSyncArgs {
+    #[arg(long, default_value_t = 20)]
+    pub max_dispatch: usize,
+    #[arg(long)]
+    pub auto_approve_actor: Option<String>,
+    #[arg(long)]
+    pub poll_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramDaemonArgs {
+    #[arg(long, default_value_t = 1500)]
+    pub poll_interval_ms: u64,
+    #[arg(long, default_value_t = 20)]
+    pub max_dispatch: usize,
+    #[arg(long)]
+    pub poll_timeout_secs: Option<u64>,
+    #[arg(long)]
+    pub auto_approve_actor: Option<String>,
+    #[arg(long)]
+    pub max_cycles: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramIngestArgs {
+    #[arg(long)]
+    pub chat_id: String,
+    #[arg(long)]
+    pub message_id: String,
+    #[arg(long, default_value = "commander")]
+    pub actor: String,
+    #[arg(long)]
+    pub text: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramApproveArgs {
+    #[arg(long)]
+    pub outbox_id: String,
+    #[arg(long, default_value = "elvin_gateway")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramSentArgs {
+    #[arg(long)]
+    pub outbox_id: String,
+    #[arg(long)]
+    pub receipt_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TelegramOutboxListArgs {
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    Remember(MemoryRememberArgs),
+    Promote(MemoryPromoteArgs),
+    Revise(MemoryReviseArgs),
+    Query(MemoryQueryArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryRememberArgs {
+    #[arg(long)]
+    pub content: String,
+    #[arg(long, default_value = "global")]
+    pub scope: String,
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long, default_value = "operator")]
+    pub actor: String,
+    #[arg(long)]
+    pub source_message: Option<String>,
+    #[arg(long)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryPromoteArgs {
+    #[arg(long)]
+    pub source_event_id: String,
+    #[arg(long, default_value = "project_memory")]
+    pub kind: String,
+    #[arg(long)]
+    pub content: String,
+    #[arg(long)]
+    pub scope: String,
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long, default_value = "high")]
+    pub confidence: String,
+    #[arg(long, default_value = "elvin")]
+    pub verified_by: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryReviseArgs {
+    #[arg(long)]
+    pub supersedes_memory_id: String,
+    #[arg(long)]
+    pub content: String,
+    #[arg(long, default_value = "operator")]
+    pub actor: String,
+    #[arg(long, default_value = "confirmed")]
+    pub verification_status: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryQueryArgs {
+    #[arg(long)]
+    pub scope: Option<String>,
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long, default_value_t = false)]
+    pub include_stale: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoveryCommand {
+    AcquireLease(LeaseAcquireArgs),
+    RenewLease(LeaseRenewArgs),
+    ReleaseLease(LeaseReleaseArgs),
+    ReapExpired,
+    RecoverRun(RecoverRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseAcquireArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long)]
+    pub holder_id: String,
+    #[arg(long, default_value_t = 90)]
+    pub ttl_seconds: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseRenewArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long)]
+    pub lease_token: String,
+    #[arg(long, default_value_t = 90)]
+    pub ttl_seconds: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseReleaseArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long)]
+    pub lease_token: String,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverRunArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long, default_value = "elvin")]
+    pub actor: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArtifactCommand {
+    Create(ArtifactCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ArtifactCreateArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long, default_value = "fixture artifact")]
+    pub fixture_payload: String,
+    #[arg(long, default_value = "fixture-test")]
+    pub test_command: String,
+    #[arg(long, default_value_t = 0)]
+    pub test_exit_code: i64,
+    #[arg(long, default_value = "fixture test passed")]
+    pub test_output: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    Create(ReviewCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewCreateArgs {
+    #[arg(long)]
+    pub run_id: String,
+    #[arg(long)]
+    pub artifact_id: String,
+    #[arg(long, default_value = "pass")]
+    pub verdict: String,
+    #[arg(long, default_value = "fixture-reviewer")]
+    pub reviewer: String,
+    #[arg(long)]
+    pub checked_artifact_hash: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EventsCommand {
+    List(EventsListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EventsListArgs {
+    #[arg(long)]
+    pub aggregate_id: Option<String>,
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    Readiness(ProviderReadinessArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProviderReadinessArgs {
+    #[arg(long, value_enum, default_value = "all")]
+    pub only: ProviderSelectionArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ProviderSelectionArg {
+    All,
+    Fixture,
+    Codex,
+    Deepseek,
+    Kimi,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub bind: String,
+    #[arg(long)]
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    #[arg(long, default_value = "all")]
+    pub only: String,
+    #[arg(long)]
+    pub strict_exit: bool,
+}
+
+pub fn run(cli: Cli) -> CoreResult<i32> {
+    if let Commands::Probe(args) = &cli.command {
+        return run_probe(args);
+    }
+    if let Commands::Provider { command } = &cli.command {
+        return run_provider(command);
+    }
+    if let Commands::Serve(args) = &cli.command {
+        let config = ServerConfig::from_args(
+            args.bind.clone(),
+            cli.db_path.clone(),
+            args.api_token.clone(),
+        );
+        run_server(config)?;
+        return Ok(0);
+    }
+
+    let mut ledger = Ledger::open(&cli.db_path)?;
+    match cli.command {
+        Commands::Project { command } => match command {
+            ProjectCommand::Init(args) => {
+                let args = *args;
+                let record = ledger.init_project(ProjectInput {
+                    project_id: args.project_id,
+                    name: args.name,
+                    repository_root: args.repository_root,
+                    base_branch: args.base_branch,
+                    development_branch: args.development_branch,
+                    summary: args.summary,
+                    objective: args.objective,
+                    scope: args.scope,
+                    prohibited_scope: args.prohibited_scope,
+                    constraints: args.constraints,
+                    acceptance: args.acceptance,
+                })?;
+                print_json(&record)?;
+            }
+            ProjectCommand::Show(args) => {
+                let record = ledger
+                    .get_project(&args.project_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("project {}", args.project_id)))?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Goal { command } => match command {
+            GoalCommand::Show(args) => {
+                let active = ledger.get_active_goal(&args.project_id)?;
+                let versions = ledger.list_goals(&args.project_id)?;
+                print_json(&json!({ "active": active, "versions": versions }))?;
+            }
+            GoalCommand::Revise(args) => {
+                let record = ledger.revise_goal(GoalRevisionInput {
+                    project_id: args.project_id,
+                    change_type: args.change_type.into(),
+                    objective: args.objective,
+                    scope: optional_values(args.scope),
+                    prohibited_scope: optional_values(args.prohibited_scope),
+                    constraints: optional_values(args.constraints),
+                    acceptance: optional_values(args.acceptance),
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Task { command } => match command {
+            TaskCommand::Create(args) => {
+                let record = ledger.create_task(TaskInput {
+                    project_id: args.project_id,
+                    goal_version_id: args.goal_version_id,
+                    origin: args.origin,
+                    request_hash: args.request_hash,
+                    title: args.title,
+                    description: args.description,
+                    policy_state: args.policy_state,
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Council { command } => match command {
+            CouncilCommand::Run(args) => {
+                let record = ledger.run_council(&args.task_id, args.mode.into())?;
+                print_json(&record)?;
+            }
+            CouncilCommand::DryRun(args) => {
+                let elvin = CodexExecAdapter::from_env();
+                let levi = InferHubAdapter::deepseek_from_env();
+                let hange = InferHubAdapter::kimi_from_env();
+                let report =
+                    run_live_council_dry_run(&mut ledger, &args.task_id, &elvin, &levi, &hange)?;
+                print_json(&report)?;
+            }
+        },
+        Commands::Run { command } => match command {
+            RunCommand::Create(args) => {
+                let record = ledger.create_run(RunInput {
+                    task_id: args.task_id,
+                    employee_id: args.employee_id,
+                    parent_run_id: args.parent_run_id,
+                    provider_override: args.provider,
+                    model_override: args.model,
+                    reasoning_override: args.reasoning,
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Employee { command } => match command {
+            EmployeeCommand::Seed(args) => {
+                let record = ledger.seed_employee(EmployeeInput {
+                    employee_id: args.employee_id,
+                    display_name: args.display_name,
+                    default_provider: args.default_provider,
+                    default_model_id: args.default_model_id,
+                    default_reasoning_effort: args.default_reasoning_effort,
+                    capabilities: args.capabilities,
+                    availability: args.availability,
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Worker { command } => match command {
+            WorkerCommand::Execute(args) => {
+                let mut req = WorkerRunRequest::for_task(args.task_id);
+                req.employee_id = args.employee_id;
+                req.provider_override = args.provider;
+                req.model_override = args.model;
+                req.reasoning_override = args.reasoning;
+                req.reviewer = args.reviewer;
+                req.cargo_target_dir = args.cargo_target_dir;
+                req.cleanup_worktree = !args.keep_worktree;
+                req.enqueue_merge_queue = args.enqueue_merge;
+                let report = match args.executor {
+                    WorkerExecutorArg::Deterministic => {
+                        execute_single_worker_run(&mut ledger, &req, &ProviderContractTestWorker)?
+                    }
+                    WorkerExecutorArg::Codex => {
+                        let codex = CodexExecAdapter::from_env();
+                        let instruction = if args.instruction.trim().is_empty() {
+                            "Complete the approved task strictly inside v2/**.".to_string()
+                        } else {
+                            args.instruction
+                        };
+                        let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                        execute_single_worker_run(&mut ledger, &req, &executor)?
+                    }
+                };
+                print_json(&report)?;
+                if report.final_state != "ready_for_human_merge" {
+                    return Ok(1);
+                }
+            }
+        },
+        Commands::Assign { command } => match command {
+            AssignCommand::Create(args) => {
+                let record = ledger.create_project_assignment(ProjectAssignmentInput {
+                    project_id: args.project_id,
+                    task_id: args.task_id,
+                    employee_id: args.employee_id,
+                    reviewer: args.reviewer,
+                    scope: args.scope,
+                    provider_override: args.provider,
+                    model_override: args.model,
+                    reasoning_override: args.reasoning,
+                })?;
+                print_json(&record)?;
+            }
+            AssignCommand::List(args) => {
+                print_json(&ledger.list_project_assignments(args.project_id.as_deref())?)?;
+            }
+        },
+        Commands::Handover { command } => match command {
+            HandoverCommand::Create(args) => {
+                let record = ledger.create_handover(HandoverCreateInput {
+                    from_run_id: args.from_run_id,
+                    to_employee_id: args.to_employee_id,
+                    pending_items: args.pending_items,
+                    failure_reason: args.failure_reason,
+                    next_command: args.next_command,
+                })?;
+                print_json(&record)?;
+            }
+            HandoverCommand::Accept(args) => {
+                let record = ledger.accept_handover(HandoverAcceptInput {
+                    handover_id: args.handover_id,
+                    actor: args.actor,
+                    acceptance_note: args.note,
+                    provider_override: args.provider,
+                    model_override: args.model,
+                    reasoning_override: args.reasoning,
+                })?;
+                print_json(&record)?;
+            }
+            HandoverCommand::List(args) => {
+                print_json(&ledger.list_handovers(args.project_id.as_deref())?)?;
+            }
+        },
+        Commands::Merge { command } => match command {
+            MergeCommand::Enqueue(args) => {
+                print_json(&ledger.enqueue_for_merge(&args.run_id)?)?;
+            }
+            MergeCommand::Approve(args) => {
+                print_json(&ledger.approve_merge_queue_item(&args.queue_id, &args.actor)?)?;
+            }
+            MergeCommand::RecordMerged(args) => {
+                print_json(&ledger.record_human_merge(
+                    &args.queue_id,
+                    &args.merge_commit,
+                    &args.actor,
+                )?)?;
+            }
+            MergeCommand::List(args) => {
+                print_json(&ledger.list_merge_queue(args.project_id.as_deref())?)?;
+            }
+        },
+        Commands::Telegram { command } => match command {
+            TelegramCommand::Ingest(args) => {
+                print_json(&ledger.ingest_telegram_command(TelegramIngressInput {
+                    chat_id: args.chat_id,
+                    origin_message_id: args.message_id,
+                    actor: args.actor,
+                    text: args.text,
+                })?)?;
+            }
+            TelegramCommand::ApproveOutbox(args) => {
+                print_json(&ledger.approve_telegram_outbox(&args.outbox_id, &args.actor)?)?;
+            }
+            TelegramCommand::RecordSent(args) => {
+                print_json(
+                    &ledger.record_telegram_outbox_sent(&args.outbox_id, &args.receipt_id)?,
+                )?;
+            }
+            TelegramCommand::Outbox(args) => {
+                print_json(&ledger.list_telegram_outbox(args.limit)?)?;
+            }
+            TelegramCommand::Readiness => {
+                let cfg = TelegramBotConfig::from_env();
+                let cursor = ledger.get_telegram_last_update_id(&cfg.bot_key())?;
+                print_json(&json!({
+                    "readiness": cfg.readiness(),
+                    "last_update_id": cursor
+                }))?;
+            }
+            TelegramCommand::SyncOnce(args) => {
+                let mut cfg = TelegramBotConfig::from_env();
+                if let Some(actor) = args.auto_approve_actor {
+                    cfg.auto_approve_actor = Some(actor);
+                }
+                if let Some(timeout) = args.poll_timeout_secs {
+                    cfg.poll_timeout_seconds = timeout.min(50);
+                    cfg.http_timeout_seconds = cfg
+                        .http_timeout_seconds
+                        .max(cfg.poll_timeout_seconds.saturating_add(5));
+                }
+                let report = ledger.sync_telegram_once(
+                    &cfg,
+                    &ReqwestTelegramTransport,
+                    args.max_dispatch,
+                )?;
+                print_json(&report)?;
+            }
+            TelegramCommand::Daemon(args) => {
+                let mut cfg = TelegramBotConfig::from_env();
+                if let Some(actor) = args.auto_approve_actor {
+                    cfg.auto_approve_actor = Some(actor);
+                }
+                if let Some(timeout) = args.poll_timeout_secs {
+                    cfg.poll_timeout_seconds = timeout.min(50);
+                    cfg.http_timeout_seconds = cfg
+                        .http_timeout_seconds
+                        .max(cfg.poll_timeout_seconds.saturating_add(5));
+                }
+                let _ = run_telegram_daemon(
+                    &mut ledger,
+                    &cfg,
+                    &ReqwestTelegramTransport,
+                    args.poll_interval_ms,
+                    args.max_dispatch,
+                    args.max_cycles,
+                )?;
+            }
+        },
+        Commands::Memory { command } => match command {
+            MemoryCommand::Remember(args) => {
+                let source_message = args
+                    .source_message
+                    .unwrap_or_else(|| format!("기억해: {}", args.content));
+                print_json(&ledger.remember_explicit(ExplicitMemoryInput {
+                    content: args.content,
+                    scope: args.scope,
+                    project_id: args.project_id,
+                    actor: args.actor,
+                    source_message,
+                    expires_at: args.expires_at,
+                })?)?;
+            }
+            MemoryCommand::Promote(args) => {
+                print_json(&ledger.promote_event_memory(AutoMemoryInput {
+                    source_event_id: args.source_event_id,
+                    kind: args.kind,
+                    content: args.content,
+                    scope: args.scope,
+                    project_id: args.project_id,
+                    confidence: args.confidence,
+                    verified_by: args.verified_by,
+                })?)?;
+            }
+            MemoryCommand::Revise(args) => {
+                print_json(&ledger.revise_memory(MemoryReviseInput {
+                    supersedes_memory_id: args.supersedes_memory_id,
+                    new_content: args.content,
+                    actor: args.actor,
+                    verification_status: args.verification_status,
+                })?)?;
+            }
+            MemoryCommand::Query(args) => {
+                print_json(&ledger.query_memory(
+                    args.scope.as_deref(),
+                    args.project_id.as_deref(),
+                    args.include_stale,
+                )?)?;
+            }
+        },
+        Commands::Recovery { command } => match command {
+            RecoveryCommand::AcquireLease(args) => {
+                print_json(&ledger.acquire_run_lease(
+                    &args.run_id,
+                    &args.holder_id,
+                    args.ttl_seconds,
+                )?)?;
+            }
+            RecoveryCommand::RenewLease(args) => {
+                print_json(&ledger.renew_run_lease(
+                    &args.run_id,
+                    &args.lease_token,
+                    args.ttl_seconds,
+                )?)?;
+            }
+            RecoveryCommand::ReleaseLease(args) => {
+                print_json(&ledger.release_run_lease(&args.run_id, &args.lease_token)?)?;
+            }
+            RecoveryCommand::ReapExpired => {
+                print_json(&ledger.reap_expired_leases()?)?;
+            }
+            RecoveryCommand::RecoverRun(args) => {
+                print_json(&ledger.recover_run(&args.run_id, &args.actor)?)?;
+            }
+        },
+        Commands::Artifact { command } => match command {
+            ArtifactCommand::Create(args) => {
+                let record = ledger.create_artifact(ArtifactInput {
+                    run_id: args.run_id,
+                    fixture_payload: json!({ "fixture": args.fixture_payload }),
+                    test_command: args.test_command,
+                    test_exit_code: args.test_exit_code,
+                    test_output: args.test_output,
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Review { command } => match command {
+            ReviewCommand::Create(args) => {
+                let record = ledger.create_review(ReviewInput {
+                    run_id: args.run_id,
+                    artifact_id: args.artifact_id,
+                    verdict: args.verdict,
+                    reviewer: args.reviewer,
+                    checked_artifact_hash: args.checked_artifact_hash,
+                })?;
+                print_json(&record)?;
+            }
+        },
+        Commands::Events { command } => match command {
+            EventsCommand::List(args) => {
+                print_json(&ledger.list_events(args.aggregate_id.as_deref(), args.limit)?)?;
+            }
+        },
+        Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),
+        Commands::Serve(_) => unreachable!("serve is handled before opening the ledger"),
+        Commands::Demo => run_demo(&mut ledger)?,
+        Commands::Probe(_) => unreachable!("probe is handled before opening the ledger"),
+    }
+    Ok(0)
+}
+
+fn run_probe(args: &ProbeArgs) -> CoreResult<i32> {
+    let selection = ProbeSelection::parse(&args.only)
+        .ok_or_else(|| CoreError::InvalidState(format!("unknown probe selection {}", args.only)))?;
+    let results = if selection == ProbeSelection::All {
+        run_all()
+    } else {
+        vec![run_selected(selection)]
+    };
+    let exit_code = strict_exit_code(results.iter().map(|result| result.status));
+    for result in results {
+        println!("{}", result.to_json());
+    }
+    Ok(if args.strict_exit { exit_code } else { 0 })
+}
+
+fn run_provider(command: &ProviderCommand) -> CoreResult<i32> {
+    match command {
+        ProviderCommand::Readiness(args) => {
+            let mut readiness = Vec::new();
+            let all = matches!(args.only, ProviderSelectionArg::All);
+            if all || matches!(args.only, ProviderSelectionArg::Fixture) {
+                readiness.push(FixtureProvider.readiness());
+            }
+            if all || matches!(args.only, ProviderSelectionArg::Codex) {
+                readiness.push(CodexExecAdapter::from_env().readiness());
+            }
+            if all || matches!(args.only, ProviderSelectionArg::Deepseek) {
+                readiness.push(InferHubAdapter::deepseek_from_env().readiness());
+            }
+            if all || matches!(args.only, ProviderSelectionArg::Kimi) {
+                readiness.push(InferHubAdapter::kimi_from_env().readiness());
+            }
+            print_json(&readiness)?;
+        }
+    }
+    Ok(0)
+}
+
+fn run_demo(ledger: &mut Ledger) -> CoreResult<()> {
+    let project = ledger.init_project(ProjectInput {
+        project_id: Some("demo-project".to_string()),
+        name: "V2 Core Demo".to_string(),
+        repository_root: ".".to_string(),
+        base_branch: "main".to_string(),
+        development_branch: "codex/v2-demo".to_string(),
+        summary: "deterministic Gate A flow".to_string(),
+        objective: "validate the local development workflow".to_string(),
+        scope: vec!["Rust CLI".to_string(), "SQLite ledger".to_string()],
+        prohibited_scope: vec!["main merge".to_string(), "external provider".to_string()],
+        constraints: vec!["single PC".to_string(), "fixture Council".to_string()],
+        acceptance: vec!["cargo test".to_string(), "review passes".to_string()],
+    })?;
+    ledger.seed_employee(EmployeeInput {
+        employee_id: "unassigned-dev".to_string(),
+        display_name: "미배정 개발 직원".to_string(),
+        default_provider: "fixture".to_string(),
+        default_model_id: "fixture-model".to_string(),
+        default_reasoning_effort: "standard".to_string(),
+        capabilities: vec!["development".to_string(), "testing".to_string()],
+        availability: "available".to_string(),
+    })?;
+    let task = ledger.create_task(TaskInput {
+        project_id: project.id.clone(),
+        goal_version_id: None,
+        origin: "demo".to_string(),
+        request_hash: Some("demo-request-v1".to_string()),
+        title: "Run the Gate A fixture flow".to_string(),
+        description: "Exercise Council, Run, Artifact, Review and Goal Version".to_string(),
+        policy_state: "auto_allowed".to_string(),
+    })?;
+    let agree = ledger.run_council(&task.id, FixtureMode::Agree)?;
+    let disagree = ledger.run_council(&task.id, FixtureMode::Disagree)?;
+    let run = ledger.create_run(RunInput {
+        task_id: task.id.clone(),
+        employee_id: "unassigned-dev".to_string(),
+        parent_run_id: None,
+        provider_override: Some("fixture".to_string()),
+        model_override: Some("fixture-model".to_string()),
+        reasoning_override: Some("standard".to_string()),
+    })?;
+    let artifact = ledger.create_artifact(ArtifactInput {
+        run_id: run.id.clone(),
+        fixture_payload: json!({ "task_id": task.id, "changed_files": ["v2/fixture-artifact.json"] }),
+        test_command: "fixture-test".to_string(),
+        test_exit_code: 0,
+        test_output: "fixture test passed".to_string(),
+    })?;
+    let review = ledger.create_review(ReviewInput {
+        run_id: run.id,
+        artifact_id: artifact.id,
+        verdict: "pass".to_string(),
+        reviewer: "fixture-reviewer".to_string(),
+        checked_artifact_hash: None,
+    })?;
+    let goal_v2 = ledger.revise_goal(GoalRevisionInput {
+        project_id: project.id.clone(),
+        change_type: GoalChangeKind::Superseding,
+        objective: Some("validate the revised local workflow".to_string()),
+        scope: None,
+        prohibited_scope: None,
+        constraints: None,
+        acceptance: None,
+    })?;
+    let events = ledger.list_events(None, 200)?;
+    println!("demo project={}", project.id);
+    println!(
+        "demo goal_v1={}",
+        project.active_goal_version_id.unwrap_or_default()
+    );
+    println!("demo council_agree={}", agree.id);
+    println!("demo council_disagree={}", disagree.id);
+    println!("demo review={} verdict={}", review.id, review.verdict);
+    println!("demo goal_v2={} active={}", goal_v2.id, goal_v2.is_active);
+    for event in events {
+        println!("event {} {}", event.event_type, event.event_id);
+    }
+    Ok(())
+}
+
+fn optional_values(values: Vec<String>) -> Option<Vec<String>> {
+    (!values.is_empty()).then_some(values)
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> CoreResult<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
