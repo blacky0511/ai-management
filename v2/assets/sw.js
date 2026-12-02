@@ -1,9 +1,9 @@
-const CACHE_NAME = "v2-scout-hq-v2";
-const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/manifest.json", "/concepts"];
+const CACHE_NAME = "v2-scout-hq-v2-netfirst";
+const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/concepts"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {}).then(() => self.skipWaiting())
   );
 });
 
@@ -20,6 +20,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request)
+      .then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

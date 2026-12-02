@@ -27,7 +27,7 @@ pub const CLAUDE_PROVIDER_ID: &str = "claude-cli";
 pub const GEMINI_PROVIDER_ID: &str = "gemini-cli";
 
 pub const DEFAULT_CLAUDE_MODEL_ID: &str = "claude-sonnet-4-6";
-pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-2.5-pro";
+pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-neon-high";
 
 const CLI_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -233,6 +233,21 @@ pub fn discover_cli_command(kind: SubscriptionCliKind) -> Option<String> {
             None
         }
         SubscriptionCliKind::Gemini => {
+            if let Some(explicit) = first_env(&["V2_AGY_COMMAND"]) {
+                return Some(explicit);
+            }
+            if let Some(found) = find_executable_in_path(&["agy.exe", "agy.cmd", "agy"]) {
+                return Some(found);
+            }
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let agy_bin = PathBuf::from(local_app_data)
+                    .join("agy")
+                    .join("bin")
+                    .join("agy.exe");
+                if agy_bin.is_file() {
+                    return Some(agy_bin.to_string_lossy().into_owned());
+                }
+            }
             find_executable_in_path(&["gemini.exe", "gemini.cmd", "gemini"])
         }
     }
@@ -265,6 +280,16 @@ pub fn build_cli_args(
     prompt: &str,
     execution_mode: ExecutionMode,
 ) -> Vec<String> {
+    build_cli_args_for_command(kind, "", model_id, prompt, execution_mode)
+}
+
+pub fn build_cli_args_for_command(
+    kind: SubscriptionCliKind,
+    command: &str,
+    model_id: &str,
+    prompt: &str,
+    execution_mode: ExecutionMode,
+) -> Vec<String> {
     match kind {
         SubscriptionCliKind::Claude => {
             let mut args = vec![
@@ -286,11 +311,30 @@ pub fn build_cli_args(
             args
         }
         SubscriptionCliKind::Gemini => {
+            let base = command_basename(command).to_ascii_lowercase();
+            if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
+                let mode = match execution_mode {
+                    ExecutionMode::WorkerExecution => "accept-edits",
+                    ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => "plan",
+                };
+                return vec![
+                    "-p".to_string(),
+                    prompt.to_string(),
+                    "--output-format".to_string(),
+                    "json".to_string(),
+                    "--model".to_string(),
+                    model_id.to_string(),
+                    "--mode".to_string(),
+                    mode.to_string(),
+                    "--disable-slash-commands".to_string(),
+                ];
+            }
             let mut args = vec![
                 "-p".to_string(),
                 prompt.to_string(),
                 "--output-format".to_string(),
                 "json".to_string(),
+                "--skip-trust".to_string(),
                 "-m".to_string(),
                 model_id.to_string(),
             ];
@@ -564,8 +608,9 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             }
         }
 
-        let args = build_cli_args(
+        let args = build_cli_args_for_command(
             self.config.kind,
+            command,
             requested_model_id,
             &prompt,
             request.execution_mode,
@@ -743,7 +788,8 @@ fn parse_cli_output(
                     .unwrap_or("")
                     .to_string();
                 let request_id = val
-                    .get("session_id")
+                    .get("conversation_id")
+                    .or_else(|| val.get("session_id"))
                     .or_else(|| val.get("request_id"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
@@ -875,5 +921,24 @@ mod tests {
             ExecutionMode::WorkerExecution,
         );
         assert!(worker_args.contains(&"--yolo".to_string()));
+
+        let agy_council = build_cli_args_for_command(
+            SubscriptionCliKind::Gemini,
+            r"C:\Users\me\AppData\Local\agy\bin\agy.exe",
+            "gemini-4-neon-high",
+            "analyze",
+            ExecutionMode::CouncilReview,
+        );
+        assert!(agy_council.contains(&"--mode".to_string()));
+        assert!(agy_council.contains(&"plan".to_string()));
+
+        let agy_worker = build_cli_args_for_command(
+            SubscriptionCliKind::Gemini,
+            "agy.exe",
+            "gemini-4-neon-high",
+            "implement",
+            ExecutionMode::WorkerExecution,
+        );
+        assert!(agy_worker.contains(&"accept-edits".to_string()));
     }
 }

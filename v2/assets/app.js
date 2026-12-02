@@ -60,7 +60,7 @@
   const PROVIDER_OPTIONS = [
     { id: "openai-codex", label: "openai-codex (Codex CLI · GPT)" },
     { id: "claude-cli", label: "claude-cli (Claude Code CLI)" },
-    { id: "gemini-cli", label: "gemini-cli (Gemini CLI)" },
+    { id: "gemini-cli", label: "gemini-cli (Antigravity / Gemini Ultra)" },
     { id: "inferhub", label: "inferhub (DeepSeek / Kimi)" },
     { id: "fixture", label: "fixture (로컬 테스트)" },
   ];
@@ -72,9 +72,12 @@
     "claude-sonnet-4-6",
     "claude-opus-4-6",
     "claude-haiku-4-5",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-3-pro",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-hydrogen-high",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-high",
     "deepseek-v4.1-flash",
     "deepseek-reasoner",
     "kimi-k3.1-pro",
@@ -480,29 +483,26 @@
               <div class="btn-row">${badge(e.availability)}<span class="card-meta">활성 Run ${e.active_run_count} / 누적 ${e.total_run_count}</span></div>
             </div>
             <p class="mono">현재: ${esc(e.default_provider)} / ${esc(e.default_model_id)} (${esc(e.default_reasoning_effort)}) · [${esc((e.capabilities || []).join(", "))}]</p>
-            <details ${isLead ? "open" : ""}>
-              <summary>기본 모델 / 상태 변경</summary>
-              <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="margin-top:0.45rem;align-items:end;">
-                <div class="form-field"><label>Provider</label><select name="default_provider">${providerOptionsHtml(e.default_provider)}</select></div>
-                <div class="form-field"><label>Model ID</label><input name="default_model_id" list="v2ModelPresets" value="${esc(e.default_model_id)}"></div>
-                <div class="form-field"><label>추론 강도</label>
-                  <select name="default_reasoning_effort">
-                    <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>high</option>
-                    <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>medium</option>
-                    <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>low</option>
-                    <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>standard</option>
-                  </select>
-                </div>
-                <div class="form-field"><label>상태</label>
-                  <select name="availability">
-                    <option value="available" ${e.availability === "available" ? "selected" : ""}>available</option>
-                    <option value="busy" ${e.availability === "busy" ? "selected" : ""}>busy</option>
-                    <option value="paused" ${e.availability === "paused" ? "selected" : ""}>paused</option>
-                  </select>
-                </div>
-                <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
-              </form>
-            </details>
+            <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="margin-top:0.45rem;align-items:end;">
+              <div class="form-field"><label>Provider</label><select name="default_provider">${providerOptionsHtml(e.default_provider)}</select></div>
+              <div class="form-field"><label>Model ID</label><input name="default_model_id" list="v2ModelPresets" value="${esc(e.default_model_id)}"></div>
+              <div class="form-field"><label>추론 강도</label>
+                <select name="default_reasoning_effort">
+                  <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>high</option>
+                  <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>medium</option>
+                  <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>low</option>
+                  <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>standard</option>
+                </select>
+              </div>
+              <div class="form-field"><label>상태</label>
+                <select name="availability">
+                  <option value="available" ${e.availability === "available" ? "selected" : ""}>available</option>
+                  <option value="busy" ${e.availability === "busy" ? "selected" : ""}>busy</option>
+                  <option value="paused" ${e.availability === "paused" ? "selected" : ""}>paused</option>
+                </select>
+              </div>
+              <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
+            </form>
           </div>`;
           }).join("")}</div>
         </article>
