@@ -26,6 +26,21 @@ foreach ($k in @(
   }
 }
 
+# Dedicated config homes for the subscription CLIs (D-027): Claude and Gemini (agy) read
+# their settings, memory files, hooks, skills and MCP servers from these folders instead of
+# the owner's personal ~/.claude and ~/.gemini. Each folder has its own sign-in.
+# Applies to Council members and Workers alike. Set only when the folder exists, so a
+# missing folder falls back to the CLI default instead of breaking sign-in.
+$v2WorkerHome = Join-Path $env:USERPROFILE ".v2-worker"
+$claudeWorkerHome = Join-Path $v2WorkerHome "claude-home"
+if ((Test-Path (Join-Path $claudeWorkerHome ".credentials.json")) -and [string]::IsNullOrWhiteSpace($env:CLAUDE_CONFIG_DIR)) {
+  $env:CLAUDE_CONFIG_DIR = $claudeWorkerHome
+}
+$geminiWorkerHome = Join-Path $v2WorkerHome "gemini-home"
+if ((Test-Path $geminiWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_GEMINI_HOME)) {
+  $env:V2_GEMINI_HOME = $geminiWorkerHome
+}
+
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler
 $extraPaths = @(
   (Join-Path $env:LOCALAPPDATA "agy\bin"),

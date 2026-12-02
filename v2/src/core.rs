@@ -58,6 +58,182 @@ pub struct ProjectRecord {
     pub created_at: String,
 }
 
+/// Per-project Worker settings (D-028). Without a row the Worker keeps the original
+/// `v2/**` scope and the cargo verification gate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectWorkerSettings {
+    pub project_id: String,
+    /// Repository-relative paths the Worker may change. Each entry is a file or a directory
+    /// (`tests/ops` allows `tests/ops/x.py`). Forward slashes, no `..`, no absolute paths.
+    pub allowed_paths: Vec<String>,
+    /// Verification commands, run in order in the worktree root on the recorded commit:
+    /// program followed by its arguments. No shell is involved.
+    pub verification_commands: Vec<Vec<String>>,
+    pub updated_at: String,
+}
+
+/// Longest project Worker guide accepted, in characters (D-029). A longer guide is refused when
+/// it is set rather than clipped when a Worker runs, so a Worker never reads half a rule.
+pub const PROJECT_WORKER_GUIDE_MAX_CHARS: usize = 4_000;
+
+/// Working rules the project owner wrote for the Workers of one project (D-029). The core adds
+/// them to every Worker prompt of that project; the repository's own AGENTS.md/CLAUDE.md stay
+/// hidden from the Worker, so this is the only way project rules reach it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectWorkerGuide {
+    pub project_id: String,
+    pub guide_text: String,
+    pub guide_sha256: String,
+    pub updated_at: String,
+}
+
+/// Longest common Worker guide accepted, in characters (D-030). It rides in the Worker system
+/// prompt together with the project guide, and both caps plus the clipped user prompt must stay
+/// inside the Windows command line, so it is the smaller of the two.
+pub const WORKER_COMMON_GUIDE_MAX_CHARS: usize = 2_000;
+
+/// Working rules handed to the Workers of every project (D-030). One guide for the whole ledger;
+/// a project's own guide (D-029) is added next to it and wins where the two differ.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerCommonGuide {
+    pub guide_text: String,
+    pub guide_sha256: String,
+    pub updated_at: String,
+}
+
+/// Aggregate the common Worker guide's events are filed under.
+pub const WORKER_COMMON_GUIDE_AGGREGATE: &str = "worker_common_guide";
+
+/// Longest Worker summary kept on a Run, in characters (D-030).
+pub const WORKER_SUMMARY_MAX_CHARS: usize = 4_000;
+
+/// Trims a guide and checks it against its limit. A guide is refused when it is set rather than
+/// clipped when a Worker runs, so a Worker never reads half a rule.
+fn normalize_guide_text(raw: &str, max_chars: usize) -> CoreResult<(String, usize)> {
+    let text = raw.trim().replace("\r\n", "\n");
+    if text.is_empty() {
+        return Err(CoreError::InvalidState(
+            "the worker guide is empty; use clear to remove a guide".to_string(),
+        ));
+    }
+    let chars = text.chars().count();
+    if chars > max_chars {
+        return Err(CoreError::InvalidState(format!(
+            "the worker guide has {chars} characters; the limit is {max_chars}"
+        )));
+    }
+    Ok((text, chars))
+}
+
+/// Normalises one allowed path: forward slashes, no leading `./` or `/`, no trailing `/`.
+/// Rejects empty, absolute and parent-escaping paths.
+pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let invalid = trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains(':')
+        || trimmed
+            .split('/')
+            .any(|part| part == ".." || part.is_empty());
+    if invalid {
+        return Err(CoreError::InvalidState(format!(
+            "allowed path `{raw}` must be a repository-relative file or directory without `..`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// True when the repository path is one of the allowed files or lies under an allowed
+/// directory. Matching is case-sensitive, like git paths.
+pub fn path_is_allowed(path: &str, allowed_paths: &[String]) -> bool {
+    allowed_paths.iter().any(|allowed| {
+        path == allowed
+            || path
+                .strip_prefix(allowed.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// What kind of event an intervention row records (D-027 step 3).
+pub const INTERVENTION_KINDS: [&str; 3] = [
+    // A reviewer rejected the Worker's result.
+    "rejection",
+    // A person (or the operating agent) had to step in outside the automated flow.
+    "human_intervention",
+    // A defect of the system or the environment that stopped or bent a run.
+    "defect",
+];
+
+/// Lower-cases and checks an intervention issue key: 1-80 chars of a-z, 0-9, `.`, `_`, `-`.
+pub fn normalize_issue_key(raw: &str) -> CoreResult<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    let ok = !key.is_empty()
+        && key.len() <= 80
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(key)
+    } else {
+        Err(CoreError::InvalidState(
+            "issue key must be 1-80 chars of a-z, 0-9, '.', '_' or '-' (e.g. worker.shell_command_refused)"
+                .to_string(),
+        ))
+    }
+}
+
+/// Number of occurrences of one issue key after which it becomes a machine-check candidate.
+pub const MACHINE_CHECK_REPEAT_THRESHOLD: i64 = 2;
+
+#[derive(Debug, Clone)]
+pub struct InterventionInput {
+    pub project_id: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub kind: String,
+    /// Stable dotted key such as `worker.shell_command_refused`; repeats are counted per key.
+    pub issue_key: String,
+    pub reason: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionRecord {
+    pub id: String,
+    pub project_id: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub issue_key: String,
+    pub reason: String,
+    pub actor: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionSummaryRow {
+    pub issue_key: String,
+    pub count: i64,
+    pub kinds: Vec<String>,
+    pub projects: Vec<String>,
+    pub first_at: String,
+    pub last_at: String,
+    /// True once the key repeated `MACHINE_CHECK_REPEAT_THRESHOLD` times: only then does
+    /// D-027 step 3 allow adding a machine check for it.
+    pub machine_check_candidate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionSummary {
+    pub total: i64,
+    pub by_kind: Vec<(String, i64)>,
+    pub issues: Vec<InterventionSummaryRow>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GoalRecord {
     pub id: String,
@@ -771,6 +947,53 @@ impl Ledger {
                 expires_at_micros INTEGER NOT NULL,
                 status TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS project_worker_settings (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                allowed_paths_json TEXT NOT NULL,
+                verification_commands_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_worker_guides (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                guide_text TEXT NOT NULL,
+                guide_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS worker_common_guide (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                guide_text TEXT NOT NULL,
+                guide_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS interventions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT,
+                run_id TEXT,
+                kind TEXT NOT NULL,
+                issue_key TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_interventions_issue
+                ON interventions(issue_key, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS interventions_no_update
+            BEFORE UPDATE ON interventions
+            BEGIN
+                SELECT RAISE(ABORT, 'interventions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS interventions_no_delete
+            BEFORE DELETE ON interventions
+            BEGIN
+                SELECT RAISE(ABORT, 'interventions are append-only');
+            END;
 
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
@@ -2075,6 +2298,47 @@ impl Ledger {
         ))
     }
 
+    /// Corrects the branch Worker Runs start from and humans merge into.
+    pub fn set_project_base_branch(
+        &mut self,
+        project_id: &str,
+        base_branch: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectRecord> {
+        let previous = self
+            .get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+        let branch = base_branch.trim();
+        let valid = !branch.is_empty()
+            && !branch.starts_with('-')
+            && !branch.contains("..")
+            && !branch.contains(char::is_whitespace)
+            && !branch.ends_with('/');
+        if !valid {
+            return Err(CoreError::InvalidState(format!(
+                "`{base_branch}` is not a usable branch name"
+            )));
+        }
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE projects SET base_branch = ? WHERE id = ?",
+            params![branch, project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_base_branch_changed",
+            actor,
+            json!({ "from": previous.base_branch, "to": branch }),
+        )?;
+        tx.commit()?;
+        self.get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))
+    }
+
     pub fn get_project(&self, id: &str) -> CoreResult<Option<ProjectRecord>> {
         Ok(self
             .conn
@@ -2095,6 +2359,512 @@ impl Ledger {
                 },
             )
             .optional()?)
+    }
+
+    /// Sets the Worker scope and verification commands of a project (D-028).
+    pub fn set_project_worker_settings(
+        &mut self,
+        project_id: &str,
+        allowed_paths: &[String],
+        verification_commands: &[Vec<String>],
+        actor: &str,
+    ) -> CoreResult<ProjectWorkerSettings> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        let mut normalized = Vec::with_capacity(allowed_paths.len());
+        for raw in allowed_paths {
+            let path = normalize_allowed_path(raw)?;
+            if !normalized.contains(&path) {
+                normalized.push(path);
+            }
+        }
+        if normalized.is_empty() {
+            return Err(CoreError::InvalidState(
+                "at least one allowed path is required".to_string(),
+            ));
+        }
+        let commands: Vec<Vec<String>> = verification_commands
+            .iter()
+            .map(|cmd| cmd.iter().map(|part| part.trim().to_string()).collect())
+            .collect();
+        if commands.is_empty()
+            || commands
+                .iter()
+                .any(|cmd: &Vec<String>| cmd.first().is_none_or(|program| program.is_empty()))
+        {
+            return Err(CoreError::InvalidState(
+                "at least one verification command with a program is required".to_string(),
+            ));
+        }
+        let updated_at = now();
+        let allowed_json = canonical(&normalized)?;
+        let commands_json = canonical(&commands)?;
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO project_worker_settings (project_id, allowed_paths_json, verification_commands_json, updated_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(project_id) DO UPDATE SET allowed_paths_json = excluded.allowed_paths_json, verification_commands_json = excluded.verification_commands_json, updated_at = excluded.updated_at",
+            params![project_id, allowed_json, commands_json, updated_at],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_settings_updated",
+            actor,
+            json!({ "allowed_paths": normalized, "verification_commands": commands }),
+        )?;
+        tx.commit()?;
+        Ok(ProjectWorkerSettings {
+            project_id: project_id.to_string(),
+            allowed_paths: normalized,
+            verification_commands: commands,
+            updated_at,
+        })
+    }
+
+    /// Records a rejection reason, a human intervention or a defect (D-027 step 3).
+    /// Rows are append-only; a correction is a new row.
+    pub fn record_intervention(
+        &mut self,
+        input: InterventionInput,
+    ) -> CoreResult<InterventionRecord> {
+        if self.get_project(&input.project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {}", input.project_id)));
+        }
+        let kind = input.kind.trim().to_ascii_lowercase();
+        if !INTERVENTION_KINDS.contains(&kind.as_str()) {
+            return Err(CoreError::InvalidState(format!(
+                "intervention kind must be one of {}",
+                INTERVENTION_KINDS.join(", ")
+            )));
+        }
+        let issue_key = normalize_issue_key(&input.issue_key)?;
+        let reason = input.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(CoreError::InvalidState(
+                "an intervention needs a reason".to_string(),
+            ));
+        }
+        let actor = input.actor.trim().to_string();
+        if actor.is_empty() {
+            return Err(CoreError::InvalidState(
+                "an intervention needs an actor".to_string(),
+            ));
+        }
+        let task_id = input.task_id.filter(|v| !v.trim().is_empty());
+        let run_id = input.run_id.filter(|v| !v.trim().is_empty());
+        if let Some(task_id) = task_id.as_deref() {
+            let task = self
+                .get_task(task_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+            if task.project_id != input.project_id {
+                return Err(CoreError::InvalidState(
+                    "task belongs to a different project".to_string(),
+                ));
+            }
+        }
+        if let Some(run_id) = run_id.as_deref() {
+            let run = self
+                .get_run(run_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+            if task_id.as_deref().is_some_and(|t| t != run.task_id) {
+                return Err(CoreError::InvalidState(
+                    "run belongs to a different task".to_string(),
+                ));
+            }
+        }
+        let id = new_id();
+        let created_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO interventions (id, project_id, task_id, run_id, kind, issue_key, reason, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, input.project_id, task_id, run_id, kind, issue_key, reason, actor, created_at],
+        )?;
+        append_event(
+            &tx,
+            "intervention",
+            &id,
+            task_id.as_deref(),
+            run_id.as_deref(),
+            "intervention_recorded",
+            &actor,
+            json!({ "project_id": input.project_id, "kind": kind, "issue_key": issue_key }),
+        )?;
+        tx.commit()?;
+        Ok(InterventionRecord {
+            id,
+            project_id: input.project_id,
+            task_id,
+            run_id,
+            kind,
+            issue_key,
+            reason,
+            actor,
+            created_at,
+        })
+    }
+
+    pub fn list_interventions(
+        &self,
+        project_id: Option<&str>,
+    ) -> CoreResult<Vec<InterventionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, task_id, run_id, kind, issue_key, reason, actor, created_at FROM interventions \
+             WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([project_id], |row| {
+            Ok(InterventionRecord {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                task_id: row.get(2)?,
+                run_id: row.get(3)?,
+                kind: row.get(4)?,
+                issue_key: row.get(5)?,
+                reason: row.get(6)?,
+                actor: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Counts interventions per issue key and flags the keys that repeated often enough to
+    /// justify a machine check (D-027 step 3: only mistakes seen twice get one).
+    pub fn summarize_interventions(
+        &self,
+        project_id: Option<&str>,
+    ) -> CoreResult<InterventionSummary> {
+        let records = self.list_interventions(project_id)?;
+        let mut by_kind: Vec<(String, i64)> = Vec::new();
+        let mut issues: Vec<InterventionSummaryRow> = Vec::new();
+        for record in &records {
+            match by_kind.iter_mut().find(|(kind, _)| kind == &record.kind) {
+                Some((_, count)) => *count += 1,
+                None => by_kind.push((record.kind.clone(), 1)),
+            }
+            match issues
+                .iter_mut()
+                .find(|row| row.issue_key == record.issue_key)
+            {
+                Some(row) => {
+                    row.count += 1;
+                    if !row.kinds.contains(&record.kind) {
+                        row.kinds.push(record.kind.clone());
+                    }
+                    if !row.projects.contains(&record.project_id) {
+                        row.projects.push(record.project_id.clone());
+                    }
+                    row.last_at = record.created_at.clone();
+                }
+                None => issues.push(InterventionSummaryRow {
+                    issue_key: record.issue_key.clone(),
+                    count: 1,
+                    kinds: vec![record.kind.clone()],
+                    projects: vec![record.project_id.clone()],
+                    first_at: record.created_at.clone(),
+                    last_at: record.created_at.clone(),
+                    machine_check_candidate: false,
+                }),
+            }
+        }
+        for row in &mut issues {
+            row.machine_check_candidate = row.count >= MACHINE_CHECK_REPEAT_THRESHOLD;
+        }
+        issues.sort_by(|a, b| b.count.cmp(&a.count).then(a.issue_key.cmp(&b.issue_key)));
+        Ok(InterventionSummary {
+            total: records.len() as i64,
+            by_kind,
+            issues,
+        })
+    }
+
+    /// Sets the Worker guide of a project (D-029). The text is trimmed; an empty guide or one
+    /// longer than `PROJECT_WORKER_GUIDE_MAX_CHARS` is refused. The full text and its hash go
+    /// into the event log, so earlier guides stay readable after a change.
+    pub fn set_project_worker_guide(
+        &mut self,
+        project_id: &str,
+        guide_text: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectWorkerGuide> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        let (text, chars) = normalize_guide_text(guide_text, PROJECT_WORKER_GUIDE_MAX_CHARS)?;
+        let guide_sha256 = hash_text(&text);
+        let updated_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO project_worker_guides (project_id, guide_text, guide_sha256, updated_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(project_id) DO UPDATE SET guide_text = excluded.guide_text, guide_sha256 = excluded.guide_sha256, updated_at = excluded.updated_at",
+            params![project_id, text, guide_sha256, updated_at],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_guide_updated",
+            actor,
+            json!({ "guide_sha256": guide_sha256, "chars": chars, "guide_text": text }),
+        )?;
+        tx.commit()?;
+        Ok(ProjectWorkerGuide {
+            project_id: project_id.to_string(),
+            guide_text: text,
+            guide_sha256,
+            updated_at,
+        })
+    }
+
+    /// Removes the Worker guide of a project. Returns whether one was set.
+    pub fn clear_project_worker_guide(
+        &mut self,
+        project_id: &str,
+        actor: &str,
+    ) -> CoreResult<bool> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        // Read the guide being removed inside the write transaction, so a guide set by another
+        // process in between is the one recorded as cleared.
+        let tx = self.immediate_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT guide_sha256 FROM project_worker_guides WHERE project_id = ?",
+                [project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous_sha256) = previous else {
+            return Ok(false);
+        };
+        tx.execute(
+            "DELETE FROM project_worker_guides WHERE project_id = ?",
+            [project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_guide_cleared",
+            actor,
+            json!({ "previous_guide_sha256": previous_sha256 }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_project_worker_guide(
+        &self,
+        project_id: &str,
+    ) -> CoreResult<Option<ProjectWorkerGuide>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT guide_text, guide_sha256, updated_at FROM project_worker_guides WHERE project_id = ?",
+                [project_id],
+                |row| {
+                    Ok(ProjectWorkerGuide {
+                        project_id: project_id.to_string(),
+                        guide_text: row.get(0)?,
+                        guide_sha256: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Records on the Run which project guide was handed to its Worker (D-029).
+    pub fn record_worker_guide_supplied(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        guide: &ProjectWorkerGuide,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_project_guide_supplied",
+            "v2-core",
+            json!({
+                "project_id": guide.project_id,
+                "guide_sha256": guide.guide_sha256,
+                "guide_updated_at": guide.updated_at,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets the common Worker guide (D-030): the rules every project's Workers receive. Same
+    /// handling as a project guide: trimmed, refused when empty or over
+    /// `WORKER_COMMON_GUIDE_MAX_CHARS`, and every version kept in the event log with its text.
+    pub fn set_worker_common_guide(
+        &mut self,
+        guide_text: &str,
+        actor: &str,
+    ) -> CoreResult<WorkerCommonGuide> {
+        let (text, chars) = normalize_guide_text(guide_text, WORKER_COMMON_GUIDE_MAX_CHARS)?;
+        let guide_sha256 = hash_text(&text);
+        let updated_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO worker_common_guide (id, guide_text, guide_sha256, updated_at) VALUES (1, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET guide_text = excluded.guide_text, guide_sha256 = excluded.guide_sha256, updated_at = excluded.updated_at",
+            params![text, guide_sha256, updated_at],
+        )?;
+        append_event(
+            &tx,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            None,
+            None,
+            "worker_common_guide_updated",
+            actor,
+            json!({ "guide_sha256": guide_sha256, "chars": chars, "guide_text": text }),
+        )?;
+        tx.commit()?;
+        Ok(WorkerCommonGuide {
+            guide_text: text,
+            guide_sha256,
+            updated_at,
+        })
+    }
+
+    /// Removes the common Worker guide. Returns whether one was set. The guide being removed is
+    /// read inside the write transaction, like the project guide's.
+    pub fn clear_worker_common_guide(&mut self, actor: &str) -> CoreResult<bool> {
+        let tx = self.immediate_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT guide_sha256 FROM worker_common_guide WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous_sha256) = previous else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM worker_common_guide WHERE id = 1", [])?;
+        append_event(
+            &tx,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            None,
+            None,
+            "worker_common_guide_cleared",
+            actor,
+            json!({ "previous_guide_sha256": previous_sha256 }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_worker_common_guide(&self) -> CoreResult<Option<WorkerCommonGuide>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT guide_text, guide_sha256, updated_at FROM worker_common_guide WHERE id = 1",
+                [],
+                |row| {
+                    Ok(WorkerCommonGuide {
+                        guide_text: row.get(0)?,
+                        guide_sha256: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Records on the Run which common guide was handed to its Worker (D-030).
+    pub fn record_worker_common_guide_supplied(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        guide: &WorkerCommonGuide,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_common_guide_supplied",
+            "v2-core",
+            json!({
+                "guide_sha256": guide.guide_sha256,
+                "guide_updated_at": guide.updated_at,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keeps what the Worker reported when it finished (D-030). The report used to reach only
+    /// the caller's output, clipped to 200 characters, and was dropped when the Run stopped
+    /// afterwards, so a Worker that explained why it changed nothing left no trace.
+    pub fn record_worker_summary(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        summary: &str,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_summary_recorded",
+            "v2-core",
+            json!({ "summary": summary, "chars": summary.chars().count() }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_project_worker_settings(
+        &self,
+        project_id: &str,
+    ) -> CoreResult<Option<ProjectWorkerSettings>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT allowed_paths_json, verification_commands_json, updated_at FROM project_worker_settings WHERE project_id = ?",
+                [project_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((allowed_json, commands_json, updated_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ProjectWorkerSettings {
+            project_id: project_id.to_string(),
+            allowed_paths: serde_json::from_str(&allowed_json)?,
+            verification_commands: serde_json::from_str(&commands_json)?,
+            updated_at,
+        }))
     }
 
     pub fn get_goal(&self, id: &str) -> CoreResult<Option<GoalRecord>> {
@@ -2718,6 +3488,25 @@ mod tests {
     use rusqlite::params;
     use tempfile::tempdir;
 
+    #[test]
+    fn a_ledger_file_from_before_the_common_guide_gains_its_table_on_open() {
+        let directory = tempdir().expect("temp directory");
+        let path = directory.path().join("core.sqlite3");
+        drop(Ledger::open(&path).expect("ledger"));
+        // What an older binary left behind: every table but this one.
+        let conn = rusqlite::Connection::open(&path).expect("raw connection");
+        conn.execute("DROP TABLE worker_common_guide", [])
+            .expect("drop");
+        drop(conn);
+
+        let mut ledger = Ledger::open(&path).expect("reopen");
+        assert!(ledger.get_worker_common_guide().expect("get").is_none());
+        let saved = ledger
+            .set_worker_common_guide("- rule", "test")
+            .expect("set");
+        assert_eq!(saved.guide_text, "- rule");
+    }
+
     fn test_ledger() -> (tempfile::TempDir, Ledger) {
         let directory = tempdir().expect("temp directory");
         let path = directory.path().join("core.sqlite3");
@@ -2770,6 +3559,84 @@ mod tests {
                 policy_state: "auto_allowed".to_string(),
             })
             .expect("task")
+    }
+
+    fn intervention(project_id: &str, kind: &str, key: &str) -> InterventionInput {
+        InterventionInput {
+            project_id: project_id.to_string(),
+            task_id: None,
+            run_id: None,
+            kind: kind.to_string(),
+            issue_key: key.to_string(),
+            reason: format!("{kind} {key}"),
+            actor: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn interventions_are_validated_counted_per_issue_and_append_only() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+
+        assert!(ledger
+            .record_intervention(intervention(&project.id, "complaint", "a.b"))
+            .is_err());
+        assert!(ledger
+            .record_intervention(intervention(&project.id, "defect", "Bad Key!"))
+            .is_err());
+        let mut no_reason = intervention(&project.id, "defect", "a.b");
+        no_reason.reason = "  ".to_string();
+        assert!(ledger.record_intervention(no_reason).is_err());
+        assert!(ledger
+            .record_intervention(intervention("missing-project", "defect", "a.b"))
+            .is_err());
+
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "defect",
+                "Worker.Shell_Command_Refused",
+            ))
+            .expect("first");
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "rejection",
+                "worker.shell_command_refused",
+            ))
+            .expect("second");
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "human_intervention",
+                "council.truncated_spec",
+            ))
+            .expect("third");
+
+        let summary = ledger.summarize_interventions(None).expect("summary");
+        assert_eq!(summary.total, 3);
+        let repeated = &summary.issues[0];
+        assert_eq!(repeated.issue_key, "worker.shell_command_refused");
+        assert_eq!(repeated.count, 2);
+        assert!(repeated.machine_check_candidate);
+        assert_eq!(repeated.kinds, vec!["defect", "rejection"]);
+        let once = &summary.issues[1];
+        assert_eq!(once.count, 1);
+        assert!(!once.machine_check_candidate);
+        assert!(ledger
+            .summarize_interventions(Some("other-project"))
+            .expect("filtered")
+            .issues
+            .is_empty());
+
+        assert!(ledger
+            .conn
+            .execute("UPDATE interventions SET reason = 'edited'", [])
+            .is_err());
+        assert!(ledger
+            .conn
+            .execute("DELETE FROM interventions", [])
+            .is_err());
     }
 
     #[test]

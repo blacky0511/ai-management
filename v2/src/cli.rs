@@ -2,8 +2,8 @@ use crate::channels::{
     run_telegram_daemon, ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput,
 };
 use crate::core::{
-    ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind, GoalRevisionInput, Ledger,
-    ProjectInput, ReviewInput, RunInput, TaskInput,
+    normalize_issue_key, ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind,
+    GoalRevisionInput, InterventionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
 };
 use crate::council::run_live_council_dry_run;
 use crate::errors::{CoreError, CoreResult};
@@ -100,6 +100,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: EventsCommand,
     },
+    /// Rejection reasons, human interventions and defects, counted per issue key (D-027 step 3).
+    Intervention {
+        #[command(subcommand)]
+        command: InterventionCommand,
+    },
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -113,6 +118,59 @@ pub enum Commands {
 pub enum ProjectCommand {
     Init(Box<ProjectInitArgs>),
     Show(ProjectIdArgs),
+    /// Set the paths a Worker may change and the commands that verify its result (D-028).
+    SetWorker(ProjectSetWorkerArgs),
+    /// Show the project's Worker settings (or the v2/cargo default when none are set).
+    ShowWorker(ProjectIdArgs),
+    /// Correct the branch Worker Runs start from and humans merge into.
+    SetBaseBranch(ProjectSetBaseBranchArgs),
+    /// Set the working rules added to every Worker prompt of the project, from a UTF-8 file (D-029).
+    SetWorkerGuide(ProjectSetWorkerGuideArgs),
+    /// Remove the project's Worker guide.
+    ClearWorkerGuide(ProjectActorArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetWorkerGuideArgs {
+    #[arg(long)]
+    pub project_id: String,
+    /// UTF-8 text file holding the guide (at most 4,000 characters).
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectActorArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetBaseBranchArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub base_branch: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetWorkerArgs {
+    #[arg(long)]
+    pub project_id: String,
+    /// Repository-relative file or directory the Worker may change. Repeat for several.
+    #[arg(long, required = true)]
+    pub allow_path: Vec<String>,
+    /// JSON array of commands, each `[program, arg, ...]`, run in order in the worktree root.
+    #[arg(long)]
+    pub verify_json: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -296,6 +354,27 @@ pub struct EmployeeSeedArgs {
 #[derive(Debug, Subcommand)]
 pub enum WorkerCommand {
     Execute(WorkerExecuteArgs),
+    /// Set the working rules added to the Worker prompt of every project, from a UTF-8 file (D-030).
+    SetCommonGuide(WorkerSetCommonGuideArgs),
+    /// Remove the common Worker guide.
+    ClearCommonGuide(ActorArgs),
+    /// Show the common Worker guide.
+    ShowCommonGuide,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerSetCommonGuideArgs {
+    /// UTF-8 text file holding the guide (at most 2,000 characters).
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ActorArgs {
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -648,6 +727,40 @@ pub struct ReviewCreateArgs {
     pub reviewer: String,
     #[arg(long)]
     pub checked_artifact_hash: Option<String>,
+    /// Why the result was rejected. Required with `--verdict reject`; recorded as a
+    /// `rejection` intervention so repeated rejection reasons can be counted.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Issue key for the rejection (e.g. `worker.out_of_scope_change`). Required with reject.
+    #[arg(long)]
+    pub issue_key: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InterventionCommand {
+    Record(InterventionRecordArgs),
+    List(OptionalProjectIdArgs),
+    Summary(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InterventionRecordArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub task_id: Option<String>,
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// rejection, human_intervention or defect.
+    #[arg(long)]
+    pub kind: String,
+    /// Stable dotted key such as `worker.shell_command_refused`.
+    #[arg(long)]
+    pub issue_key: String,
+    #[arg(long)]
+    pub reason: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -745,6 +858,50 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     .ok_or_else(|| CoreError::NotFound(format!("project {}", args.project_id)))?;
                 print_json(&record)?;
             }
+            ProjectCommand::SetWorker(args) => {
+                let commands: Vec<Vec<String>> = serde_json::from_str(&args.verify_json)
+                    .map_err(|err| {
+                        CoreError::InvalidState(format!(
+                            "--verify-json must be a JSON array of [program, arg, ...] arrays: {err}"
+                        ))
+                    })?;
+                let settings = ledger.set_project_worker_settings(
+                    &args.project_id,
+                    &args.allow_path,
+                    &commands,
+                    &args.actor,
+                )?;
+                print_json(&settings)?;
+            }
+            ProjectCommand::SetBaseBranch(args) => {
+                let record = ledger.set_project_base_branch(
+                    &args.project_id,
+                    &args.base_branch,
+                    &args.actor,
+                )?;
+                print_json(&record)?;
+            }
+            ProjectCommand::ShowWorker(args) => {
+                let settings = ledger.get_project_worker_settings(&args.project_id)?;
+                let guide = ledger.get_project_worker_guide(&args.project_id)?;
+                print_json(&json!({
+                    "project_id": args.project_id,
+                    "settings": settings,
+                    "default_when_unset": "allowed path v2, cargo fmt/check/test/clippy in v2/",
+                    "guide": guide,
+                    "common_guide": ledger.get_worker_common_guide()?
+                }))?;
+            }
+            ProjectCommand::SetWorkerGuide(args) => {
+                let text = read_guide_file(&args.file)?;
+                let guide =
+                    ledger.set_project_worker_guide(&args.project_id, &text, &args.actor)?;
+                print_json(&guide)?;
+            }
+            ProjectCommand::ClearWorkerGuide(args) => {
+                let removed = ledger.clear_project_worker_guide(&args.project_id, &args.actor)?;
+                print_json(&json!({ "project_id": args.project_id, "removed": removed }))?;
+            }
         },
         Commands::Goal { command } => match command {
             GoalCommand::Show(args) => {
@@ -825,6 +982,18 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
         },
         Commands::Worker { command } => match command {
+            WorkerCommand::SetCommonGuide(args) => {
+                let text = read_guide_file(&args.file)?;
+                let guide = ledger.set_worker_common_guide(&text, &args.actor)?;
+                print_json(&guide)?;
+            }
+            WorkerCommand::ClearCommonGuide(args) => {
+                let removed = ledger.clear_worker_common_guide(&args.actor)?;
+                print_json(&json!({ "removed": removed }))?;
+            }
+            WorkerCommand::ShowCommonGuide => {
+                print_json(&json!({ "common_guide": ledger.get_worker_common_guide()? }))?;
+            }
             WorkerCommand::Execute(args) => {
                 let mut req = WorkerRunRequest::for_task(args.task_id);
                 req.employee_id = args.employee_id;
@@ -841,12 +1010,10 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     }
                     WorkerExecutorArg::Codex => {
                         let codex = CodexExecAdapter::from_env();
-                        let instruction = if args.instruction.trim().is_empty() {
-                            "Complete the approved task strictly inside v2/**.".to_string()
-                        } else {
-                            args.instruction
-                        };
-                        let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                        // An empty instruction is filled in by `build_worker_prompts`. The
+                        // default used to name `v2/**`, which contradicts the allowed paths of
+                        // every project that has its own Worker settings (D-028).
+                        let executor = ProviderWorkerExecutor::new(&codex, args.instruction);
                         execute_single_worker_run(&mut ledger, &req, &executor)?
                     }
                     WorkerExecutorArg::Provider => {
@@ -893,12 +1060,8 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                                 "provider {provider_id} is text-only and cannot run as a coding worker (use codex, claude, or gemini)"
                             )));
                         }
-                        let instruction = if args.instruction.trim().is_empty() {
-                            "Complete the approved task strictly inside v2/**.".to_string()
-                        } else {
-                            args.instruction
-                        };
-                        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
+                        let executor =
+                            ProviderWorkerExecutor::new(adapter.as_ref(), args.instruction);
                         execute_single_worker_run(&mut ledger, &req, &executor)?
                     }
                 };
@@ -1117,6 +1280,37 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
         },
         Commands::Review { command } => match command {
             ReviewCommand::Create(args) => {
+                let rejecting = args.verdict.trim().eq_ignore_ascii_case("reject");
+                let rejection = if rejecting {
+                    let reason = args
+                        .reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .ok_or_else(|| {
+                            CoreError::InvalidState(
+                                "--verdict reject needs --reason (D-027 step 3)".to_string(),
+                            )
+                        })?;
+                    let issue_key = args
+                        .issue_key
+                        .clone()
+                        .filter(|k| !k.trim().is_empty())
+                        .ok_or_else(|| {
+                            CoreError::InvalidState(
+                                "--verdict reject needs --issue-key (D-027 step 3)".to_string(),
+                            )
+                        })?;
+                    // Checked before the review is written so a rejection never lands
+                    // without its reason.
+                    let issue_key = normalize_issue_key(&issue_key)?;
+                    Some((reason, issue_key))
+                } else {
+                    None
+                };
+                let run = ledger
+                    .get_run(&args.run_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("run {}", args.run_id)))?;
+                let reviewer = args.reviewer.clone();
                 let record = ledger.create_review(ReviewInput {
                     run_id: args.run_id,
                     artifact_id: args.artifact_id,
@@ -1124,12 +1318,49 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     reviewer: args.reviewer,
                     checked_artifact_hash: args.checked_artifact_hash,
                 })?;
-                print_json(&record)?;
+                let intervention = match rejection {
+                    Some((reason, issue_key)) => {
+                        let task = ledger
+                            .get_task(&run.task_id)?
+                            .ok_or_else(|| CoreError::NotFound(format!("task {}", run.task_id)))?;
+                        Some(ledger.record_intervention(InterventionInput {
+                            project_id: task.project_id,
+                            task_id: Some(run.task_id.clone()),
+                            run_id: Some(run.id.clone()),
+                            kind: "rejection".to_string(),
+                            issue_key,
+                            reason,
+                            actor: reviewer,
+                        })?)
+                    }
+                    None => None,
+                };
+                print_json(&json!({ "review": record, "intervention": intervention }))?;
             }
         },
         Commands::Events { command } => match command {
             EventsCommand::List(args) => {
                 print_json(&ledger.list_events(args.aggregate_id.as_deref(), args.limit)?)?;
+            }
+        },
+        Commands::Intervention { command } => match command {
+            InterventionCommand::Record(args) => {
+                let record = ledger.record_intervention(InterventionInput {
+                    project_id: args.project_id,
+                    task_id: args.task_id,
+                    run_id: args.run_id,
+                    kind: args.kind,
+                    issue_key: args.issue_key,
+                    reason: args.reason,
+                    actor: args.actor,
+                })?;
+                print_json(&record)?;
+            }
+            InterventionCommand::List(args) => {
+                print_json(&ledger.list_interventions(args.project_id.as_deref())?)?;
+            }
+            InterventionCommand::Summary(args) => {
+                print_json(&ledger.summarize_interventions(args.project_id.as_deref())?)?;
             }
         },
         Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),
@@ -1272,7 +1503,34 @@ fn optional_values(values: Vec<String>) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
+/// Reads a Worker guide file as UTF-8, without a leading byte-order mark.
+fn read_guide_file(path: &std::path::Path) -> CoreResult<String> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        CoreError::InvalidState(format!(
+            "could not read guide file {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> CoreResult<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_file_is_read_as_utf8_without_its_byte_order_mark() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("guide.md");
+        std::fs::write(&path, "\u{feff}- 규칙 하나\n").expect("write");
+        assert_eq!(read_guide_file(&path).expect("read"), "- 규칙 하나\n");
+
+        let missing = read_guide_file(&directory.path().join("none.md")).expect_err("missing");
+        assert!(missing.to_string().contains("could not read guide file"));
+    }
 }

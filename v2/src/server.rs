@@ -1054,15 +1054,13 @@ fn dispatch_api(
                             "provider {chosen_provider} is text-only and cannot run as a coding worker (use codex, claude, or gemini)"
                         )));
                     }
-                    let instruction = if parsed.instruction.trim().is_empty() {
-                        "Complete the approved task strictly inside v2/**.".to_string()
-                    } else {
-                        parsed.instruction
-                    };
                     // A real model's work is always verified. Only the built-in deterministic
                     // fixture may run with the gate switched off.
                     req.run_cargo_checks = true;
-                    let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
+                    // An empty instruction is filled in by `build_worker_prompts`; the default
+                    // must not name `v2/**` for projects with their own allowed paths (D-028).
+                    let executor =
+                        ProviderWorkerExecutor::new(adapter.as_ref(), parsed.instruction);
                     execute_single_worker_run(ledger, &req, &executor)?
                 }
                 other => {

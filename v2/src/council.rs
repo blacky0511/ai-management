@@ -10,9 +10,9 @@ use crate::core::{
 };
 use crate::errors::{CoreError, CoreResult};
 use crate::providers::{
-    redact_diagnostic_text, ExecutionMode, ModelIdentityStatus, ModelProvider, ModelRequest,
-    ModelResponse, ModelResponseStatus, ProviderError, ReadinessStatus, TimeoutOverrides,
-    TimeoutPolicy, Usage,
+    redact_diagnostic_text, redact_secrets_in_text, ExecutionMode, ModelIdentityStatus,
+    ModelProvider, ModelRequest, ModelResponse, ModelResponseStatus, ProviderError,
+    ReadinessStatus, TimeoutOverrides, TimeoutPolicy, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1101,7 +1101,7 @@ fn bound_text(
     field_name: &str,
     truncated_fields: &mut Vec<String>,
 ) -> String {
-    let cleaned = sanitize_scalar(raw);
+    let cleaned = sanitize_input_text(raw);
     let char_count = cleaned.chars().count();
     if char_count <= max_chars {
         return cleaned;
@@ -1122,7 +1122,7 @@ fn bound_list(
         truncated_fields.push(field_name.to_string());
     }
     for item in items.iter().take(max_items) {
-        let cleaned = sanitize_scalar(item);
+        let cleaned = sanitize_input_text(item);
         if cleaned.is_empty() {
             continue;
         }
@@ -1695,6 +1695,12 @@ fn sanitize_scalar(input: &str) -> String {
     redact_diagnostic_text(input).unwrap_or_default()
 }
 
+/// Redacts secrets in project/goal/task text sent to the Council without clipping it: the
+/// context packet bounds each field itself and records what it cut in `truncated_fields`.
+fn sanitize_input_text(input: &str) -> String {
+    redact_secrets_in_text(input).unwrap_or_default()
+}
+
 pub fn packets_materially_agree(elvin: &LiveCouncilPacket, levi: &LiveCouncilPacket) -> bool {
     compare_council_packets(elvin, levi).agreed
 }
@@ -1863,8 +1869,23 @@ fn hash_text(value: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Two planning rules every Council member is given (D-030, from the workcraft rules the
+/// representative adopted). They sit in the plan, not in the Worker guide, because the Council
+/// writes the acceptance conditions and the scope the Worker and the reviewer then follow:
+/// a counterexample tells both what must be prevented, and over-building is cheapest to stop
+/// before any code is written.
+macro_rules! council_planning_rules {
+    () => {
+        "Make at least one acceptance condition a counterexample: a concrete, observable result that would mean the task has failed. Begin that condition with \"Fails if\" (or the same words in the task's language) so that nobody reads it as a result to achieve, and keep it under 200 characters. If the task changes structure, storage or permissions, first judge whether keeping the current design or a small adjustment would meet the objective; if it would, limit scope to that. "
+    };
+}
+
 fn independent_council_system_prompt() -> &'static str {
-    "You are an independent all-in-one Council reviewer in packet-only review mode. Use ONLY the provided packet and approved evidence summary to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Analyze the entire problem holistically without splitting roles. Do not include chain-of-thought, reasoning traces, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    concat!(
+        "You are an independent all-in-one Council reviewer in packet-only review mode. Use ONLY the provided packet and approved evidence summary to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Analyze the entire problem holistically without splitting roles. Do not include chain-of-thought, reasoning traces, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    )
 }
 
 fn independent_council_user_prompt(packet_json: &str) -> String {
@@ -1874,7 +1895,11 @@ fn independent_council_user_prompt(packet_json: &str) -> String {
 }
 
 fn hange_council_system_prompt() -> &'static str {
-    "You are Hange, a neutral single-round Council reviewer in packet-only review mode. Use ONLY the provided CouncilContextPacket and the two compact proposals (proposal_a, proposal_b) to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. Do NOT generate long explanations, chain-of-thought, raw reasoning, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"1 concise sentence\"}."
+    concat!(
+        "You are Hange, a neutral single-round Council reviewer in packet-only review mode. Use ONLY the provided CouncilContextPacket and the two compact proposals (proposal_a, proposal_b) to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. Do NOT generate long explanations, chain-of-thought, raw reasoning, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"1 concise sentence\"}."
+    )
 }
 
 fn hange_council_user_prompt(hange_input_json: &str) -> String {
@@ -1884,7 +1909,11 @@ fn hange_council_user_prompt(hange_input_json: &str) -> String {
 }
 
 fn elvin_final_decision_system_prompt() -> &'static str {
-    "You are Elvin, the final decision maker of the Council in packet-only review mode. Use ONLY the provided frozen context packet, approved evidence summary, and three structured council packets to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Synthesize one final structured decision without chain-of-thought, reasoning traces, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    concat!(
+        "You are Elvin, the final decision maker of the Council in packet-only review mode. Use ONLY the provided frozen context packet, approved evidence summary, and three structured council packets to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Synthesize one final structured decision without chain-of-thought, reasoning traces, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    )
 }
 
 fn elvin_final_decision_user_prompt(elvin_final_input_json: &str) -> String {
@@ -1906,6 +1935,85 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn council_context_keeps_multiline_task_text_beyond_200_chars_and_flags_real_truncation() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let project = ledger
+            .init_project(ProjectInput {
+                project_id: Some("ctx-project".to_string()),
+                name: "Ctx".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "summary".to_string(),
+                objective: "objective".to_string(),
+                scope: vec!["tests".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("project");
+        let goal = ledger.get_active_goal(&project.id).expect("goal");
+        // Shape of the D-027 step 2 description: the important part starts after 200 chars
+        // and after a line break.
+        let head = "Add exactly ONE new pytest test function to tests/signup/join2/test_redact.py (append it to the end of the file; do not modify existing tests) that pins three behaviors of signup/join2/redact.py which";
+        let description = format!(
+            "{head} are not tested yet:
+1. dict under a sensitive key is masked as <dict>.
+2. None stays None.
+3. tuple becomes a list."
+        );
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: None,
+                title: "t".to_string(),
+                description: description.clone(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let (packet, _json, diagnostics) = build_bounded_context_packet(
+            &project,
+            &goal,
+            &task,
+            None,
+            "system",
+            &CouncilContextLimits::default(),
+        )
+        .expect("packet");
+        assert!(packet.task_description.contains("3. tuple becomes a list."));
+        assert!(packet.task_description.contains("None stays None"));
+        assert!(!diagnostics.truncated, "{diagnostics:?}");
+
+        // Text over the description limit is cut by the packet and said to be cut.
+        let long = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: None,
+                title: "t2".to_string(),
+                description: "x ".repeat(DEFAULT_MAX_DESCRIPTION_CHARS),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let (_packet, _json, diagnostics) = build_bounded_context_packet(
+            &project,
+            &goal,
+            &long,
+            None,
+            "system",
+            &CouncilContextLimits::default(),
+        )
+        .expect("packet");
+        assert!(diagnostics.truncated);
+        assert!(diagnostics
+            .truncated_fields
+            .contains(&"task_description".to_string()));
+    }
 
     struct RecordingProvider {
         provider_id: &'static str,
@@ -2622,6 +2730,39 @@ mod tests {
             .conflict_reasons
             .iter()
             .any(|r| r == "one_sided_high_risk:levi:secret-leak"));
+    }
+
+    #[test]
+    fn every_council_prompt_carries_the_planning_rules_before_the_output_schema() {
+        for prompt in [
+            independent_council_system_prompt(),
+            hange_council_system_prompt(),
+            elvin_final_decision_system_prompt(),
+        ] {
+            let counterexample_at = prompt
+                .find("Make at least one acceptance condition a counterexample")
+                .expect("counterexample rule");
+            let smaller_scope_at = prompt
+                .find("keeping the current design or a small adjustment")
+                .expect("smaller scope rule");
+            // A counterexample sits in the same list as the results to achieve, and the Worker
+            // gets that list as its acceptance checks: it has to say at its start that it is
+            // a failure.
+            let polarity_at = prompt
+                .find("Begin that condition with \"Fails if\"")
+                .expect("polarity rule");
+            assert!(counterexample_at < polarity_at && polarity_at < smaller_scope_at);
+            let schema_at = prompt
+                .find("Output ONLY one compact JSON object")
+                .expect("schema");
+            // The schema stays the last thing the model reads; the rules come right before it.
+            assert!(counterexample_at < smaller_scope_at && smaller_scope_at < schema_at);
+            assert!(prompt
+                .contains("meet the objective; if it would, limit scope to that. Output ONLY"));
+            assert!(prompt.ends_with("}."));
+            // The packet-only review boundary is unchanged.
+            assert!(prompt.contains("Do NOT inspect workspace files"));
+        }
     }
 
     #[test]

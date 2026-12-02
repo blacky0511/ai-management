@@ -98,6 +98,25 @@ pub struct CliCommandResult {
     pub timed_out: bool,
 }
 
+/// Longest command line `CreateProcessW` accepts, in UTF-16 units, terminator included.
+pub const WINDOWS_COMMAND_LINE_MAX_UNITS: usize = 32_767;
+
+/// Upper bound, in UTF-16 units, of the command line Windows gets for this program and these
+/// arguments. Rust wraps an argument in quotes and puts a backslash before each `"` in it; a
+/// backslash is at most doubled. Characters outside the BMP (emoji) take two units. A prompt
+/// is one argument, so pasted JSON or logs full of quotes can pass a character-count limit and
+/// still be refused by the OS.
+pub fn windows_command_line_units(command: &str, args: &[String]) -> usize {
+    std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .map(|arg| {
+            let escapes = arg.chars().filter(|ch| matches!(ch, '"' | '\\')).count();
+            // Two quotes and the separating space (or the terminator after the last one).
+            arg.encode_utf16().count() + escapes + 3
+        })
+        .sum()
+}
+
 pub trait CliProcessRunner: Send + Sync {
     fn run(
         &self,
@@ -734,6 +753,22 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
+        // Windows refuses a longer command line with an error that reads like a missing
+        // program. Stop here with the real reason instead of starting a process that cannot
+        // start.
+        let command_line_units = windows_command_line_units(command, &args);
+        if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
+            let msg = format!(
+                "the prompt does not fit in one Windows command line: it needs up to {command_line_units} UTF-16 units and the limit is {WINDOWS_COMMAND_LINE_MAX_UNITS}; shorten the task text (quotes, backslashes and emoji count double)"
+            );
+            return failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::ProviderError,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+        }
         let timeout_secs = if request.timeout_seconds > 0 {
             request.timeout_seconds
         } else {
@@ -837,10 +872,18 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         let (output_text, observed_model_id, request_id, usage) =
             parse_cli_output(self.config.kind, trimmed);
         if output_text.trim().is_empty() {
-            let msg = format!(
-                "{} JSON output contained empty text",
-                self.config.kind.display_name()
-            );
+            // agy reports tools it auto-denied in headless mode and then ends the turn with an
+            // empty answer. Say so, instead of a generic "empty text" (D-027 step 3).
+            let msg = match denied_actions_summary(trimmed) {
+                Some(denied) => format!(
+                    "{} stopped after a refused action: {denied} (headless mode refuses shell commands; the core runs verification itself)",
+                    self.config.kind.display_name()
+                ),
+                None => format!(
+                    "{} JSON output contained empty text",
+                    self.config.kind.display_name()
+                ),
+            };
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -882,6 +925,24 @@ fn extract_embedded_json(raw: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// `denied_actions` of an agy JSON answer as `command (Bash), write_file (Write)`, if any.
+fn denied_actions_summary(stdout: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(stdout).ok()?;
+    let items: Vec<String> = val
+        .get("denied_actions")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            let action = item.get("action").and_then(Value::as_str)?;
+            Some(match item.get("display_name").and_then(Value::as_str) {
+                Some(name) => format!("{action} ({name})"),
+                None => action.to_string(),
+            })
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join(", "))
 }
 
 fn parse_cli_output(
@@ -1020,6 +1081,72 @@ mod tests {
     }
 
     #[test]
+    fn windows_command_line_units_count_escapes_and_wide_characters() {
+        // One program name: its text, two quotes, one separator.
+        assert_eq!(windows_command_line_units("a", &[]), 4);
+        // 12 characters, one of them an emoji (two UTF-16 units), two quotes and one backslash
+        // that each may need an escape.
+        let args = vec!["say \"hi\" \\ 😀".to_string()];
+        assert_eq!(windows_command_line_units("a", &args), 4 + 13 + 3 + 3);
+    }
+
+    #[test]
+    fn a_prompt_too_long_for_one_command_line_is_refused_before_any_process_starts() {
+        let adapter_with = |user_prompt: String| {
+            let adapter = ClaudeCliAdapter::with_runner(
+                SubscriptionCliConfig::for_test(
+                    SubscriptionCliKind::Claude,
+                    Some("claude".to_string()),
+                    Some("claude-sonnet-4-6".to_string()),
+                ),
+                FakeCliRunner::new(CliCommandResult {
+                    exit_success: true,
+                    exit_code: Some(0),
+                    stdout: json!({ "result": "done" }).to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                }),
+            );
+            let response = adapter.complete(&ModelRequest {
+                provider_id: CLAUDE_PROVIDER_ID.to_string(),
+                model_id: "claude-sonnet-4-6".to_string(),
+                system_prompt: "Follow the rules".to_string(),
+                user_prompt,
+                frozen_packet_hash: "hash-long".to_string(),
+                timeout_seconds: 30,
+                execution_mode: ExecutionMode::WorkerExecution,
+                metadata: json!({}),
+            });
+            let started = !adapter.runner.seen_args.lock().expect("args").is_empty();
+            (response, started)
+        };
+
+        // 20,000 characters of Korean fit.
+        let (fits, started) = adapter_with("가".repeat(20_000));
+        assert_eq!(fits.status, ModelResponseStatus::Succeeded);
+        assert!(started);
+
+        // The same number of characters passes every character limit, but each quote needs an
+        // escape and each emoji two units: Windows would refuse to start the process.
+        for prompt in ["\"".repeat(20_000), "😀".repeat(20_000)] {
+            let (refused, started) = adapter_with(prompt);
+            if cfg!(windows) {
+                assert_eq!(refused.status, ModelResponseStatus::Failed);
+                assert!(
+                    refused
+                        .error_message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("does not fit in one Windows command line"),
+                    "{:?}",
+                    refused.error_message
+                );
+                assert!(!started);
+            }
+        }
+    }
+
+    #[test]
     fn gemini_cli_adapter_uses_yolo_only_in_worker_execution_and_reports_missing_cli() {
         let missing = GeminiCliAdapter::with_runner(
             SubscriptionCliConfig::for_test(
@@ -1086,6 +1213,21 @@ mod tests {
             compose_agy_model_id("gemini-4-neon-medium", Some("high")),
             "gemini-4-neon-medium"
         );
+    }
+
+    #[test]
+    fn agy_denied_actions_are_named_instead_of_empty_text() {
+        // Shape measured from agy 1.5.21 when a shell command was auto-denied (2026-12-02).
+        let denied = r#"{"conversation_id":"c","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#;
+        assert_eq!(
+            denied_actions_summary(denied).as_deref(),
+            Some("command (Bash)")
+        );
+        assert_eq!(
+            denied_actions_summary(r#"{"response":"","denied_actions":[]}"#),
+            None
+        );
+        assert_eq!(denied_actions_summary("not json"), None);
     }
 
     #[test]
