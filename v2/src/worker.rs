@@ -75,6 +75,8 @@ pub struct WorkerExecutionContext {
     pub council_decision_json: Option<String>,
     /// Repository paths the Worker may change (project Worker settings, D-028; `v2` by default).
     pub allowed_paths: Vec<String>,
+    /// The project's Worker guide (D-029): working rules its owner wrote for Workers.
+    pub project_guide: Option<String>,
 }
 
 /// Scope used when a project has no Worker settings: the original Gate C contract.
@@ -265,6 +267,27 @@ pub fn build_worker_prompts(
     context: &WorkerExecutionContext,
     instruction: &str,
 ) -> (String, String) {
+    // The project guide (D-029) goes into the system prompt, after the core rules. The user
+    // prompt is clipped to PROMPT_TOTAL_MAX_CHARS and the guide must never be cut; the ledger
+    // caps a guide at PROJECT_WORKER_GUIDE_MAX_CHARS, so both prompts together stay under the
+    // Windows command-line limit. Project rules are written for anyone working in the
+    // repository and may ask for things this mode refuses (running tests, committing): the
+    // core rules win.
+    let guide_block = context
+        .project_guide
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            format!(
+                "\n\nProject working rules (written by the project owner for Workers of this \
+                 project). Follow them, except where they conflict with the instructions above, \
+                 which take precedence: for example, do not run the commands they mention; the \
+                 core runs the project's verification.\n{}",
+                clip_chars(text, crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS)
+            )
+        })
+        .unwrap_or_default();
     let allowed = if context.allowed_paths.is_empty() {
         format!("{DEFAULT_WORKER_ALLOWED_PATH}/**")
     } else {
@@ -282,8 +305,8 @@ pub fn build_worker_prompts(
          Use only your file read, search and edit tools. Do not run shell commands (no build, \
          test, format or git commands): they are refused in this mode, and the core runs \
          formatting, build, tests and lints itself after you finish. \
-         Return a brief summary of edits.",
-        context.employee_id, context.worktree_id, allowed
+         Return a brief summary of edits.{}",
+        context.employee_id, context.worktree_id, allowed, guide_block
     );
     let description = if context.task_description.trim().is_empty() {
         "(no description recorded)".to_string()
@@ -612,6 +635,7 @@ fn execute_single_worker_run_with_gate(
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
     let worker_settings = ledger.get_project_worker_settings(&project.id)?;
+    let project_guide = ledger.get_project_worker_guide(&project.id)?;
     let allowed_paths: Vec<String> = worker_settings
         .as_ref()
         .map(|settings| settings.allowed_paths.clone())
@@ -746,6 +770,7 @@ fn execute_single_worker_run_with_gate(
             .unwrap_or_default(),
         council_decision_json,
         allowed_paths: allowed_paths.clone(),
+        project_guide: project_guide.as_ref().map(|guide| guide.guide_text.clone()),
     };
 
     // Repository instruction and agent-config files (AGENTS.md, CLAUDE.md, .claude/, ...) are
@@ -754,6 +779,12 @@ fn execute_single_worker_run_with_gate(
     // and restored from the base commit before anything is recorded (D-027 step 1).
     let (execute_result, restore_result) = match hide_agent_instruction_files(&worktree_path) {
         Ok(hidden) => {
+            if let Some(guide) = project_guide.as_ref() {
+                // Audit only: which guide was handed to this Run's Worker. Recorded here, after
+                // the instruction files are hidden and right before the Worker starts, so a Run
+                // stopped earlier does not claim a guide. A failed write does not stop the Run.
+                let _ = ledger.record_worker_guide_supplied(&task.id, &run.id, guide);
+            }
             let result = executor.execute(&worktree_path, &exec_context);
             let restored = restore_agent_instruction_files(&worktree_path, &base_commit, &hidden);
             (result, restored)
@@ -3102,6 +3133,7 @@ mod tests {
             goal_prohibited_scope: vec!["main auto-merge".to_string()],
             goal_acceptance: vec!["버튼을 누르면 로그인 화면이 보인다".to_string()],
             council_decision_json: Some("{\"verdict\":\"proceed\"}".to_string()),
+            project_guide: None,
             allowed_paths: vec!["tests/ops".to_string(), "ops/util.py".to_string()],
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, "");
@@ -3120,6 +3152,223 @@ mod tests {
         assert!(user_prompt.contains("Complete the approved task described above."));
         // Clipping counts characters, so multi-byte text is never cut mid-character.
         assert!(user_prompt.chars().count() < PROMPT_DESCRIPTION_MAX_CHARS + 1_000);
+    }
+
+    fn guide_prompt_context(project_guide: Option<String>) -> WorkerExecutionContext {
+        WorkerExecutionContext {
+            project_id: "p1".to_string(),
+            goal_version_id: "g1".to_string(),
+            task_id: "t1".to_string(),
+            run_id: "r1".to_string(),
+            employee_id: "worker-1".to_string(),
+            provider_id: "claude-cli".to_string(),
+            model_id: "claude-sonnet-4-6".to_string(),
+            execution_mode: ExecutionMode::WorkerExecution,
+            worktree_id: "wt1".to_string(),
+            base_commit: "abc1234".to_string(),
+            task_title: "테스트 추가".to_string(),
+            task_description: "redact 동작 고정".to_string(),
+            goal_objective: "로그 안전".to_string(),
+            goal_scope: Vec::new(),
+            goal_prohibited_scope: Vec::new(),
+            goal_acceptance: Vec::new(),
+            council_decision_json: None,
+            allowed_paths: vec!["tests".to_string()],
+            project_guide,
+        }
+    }
+
+    #[test]
+    fn worker_prompt_carries_the_project_guide_below_the_core_rules() {
+        let guide =
+            "- 캡처 고정 데이터는 근거 없이 바꾸지 않는다.\n- 관련 없는 포맷 변경을 섞지 않는다.";
+        let (system_prompt, user_prompt) =
+            build_worker_prompts(&guide_prompt_context(Some(guide.to_string())), "");
+        // The guide follows the core rules in the system prompt and loses to them.
+        let guide_at = system_prompt.find("Project working rules").expect("guide");
+        assert!(
+            guide_at
+                > system_prompt
+                    .find("Do not run shell commands")
+                    .expect("core")
+        );
+        assert!(system_prompt.contains("which take precedence"));
+        assert!(system_prompt.ends_with(guide));
+
+        // The user prompt is never touched by a guide, and without a guide (or with a blank
+        // one) the system prompt is exactly what it was before D-029.
+        let (plain_system, plain_user) = build_worker_prompts(&guide_prompt_context(None), "");
+        assert_eq!(user_prompt, plain_user);
+        assert!(plain_system.ends_with("Return a brief summary of edits."));
+        assert!(!plain_system.contains("Project working rules"));
+        let (blank_system, blank_user) =
+            build_worker_prompts(&guide_prompt_context(Some("  \n ".to_string())), "");
+        assert_eq!((blank_system, blank_user), (plain_system, plain_user));
+    }
+
+    #[test]
+    fn a_full_size_guide_is_never_clipped_even_when_every_other_field_is_full() {
+        let guide = format!(
+            "{}끝",
+            "가".repeat(crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS - 1)
+        );
+        let mut context = guide_prompt_context(Some(guide.clone()));
+        let item = "나".repeat(PROMPT_LIST_ITEM_MAX_CHARS);
+        context.task_description = "다".repeat(PROMPT_DESCRIPTION_MAX_CHARS * 2);
+        context.goal_objective = "라".repeat(PROMPT_OBJECTIVE_MAX_CHARS * 2);
+        context.goal_scope = vec![item.clone(); PROMPT_LIST_MAX_ITEMS];
+        context.goal_prohibited_scope = vec![item.clone(); PROMPT_LIST_MAX_ITEMS];
+        context.goal_acceptance = vec![item; PROMPT_LIST_MAX_ITEMS];
+        context.council_decision_json = Some("마".repeat(PROMPT_DECISION_MAX_CHARS * 2));
+        let instruction = "바".repeat(PROMPT_INSTRUCTION_MAX_CHARS * 2);
+        let (system_prompt, user_prompt) = build_worker_prompts(&context, &instruction);
+        assert!(system_prompt.ends_with(&guide));
+        assert!(system_prompt.chars().count() + user_prompt.chars().count() < 32_000);
+    }
+
+    #[test]
+    fn project_worker_guide_is_validated_versioned_and_cleared() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _task_id) = seed_ready_task(&mut ledger, &repo);
+        assert!(ledger
+            .get_project_worker_guide(&project_id)
+            .expect("get")
+            .is_none());
+        assert!(ledger
+            .set_project_worker_guide("no-such-project", "rule", "test")
+            .is_err());
+        assert!(ledger
+            .set_project_worker_guide(&project_id, " \r\n ", "test")
+            .is_err());
+        let too_long = "가".repeat(crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS + 1);
+        let refused = ledger
+            .set_project_worker_guide(&project_id, &too_long, "test")
+            .expect_err("over the limit");
+        assert!(refused.to_string().contains("4001 characters"), "{refused}");
+        // Exactly at the limit (counted in characters, not bytes) is accepted.
+        let at_limit = "가".repeat(crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS);
+        ledger
+            .set_project_worker_guide(&project_id, &at_limit, "test")
+            .expect("at limit");
+
+        let saved = ledger
+            .set_project_worker_guide(&project_id, "\r\n- rule one\r\n- rule two\r\n", "test")
+            .expect("set");
+        assert_eq!(saved.guide_text, "- rule one\n- rule two");
+        assert_eq!(saved.guide_sha256.len(), 64);
+        let loaded = ledger
+            .get_project_worker_guide(&project_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(loaded, saved);
+
+        // Every version stays in the event log with its full text.
+        let updates: Vec<_> = ledger
+            .list_events(Some(&project_id), 100)
+            .expect("events")
+            .into_iter()
+            .filter(|event| event.event_type == "project_worker_guide_updated")
+            .collect();
+        assert_eq!(updates.len(), 2);
+        assert!(updates[1].payload_json.contains("- rule one\\n- rule two"));
+
+        assert!(ledger
+            .clear_project_worker_guide(&project_id, "test")
+            .expect("clear"));
+        assert!(ledger
+            .get_project_worker_guide(&project_id)
+            .expect("get")
+            .is_none());
+        assert!(!ledger
+            .clear_project_worker_guide(&project_id, "test")
+            .expect("clear again"));
+    }
+
+    struct GuideCapturingWorker {
+        seen: std::cell::RefCell<Option<Option<String>>>,
+    }
+    impl WorkerExecutor for GuideCapturingWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            *self.seen.borrow_mut() = Some(context.project_guide.clone());
+            fs::create_dir_all(worktree_dir.join("tests")).expect("dir");
+            fs::write(
+                worktree_dir.join("tests/test_guide.py"),
+                "def test_guide():\n    assert True\n",
+            )
+            .expect("write");
+            Ok(WorkerExecutionOutput {
+                summary: "wrote a test".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn worker_run_hands_the_project_guide_to_the_worker_and_records_which_one() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+        let guide = ledger
+            .set_project_worker_guide(&project_id, "- 관련 없는 리팩터링 금지", "test")
+            .expect("guide");
+        let worker = GuideCapturingWorker {
+            seen: std::cell::RefCell::new(None),
+        };
+        let report =
+            execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+                .expect("run");
+        assert_eq!(report.final_state, "ready_for_human_merge", "{report:?}");
+        assert_eq!(
+            worker.seen.borrow().clone(),
+            Some(Some("- 관련 없는 리팩터링 금지".to_string()))
+        );
+        let applied: Vec<_> = ledger
+            .list_events(None, 1_000)
+            .expect("events")
+            .into_iter()
+            .filter(|event| event.event_type == "worker_project_guide_supplied")
+            .collect();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].task_id.as_deref(), Some(task_id.as_str()));
+        assert!(applied[0].payload_json.contains(&guide.guide_sha256));
+    }
+
+    #[test]
+    fn worker_run_without_a_guide_passes_none_and_records_nothing() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+        let worker = GuideCapturingWorker {
+            seen: std::cell::RefCell::new(None),
+        };
+        execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+            .expect("run");
+        assert_eq!(worker.seen.borrow().clone(), Some(None));
+        assert!(!ledger
+            .list_events(None, 1_000)
+            .expect("events")
+            .iter()
+            .any(|event| event.event_type == "worker_project_guide_supplied"));
     }
 
     struct BranchSwitchingWorker {
@@ -3383,6 +3632,7 @@ mod tests {
             goal_prohibited_scope: vec![huge.clone(); 100],
             goal_acceptance: vec![huge.clone(); 100],
             council_decision_json: Some(huge.clone()),
+            project_guide: Some(huge.clone()),
             allowed_paths: Vec::new(),
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, &huge);

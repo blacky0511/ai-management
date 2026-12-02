@@ -124,6 +124,29 @@ pub enum ProjectCommand {
     ShowWorker(ProjectIdArgs),
     /// Correct the branch Worker Runs start from and humans merge into.
     SetBaseBranch(ProjectSetBaseBranchArgs),
+    /// Set the working rules added to every Worker prompt of the project, from a UTF-8 file (D-029).
+    SetWorkerGuide(ProjectSetWorkerGuideArgs),
+    /// Remove the project's Worker guide.
+    ClearWorkerGuide(ProjectActorArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetWorkerGuideArgs {
+    #[arg(long)]
+    pub project_id: String,
+    /// UTF-8 text file holding the guide (at most 4,000 characters).
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectActorArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -839,11 +862,31 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
             ProjectCommand::ShowWorker(args) => {
                 let settings = ledger.get_project_worker_settings(&args.project_id)?;
+                let guide = ledger.get_project_worker_guide(&args.project_id)?;
                 print_json(&json!({
                     "project_id": args.project_id,
                     "settings": settings,
-                    "default_when_unset": "allowed path v2, cargo fmt/check/test/clippy in v2/"
+                    "default_when_unset": "allowed path v2, cargo fmt/check/test/clippy in v2/",
+                    "guide": guide
                 }))?;
+            }
+            ProjectCommand::SetWorkerGuide(args) => {
+                let text = std::fs::read_to_string(&args.file).map_err(|err| {
+                    CoreError::InvalidState(format!(
+                        "could not read guide file {}: {err}",
+                        args.file.display()
+                    ))
+                })?;
+                let guide = ledger.set_project_worker_guide(
+                    &args.project_id,
+                    text.trim_start_matches('\u{feff}'),
+                    &args.actor,
+                )?;
+                print_json(&guide)?;
+            }
+            ProjectCommand::ClearWorkerGuide(args) => {
+                let removed = ledger.clear_project_worker_guide(&args.project_id, &args.actor)?;
+                print_json(&json!({ "project_id": args.project_id, "removed": removed }))?;
             }
         },
         Commands::Goal { command } => match command {

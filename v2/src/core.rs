@@ -72,6 +72,21 @@ pub struct ProjectWorkerSettings {
     pub updated_at: String,
 }
 
+/// Longest project Worker guide accepted, in characters (D-029). A longer guide is refused when
+/// it is set rather than clipped when a Worker runs, so a Worker never reads half a rule.
+pub const PROJECT_WORKER_GUIDE_MAX_CHARS: usize = 4_000;
+
+/// Working rules the project owner wrote for the Workers of one project (D-029). The core adds
+/// them to every Worker prompt of that project; the repository's own AGENTS.md/CLAUDE.md stay
+/// hidden from the Worker, so this is the only way project rules reach it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectWorkerGuide {
+    pub project_id: String,
+    pub guide_text: String,
+    pub guide_sha256: String,
+    pub updated_at: String,
+}
+
 /// Normalises one allowed path: forward slashes, no leading `./` or `/`, no trailing `/`.
 /// Rejects empty, absolute and parent-escaping paths.
 pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
@@ -899,6 +914,13 @@ impl Ledger {
                 project_id TEXT PRIMARY KEY REFERENCES projects(id),
                 allowed_paths_json TEXT NOT NULL,
                 verification_commands_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_worker_guides (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                guide_text TEXT NOT NULL,
+                guide_sha256 TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
 
@@ -2512,6 +2534,144 @@ impl Ledger {
             by_kind,
             issues,
         })
+    }
+
+    /// Sets the Worker guide of a project (D-029). The text is trimmed; an empty guide or one
+    /// longer than `PROJECT_WORKER_GUIDE_MAX_CHARS` is refused. The full text and its hash go
+    /// into the event log, so earlier guides stay readable after a change.
+    pub fn set_project_worker_guide(
+        &mut self,
+        project_id: &str,
+        guide_text: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectWorkerGuide> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        let text = guide_text.trim().replace("\r\n", "\n");
+        if text.is_empty() {
+            return Err(CoreError::InvalidState(
+                "the worker guide is empty; use clear to remove a guide".to_string(),
+            ));
+        }
+        let chars = text.chars().count();
+        if chars > PROJECT_WORKER_GUIDE_MAX_CHARS {
+            return Err(CoreError::InvalidState(format!(
+                "the worker guide has {chars} characters; the limit is {PROJECT_WORKER_GUIDE_MAX_CHARS}"
+            )));
+        }
+        let guide_sha256 = hash_text(&text);
+        let updated_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO project_worker_guides (project_id, guide_text, guide_sha256, updated_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(project_id) DO UPDATE SET guide_text = excluded.guide_text, guide_sha256 = excluded.guide_sha256, updated_at = excluded.updated_at",
+            params![project_id, text, guide_sha256, updated_at],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_guide_updated",
+            actor,
+            json!({ "guide_sha256": guide_sha256, "chars": chars, "guide_text": text }),
+        )?;
+        tx.commit()?;
+        Ok(ProjectWorkerGuide {
+            project_id: project_id.to_string(),
+            guide_text: text,
+            guide_sha256,
+            updated_at,
+        })
+    }
+
+    /// Removes the Worker guide of a project. Returns whether one was set.
+    pub fn clear_project_worker_guide(
+        &mut self,
+        project_id: &str,
+        actor: &str,
+    ) -> CoreResult<bool> {
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        // Read the guide being removed inside the write transaction, so a guide set by another
+        // process in between is the one recorded as cleared.
+        let tx = self.immediate_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT guide_sha256 FROM project_worker_guides WHERE project_id = ?",
+                [project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous_sha256) = previous else {
+            return Ok(false);
+        };
+        tx.execute(
+            "DELETE FROM project_worker_guides WHERE project_id = ?",
+            [project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_worker_guide_cleared",
+            actor,
+            json!({ "previous_guide_sha256": previous_sha256 }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_project_worker_guide(
+        &self,
+        project_id: &str,
+    ) -> CoreResult<Option<ProjectWorkerGuide>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT guide_text, guide_sha256, updated_at FROM project_worker_guides WHERE project_id = ?",
+                [project_id],
+                |row| {
+                    Ok(ProjectWorkerGuide {
+                        project_id: project_id.to_string(),
+                        guide_text: row.get(0)?,
+                        guide_sha256: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Records on the Run which project guide was handed to its Worker (D-029).
+    pub fn record_worker_guide_supplied(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        guide: &ProjectWorkerGuide,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_project_guide_supplied",
+            "v2-core",
+            json!({
+                "project_id": guide.project_id,
+                "guide_sha256": guide.guide_sha256,
+                "guide_updated_at": guide.updated_at,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_project_worker_settings(
