@@ -18,6 +18,7 @@
 - **D-027 1단계 Codex 재시도 (2026-12-02, `blocked`)**: 전용 폴더 `%USERPROFILE%\.v2-worker\codex-home`(별도 로그인)에서 샌드박스는 관리자 승인 없이 켜졌다(안 쓰기 허용·밖 쓰기 차단). 그러나 이 PC의 `codex-cli 0.171.0-alpha.13.2`는 `codex exec`에서 셸 도구가 샌드박스·설정과 무관하게 응답 없이 멈춘다(4가지 조건 재현). 코딩 워커 기본값은 Claude CLI로 하고, Codex 워커는 다른 CLI 빌드 검증 후 재개한다. 상세: D-027 9항.
 - **D-027 1단계 마무리 (2026-12-02, PASS: Claude·Gemini)**: 코어가 워커 실행 동안 저장소 지시·에이전트 설정 파일(`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/` 등)을 치우고 기록 전에 되돌린다(세 CLI 공통). Gemini 워커 인자 수정(`accept-edits`가 실제 적용되게) + `V2_GEMINI_HOME` 전용 홈. 워커 지시문에 "셸 명령 금지, 검증은 코어". 연습 저장소에서 Claude·Gemini 워커 각 1회 통과(헌장 미유입 확인, cargo 4단계 통과, 보존 커밋 1건씩). `cargo test --locked` **156 passed; 0 failed**. 상세: D-027 10항.
 - **D-027 1단계 운영 배포 (2026-12-02 19:31, 대표 승인 "교체해")**: 커밋 `6d0eda7` debug 빌드(`64e95cf3…`)로 `bin/v2-core.exe` 교체, `V2-ScoutHQ-Server`·`V2-ScoutHQ-Telegram` 재시작. 확인함: `GET /` 200, 텔레그램 데몬 가동·Telegram HTTPS 연결 수립. 백업: `bin/v2-core.exe.bak-20261202-pre-d027-s1`, DB `bin/db-backup-20261202-pre-d027-s1/`. DB 스키마 변경 없음. Claude 워커 전용 폴더 `%USERPROFILE%\.v2-worker\claude-home`은 대표가 별도 로그인(Max)했고 응답 확인함. 운영 프로세스에는 아직 `CLAUDE_CONFIG_DIR`·`V2_GEMINI_HOME`을 넣지 않았다(2단계에서 워커 실행 환경으로 정한다).
+- **D-027 2단계 완주 (2026-12-02, D-028)**: 프로젝트별 워커 설정(허용 경로·검증 명령, 새 테이블 `project_worker_settings`) 추가(`937bf38`, 테스트 160개 통과). 국비실 실제 작업본에서 배정(`jean`, Claude) → 실제 3인 원탁회의(`proceed`, 91초) → 워커(30초, pytest 2개 통과, 보존 커밋 `50dc6bf`) → 엘빈(Gemini) 독립 검수 `pass` + 일부러 망가뜨리기 시험 3/3 검출 → 병합 대기열 `approval_pending`. 대표 작업본 불변. 사람 병합 대기. 3단계로 넘길 발견 5개. 상세: `DECISIONS.md` D-028, D-027 2단계 결과.
 
 ---
 

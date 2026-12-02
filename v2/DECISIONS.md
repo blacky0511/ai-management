@@ -226,3 +226,32 @@ Gate B-2.1 live regression 및 Gate C 최소 단일 Worker Run 구현 과정에�
    - 추가 관찰: PowerShell처럼 stdin을 열어 둔 채 `codex exec`를 부르면 "Reading additional input from stdin"에서 멈춘다. 코어는 `Stdio::null()`이라 해당 없다.
 
 
+
+## D-028 프로젝트별 워커 수정 범위와 검증 명령 (2026-12-02, D-027 2단계용 계약 변경)
+
+D-027 3항이 "2단계에서 `v2/**` 고정 범위와 cargo 고정 검증을 프로젝트별 설정으로 바꾸며, 그 계약 변경은 별도 결정으로 기록한다"고 정한 데 따른 결정이다. 대표가 2단계 대상(국비실)을 승인했다.
+
+1. **설정 위치**: 새 테이블 `project_worker_settings`(project_id, 허용 경로 목록, 검증 명령 목록). 기존 테이블은 건드리지 않고 추가만 하므로 이전 바이너리와 같은 DB를 써도 충돌하지 않는다. 설정이 없는 프로젝트는 종전대로 `v2` + cargo 4단계다.
+2. **허용 경로**: 저장소 기준 상대 경로(파일 또는 폴더). 역슬래시는 `/`로 바꾸고, 빈 값·절대 경로·드라이브 문자·`..`·빈 구간은 거부한다. 폴더는 그 아래 전부를 허용하고 비슷한 이름(`tests_old`)은 허용하지 않는다. 워커 지시문·범위 검사·감사 기록(`requested_scope`)이 모두 이 목록을 쓴다.
+3. **검증 명령**: `[프로그램, 인자...]` 배열의 목록. 셸을 거치지 않고 작업 폴더 루트에서 순서대로 실행하며 첫 실패에서 멈춘다. 시작조차 못 한 명령은 실패(exit 127)로 기록한다. 명령이 0개면 검증하지 않은 것으로 보고 보존하지 않는다. 감사 기록 이름은 `project_verification_gate`.
+4. **CLI**: `project set-worker --project-id --allow-path ... --verify-json '[[...]]'`, `project show-worker`.
+5. **바뀌지 않는 것**: 보존 커밋 규칙(D-027), 지시 파일 숨김, 기준 브랜치·push·자동 병합 금지, 사람 병합 게이트.
+
+## D-027 2단계 결과 (2026-12-02): 국비실 실전 1건 완주
+
+- 대상: 국비실 실제 작업본 `C:\Users\앤기브마케팅\workspace\adspower_packet`(기준 `6d0f79b`, 대표의 미커밋 변경 51개는 그대로 둠). `C:\work\adspower_packet`은 11-19에 멈춘 예전 사본이다(HQ `state/projects.json`은 아직 이 사본을 가리킨다).
+- 과제(`bd805a79`): `signup/join2/redact.py`(로그 저장 전 민감값 가리기)의 미검증 동작 3개(민감 키가 담은 dict 전체 가리기, None 유지, 튜플→리스트 변환 후 가리기)를 고정하는 테스트 1개 추가. 허용 경로 `tests/signup/join2/test_redact.py` 한 파일. 검증: 같은 저장소 `venv` 파이썬으로 `pytest tests/signup/join2/test_redact.py`와 `pytest tests/signup/join2`.
+- 검증 명령 선정 근거(실측): 워커 작업 폴더에서 전체 테스트를 돌리면 실패 7·오류 1,287·4분이고, 테스트가 추적 파일 `artifacts/tester01_gmail.com/steps.json`을 바꾼다. 2개 모듈은 저장소 폴더 이름이 `adspower_packet`이어야 수집된다. 그래서 전체 묶음은 검증으로 쓸 수 없고, 작업 폴더에서 깨끗한 대상 테스트만 쓴다.
+- 흐름(운영 원장 `v2/v2-core.sqlite3`):
+  1. 배정: `jean`(claude-cli / claude-sonnet-4-6), 검수자 `elvin`, 배정 2번째 버전(기존 `oluo`는 글 전용 DeepSeek라 코딩 워커 불가).
+  2. 원탁회의(운영 서버 `mode: live`, 91초): 엘빈(Gemini)·리바이(Claude) 의견 차이 → 한지(DeepSeek) 1회 중재 → 엘빈 최종 `proceed`.
+  3. 워커(Run `273244a3`, 30초, 전용 `CLAUDE_CONFIG_DIR`): 테스트 1개 17줄 추가, 검증 2개 통과, 보존 커밋 `50dc6bf`(작업 브랜치 `codex/v2-worker/dbf7d4ce6caa`, 기준 위 1커밋), `ready_for_human_merge`, 병합 대기열 `queued`/`approval_pending`.
+  4. 독립 검수: 엘빈(gemini-4-neon, 읽기 전용, 도구 없음)이 과제·원본·변경분을 보고 `pass`(세 동작 모두 충족, 범위 이상 없음, 지적 0건). 별도로 `redact.py`를 3가지로 일부러 망가뜨리자 새 테스트가 3번 모두 실패함을 확인했다. 원장에 검수자 `elvin`, `pass`로 기록했다(리뷰 `38e872d2`).
+- 대표 작업본은 전후 동일(HEAD `6d0f79b`, 미커밋 51개). 병합은 사람이 한다.
+
+### 3단계로 넘길 발견 (반복되면 기계 검사로 추가)
+1. 원탁회의 입력 묶음이 과제 설명을 짧게 잘라("which" 뒤 잘림) 세 명 모두 `TRUNCATED_SPEC` 위험을 냈다. 워커는 전체 설명(최대 4,000자)을 받는다.
+2. 원장의 국비실 `base_branch`는 `main`인데 저장소는 `master`만 있다. 코어가 조용히 HEAD로 대신했고, 병합 대기열에도 `base_branch: main`으로 남았다. 없는 기준 브랜치는 대신하지 말고 막아야 한다.
+3. 병합 대기열의 `review_id`는 자동 게이트 리뷰를 가리킨다. 독립 검수 리뷰는 대기열에 연결되지 않는다.
+4. 운영 서버(19:31 빌드)에는 D-028이 없다. 이번 워커는 새 바이너리 CLI로 돌렸다. 서버 경유(`/tasks/{id}/execute`) 워커가 프로젝트 설정을 쓰려면 재배포가 필요하다.
+5. agy는 모델 이름을 돌려주지 않아 엘빈 응답의 모델 식별이 `unobserved`다.
