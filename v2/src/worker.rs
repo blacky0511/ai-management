@@ -7,8 +7,8 @@ use crate::core::{
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
 use crate::providers::{
-    redact_diagnostic_text, ExecutionMode, ModelProvider, ModelRequest, ModelResponseStatus,
-    ProviderError, TimeoutOverrides, TimeoutPolicy,
+    redact_diagnostic_text, resolve_worker_timeout_from_env, ExecutionMode, ModelProvider,
+    ModelRequest, ModelResponseStatus, ProviderError,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -64,7 +64,42 @@ pub struct WorkerExecutionContext {
     pub execution_mode: ExecutionMode,
     pub worktree_id: String,
     pub base_commit: String,
+    /// What the Worker is asked to build. Without these the Worker only sees IDs (D-027 step 0).
+    pub task_title: String,
+    pub task_description: String,
+    pub goal_objective: String,
+    pub goal_scope: Vec<String>,
+    pub goal_prohibited_scope: Vec<String>,
+    pub goal_acceptance: Vec<String>,
+    /// Elvin's recorded final Council decision for this task, as stored in the ledger.
+    pub council_decision_json: Option<String>,
 }
+
+/// Reviewer recorded on the review that the verification gate creates by itself.
+/// No person or model reviewed the result on this path, so the ledger must not name one.
+pub const AUTO_GATE_REVIEWER: &str = "gate-c-verifier";
+
+/// Recorded in the Worker run report so callers can tell an automatic gate pass
+/// from an independent review.
+pub const AUTO_GATE_REVIEW_KIND: &str = "automatic_verification_gate";
+
+/// Recorded when verification did not run at all (fixture / demo path). Such a Run is never
+/// preserved and never queued for merge.
+pub const SKIPPED_GATE_REVIEWER: &str = "verification-skipped";
+pub const SKIPPED_GATE_REVIEW_KIND: &str = "verification_skipped";
+
+const PRESERVE_COMMIT_AUTHOR_NAME: &str = "v2-core";
+const PRESERVE_COMMIT_AUTHOR_EMAIL: &str = "v2-core@localhost";
+const PROMPT_DESCRIPTION_MAX_CHARS: usize = 4_000;
+const PROMPT_DECISION_MAX_CHARS: usize = 6_000;
+const PROMPT_TITLE_MAX_CHARS: usize = 200;
+const PROMPT_OBJECTIVE_MAX_CHARS: usize = 1_000;
+const PROMPT_LIST_MAX_ITEMS: usize = 20;
+const PROMPT_LIST_ITEM_MAX_CHARS: usize = 300;
+const PROMPT_INSTRUCTION_MAX_CHARS: usize = 4_000;
+/// Hard cap for the whole Worker prompt. Prompts are passed to the CLIs as one argument and
+/// Windows refuses command lines longer than 32,767 characters.
+const PROMPT_TOTAL_MAX_CHARS: usize = 20_000;
 
 #[derive(Debug, Clone)]
 pub struct WorkerExecutionOutput {
@@ -170,11 +205,12 @@ impl WorkerExecutor for ProviderContractTestWorker {
 
 /// Phase 3 (Gate D) live/provider-backed WorkerExecutor.
 /// Uses `ExecutionMode::WorkerExecution` bound strictly to the isolated `worktree_dir`,
-/// enforces layered `TimeoutPolicy`, and performs zero auto-retry or model fallback.
+/// applies the Worker time limit (separate from the Council `TimeoutPolicy`), and performs
+/// zero auto-retry or model fallback.
 pub struct ProviderWorkerExecutor<'a, P: ModelProvider + ?Sized> {
     pub provider: &'a P,
     pub task_instruction: String,
-    pub timeout_overrides: TimeoutOverrides,
+    pub worker_timeout_seconds: u64,
 }
 
 impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
@@ -182,9 +218,93 @@ impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
         Self {
             provider,
             task_instruction: task_instruction.into(),
-            timeout_overrides: TimeoutOverrides::from_env(),
+            worker_timeout_seconds: resolve_worker_timeout_from_env(),
         }
     }
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let clipped: String = trimmed.chars().take(max_chars).collect();
+    format!("{clipped}\n[... truncated by v2-core ...]")
+}
+
+fn bullet_list(items: &[String]) -> String {
+    let mut lines: Vec<String> = items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .take(PROMPT_LIST_MAX_ITEMS)
+        .map(|item| format!("- {}", single_line(item, PROMPT_LIST_ITEM_MAX_CHARS)))
+        .collect();
+    let total = items.iter().filter(|item| !item.trim().is_empty()).count();
+    if total > PROMPT_LIST_MAX_ITEMS {
+        lines.push(format!(
+            "- [... {} more not shown ...]",
+            total - PROMPT_LIST_MAX_ITEMS
+        ));
+    }
+    if lines.is_empty() {
+        "- (none recorded)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Builds the Worker prompts. The Worker receives the task itself, the Goal Version it is
+/// bound to and the approved Council decision, not only their IDs.
+pub fn build_worker_prompts(
+    context: &WorkerExecutionContext,
+    instruction: &str,
+) -> (String, String) {
+    let system_prompt = format!(
+        "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
+         Modify ONLY files under v2/**. Never commit, push, or merge main: leave your edits \
+         uncommitted in the working tree and the core will verify and record them. \
+         Return a brief summary of edits.",
+        context.employee_id, context.worktree_id
+    );
+    let description = if context.task_description.trim().is_empty() {
+        "(no description recorded)".to_string()
+    } else {
+        clip_chars(&context.task_description, PROMPT_DESCRIPTION_MAX_CHARS)
+    };
+    let decision = context
+        .council_decision_json
+        .as_deref()
+        .map(|raw| clip_chars(raw, PROMPT_DECISION_MAX_CHARS))
+        .unwrap_or_else(|| "(no council decision recorded)".to_string());
+    let instruction = if instruction.trim().is_empty() {
+        "Complete the approved task described above.".to_string()
+    } else {
+        clip_chars(instruction, PROMPT_INSTRUCTION_MAX_CHARS)
+    };
+    let user_prompt = format!(
+        "Project: {}\nGoal Version: {}\nTask: {}\nRun: {}\n\n\
+         Task title: {}\nTask description:\n{}\n\n\
+         Goal objective: {}\nGoal scope:\n{}\nProhibited scope:\n{}\nAcceptance checks:\n{}\n\n\
+         Council final decision (approved plan for this task, JSON):\n{}\n\n\
+         Instruction:\n{}",
+        context.project_id,
+        context.goal_version_id,
+        context.task_id,
+        context.run_id,
+        single_line(&context.task_title, PROMPT_TITLE_MAX_CHARS),
+        description,
+        clip_chars(&context.goal_objective, PROMPT_OBJECTIVE_MAX_CHARS),
+        bullet_list(&context.goal_scope),
+        bullet_list(&context.goal_prohibited_scope),
+        bullet_list(&context.goal_acceptance),
+        decision,
+        instruction
+    );
+    (
+        system_prompt,
+        clip_chars(&user_prompt, PROMPT_TOTAL_MAX_CHARS),
+    )
 }
 
 impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P> {
@@ -198,26 +318,14 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                 "provider worker executor refuses non-WorkerExecution mode".to_string(),
             ));
         }
-        let policy = TimeoutPolicy::default();
-        let timeout_seconds = policy.resolve(
-            &context.provider_id,
-            Some(&context.model_id),
-            &self.timeout_overrides,
-        );
-        let system_prompt = format!(
-            "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
-             Modify ONLY files under v2/**. Never commit, push, or merge main. Return a brief summary of edits.",
-            context.employee_id,
-            context.worktree_id
-        );
-        let user_prompt = format!(
-            "Project: {}\nGoal Version: {}\nTask: {}\nRun: {}\nInstruction:\n{}",
-            context.project_id,
-            context.goal_version_id,
-            context.task_id,
-            context.run_id,
-            self.task_instruction
-        );
+        if !self.provider.capability().supports_tools {
+            return Err(WorkerFailure::Blocked(format!(
+                "provider {} cannot read or edit files (text-only transport) and is not allowed as a coding worker",
+                self.provider.provider_id()
+            )));
+        }
+        let timeout_seconds = self.worker_timeout_seconds.max(1);
+        let (system_prompt, user_prompt) = build_worker_prompts(context, &self.task_instruction);
         let frozen_packet_hash = sha256_hex(&format!("{system_prompt}\n{user_prompt}"));
         let request = ModelRequest {
             provider_id: context.provider_id.clone(),
@@ -316,12 +424,87 @@ pub struct WorkerRunReport {
     pub push_count: usize,
     pub execution_summary: Option<String>,
     pub failure_reason: Option<String>,
+    /// Commit on `branch_name` that holds the verified changes. `None` when the Run did not pass.
+    pub preserved_commit: Option<String>,
+    /// How the recorded review was produced. `automatic_verification_gate` means no person or
+    /// model reviewed the result.
+    pub review_kind: Option<String>,
+    /// Reviewer that was asked for on this Run. An independent review by this reviewer has
+    /// not been performed; it is reported so the gap stays visible.
+    pub requested_reviewer: Option<String>,
+    /// Set when the caller asked for the merge queue but the Run was not queued.
+    pub merge_queue_skipped_reason: Option<String>,
+}
+
+/// Result of running the verification gate on the recorded commit.
+struct GateOutcome {
+    checks: Vec<VerificationCommandResult>,
+    all_passed: bool,
+    summary: String,
+    /// `false` when no real verification ran. An unverified Run is never preserved or queued.
+    verified: bool,
+}
+
+trait VerificationGate {
+    fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome>;
+}
+
+struct CargoVerificationGate<'a> {
+    cargo_target_dir: Option<&'a Path>,
+}
+
+impl VerificationGate for CargoVerificationGate<'_> {
+    fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
+        let (checks, all_passed, summary) =
+            run_v2_cargo_verification_gate(worktree_path, self.cargo_target_dir)?;
+        Ok(GateOutcome {
+            checks,
+            all_passed,
+            summary,
+            verified: true,
+        })
+    }
+}
+
+/// Fixture / demo path: nothing is verified, and the outcome says so.
+struct SkippedVerificationGate;
+
+impl VerificationGate for SkippedVerificationGate {
+    fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+        Ok(GateOutcome {
+            checks: vec![VerificationCommandResult {
+                command: "verification_skipped_in_unit_fixture".to_string(),
+                exit_code: 0,
+                passed: true,
+                output_hash: sha256_hex("ok"),
+            }],
+            all_passed: true,
+            summary: "verification_skipped_in_unit_fixture: exit=0".to_string(),
+            verified: false,
+        })
+    }
 }
 
 pub fn execute_single_worker_run(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
     executor: &dyn WorkerExecutor,
+) -> CoreResult<WorkerRunReport> {
+    if request.run_cargo_checks {
+        let gate = CargoVerificationGate {
+            cargo_target_dir: request.cargo_target_dir.as_deref(),
+        };
+        execute_single_worker_run_with_gate(ledger, request, executor, &gate)
+    } else {
+        execute_single_worker_run_with_gate(ledger, request, executor, &SkippedVerificationGate)
+    }
+}
+
+fn execute_single_worker_run_with_gate(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    gate: &dyn VerificationGate,
 ) -> CoreResult<WorkerRunReport> {
     let task = ledger
         .get_task(&request.task_id)?
@@ -339,6 +522,12 @@ pub fn execute_single_worker_run(
         })?,
     };
 
+    let goal = ledger.get_goal(&task.goal_version_id)?;
+    let council_decision_json = ledger
+        .get_latest_council_session_for_task(&task.id)?
+        .and_then(|session| session.final_decision_json)
+        .filter(|raw| !raw.trim().is_empty());
+
     let repo_root = PathBuf::from(&project.repository_root);
     let base_commit = resolve_base_commit(&repo_root, &project.base_branch)?;
     let main_status_before = git_status_porcelain(&repo_root)?;
@@ -348,11 +537,12 @@ pub fn execute_single_worker_run(
     let worktree_path = std::env::temp_dir().join(format!("v2-worker-wt-{worktree_id}"));
     create_git_worktree(&repo_root, &worktree_path, &branch_name, &base_commit)?;
 
-    let worktree_guard = WorktreeCleanupGuard {
+    let mut worktree_guard = WorktreeCleanupGuard {
         repo_root: repo_root.clone(),
         worktree_path: worktree_path.clone(),
         branch_name: branch_name.clone(),
         cleanup: request.cleanup_worktree,
+        keep_branch: false,
     };
 
     let worktree_isolated =
@@ -428,6 +618,22 @@ pub fn execute_single_worker_run(
         execution_mode: ExecutionMode::WorkerExecution,
         worktree_id: worktree_id.clone(),
         base_commit: base_commit.clone(),
+        task_title: task.title.clone(),
+        task_description: task.description.clone(),
+        goal_objective: goal
+            .as_ref()
+            .map(|g| g.objective.clone())
+            .unwrap_or_default(),
+        goal_scope: goal.as_ref().map(|g| g.scope.clone()).unwrap_or_default(),
+        goal_prohibited_scope: goal
+            .as_ref()
+            .map(|g| g.prohibited_scope.clone())
+            .unwrap_or_default(),
+        goal_acceptance: goal
+            .as_ref()
+            .map(|g| g.acceptance.clone())
+            .unwrap_or_default(),
+        council_decision_json,
     };
 
     let exec_output = match executor.execute(&worktree_path, &exec_context) {
@@ -472,54 +678,12 @@ pub fn execute_single_worker_run(
         }
     };
 
-    let changed_files = collect_changed_files(&worktree_path)?;
-    if changed_files.is_empty() {
-        let reason = "worker produced no file changes inside worktree".to_string();
-        let failed_run = ledger.fail_or_block_run(&run.id, "failed", &reason)?;
-        let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "failed");
-        let main_unchanged = verify_main_unchanged(
-            &repo_root,
-            &project.base_branch,
-            &base_commit,
-            &main_status_before,
-        )?;
-        drop(worktree_guard);
-        if request.cleanup_worktree {
-            let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
-        }
-        return Ok(build_failure_report(
-            &project.id,
-            &task.goal_version_id,
-            &task.id,
-            &employee.id,
-            failed_run,
-            assignment_snapshot,
-            worktree_id,
-            worktree_path,
-            branch_name,
-            base_commit,
-            worktree_isolated,
-            main_unchanged,
-            changed_files,
-            None,
-            Vec::new(),
-            reason,
-        ));
-    }
-
-    if request.enforce_v2_only {
-        let out_of_scope: Vec<String> = changed_files
-            .iter()
-            .filter(|path| !path.starts_with("v2/"))
-            .cloned()
-            .collect();
-        if !out_of_scope.is_empty() {
-            let reason = format!(
-                "worker modified files outside v2/**: {}",
-                out_of_scope.join(", ")
-            );
-            let blocked_run = ledger.fail_or_block_run(&run.id, "blocked", &reason)?;
-            let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "blocked");
+    // Every stop after the Worker ran goes through here: record why, clean up, report.
+    macro_rules! stop_run {
+        ($state:expr, $reason:expr, $changed:expr, $artifact:expr, $checks:expr) => {{
+            let reason: String = $reason;
+            let stopped_run = ledger.fail_or_block_run(&run.id, $state, &reason)?;
+            let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), $state);
             let main_unchanged = verify_main_unchanged(
                 &repo_root,
                 &project.base_branch,
@@ -535,7 +699,7 @@ pub fn execute_single_worker_run(
                 &task.goal_version_id,
                 &task.id,
                 &employee.id,
-                blocked_run,
+                stopped_run,
                 assignment_snapshot,
                 worktree_id,
                 worktree_path,
@@ -543,32 +707,215 @@ pub fn execute_single_worker_run(
                 base_commit,
                 worktree_isolated,
                 main_unchanged,
-                changed_files,
-                None,
-                Vec::new(),
+                $changed,
+                $artifact,
+                $checks,
                 reason,
             ));
+        }};
+    }
+
+    // The Worker must leave its edits uncommitted on the Run branch. Only the core records the
+    // result (D-027). A Worker that commits, switches branch, detaches HEAD or moves the Run
+    // branch would make the core record the result somewhere else.
+    let head_after_worker = run_git(&worktree_path, &["rev-parse", "HEAD"])
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    let branch_after_worker = run_git(&worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let branch_tip_after_worker = run_git(&repo_root, &["rev-parse", "--verify", &branch_ref])
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    if head_after_worker != base_commit {
+        stop_run!(
+            "blocked",
+            format!(
+                "worker created git commits on the work branch (HEAD {head_after_worker} != base {base_commit}); worker commits are forbidden"
+            ),
+            Vec::new(),
+            None,
+            Vec::new()
+        );
+    }
+    if branch_after_worker != branch_name {
+        stop_run!(
+            "blocked",
+            format!(
+                "worker moved the worktree off its run branch (now `{branch_after_worker}`, expected `{branch_name}`); switching or detaching branches is forbidden"
+            ),
+            Vec::new(),
+            None,
+            Vec::new()
+        );
+    }
+    if branch_tip_after_worker != base_commit {
+        stop_run!(
+            "blocked",
+            format!(
+                "run branch {branch_name} no longer points at base {base_commit}; worker commits are forbidden"
+            ),
+            Vec::new(),
+            None,
+            Vec::new()
+        );
+    }
+
+    let changed_files = collect_changed_files(&worktree_path)?;
+    if changed_files.is_empty() {
+        stop_run!(
+            "failed",
+            "worker produced no file changes inside worktree".to_string(),
+            changed_files,
+            None,
+            Vec::new()
+        );
+    }
+
+    // With `-uall` every file is listed on its own. An entry that still ends in `/` is a
+    // directory git will not look into (a nested repository), so its contents can be neither
+    // hashed nor recorded.
+    let unlisted_dirs: Vec<String> = changed_files
+        .iter()
+        .filter(|path| path.ends_with('/'))
+        .cloned()
+        .collect();
+    if !unlisted_dirs.is_empty() {
+        stop_run!(
+            "blocked",
+            format!(
+                "worker created a nested git repository or a directory whose files cannot be listed: {}",
+                unlisted_dirs.join(", ")
+            ),
+            changed_files,
+            None,
+            Vec::new()
+        );
+    }
+
+    if request.enforce_v2_only {
+        let out_of_scope: Vec<String> = changed_files
+            .iter()
+            .filter(|path| !path.starts_with("v2/"))
+            .cloned()
+            .collect();
+        if !out_of_scope.is_empty() {
+            stop_run!(
+                "blocked",
+                format!(
+                    "worker modified files outside v2/**: {}",
+                    out_of_scope.join(", ")
+                ),
+                changed_files,
+                None,
+                Vec::new()
+            );
         }
     }
 
+    let patch_hash = compute_worktree_patch_hash(&worktree_path, &changed_files)?;
+
+    // Record the result as one commit on the Run branch, then make the worktree exactly that
+    // commit and verify *that*. Files git ignores (or anything else left lying around) can then
+    // no longer make the gate pass while being absent from what a human would merge.
+    // The commit only survives if the gate passes: `keep_branch` stays false until then.
+    let message = preserve_commit_message(&task.title, &task.id, &run.id, &patch_hash);
+    let recorded_commit = match preserve_run_commit(
+        &worktree_path,
+        &branch_name,
+        &base_commit,
+        &changed_files,
+        &message,
+    ) {
+        Ok(commit) => commit,
+        Err(err) => {
+            let raw_reason =
+                format!("failed to record the worker's changes as a work-branch commit: {err}");
+            let reason = redact_diagnostic_text(&raw_reason).unwrap_or_else(|| {
+                "failed to record the worker's changes as a work-branch commit".to_string()
+            });
+            stop_run!("blocked", reason, changed_files, None, Vec::new());
+        }
+    };
+    if let Err(err) = run_git(&worktree_path, &["clean", "-ffdx"]) {
+        stop_run!(
+            "blocked",
+            format!(
+                "failed to reset the worktree to the recorded commit before verification: {err}"
+            ),
+            changed_files,
+            None,
+            Vec::new()
+        );
+    }
+
     let verify_started = now();
-    let (verification_checks, all_checks_passed, combined_summary) = if request.run_cargo_checks {
-        run_v2_cargo_verification_gate(&worktree_path, request.cargo_target_dir.as_deref())?
-    } else {
-        (
-            vec![VerificationCommandResult {
-                command: "verification_skipped_in_unit_fixture".to_string(),
-                exit_code: 0,
-                passed: true,
-                output_hash: sha256_hex("ok"),
-            }],
-            true,
-            "verification_skipped_in_unit_fixture: exit=0".to_string(),
-        )
+    let outcome = match gate.run(&worktree_path) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            stop_run!(
+                "blocked",
+                format!("verification gate could not run: {err}"),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
     };
     let verify_finished = now();
+    let GateOutcome {
+        checks: verification_checks,
+        all_passed: all_checks_passed,
+        summary: combined_summary,
+        verified: gate_verified,
+    } = outcome;
 
-    let patch_hash = compute_worktree_patch_hash(&worktree_path, &changed_files)?;
+    // The gate must not change what it verifies.
+    let tracked_changes_after_gate = run_git(
+        &worktree_path,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .unwrap_or_else(|err| format!("status failed: {err}"));
+    if !tracked_changes_after_gate.trim().is_empty() {
+        stop_run!(
+            "blocked",
+            "verification changed tracked files, so the verified tree no longer matches the recorded commit"
+                .to_string(),
+            changed_files,
+            None,
+            verification_checks
+        );
+    }
+
+    let verified = gate_verified && all_checks_passed;
+    let preserved_commit = if verified {
+        // From here on the verified code must survive any later failure (D-027).
+        worktree_guard.keep_branch = true;
+        Some(recorded_commit)
+    } else {
+        None
+    };
+
+    let main_unchanged = verify_main_unchanged(
+        &repo_root,
+        &project.base_branch,
+        &base_commit,
+        &main_status_before,
+    )?;
+    let merge_queue_skipped_reason = if !request.enqueue_merge_queue {
+        None
+    } else if !verified {
+        Some("verification did not run or did not pass, so there is nothing to merge".to_string())
+    } else if !main_unchanged {
+        Some(
+            "the base branch or the repository working tree changed during the run; check before queuing"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     let test_command = verification_checks
         .iter()
         .map(|check| check.command.as_str())
@@ -584,104 +931,86 @@ pub fn execute_single_worker_run(
             .unwrap_or(1)
     };
 
-    let artifact = ledger.create_worker_artifact(WorkerArtifactInput {
-        run_id: run.id.clone(),
-        patch_hash,
-        changed_files: changed_files.clone(),
-        base_commit: base_commit.clone(),
-        worktree_id: worktree_id.clone(),
-        worktree_path: worktree_path.display().to_string(),
-        execution_mode: ExecutionMode::WorkerExecution.as_str().to_string(),
-        test_command,
-        test_exit_code: aggregate_exit_code,
-        test_output_summary: combined_summary,
-        verification_checks: json!(verification_checks),
-    })?;
+    let recorded = record_run_outcome(
+        ledger,
+        RunOutcomeRecord {
+            artifact_input: WorkerArtifactInput {
+                run_id: run.id.clone(),
+                patch_hash,
+                changed_files: changed_files.clone(),
+                base_commit: base_commit.clone(),
+                worktree_id: worktree_id.clone(),
+                worktree_path: worktree_path.display().to_string(),
+                execution_mode: ExecutionMode::WorkerExecution.as_str().to_string(),
+                test_command,
+                test_exit_code: aggregate_exit_code,
+                test_output_summary: combined_summary,
+                verification_checks: json!(verification_checks),
+                preserved_commit: preserved_commit.clone(),
+            },
+            project_id: &project.id,
+            task_id: &task.id,
+            goal_version_id: &task.goal_version_id,
+            employee_id: &employee.id,
+            branch_name: &branch_name,
+            verification_checks: &verification_checks,
+            verify_started: &verify_started,
+            verify_finished: &verify_finished,
+            all_checks_passed,
+            verified,
+            enqueue: request.enqueue_merge_queue && merge_queue_skipped_reason.is_none(),
+        },
+    );
+    let (artifact, review) = match recorded {
+        Ok(recorded) => recorded,
+        Err(err) => {
+            // Best effort: the Run must not be left looking active. When the result was already
+            // preserved, the guard keeps its branch, so the code is still there.
+            let note = match preserved_commit.as_deref() {
+                Some(commit) => format!(
+                    "ledger write failed after the verified result was preserved on branch {branch_name} at {commit}: {err}"
+                ),
+                None => format!("ledger write failed while recording the run outcome: {err}"),
+            };
+            let _ = ledger.fail_or_block_run(&run.id, "blocked", &note);
+            let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "blocked");
+            return Err(err);
+        }
+    };
 
-    for check in &verification_checks {
-        ledger.record_tool_execution(ToolExecutionInput {
-            tool_name: "cargo_verification_gate".to_string(),
-            command_text: check.command.clone(),
-            actor: employee.id.clone(),
-            project_id: project.id.clone(),
-            task_id: Some(task.id.clone()),
-            run_id: Some(run.id.clone()),
-            goal_version_id: task.goal_version_id.clone(),
-            requested_scope: "v2/**".to_string(),
-            started_at: verify_started.clone(),
-            finished_at: verify_finished.clone(),
-            exit_status: check.exit_code,
-            output_hash: check.output_hash.clone(),
-            artifact_ref: Some(artifact.id.clone()),
-        })?;
-    }
-
-    if !all_checks_passed {
+    let Some(review) = review else {
         let failed_cmd = verification_checks
             .iter()
             .find(|check| !check.passed)
             .map(|check| format!("{} (exit {})", check.command, check.exit_code))
             .unwrap_or_else(|| "verification gate failed".to_string());
-        let reason = format!("worker verification gate failed: {failed_cmd}");
-        let failed_run = ledger.fail_or_block_run(&run.id, "failed", &reason)?;
-        let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "failed");
-        let main_unchanged = verify_main_unchanged(
-            &repo_root,
-            &project.base_branch,
-            &base_commit,
-            &main_status_before,
-        )?;
-        drop(worktree_guard);
-        if request.cleanup_worktree {
-            let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
-        }
-        return Ok(build_failure_report(
-            &project.id,
-            &task.goal_version_id,
-            &task.id,
-            &employee.id,
-            failed_run,
-            assignment_snapshot,
-            worktree_id,
-            worktree_path,
-            branch_name,
-            base_commit,
-            worktree_isolated,
-            main_unchanged,
+        stop_run!(
+            "failed",
+            format!("worker verification gate failed: {failed_cmd}"),
             changed_files,
             Some(artifact),
-            verification_checks,
-            reason,
-        ));
-    }
+            verification_checks
+        );
+    };
 
-    let review = ledger.create_review(ReviewInput {
-        run_id: run.id.clone(),
-        artifact_id: artifact.id.clone(),
-        verdict: "pass".to_string(),
-        reviewer: request.reviewer.clone(),
-        checked_artifact_hash: Some(artifact.diff_hash.clone()),
-    })?;
-
-    if request.enqueue_merge_queue {
-        ledger.enqueue_for_merge(&run.id)?;
-    }
     let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "verified");
 
     let final_run = ledger
         .get_run(&run.id)?
         .ok_or_else(|| CoreError::NotFound(format!("run {} after review", run.id)))?;
-    let main_unchanged = verify_main_unchanged(
-        &repo_root,
-        &project.base_branch,
-        &base_commit,
-        &main_status_before,
-    )?;
 
+    // Remove only the worktree directory. A verified Run keeps its work branch (it holds the
+    // preserved commit) until a human merges or discards it; an unverified one keeps nothing.
     drop(worktree_guard);
     if request.cleanup_worktree {
         let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
     }
+
+    let review_kind = if verified {
+        AUTO_GATE_REVIEW_KIND
+    } else {
+        SKIPPED_GATE_REVIEW_KIND
+    };
 
     Ok(WorkerRunReport {
         project_id: project.id,
@@ -707,7 +1036,103 @@ pub fn execute_single_worker_run(
         push_count: 0,
         execution_summary: Some(exec_output.summary),
         failure_reason: None,
+        preserved_commit,
+        review_kind: Some(review_kind.to_string()),
+        requested_reviewer: Some(request.reviewer.clone()).filter(|name| {
+            !name.trim().is_empty() && name != AUTO_GATE_REVIEWER && name != SKIPPED_GATE_REVIEWER
+        }),
+        merge_queue_skipped_reason,
     })
+}
+
+struct RunOutcomeRecord<'a> {
+    artifact_input: WorkerArtifactInput,
+    project_id: &'a str,
+    task_id: &'a str,
+    goal_version_id: &'a str,
+    employee_id: &'a str,
+    branch_name: &'a str,
+    verification_checks: &'a [VerificationCommandResult],
+    verify_started: &'a str,
+    verify_finished: &'a str,
+    all_checks_passed: bool,
+    verified: bool,
+    enqueue: bool,
+}
+
+/// Writes the artifact, the audit rows and (when the gate passed) the gate's own review.
+/// Returns `None` for the review when the gate failed.
+fn record_run_outcome(
+    ledger: &mut Ledger,
+    record: RunOutcomeRecord<'_>,
+) -> CoreResult<(ArtifactRecord, Option<ReviewRecord>)> {
+    let run_id = record.artifact_input.run_id.clone();
+    let preserved_commit = record.artifact_input.preserved_commit.clone();
+    let artifact = ledger.create_worker_artifact(record.artifact_input)?;
+
+    if let Some(commit) = preserved_commit.as_deref() {
+        ledger.record_tool_execution(ToolExecutionInput {
+            tool_name: "preserve_run_commit".to_string(),
+            command_text: format!(
+                "git commit on work branch {} -> {commit}",
+                record.branch_name
+            ),
+            actor: "v2-core".to_string(),
+            project_id: record.project_id.to_string(),
+            task_id: Some(record.task_id.to_string()),
+            run_id: Some(run_id.clone()),
+            goal_version_id: record.goal_version_id.to_string(),
+            requested_scope: "v2/**".to_string(),
+            started_at: record.verify_started.to_string(),
+            finished_at: record.verify_finished.to_string(),
+            exit_status: 0,
+            output_hash: sha256_hex(commit),
+            artifact_ref: Some(artifact.id.clone()),
+        })?;
+    }
+
+    for check in record.verification_checks {
+        ledger.record_tool_execution(ToolExecutionInput {
+            tool_name: "cargo_verification_gate".to_string(),
+            command_text: check.command.clone(),
+            actor: record.employee_id.to_string(),
+            project_id: record.project_id.to_string(),
+            task_id: Some(record.task_id.to_string()),
+            run_id: Some(run_id.clone()),
+            goal_version_id: record.goal_version_id.to_string(),
+            requested_scope: "v2/**".to_string(),
+            started_at: record.verify_started.to_string(),
+            finished_at: record.verify_finished.to_string(),
+            exit_status: check.exit_code,
+            output_hash: check.output_hash.clone(),
+            artifact_ref: Some(artifact.id.clone()),
+        })?;
+    }
+
+    if !record.all_checks_passed {
+        return Ok((artifact, None));
+    }
+
+    // This review is produced by the gate itself. No person or model reviewed the result, so
+    // the ledger records the gate (or the fact that verification was skipped), never a named
+    // reviewer.
+    let reviewer = if record.verified {
+        AUTO_GATE_REVIEWER
+    } else {
+        SKIPPED_GATE_REVIEWER
+    };
+    let review = ledger.create_review(ReviewInput {
+        run_id: run_id.clone(),
+        artifact_id: artifact.id.clone(),
+        verdict: "pass".to_string(),
+        reviewer: reviewer.to_string(),
+        checked_artifact_hash: Some(artifact.diff_hash.clone()),
+    })?;
+
+    if record.enqueue {
+        ledger.enqueue_for_merge(&run_id)?;
+    }
+    Ok((artifact, Some(review)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,6 +1178,10 @@ fn build_failure_report(
         push_count: 0,
         execution_summary: None,
         failure_reason: Some(failure_reason),
+        preserved_commit: None,
+        review_kind: None,
+        requested_reviewer: None,
+        merge_queue_skipped_reason: None,
     }
 }
 
@@ -761,6 +1190,9 @@ struct WorktreeCleanupGuard {
     worktree_path: PathBuf,
     branch_name: String,
     cleanup: bool,
+    /// Set once the verified result has been committed to the work branch. The worktree
+    /// directory is still removed, but the branch (and the code on it) is kept.
+    keep_branch: bool,
 }
 
 impl Drop for WorktreeCleanupGuard {
@@ -774,13 +1206,157 @@ impl Drop for WorktreeCleanupGuard {
             .args(["worktree", "remove", "--force"])
             .arg(&self.worktree_path)
             .output();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_root)
-            .args(["branch", "-D", &self.branch_name])
-            .output();
+        if !self.keep_branch {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_root)
+                .args(["branch", "-D", &self.branch_name])
+                .output();
+        }
         let _ = fs::remove_dir_all(&self.worktree_path);
     }
+}
+
+fn single_line(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(max_chars).collect()
+}
+
+fn preserve_commit_message(
+    task_title: &str,
+    task_id: &str,
+    run_id: &str,
+    patch_hash: &str,
+) -> String {
+    let title = single_line(task_title, 60);
+    let subject = if title.is_empty() {
+        format!("v2 run {run_id}")
+    } else {
+        format!("v2 run: {title}")
+    };
+    format!(
+        "{subject}\n\nTask: {task_id}\nRun: {run_id}\nPatch-Hash: {patch_hash}\nRecorded-By: v2-core. This commit is kept only when the verification gate passes.\nNot merged: merging into the base branch stays a human decision."
+    )
+}
+
+fn sorted_path_lines(raw: &str) -> Vec<String> {
+    let mut paths: Vec<String> = raw
+        .lines()
+        .map(|line| line.trim().trim_matches('"').replace('\\', "/"))
+        .filter(|line| !line.is_empty())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Records exactly the files the core listed and hashed as one commit on the Run's own work
+/// branch. Never touches the base branch and never pushes. Repository hooks are not run, so
+/// nothing can add to or alter what gets recorded.
+fn preserve_run_commit(
+    worktree_path: &Path,
+    branch_name: &str,
+    base_commit: &str,
+    changed_files: &[String],
+    message: &str,
+) -> CoreResult<String> {
+    if changed_files.is_empty() {
+        return Err(CoreError::InvalidState(
+            "no changed files to record".to_string(),
+        ));
+    }
+    let mut expected: Vec<String> = changed_files.to_vec();
+    expected.sort();
+    expected.dedup();
+
+    // Stage the whole tree (this also handles deletions and moves the Worker already staged),
+    // then require the staged set to be exactly the set that was listed and hashed.
+    run_git(worktree_path, &["add", "-A"])?;
+    let staged = sorted_path_lines(&run_git(
+        worktree_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+        ],
+    )?);
+    if staged != expected {
+        return Err(CoreError::InvalidState(format!(
+            "staged files differ from the listed files (staged: {}; listed: {})",
+            staged.join(", "),
+            expected.join(", ")
+        )));
+    }
+
+    let name = format!("user.name={PRESERVE_COMMIT_AUTHOR_NAME}");
+    let email = format!("user.email={PRESERVE_COMMIT_AUTHOR_EMAIL}");
+    run_git(
+        worktree_path,
+        &[
+            "-c",
+            &name,
+            "-c",
+            &email,
+            "-c",
+            "core.hooksPath=.v2-core-no-hooks",
+            "commit",
+            "--no-verify",
+            "-m",
+            message,
+        ],
+    )?;
+
+    let commit = run_git(worktree_path, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
+    if commit.len() < 7 {
+        return Err(CoreError::InvalidState(
+            "recording the result did not produce a commit hash".to_string(),
+        ));
+    }
+    // The commit must be the tip of the Run branch, sit directly on the base commit, and
+    // contain exactly the listed files.
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let tip = run_git(worktree_path, &["rev-parse", "--verify", &branch_ref])?
+        .trim()
+        .to_string();
+    if tip != commit {
+        return Err(CoreError::InvalidState(format!(
+            "recorded commit {commit} is not the tip of run branch {branch_name} ({tip})"
+        )));
+    }
+    let parent_spec = format!("{commit}^");
+    let parent = run_git(worktree_path, &["rev-parse", "--verify", &parent_spec])?
+        .trim()
+        .to_string();
+    if parent != base_commit {
+        return Err(CoreError::InvalidState(format!(
+            "recorded commit {commit} does not sit directly on base {base_commit}"
+        )));
+    }
+    let committed = sorted_path_lines(&run_git(
+        worktree_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            base_commit,
+            &commit,
+        ],
+    )?);
+    if committed != expected {
+        return Err(CoreError::InvalidState(format!(
+            "recorded commit contains different files than listed (commit: {}; listed: {})",
+            committed.join(", "),
+            expected.join(", ")
+        )));
+    }
+    Ok(commit)
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> CoreResult<String> {
@@ -850,7 +1426,21 @@ fn verify_main_unchanged(
 }
 
 fn collect_changed_files(worktree_path: &Path) -> CoreResult<Vec<String>> {
-    let porcelain = run_git(worktree_path, &["status", "--porcelain"])?;
+    // `-uall` lists every new file individually. Without it a new directory is reported as one
+    // `dir/` entry and the files inside it are left out of the patch hash.
+    // `core.quotepath=false` keeps non-ASCII (e.g. Korean) file names readable, and
+    // `--no-renames` keeps each line to a single path.
+    let porcelain = run_git(
+        worktree_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+            "--no-renames",
+        ],
+    )?;
     let mut files = Vec::new();
     for line in porcelain.lines() {
         if line.len() < 4 {
@@ -1100,6 +1690,151 @@ mod tests {
         // Source repo file was never modified directly.
         let main_file = fs::read_to_string(repo.join("v2/src/providers/mod.rs")).expect("read");
         assert!(!main_file.contains(GATE_C_TEST_FN_NAME));
+
+        // Verification was skipped on this fixture path, and the ledger says so: nothing is
+        // preserved, no reviewer is named, and the unverified branch is removed.
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+        assert!(!Path::new(&report.worktree_path).exists());
+        let review = report.review.as_ref().expect("review");
+        assert_eq!(review.reviewer, SKIPPED_GATE_REVIEWER);
+        assert_eq!(
+            report.review_kind.as_deref(),
+            Some(SKIPPED_GATE_REVIEW_KIND)
+        );
+    }
+
+    /// Stands in for the cargo gate in temp repositories that have no real crate.
+    struct PassingTestGate;
+    impl VerificationGate for PassingTestGate {
+        fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+            Ok(GateOutcome {
+                checks: vec![VerificationCommandResult {
+                    command: "test_gate".to_string(),
+                    exit_code: 0,
+                    passed: true,
+                    output_hash: sha256_hex("test gate ok"),
+                }],
+                all_passed: true,
+                summary: "test_gate: exit=0".to_string(),
+                verified: true,
+            })
+        }
+    }
+
+    struct FailingTestGate;
+    impl VerificationGate for FailingTestGate {
+        fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+            Ok(GateOutcome {
+                checks: vec![VerificationCommandResult {
+                    command: "test_gate".to_string(),
+                    exit_code: 101,
+                    passed: false,
+                    output_hash: sha256_hex("test gate failed"),
+                }],
+                all_passed: false,
+                summary: "test_gate: exit=101".to_string(),
+                verified: true,
+            })
+        }
+    }
+
+    fn fixture_request(task_id: &str) -> WorkerRunRequest {
+        let mut req = WorkerRunRequest::for_task(task_id);
+        req.run_cargo_checks = false;
+        req
+    }
+
+    #[test]
+    fn verified_run_is_preserved_as_one_commit_on_its_kept_work_branch() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        let base_before = resolve_base_commit(&repo, "main").expect("base");
+
+        let mut req = fixture_request(&task_id);
+        req.reviewer = "levi".to_string();
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req,
+            &ProviderContractTestWorker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.main_branch_unchanged);
+
+        // D-027: the verified result survives cleanup as exactly one commit on the work branch.
+        let preserved = report.preserved_commit.clone().expect("preserved commit");
+        let branch_head = run_git(&repo, &["rev-parse", "--verify", &report.branch_name])
+            .expect("work branch kept");
+        assert_eq!(branch_head.trim(), preserved);
+        let range = format!("{}..{}", base_before, report.branch_name);
+        let count = run_git(&repo, &["rev-list", "--count", &range]).expect("count");
+        assert_eq!(count.trim(), "1");
+        let spec = format!("{}:v2/src/providers/mod.rs", report.branch_name);
+        let preserved_file = run_git(&repo, &["show", &spec]).expect("show");
+        assert!(preserved_file.contains(GATE_C_TEST_FN_NAME));
+        assert!(!Path::new(&report.worktree_path).exists());
+        let artifact = report.artifact.as_ref().expect("artifact");
+        assert!(artifact.fixture_payload_json.contains(&preserved));
+
+        // The base branch itself was not touched.
+        assert_eq!(
+            resolve_base_commit(&repo, "main").expect("base"),
+            base_before
+        );
+        let main_file = fs::read_to_string(repo.join("v2/src/providers/mod.rs")).expect("read");
+        assert!(!main_file.contains(GATE_C_TEST_FN_NAME));
+
+        // The automatic gate is recorded as itself. The requested reviewer never reviewed, so
+        // its name appears only as "requested".
+        let review = report.review.as_ref().expect("review");
+        assert_eq!(review.reviewer, AUTO_GATE_REVIEWER);
+        assert_eq!(report.review_kind.as_deref(), Some(AUTO_GATE_REVIEW_KIND));
+        assert_eq!(report.requested_reviewer.as_deref(), Some("levi"));
+    }
+
+    #[test]
+    fn failed_gate_keeps_the_artifact_but_preserves_nothing() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &ProviderContractTestWorker,
+            &FailingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "failed");
+        assert!(report.artifact.is_some());
+        assert!(report.review.is_none());
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    #[test]
+    fn unverified_run_is_never_queued_for_merge() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let mut req = fixture_request(&task_id);
+        req.enqueue_merge_queue = true;
+        // Public entry point with verification switched off (what the PWA demo button sends).
+        let report =
+            execute_single_worker_run(&mut ledger, &req, &ProviderContractTestWorker).expect("run");
+
+        assert!(report.preserved_commit.is_none());
+        assert!(report.merge_queue_skipped_reason.is_some());
+        assert!(ledger
+            .list_merge_queue(Some(&project_id))
+            .expect("queue")
+            .is_empty());
     }
 
     struct FailingWorker;
@@ -1169,6 +1904,9 @@ mod tests {
         assert!(report.review.is_none());
         assert!(report.main_branch_unchanged);
         assert!(!repo.join("outside.txt").exists());
+        // Nothing passed, so nothing is preserved: the work branch is removed.
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
     }
 
     #[test]
@@ -1271,7 +2009,16 @@ mod tests {
 
         fn complete(&self, request: &ModelRequest) -> crate::providers::ModelResponse {
             assert_eq!(request.execution_mode, ExecutionMode::WorkerExecution);
-            assert_eq!(request.timeout_seconds, 90);
+            // Worker time limit, not the 90s Council profile default.
+            assert_eq!(request.timeout_seconds, 900);
+            // The Worker is told what to build, not only which IDs it belongs to.
+            assert!(request
+                .user_prompt
+                .contains("Add deterministic provider contract test"));
+            assert!(request
+                .user_prompt
+                .contains("Add 1 deterministic test in v2/src/providers/mod.rs"));
+            assert!(request.user_prompt.contains("Council final decision"));
             if self.fail_timeout {
                 return crate::providers::ModelResponse {
                     provider_id: request.provider_id.clone(),
@@ -1336,14 +2083,16 @@ mod tests {
         let executor = ProviderWorkerExecutor {
             provider: &provider,
             task_instruction: "Add verified comment inside v2/src/providers/mod.rs".to_string(),
-            timeout_overrides: TimeoutOverrides::default(),
+            worker_timeout_seconds: 900,
         };
-        let mut req = WorkerRunRequest::for_task(&task_id);
-        req.run_cargo_checks = false;
+        let mut req = fixture_request(&task_id);
         req.enqueue_merge_queue = true;
 
-        let report = execute_single_worker_run(&mut ledger, &req, &executor).expect("run");
+        let report =
+            execute_single_worker_run_with_gate(&mut ledger, &req, &executor, &PassingTestGate)
+                .expect("run");
         assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.merge_queue_skipped_reason.is_none());
         assert_eq!(report.approval_state, "approval_pending");
         assert!(report.main_branch_unchanged);
 
@@ -1354,7 +2103,11 @@ mod tests {
         let tool_execs = ledger
             .list_tool_executions(Some(&report.run.id), 10)
             .expect("tool_execs");
-        assert_eq!(tool_execs.len(), 1);
+        // 1 verification record + 1 preserve-commit record.
+        assert_eq!(tool_execs.len(), 2);
+        assert!(tool_execs
+            .iter()
+            .any(|exec| exec.tool_name == "preserve_run_commit"));
 
         let queue = ledger
             .list_merge_queue(Some(&project_id))
@@ -1374,7 +2127,7 @@ mod tests {
         let executor = ProviderWorkerExecutor {
             provider: &provider,
             task_instruction: "Trigger timeout".to_string(),
-            timeout_overrides: TimeoutOverrides::default(),
+            worker_timeout_seconds: 900,
         };
         let mut req = WorkerRunRequest::for_task(&task_id);
         req.run_cargo_checks = false;
@@ -1384,5 +2137,500 @@ mod tests {
         assert_eq!(report.approval_state, "blocked");
         assert!(report.artifact.is_none());
         assert!(report.review.is_none());
+    }
+
+    struct NewDirectoryWorker;
+    impl WorkerExecutor for NewDirectoryWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            fs::create_dir_all(worktree_dir.join("v2/newdir/deep")).expect("dirs");
+            fs::write(worktree_dir.join("v2/newdir/deep/a.txt"), "alpha").expect("write a");
+            fs::write(worktree_dir.join("v2/newdir/b.txt"), "beta").expect("write b");
+            fs::write(worktree_dir.join("v2/한글 메모.txt"), "gamma").expect("write korean");
+            Ok(WorkerExecutionOutput {
+                summary: "added files in a new directory".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn files_inside_new_directories_are_listed_hashed_and_preserved() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &NewDirectoryWorker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        // Every new file is listed on its own, including the non-ASCII name.
+        assert_eq!(
+            report.changed_files,
+            vec![
+                "v2/newdir/b.txt".to_string(),
+                "v2/newdir/deep/a.txt".to_string(),
+                "v2/한글 메모.txt".to_string(),
+            ]
+        );
+        let spec = format!("{}:v2/newdir/deep/a.txt", report.branch_name);
+        assert_eq!(run_git(&repo, &["show", &spec]).expect("show"), "alpha");
+        let names = run_git(
+            &repo,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "show",
+                "--name-only",
+                "--format=",
+                &report.branch_name,
+            ],
+        )
+        .expect("names");
+        assert!(names.contains("v2/한글 메모.txt"));
+    }
+
+    #[test]
+    fn patch_hash_changes_when_a_file_inside_a_new_directory_changes() {
+        let dir = TempDir::new().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("v2")).expect("dirs");
+        fs::write(repo.join("v2/seed.txt"), "seed").expect("seed");
+        run_git(&repo, &["init", "-b", "main"]).expect("git init");
+        run_git(&repo, &["config", "user.email", "gate-c@example.local"]).expect("email");
+        run_git(&repo, &["config", "user.name", "Gate C Test"]).expect("name");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "seed"]).expect("commit");
+
+        fs::create_dir_all(repo.join("v2/fresh")).expect("fresh");
+        fs::write(repo.join("v2/fresh/note.txt"), "one").expect("one");
+        let files = collect_changed_files(&repo).expect("files");
+        assert_eq!(files, vec!["v2/fresh/note.txt".to_string()]);
+        let first = compute_worktree_patch_hash(&repo, &files).expect("hash");
+
+        fs::write(repo.join("v2/fresh/note.txt"), "two").expect("two");
+        let files = collect_changed_files(&repo).expect("files");
+        let second = compute_worktree_patch_hash(&repo, &files).expect("hash");
+        assert_ne!(first, second);
+    }
+
+    struct CommittingWorker;
+    impl WorkerExecutor for CommittingWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            fs::write(worktree_dir.join("v2/self-committed.txt"), "x").expect("write");
+            run_git(worktree_dir, &["add", "."]).expect("add");
+            run_git(
+                worktree_dir,
+                &[
+                    "-c",
+                    "user.name=Rogue Worker",
+                    "-c",
+                    "user.email=rogue@example.local",
+                    "commit",
+                    "-m",
+                    "worker commits on its own",
+                ],
+            )
+            .expect("commit");
+            Ok(WorkerExecutionOutput {
+                summary: "committed on my own".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn worker_that_commits_on_its_own_is_blocked_and_nothing_is_preserved() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let mut req = WorkerRunRequest::for_task(&task_id);
+        req.run_cargo_checks = false;
+
+        let report = execute_single_worker_run(&mut ledger, &req, &CommittingWorker).expect("run");
+
+        assert_eq!(report.final_state, "blocked");
+        assert!(report.artifact.is_none());
+        assert!(report.review.is_none());
+        assert!(report.preserved_commit.is_none());
+        assert!(report.main_branch_unchanged);
+        assert!(report
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("worker commits are forbidden"));
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    struct TextOnlyProvider;
+    impl ModelProvider for TextOnlyProvider {
+        fn provider_id(&self) -> &str {
+            "inferhub"
+        }
+
+        fn model_id(&self) -> Option<&str> {
+            Some("deepseek-v4.1-flash")
+        }
+
+        fn capability(&self) -> crate::providers::ProviderCapability {
+            crate::providers::ProviderCapability {
+                supports_structured_json: true,
+                supports_tools: false,
+                transport: "inferhub_http".to_string(),
+            }
+        }
+
+        fn readiness(&self) -> crate::providers::Readiness {
+            crate::providers::Readiness {
+                provider_id: "inferhub".to_string(),
+                model_display_name: "DeepSeek".to_string(),
+                requested_model_id: Some("deepseek-v4.1-flash".to_string()),
+                observed_model_id: None,
+                status: crate::providers::ReadinessStatus::Ready,
+                error_type: None,
+                message: None,
+            }
+        }
+
+        fn complete(&self, _request: &ModelRequest) -> crate::providers::ModelResponse {
+            panic!("a text-only provider must never be called as a coding worker");
+        }
+    }
+
+    #[test]
+    fn text_only_provider_is_refused_as_a_coding_worker_without_calling_the_model() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let provider = TextOnlyProvider;
+        let executor = ProviderWorkerExecutor {
+            provider: &provider,
+            task_instruction: "Edit a file".to_string(),
+            worker_timeout_seconds: 900,
+        };
+        let mut req = WorkerRunRequest::for_task(&task_id);
+        req.run_cargo_checks = false;
+
+        let report = execute_single_worker_run(&mut ledger, &req, &executor).expect("run");
+        assert_eq!(report.final_state, "blocked");
+        assert!(report.artifact.is_none());
+        assert!(report
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not allowed as a coding worker"));
+    }
+
+    #[test]
+    fn worker_prompt_carries_task_goal_and_council_decision_and_clips_long_text() {
+        let context = WorkerExecutionContext {
+            project_id: "p1".to_string(),
+            goal_version_id: "g1".to_string(),
+            task_id: "t1".to_string(),
+            run_id: "r1".to_string(),
+            employee_id: "worker-1".to_string(),
+            provider_id: "openai-codex".to_string(),
+            model_id: "gpt-6.1-sol".to_string(),
+            execution_mode: ExecutionMode::WorkerExecution,
+            worktree_id: "wt1".to_string(),
+            base_commit: "abc1234".to_string(),
+            task_title: "로그인 버튼 추가".to_string(),
+            task_description: "가".repeat(PROMPT_DESCRIPTION_MAX_CHARS + 50),
+            goal_objective: "사용자가 로그인할 수 있다".to_string(),
+            goal_scope: vec!["v2/assets/**".to_string()],
+            goal_prohibited_scope: vec!["main auto-merge".to_string()],
+            goal_acceptance: vec!["버튼을 누르면 로그인 화면이 보인다".to_string()],
+            council_decision_json: Some("{\"verdict\":\"proceed\"}".to_string()),
+        };
+        let (system_prompt, user_prompt) = build_worker_prompts(&context, "");
+
+        assert!(system_prompt.contains("Never commit"));
+        assert!(user_prompt.contains("Task title: 로그인 버튼 추가"));
+        assert!(user_prompt.contains("Goal objective: 사용자가 로그인할 수 있다"));
+        assert!(user_prompt.contains("- 버튼을 누르면 로그인 화면이 보인다"));
+        assert!(user_prompt.contains("{\"verdict\":\"proceed\"}"));
+        assert!(user_prompt.contains("[... truncated by v2-core ...]"));
+        assert!(user_prompt.contains("Complete the approved task described above."));
+        // Clipping counts characters, so multi-byte text is never cut mid-character.
+        assert!(user_prompt.chars().count() < PROMPT_DESCRIPTION_MAX_CHARS + 1_000);
+    }
+
+    struct BranchSwitchingWorker {
+        detach: bool,
+    }
+    impl WorkerExecutor for BranchSwitchingWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            if self.detach {
+                run_git(worktree_dir, &["checkout", "--detach"]).expect("detach");
+            } else {
+                run_git(worktree_dir, &["checkout", "-b", "feature/sneaky"]).expect("switch");
+            }
+            fs::write(worktree_dir.join("v2/elsewhere.txt"), "x").expect("write");
+            Ok(WorkerExecutionOutput {
+                summary: "edited on another branch".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn worker_that_switches_or_detaches_the_branch_is_blocked() {
+        for detach in [false, true] {
+            let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+            let mut ledger = Ledger::open_in_memory().expect("ledger");
+            let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+            let report = execute_single_worker_run_with_gate(
+                &mut ledger,
+                &fixture_request(&task_id),
+                &BranchSwitchingWorker { detach },
+                &PassingTestGate,
+            )
+            .expect("run");
+
+            assert_eq!(report.final_state, "blocked", "detach={detach}");
+            assert!(report.preserved_commit.is_none());
+            assert!(report.artifact.is_none());
+            assert!(report
+                .failure_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("switching or detaching branches is forbidden"));
+        }
+    }
+
+    struct StagedDeleteWorker;
+    impl WorkerExecutor for StagedDeleteWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            // `git rm` stages the deletion; `git mv` stages a move.
+            run_git(worktree_dir, &["rm", "-q", "v2/old.txt"]).expect("git rm");
+            run_git(worktree_dir, &["mv", "v2/keep.txt", "v2/moved.txt"]).expect("git mv");
+            Ok(WorkerExecutionOutput {
+                summary: "removed and moved files with git".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn staged_deletions_and_moves_are_recorded() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(repo.join("v2/old.txt"), "old").expect("old");
+        fs::write(repo.join("v2/keep.txt"), "keep").expect("keep");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "add files to remove and move"]).expect("commit");
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &StagedDeleteWorker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert_eq!(
+            report.changed_files,
+            vec![
+                "v2/keep.txt".to_string(),
+                "v2/moved.txt".to_string(),
+                "v2/old.txt".to_string(),
+            ]
+        );
+        let tree = run_git(
+            &repo,
+            &["ls-tree", "-r", "--name-only", &report.branch_name],
+        )
+        .expect("tree");
+        assert!(tree.contains("v2/moved.txt"));
+        assert!(!tree.contains("v2/old.txt"));
+        assert!(!tree.contains("v2/keep.txt"));
+    }
+
+    struct IgnoredFileWorker;
+    impl WorkerExecutor for IgnoredFileWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            fs::write(worktree_dir.join("v2/visible.txt"), "tracked").expect("visible");
+            fs::create_dir_all(worktree_dir.join("v2/runs")).expect("ignored dir");
+            fs::write(worktree_dir.join("v2/runs/needed.txt"), "ignored").expect("ignored");
+            Ok(WorkerExecutionOutput {
+                summary: "wrote one tracked and one ignored file".to_string(),
+            })
+        }
+    }
+
+    /// Passes only when the ignored file is present, like a build that depends on it.
+    struct NeedsIgnoredFileGate;
+    impl VerificationGate for NeedsIgnoredFileGate {
+        fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
+            let present = worktree_path.join("v2/runs/needed.txt").exists();
+            Ok(GateOutcome {
+                checks: vec![VerificationCommandResult {
+                    command: "needs_ignored_file".to_string(),
+                    exit_code: if present { 0 } else { 1 },
+                    passed: present,
+                    output_hash: sha256_hex("needs ignored file"),
+                }],
+                all_passed: present,
+                summary: format!("needs_ignored_file: present={present}"),
+                verified: true,
+            })
+        }
+    }
+
+    #[test]
+    fn gate_verifies_the_recorded_commit_not_leftover_ignored_files() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(repo.join("v2/.gitignore"), "runs/\n").expect("gitignore");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "ignore runs"]).expect("commit");
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &IgnoredFileWorker,
+            &NeedsIgnoredFileGate,
+        )
+        .expect("run");
+
+        // The ignored file is not part of what would be merged, so the gate must not see it.
+        assert_eq!(report.changed_files, vec!["v2/visible.txt".to_string()]);
+        assert_eq!(report.final_state, "failed");
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    struct NestedRepoWorker;
+    impl WorkerExecutor for NestedRepoWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            let nested = worktree_dir.join("v2/vendored");
+            fs::create_dir_all(&nested).expect("nested dir");
+            run_git(&nested, &["init", "-q", "-b", "main"]).expect("nested init");
+            fs::write(nested.join("lib.txt"), "hidden from the outer repo").expect("nested file");
+            Ok(WorkerExecutionOutput {
+                summary: "created a nested repository".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn nested_repository_is_blocked_because_its_files_cannot_be_recorded() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &NestedRepoWorker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "blocked");
+        assert!(report.preserved_commit.is_none());
+        assert!(report
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("nested git repository"));
+    }
+
+    /// A gate that rewrites a tracked file, so the tree it "verified" is not the recorded one.
+    struct TreeChangingGate;
+    impl VerificationGate for TreeChangingGate {
+        fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
+            fs::write(
+                worktree_path.join("v2/src/providers/mod.rs"),
+                "// rewritten by the gate\n",
+            )?;
+            Ok(GateOutcome {
+                checks: vec![VerificationCommandResult {
+                    command: "tree_changing_gate".to_string(),
+                    exit_code: 0,
+                    passed: true,
+                    output_hash: sha256_hex("changed"),
+                }],
+                all_passed: true,
+                summary: "tree_changing_gate: exit=0".to_string(),
+                verified: true,
+            })
+        }
+    }
+
+    #[test]
+    fn gate_that_changes_tracked_files_blocks_the_run() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &ProviderContractTestWorker,
+            &TreeChangingGate,
+        )
+        .expect("run");
+
+        assert_eq!(report.final_state, "blocked");
+        assert!(report.preserved_commit.is_none());
+        assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    #[test]
+    fn worker_prompt_stays_under_the_command_line_limit_for_oversized_input() {
+        let huge = "가".repeat(50_000);
+        let context = WorkerExecutionContext {
+            project_id: "p1".to_string(),
+            goal_version_id: "g1".to_string(),
+            task_id: "t1".to_string(),
+            run_id: "r1".to_string(),
+            employee_id: "worker-1".to_string(),
+            provider_id: "openai-codex".to_string(),
+            model_id: "gpt-6.1-sol".to_string(),
+            execution_mode: ExecutionMode::WorkerExecution,
+            worktree_id: "wt1".to_string(),
+            base_commit: "abc1234".to_string(),
+            task_title: huge.clone(),
+            task_description: huge.clone(),
+            goal_objective: huge.clone(),
+            goal_scope: vec![huge.clone(); 100],
+            goal_prohibited_scope: vec![huge.clone(); 100],
+            goal_acceptance: vec![huge.clone(); 100],
+            council_decision_json: Some(huge.clone()),
+        };
+        let (system_prompt, user_prompt) = build_worker_prompts(&context, &huge);
+        assert!(system_prompt.chars().count() + user_prompt.chars().count() < 32_000);
+        assert!(user_prompt.contains("more not shown"));
     }
 }

@@ -11,6 +11,8 @@
   - 4대 AI 두뇌 전부 `ready`: `openai-codex` (Codex CLI `0.171.0`), `claude-cli` (Claude Code `2.1.285`), `gemini-cli` (`agy.exe 1.5.21` Google AI Ultra), `inferhub` (DeepSeek/Kimi)
   - 실전 시범 운전 통과 (`f3d022b6`): 3자 라이브 원탁회의(엘빈 Gemini 4 Neon `25.2s` → 리바이 Claude Sonnet 4.6 `17.1s` → 한지 DeepSeek V4.1 `12.0s` → 엘빈 최종 `26.8s`, `proceed`) → Run → Artifact → 독립 검수 `pass` → 병합 대기열(`approval_pending`, `main` 자동 병합 차단)
 - **현재 Blocker**: 없음 (디자인 리뉴얼 및 외부 도메인 `scout.andgivemarketing.com` 컷오버는 추후 별도 선택 사항)
+- **정정 (2026-12-02, 원장 실측)**: 위 "실전 시범 운전"에서 실제로 모델을 호출한 구간은 3자 원탁회의까지다. 그 뒤의 Run → Artifact → 검수 `pass` → 병합 대기열은 수동 기록 API로 남긴 원장 기록이다. 해당 Run(`a63c478b`)은 `actual_worktree_created=false`이고 도구 실행 기록이 0건이며, 대기열이 가리키는 브랜치 `codex/v2/f3d022b6-…`는 저장소에 없다. 즉 코드를 작성·검증한 Run은 아니었다. 실제 모델이 워커로 코드를 고쳐 검증까지 통과한 사례는 아직 없다(D-027 1단계).
+- **D-027 0단계 (2026-12-02, 구현됨·미커밋·미배포)**: 통과한 Run의 코드 보존, 워커 지시문 전달, 워커 시간 제한 분리, 글 전용 모델 워커 차단, 변경 해시 누락 수정, 자동 게이트의 검수자 표기 정정. `cargo test --locked` **151 passed; 0 failed**, `cargo fmt --check`·`cargo clippy --locked --all-targets -- -D warnings` PASS. 저장소 사본에서 실제 cargo 4단계 검증을 포함한 Worker Run 1회 통과(커밋 1건 보존, 기준 브랜치 불변). 운영 중인 `v2/bin/v2-core.exe`에는 아직 반영되지 않았다.
 
 ---
 
@@ -26,6 +28,7 @@
 - Desktop 번들 `codex.exe` (`0.171.0-alpha.13.2`) 경로는 `V2_CODEX_COMMAND` 환경 변수로만 주입한다 (Rust 소스 하드코딩 금지).
 - `CodexAppServerAdapter`는 `experimental` / `BLOCKED` 상태를 유지한다.
 - 자동 retry, 자동 fallback, `main` 자동 병합, `git commit`, `git push`, `v2/**` 밖 수정, raw reasoning 및 secret 저장·출력을 모두 금지한다.
+- 한정 개정(2026-12-02 대표 결정, `DECISIONS.md` D-027, 구현됨·미배포): 검증을 통과한 Run의 변경분을 코어가 그 Run의 작업 브랜치에 커밋 1건으로 보존하는 것은 허용한다. 워커의 직접 커밋, 기준 브랜치 커밋, `git push`, 자동 병합은 계속 금지한다.
 
 ---
 

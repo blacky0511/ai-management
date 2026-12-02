@@ -313,6 +313,9 @@ pub struct WorkerArtifactInput {
     pub test_exit_code: i64,
     pub test_output_summary: String,
     pub verification_checks: Value,
+    /// Commit on the Run's work branch that preserves the verified changes (D-027).
+    /// `None` when verification failed and nothing was preserved.
+    pub preserved_commit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1839,7 +1842,8 @@ impl Ledger {
             "worktree_id": input.worktree_id,
             "worktree_path": input.worktree_path,
             "execution_mode": input.execution_mode,
-            "verification_checks": input.verification_checks
+            "verification_checks": input.verification_checks,
+            "preserved_commit": input.preserved_commit
         });
         let payload_json = canonical(&payload)?;
         let test_output_hash = hash_text(&input.test_output_summary);
@@ -1872,7 +1876,8 @@ impl Ledger {
                 "changed_files": input.changed_files,
                 "base_commit": input.base_commit,
                 "worktree_id": input.worktree_id,
-                "test_exit_code": input.test_exit_code
+                "test_exit_code": input.test_exit_code,
+                "preserved_commit": input.preserved_commit
             }),
         )?;
         tx.commit()?;

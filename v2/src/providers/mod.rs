@@ -895,6 +895,26 @@ pub fn resolve_timeout_from_env(provider_id: &str, model_id: Option<&str>) -> u6
     policy.resolve(provider_id, model_id, &overrides)
 }
 
+/// Default time limit for one coding Worker run (`ExecutionMode::WorkerExecution`).
+///
+/// Kept separate from the Council/Probe `TimeoutPolicy` (60~120s): a Council call is a
+/// single short answer, while a coding Worker reads files, edits and runs commands.
+/// D-027 step 0.
+pub const INITIAL_WORKER_TIMEOUT_SECONDS: u64 = 900;
+
+/// Worker time limit: `V2_WORKER_TIMEOUT_SECONDS` when set, otherwise
+/// `INITIAL_WORKER_TIMEOUT_SECONDS`. Council/Probe overrides
+/// (`V2_RUN_TIMEOUT_SECONDS`, `V2_COUNCIL_TIMEOUT_SECONDS`, ...) do not apply here.
+pub fn resolve_worker_timeout_from_env() -> u64 {
+    worker_timeout_or_default(first_positive_u64_env(&["V2_WORKER_TIMEOUT_SECONDS"]))
+}
+
+fn worker_timeout_or_default(configured_seconds: Option<u64>) -> u64 {
+    configured_seconds
+        .filter(|value| *value > 0)
+        .unwrap_or(INITIAL_WORKER_TIMEOUT_SECONDS)
+}
+
 fn first_positive_u64_env(names: &[&str]) -> Option<u64> {
     first_env(names)
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1034,6 +1054,24 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_time_limit_is_separate_from_the_council_profile_defaults() {
+        // Default: long enough for a coding run, and not the 60~120s Council values.
+        assert_eq!(
+            worker_timeout_or_default(None),
+            INITIAL_WORKER_TIMEOUT_SECONDS
+        );
+        assert_eq!(worker_timeout_or_default(None), 900);
+        let council_longest = TimeoutPolicy::default().inferhub_kimi_k3_1_pro_seconds;
+        assert!(worker_timeout_or_default(None) > council_longest);
+        // Explicit override wins; zero is not a valid limit.
+        assert_eq!(worker_timeout_or_default(Some(1_800)), 1_800);
+        assert_eq!(
+            worker_timeout_or_default(Some(0)),
+            INITIAL_WORKER_TIMEOUT_SECONDS
+        );
+    }
     use crate::providers::codex::CodexAdapter;
     use crate::providers::fixture::FixtureProvider;
     use crate::providers::inferhub::InferHubAdapter;

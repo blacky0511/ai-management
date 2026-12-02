@@ -955,11 +955,21 @@ fn dispatch_api(
                     let chosen_model = req.model_override.clone().unwrap_or(emp_model);
                     let adapter = resolve_provider(&chosen_provider, &chosen_model)
                         .map_err(CoreError::InvalidState)?;
+                    // A coding worker must be able to read and edit files. Text-only
+                    // transports (InferHub: DeepSeek/Kimi) are rejected before a Run is created.
+                    if !adapter.capability().supports_tools {
+                        return Err(CoreError::InvalidState(format!(
+                            "provider {chosen_provider} is text-only and cannot run as a coding worker (use codex, claude, or gemini)"
+                        )));
+                    }
                     let instruction = if parsed.instruction.trim().is_empty() {
                         "Complete the approved task strictly inside v2/**.".to_string()
                     } else {
                         parsed.instruction
                     };
+                    // A real model's work is always verified. Only the built-in deterministic
+                    // fixture may run with the gate switched off.
+                    req.run_cargo_checks = true;
                     let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
                     execute_single_worker_run(ledger, &req, &executor)?
                 }
