@@ -4,9 +4,13 @@
 
 ## 현재 상태 요약
 
-- **전체 로드맵 구현 상태 (Phase 0 ~ Phase 5 / Gate A ~ Gate F + Telegram 실연동 데몬)**: **완료 (`PASS`)**
-- **검증 현황**: `cargo fmt --check` PASS · `cargo clippy --locked --all-targets -- -D warnings` PASS · `cargo test --locked` **131 passed; 0 failed** · `python -m unittest discover -s v2/probes` **13 passed; 0 failed** (오프라인 `--locked`, 신규 외부 크레이트 0개)
-- **현재 Blocker**: 없음 (`V2_TELEGRAM_BOT_TOKEN` 주입 시 `telegram daemon` 즉시 실연동 가능, 외부 저장소 본체 `git worktree` 분기 및 라이브 Codex/InferHub 실행도 환경 변수 주입 후 즉시 실행 가능)
+- **전체 로드맵 구현 상태 (Phase 0 ~ Phase 5 + 4대 AI 두뇌 통합 + `@evlinv2_bot` 자연어 텔레그램 + Windows 자동 실행 + 실전 3자 라이브 시범 운전)**: **완료 (`PASS`)**
+- **검증 현황**: `cargo fmt --check` PASS · `cargo clippy --locked --all-targets -- -D warnings` PASS · `cargo test --locked` **136 passed; 0 failed** · `python -m unittest discover -s v2/probes` **13 passed; 0 failed** · `node --check v2/assets/app.js` PASS (오프라인 `--locked`, 신규 외부 크레이트 0개)
+- **운영 가동 현황 (2026-12-02 실측)**:
+  - Windows 로그인 자동 실행 2종 가동 중: `V2-ScoutHQ-Server` (`127.0.0.1:8787`, 로컬 무토큰 자동 인증) · `V2-ScoutHQ-Telegram` (`@evlinv2_bot`, 자연어 엘빈 AI 응답 + `typing` 표시)
+  - 4대 AI 두뇌 전부 `ready`: `openai-codex` (Codex CLI `0.171.0`), `claude-cli` (Claude Code `2.1.285`), `gemini-cli` (`agy.exe 1.5.21` Google AI Ultra), `inferhub` (DeepSeek/Kimi)
+  - 실전 시범 운전 통과 (`f3d022b6`): 3자 라이브 원탁회의(엘빈 Gemini 4 Neon `25.2s` → 리바이 Claude Sonnet 4.6 `17.1s` → 한지 DeepSeek V4.1 `12.0s` → 엘빈 최종 `26.8s`, `proceed`) → Run → Artifact → 독립 검수 `pass` → 병합 대기열(`approval_pending`, `main` 자동 병합 차단)
+- **현재 Blocker**: 없음 (디자인 리뉴얼 및 외부 도메인 `scout.andgivemarketing.com` 컷오버는 추후 별도 선택 사항)
 
 ---
 
