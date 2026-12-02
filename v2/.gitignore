@@ -16,6 +16,8 @@ __pycache__/
 
 # Rust build output
 /target/
+/bin/
+ops/*.log
 
 # Local SQLite and run data
 *.sqlite3
