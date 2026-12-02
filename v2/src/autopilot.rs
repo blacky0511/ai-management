@@ -1,0 +1,1401 @@
+//! Autopilot: the chain that runs by itself after the CEO hands Elvin a task (D-032).
+//!
+//! received task -> live council (Elvin and Levi independently, Hange only when they disagree,
+//! Elvin's final decision) -> when the decision lets the work go ahead, Elvin hands it to the
+//! project's assigned employee -> that employee's coding worker runs in an isolated worktree.
+//!
+//! Every gate that already exists still applies: the worker only starts on a task the council
+//! left `ready`, its result is verified and kept on a work branch, and merging into the base
+//! branch stays a human approval (`merge_queue`). Autopilot only removes the manual button
+//! presses between those steps.
+//!
+//! Up to five tasks move at the same time and each employee works on up to three at once (both
+//! set by environment variables). Elvin and Levi never see each other's opinion: the council
+//! gives both the same frozen packet and compares the answers afterwards. Every council call
+//! and every worker is its own CLI process that does one thing, and every worker gets its own
+//! git worktree, which is removed when the Run ends (the verified commit stays on its work
+//! branch for the human merge). Each stage is written to
+//! the task's event stream (`autopilot_*`) so the UI and people can see where a task is and why
+//! it stopped. A job left unfinished when the server stopped is marked `autopilot_stopped` at
+//! the next start instead of being run again on its own.
+
+use crate::core::{append_event, EmployeeRecord, Ledger};
+use crate::council::{run_dynamic_live_council, CouncilDecision};
+use crate::errors::{CoreError, CoreResult};
+use crate::isolation::ProjectAssignmentRecord;
+use crate::providers::resolve_provider_with_effort;
+use crate::worker::{execute_single_worker_run, ProviderWorkerExecutor, WorkerRunRequest};
+use rusqlite::params;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, OnceLock};
+
+pub const ACTOR: &str = "v2-autopilot";
+
+pub const EVENT_QUEUED: &str = "autopilot_queued";
+pub const EVENT_COUNCIL_STARTED: &str = "autopilot_council_started";
+pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
+pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
+pub const EVENT_FINISHED: &str = "autopilot_finished";
+pub const EVENT_STOPPED: &str = "autopilot_stopped";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutopilotJob {
+    pub task_id: String,
+    /// The CEO named an employee directly. `None` means Elvin hands it to the project's
+    /// assigned employee.
+    pub assign_to: Option<String>,
+}
+
+/// Where the runner is, for the screen. Kept in memory only; the ledger events are the record.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AutopilotStatus {
+    pub enabled: bool,
+    /// Tasks run at the same time.
+    pub parallel: usize,
+    /// Tasks one employee works on at the same time.
+    pub per_employee: usize,
+    pub running: Vec<CurrentJob>,
+    pub queued: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CurrentJob {
+    pub task_id: String,
+    /// `council`, `waiting` (for a free slot of the employee) or `work`.
+    pub stage: String,
+    pub employee_id: Option<String>,
+}
+
+/// Outcome of the council step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CouncilStep {
+    pub session_id: Option<String>,
+    /// `proceed`, `revise`, `ask_user`, `block`, or empty when no final decision was written.
+    pub decision: String,
+    /// The task is `ready` for a worker.
+    pub proceed: bool,
+    pub reason: Option<String>,
+}
+
+/// Outcome of the worker step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkStep {
+    pub run_id: String,
+    pub final_state: String,
+    pub failure_reason: Option<String>,
+    pub preserved_commit: Option<String>,
+}
+
+/// Actor recorded on merges the autopilot makes under the CEO's standing approval (D-034).
+pub const AUTO_MERGE_ACTOR: &str = "ceo-standing-approval";
+
+/// Outcome of the merge step after a verified Run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeStep {
+    pub merge_commit: String,
+}
+
+/// The model-calling and repository-changing steps, separated so tests can run the chain
+/// without real models or repositories.
+pub trait AutopilotSteps {
+    fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
+    fn work(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        employee: &EmployeeRecord,
+        assignment: Option<&ProjectAssignmentRecord>,
+    ) -> CoreResult<WorkStep>;
+    /// Merges the verified Run into the project's base branch. An error leaves it for the CEO.
+    fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep>;
+}
+
+/// Whether verified work merges by itself: on unless `V2_AUTO_MERGE` is 0/false/off/no.
+pub fn auto_merge_from_env() -> bool {
+    std::env::var("V2_AUTO_MERGE")
+        .map(|v| switch_is_on(&v))
+        .unwrap_or(true)
+}
+
+/// What kind of problem stopped an automatic merge, for the screen.
+fn merge_problem_kind(reason: &str) -> &'static str {
+    if reason.contains("conflicts with") {
+        "conflict"
+    } else if reason.contains("uncommitted changes") {
+        "uncommitted_changes"
+    } else if reason.contains("changed after verification") {
+        "branch_moved"
+    } else if reason.contains("auto merge is off") {
+        "auto_merge_off"
+    } else {
+        "other"
+    }
+}
+
+/// Real steps: the live three-person council and the employee's own CLI worker.
+pub struct LiveSteps;
+
+impl AutopilotSteps for LiveSteps {
+    fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+        let (elvin, levi, hange) = crate::server::resolve_council_providers_from_ledger(ledger)?;
+        let report = run_dynamic_live_council(
+            ledger,
+            task_id,
+            elvin.as_ref(),
+            levi.as_ref(),
+            hange.as_ref(),
+        )?;
+        let decision = report
+            .final_decision
+            .as_ref()
+            .map(|fd| decision_label(&fd.decision))
+            .unwrap_or_default();
+        let ready = ledger
+            .get_task(task_id)?
+            .map(|t| t.state == "ready")
+            .unwrap_or(false);
+        let reason = if ready {
+            None
+        } else {
+            Some(match (&report.blocked_reason, &report.blocked_actor) {
+                (Some(why), Some(who)) => format!("{who}: {why}"),
+                (Some(why), None) => why.clone(),
+                _ if !decision.is_empty() => format!("Elvin's final decision is {decision}"),
+                _ => format!("council ended with status {}", report.status),
+            })
+        };
+        Ok(CouncilStep {
+            session_id: Some(report.session_id),
+            decision,
+            proceed: ready,
+            reason,
+        })
+    }
+
+    fn work(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        employee: &EmployeeRecord,
+        assignment: Option<&ProjectAssignmentRecord>,
+    ) -> CoreResult<WorkStep> {
+        let (provider_id, model_id, effort) = worker_route(employee, assignment);
+        let adapter = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
+            .map_err(CoreError::InvalidState)?;
+        if !adapter.capability().supports_tools {
+            return Err(CoreError::InvalidState(format!(
+                "{} uses {provider_id}/{model_id}, a text-only AI that cannot edit files; give this project to an employee on Claude, Gemini or Codex",
+                employee.id
+            )));
+        }
+        let mut req = WorkerRunRequest::for_task(task_id);
+        req.employee_id = Some(employee.id.clone());
+        req.provider_override = Some(provider_id);
+        req.model_override = Some(model_id);
+        req.reasoning_override = Some(effort);
+        req.run_cargo_checks = true;
+        req.cleanup_worktree = true;
+        req.enqueue_merge_queue = true;
+        // An empty instruction is filled in from the task, the goal and the council decision.
+        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), String::new());
+        let report = execute_single_worker_run(ledger, &req, &executor)?;
+        Ok(WorkStep {
+            run_id: report.run.id,
+            final_state: report.final_state,
+            failure_reason: report.failure_reason,
+            preserved_commit: report.preserved_commit,
+        })
+    }
+
+    fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+        if !auto_merge_from_env() {
+            return Err(CoreError::InvalidState(
+                "auto merge is off (V2_AUTO_MERGE); waiting for the CEO".to_string(),
+            ));
+        }
+        let item = ledger.get_merge_queue_by_run(run_id)?.ok_or_else(|| {
+            CoreError::InvalidState(format!("run {run_id} is not in the merge queue"))
+        })?;
+        let outcome = crate::merge::approve_and_merge(ledger, &item.id, AUTO_MERGE_ACTOR)?;
+        Ok(MergeStep {
+            merge_commit: outcome.merge_commit,
+        })
+    }
+}
+
+/// Provider, model and effort for the worker: the assignment's overrides first, then the
+/// employee's defaults.
+fn worker_route(
+    employee: &EmployeeRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+) -> (String, String, String) {
+    let pick = |over: Option<&String>, default: &str| {
+        over.filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+    (
+        pick(
+            assignment.and_then(|a| a.provider_override.as_ref()),
+            &employee.default_provider,
+        ),
+        pick(
+            assignment.and_then(|a| a.model_override.as_ref()),
+            &employee.default_model_id,
+        ),
+        pick(
+            assignment.and_then(|a| a.reasoning_override.as_ref()),
+            &employee.default_reasoning_effort,
+        ),
+    )
+}
+
+fn decision_label(decision: &CouncilDecision) -> String {
+    match decision {
+        CouncilDecision::Proceed => "proceed",
+        CouncilDecision::Revise => "revise",
+        CouncilDecision::AskUser => "ask_user",
+        CouncilDecision::Block => "block",
+    }
+    .to_string()
+}
+
+/// Records one autopilot event on the task's stream.
+pub fn record(
+    ledger: &mut Ledger,
+    task_id: &str,
+    project_id: &str,
+    run_id: Option<&str>,
+    event_type: &str,
+    payload: Value,
+) -> CoreResult<()> {
+    let tx = ledger.immediate_transaction()?;
+    append_event(
+        &tx,
+        "task",
+        task_id,
+        Some(task_id),
+        run_id,
+        event_type,
+        ACTOR,
+        json!({ "project_id": project_id, "detail": payload }),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn stop(
+    ledger: &mut Ledger,
+    task_id: &str,
+    project_id: &str,
+    stage: &str,
+    reason: String,
+) -> CoreResult<&'static str> {
+    record(
+        ledger,
+        task_id,
+        project_id,
+        None,
+        EVENT_STOPPED,
+        json!({ "stage": stage, "reason": reason }),
+    )?;
+    Ok(EVENT_STOPPED)
+}
+
+/// Runs one job to its end and records every stage. Returns the last event type written.
+/// Errors from a step become `autopilot_stopped` with the reason; this only fails when the
+/// ledger itself cannot be read or written.
+pub fn run_job(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    on_stage: &dyn Fn(&str, Option<&str>),
+) -> CoreResult<&'static str> {
+    let task = ledger
+        .get_task(&job.task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
+    let task_id = task.id.as_str();
+    let project_id = task.project_id.as_str();
+
+    if task.policy_state != "auto_allowed" {
+        return stop(
+            ledger,
+            task_id,
+            project_id,
+            "policy",
+            format!(
+                "the task's policy is {}, so it waits for a person",
+                task.policy_state
+            ),
+        );
+    }
+
+    // 1. Council. A task the council already left ready (sent again after a stop) goes on.
+    if task.state != "ready" {
+        on_stage("council", None);
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_COUNCIL_STARTED,
+            json!({}),
+        )?;
+        let step = match steps.council(ledger, task_id) {
+            Ok(step) => step,
+            Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+        };
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_COUNCIL_FINISHED,
+            json!({
+                "session_id": step.session_id,
+                "decision": step.decision,
+                "proceed": step.proceed
+            }),
+        )?;
+        if !step.proceed {
+            let reason = step
+                .reason
+                .unwrap_or_else(|| "the council did not let the work go ahead".to_string());
+            return stop(ledger, task_id, project_id, "council", reason);
+        }
+    }
+
+    // 2. Elvin hands it to an employee.
+    let assignment = ledger.get_active_assignment(project_id, Some(task_id))?;
+    let employee_id = match (&job.assign_to, &assignment) {
+        (Some(direct), _) => direct.clone(),
+        (None, Some(a)) => a.employee_id.clone(),
+        (None, None) => {
+            return stop(
+                ledger,
+                task_id,
+                project_id,
+                "dispatch",
+                "this project has no assigned employee; assign one in the roster first".to_string(),
+            )
+        }
+    };
+    let Some(employee) = ledger.get_employee(&employee_id)? else {
+        return stop(
+            ledger,
+            task_id,
+            project_id,
+            "dispatch",
+            format!("employee {employee_id} is not in the roster"),
+        );
+    };
+    // An override on the project's assignment belongs to its own employee only.
+    let route_assignment = assignment.as_ref().filter(|a| a.employee_id == employee.id);
+    let (provider_id, model_id, _) = worker_route(&employee, route_assignment);
+    record(
+        ledger,
+        task_id,
+        project_id,
+        None,
+        EVENT_DISPATCHED,
+        json!({
+            "employee_id": employee.id,
+            "direct": job.assign_to.is_some(),
+            "provider": provider_id,
+            "model": model_id
+        }),
+    )?;
+
+    // 3. The employee works, once one of their parallel slots is free.
+    on_stage("waiting", Some(&employee.id));
+    let slot = SlotGuard::take(slots, &employee.id);
+    on_stage("work", Some(&employee.id));
+    let outcome = steps.work(ledger, task_id, &employee, route_assignment);
+    drop(slot);
+    match outcome {
+        Ok(work) => {
+            // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
+            let merge = if work.final_state == "ready_for_human_merge" {
+                on_stage("merge", Some(&employee.id));
+                match steps.merge(ledger, &work.run_id) {
+                    Ok(m) => json!({ "status": "merged", "merge_commit": m.merge_commit }),
+                    Err(err) => {
+                        let reason = err.to_string();
+                        json!({
+                            "status": "needs_ceo",
+                            "kind": merge_problem_kind(&reason),
+                            "reason": reason
+                        })
+                    }
+                }
+            } else {
+                json!({ "status": "not_verified" })
+            };
+            // Link the Run column only to a Run the ledger holds (the column is a foreign key).
+            let run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+            record(
+                ledger,
+                task_id,
+                project_id,
+                run_link.as_deref(),
+                EVENT_FINISHED,
+                json!({
+                    "employee_id": employee.id,
+                    "run_id": work.run_id,
+                    "final_state": work.final_state,
+                    "failure_reason": work.failure_reason,
+                    "preserved_commit": work.preserved_commit,
+                    "merge": merge
+                }),
+            )?;
+            Ok(EVENT_FINISHED)
+        }
+        Err(err) => stop(ledger, task_id, project_id, "work", err.to_string()),
+    }
+}
+
+/// The last autopilot event of a task, for the screen.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TaskProgress {
+    pub task_id: String,
+    pub project_id: String,
+    pub event_type: String,
+    pub detail: Value,
+    pub at: String,
+}
+
+/// The last autopilot event of every task that went through the autopilot.
+pub fn latest_by_task(ledger: &Ledger) -> CoreResult<Vec<TaskProgress>> {
+    let mut statement = ledger.conn().prepare(
+        "SELECT e.task_id, t.project_id, e.event_type, e.payload_json, e.created_at FROM events e
+         INNER JOIN tasks t ON t.id = e.task_id
+         WHERE e.event_type LIKE 'autopilot_%'
+         ORDER BY e.created_at, e.event_id",
+    )?;
+    let rows = statement.query_map(params![], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut order: Vec<String> = Vec::new();
+    let mut last: HashMap<String, TaskProgress> = HashMap::new();
+    for row in rows {
+        let (task_id, project_id, event_type, payload, at) = row?;
+        let detail = serde_json::from_str::<Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("detail").cloned())
+            .unwrap_or(Value::Null);
+        if !last.contains_key(&task_id) {
+            order.push(task_id.clone());
+        }
+        last.insert(
+            task_id.clone(),
+            TaskProgress {
+                task_id,
+                project_id,
+                event_type,
+                detail,
+                at,
+            },
+        );
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|id| last.remove(&id))
+        .collect())
+}
+
+/// Tasks whose last autopilot event says they were still moving: the server stopped mid-job.
+pub fn unfinished_tasks(ledger: &Ledger) -> CoreResult<Vec<(String, String)>> {
+    let mut statement = ledger.conn().prepare(
+        "SELECT e.task_id, t.project_id, e.event_type FROM events e
+         INNER JOIN tasks t ON t.id = e.task_id
+         WHERE e.event_type LIKE 'autopilot_%'
+         ORDER BY e.created_at, e.event_id",
+    )?;
+    let rows = statement.query_map(params![], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut last: Vec<(String, String, String)> = Vec::new();
+    for row in rows {
+        let (task_id, project_id, event_type) = row?;
+        if let Some(entry) = last.iter_mut().find(|(t, _, _)| *t == task_id) {
+            entry.2 = event_type;
+        } else {
+            last.push((task_id, project_id, event_type));
+        }
+    }
+    Ok(last
+        .into_iter()
+        .filter(|(_, _, ev)| ev != EVENT_FINISHED && ev != EVENT_STOPPED)
+        .map(|(t, p, _)| (t, p))
+        .collect())
+}
+
+// ---- parallel slots per employee ------------------------------------------------------
+
+/// Limits how many tasks one employee works on at the same time.
+pub trait EmployeeSlots {
+    /// Blocks until the employee has a free slot, then takes it.
+    fn acquire(&self, employee_id: &str);
+    fn release(&self, employee_id: &str);
+}
+
+/// Releases the slot even when the worker step panics.
+struct SlotGuard<'a> {
+    slots: &'a dyn EmployeeSlots,
+    employee_id: String,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn take(slots: &'a dyn EmployeeSlots, employee_id: &str) -> Self {
+        slots.acquire(employee_id);
+        Self {
+            slots,
+            employee_id: employee_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slots.release(&self.employee_id);
+    }
+}
+
+/// At most `per_employee` tasks per employee at once; the rest wait their turn.
+pub struct EmployeeLimiter {
+    per_employee: usize,
+    load: Mutex<HashMap<String, usize>>,
+    freed: Condvar,
+}
+
+impl EmployeeLimiter {
+    pub fn new(per_employee: usize) -> Self {
+        Self {
+            per_employee: per_employee.max(1),
+            load: Mutex::new(HashMap::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn load_of(&self, employee_id: &str) -> usize {
+        self.load
+            .lock()
+            .map(|l| l.get(employee_id).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+}
+
+impl EmployeeSlots for EmployeeLimiter {
+    fn acquire(&self, employee_id: &str) {
+        let Ok(mut load) = self.load.lock() else {
+            return;
+        };
+        while load.get(employee_id).copied().unwrap_or(0) >= self.per_employee {
+            load = match self.freed.wait(load) {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+        }
+        *load.entry(employee_id.to_string()).or_insert(0) += 1;
+    }
+
+    fn release(&self, employee_id: &str) {
+        if let Ok(mut load) = self.load.lock() {
+            if let Some(n) = load.get_mut(employee_id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    load.remove(employee_id);
+                }
+            }
+        }
+        self.freed.notify_all();
+    }
+}
+
+// ---- background runner ---------------------------------------------------------------
+
+/// Tasks Elvin runs at the same time (council or work).
+pub const DEFAULT_PARALLEL: usize = 5;
+/// Tasks one employee works on at the same time.
+pub const DEFAULT_PER_EMPLOYEE: usize = 3;
+
+#[derive(Default)]
+struct Board {
+    queue: VecDeque<AutopilotJob>,
+    running: Vec<CurrentJob>,
+}
+
+struct Runner {
+    board: Mutex<Board>,
+    wake: Condvar,
+    limiter: EmployeeLimiter,
+    parallel: usize,
+}
+
+static RUNNER: OnceLock<Runner> = OnceLock::new();
+
+fn switch_is_on(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn count_from(raw: Option<String>, default: usize, max: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=max).contains(n))
+        .unwrap_or(default)
+}
+
+/// Whether `serve` should start the runner: on unless `V2_AUTOPILOT` is 0/false/off/no.
+pub fn enabled_from_env() -> bool {
+    std::env::var("V2_AUTOPILOT")
+        .map(|v| switch_is_on(&v))
+        .unwrap_or(true)
+}
+
+/// Starts the runner for this process: `V2_AUTOPILOT_PARALLEL` threads (default 5) take jobs
+/// from one queue, and each employee works on at most `V2_AUTOPILOT_PER_EMPLOYEE` (default 3)
+/// at once. Every council call and every worker is its own CLI process, so each process does
+/// one thing. Unfinished jobs from a previous run are marked stopped (not run again).
+/// Calling it twice keeps the first runner.
+pub fn start(db_path: PathBuf) -> CoreResult<()> {
+    if RUNNER.get().is_some() {
+        return Ok(());
+    }
+    let mut ledger = Ledger::open(&db_path)?;
+    for (task_id, project_id) in unfinished_tasks(&ledger)? {
+        stop(
+            &mut ledger,
+            &task_id,
+            &project_id,
+            "restart",
+            "the server stopped while this task was in progress; send it to Elvin again to restart it"
+                .to_string(),
+        )?;
+    }
+    drop(ledger);
+
+    let parallel = count_from(
+        std::env::var("V2_AUTOPILOT_PARALLEL").ok(),
+        DEFAULT_PARALLEL,
+        16,
+    );
+    let per_employee = count_from(
+        std::env::var("V2_AUTOPILOT_PER_EMPLOYEE").ok(),
+        DEFAULT_PER_EMPLOYEE,
+        8,
+    );
+    let runner = Runner {
+        board: Mutex::new(Board::default()),
+        wake: Condvar::new(),
+        limiter: EmployeeLimiter::new(per_employee),
+        parallel,
+    };
+    if RUNNER.set(runner).is_err() {
+        return Ok(());
+    }
+    for n in 0..parallel {
+        let db_path = db_path.clone();
+        std::thread::Builder::new()
+            .name(format!("v2-autopilot-{n}"))
+            .spawn(move || runner_loop(&db_path))?;
+    }
+    Ok(())
+}
+
+fn runner_loop(db_path: &std::path::Path) {
+    let Some(runner) = RUNNER.get() else {
+        return;
+    };
+    loop {
+        let job = {
+            let Ok(mut board) = runner.board.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = board.queue.pop_front() {
+                    board.running.push(CurrentJob {
+                        task_id: job.task_id.clone(),
+                        stage: "council".to_string(),
+                        employee_id: None,
+                    });
+                    break job;
+                }
+                board = match runner.wake.wait(board) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+            }
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ledger = Ledger::open(db_path)?;
+            let result = run_job(
+                &mut ledger,
+                &job,
+                &LiveSteps,
+                &runner.limiter,
+                &|stage, emp| set_stage(&job.task_id, stage, emp),
+            );
+            if let Err(err) = &result {
+                stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
+            }
+            result
+        }));
+        if outcome.is_err() {
+            if let Ok(mut ledger) = Ledger::open(db_path) {
+                stop_by_task(
+                    &mut ledger,
+                    &job.task_id,
+                    "crash",
+                    "autopilot stopped unexpectedly on this task".to_string(),
+                );
+            }
+        }
+        if let Ok(mut board) = runner.board.lock() {
+            board.running.retain(|r| r.task_id != job.task_id);
+        }
+    }
+}
+
+/// Best-effort stop record when only the task id is at hand.
+fn stop_by_task(ledger: &mut Ledger, task_id: &str, stage: &str, reason: String) {
+    if let Ok(Some(task)) = ledger.get_task(task_id) {
+        let _ = stop(ledger, task_id, &task.project_id, stage, reason);
+    }
+}
+
+/// Queues a job when the runner is running. Records `autopilot_queued` first so a restart
+/// can tell the job was accepted. Returns false (and records nothing) when autopilot is off.
+/// A task already waiting or moving is refused, so one task never runs twice at once.
+pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
+    let Some(runner) = RUNNER.get() else {
+        return Ok(false);
+    };
+    let task = ledger
+        .get_task(&job.task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
+    let mut board = runner
+        .board
+        .lock()
+        .map_err(|_| CoreError::InvalidState("autopilot queue is unavailable".to_string()))?;
+    if board.queue.iter().any(|j| j.task_id == task.id)
+        || board.running.iter().any(|r| r.task_id == task.id)
+    {
+        return Err(CoreError::InvalidState(format!(
+            "task {} is already with the autopilot",
+            task.id
+        )));
+    }
+    record(
+        ledger,
+        &task.id,
+        &task.project_id,
+        None,
+        EVENT_QUEUED,
+        json!({ "assign_to": job.assign_to }),
+    )?;
+    board.queue.push_back(job);
+    drop(board);
+    runner.wake.notify_one();
+    Ok(true)
+}
+
+pub fn status() -> AutopilotStatus {
+    match RUNNER.get() {
+        None => AutopilotStatus {
+            enabled: false,
+            parallel: 0,
+            per_employee: 0,
+            running: Vec::new(),
+            queued: Vec::new(),
+        },
+        Some(runner) => {
+            let (running, queued) = runner
+                .board
+                .lock()
+                .map(|b| {
+                    (
+                        b.running.clone(),
+                        b.queue.iter().map(|j| j.task_id.clone()).collect(),
+                    )
+                })
+                .unwrap_or_default();
+            AutopilotStatus {
+                enabled: true,
+                parallel: runner.parallel,
+                per_employee: runner.limiter.per_employee,
+                running,
+                queued,
+            }
+        }
+    }
+}
+
+fn set_stage(task_id: &str, stage: &str, employee_id: Option<&str>) {
+    if let Some(runner) = RUNNER.get() {
+        if let Ok(mut board) = runner.board.lock() {
+            if let Some(entry) = board.running.iter_mut().find(|r| r.task_id == task_id) {
+                entry.stage = stage.to_string();
+                entry.employee_id = employee_id.map(str::to_string);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{EmployeeInput, FixtureMode, ProjectInput, TaskInput};
+    use crate::isolation::ProjectAssignmentInput;
+    use std::cell::RefCell;
+    use tempfile::tempdir;
+
+    /// No per-employee limit.
+    struct Unlimited;
+
+    impl EmployeeSlots for Unlimited {
+        fn acquire(&self, _: &str) {}
+        fn release(&self, _: &str) {}
+    }
+
+    #[test]
+    fn an_employee_works_on_at_most_their_limit_and_the_next_waits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let limiter = Arc::new(EmployeeLimiter::new(3));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..7 {
+            let (limiter, peak) = (Arc::clone(&limiter), Arc::clone(&peak));
+            handles.push(std::thread::spawn(move || {
+                let _slot = SlotGuard::take(limiter.as_ref(), "jean");
+                peak.fetch_max(limiter.load_of("jean"), Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+            }));
+        }
+        // Another employee is not held up by jean's queue.
+        {
+            let _other = SlotGuard::take(limiter.as_ref(), "sasha");
+            assert_eq!(limiter.load_of("sasha"), 1);
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert_eq!(limiter.load_of("jean"), 0);
+    }
+
+    #[test]
+    fn a_panicking_worker_still_gives_its_slot_back() {
+        let limiter = EmployeeLimiter::new(1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = SlotGuard::take(&limiter, "jean");
+            panic!("worker blew up");
+        }));
+        assert!(result.is_err());
+        assert_eq!(limiter.load_of("jean"), 0);
+    }
+
+    #[test]
+    fn parallel_counts_come_from_the_environment_within_bounds() {
+        assert_eq!(count_from(None, 5, 16), 5);
+        assert_eq!(count_from(Some("8".to_string()), 5, 16), 8);
+        assert_eq!(count_from(Some("0".to_string()), 5, 16), 5);
+        assert_eq!(count_from(Some("99".to_string()), 3, 8), 3);
+        assert_eq!(count_from(Some("x".to_string()), 3, 8), 3);
+    }
+
+    /// Fixture council (no models) and a worker that only reports who it was given.
+    struct FakeSteps {
+        mode: FixtureMode,
+        worked: RefCell<Vec<(String, String)>>,
+        work_error: Option<String>,
+        merge_error: Option<String>,
+        merged: RefCell<Vec<String>>,
+    }
+
+    impl FakeSteps {
+        fn new(mode: FixtureMode) -> Self {
+            Self {
+                mode,
+                worked: RefCell::new(Vec::new()),
+                work_error: None,
+                merge_error: None,
+                merged: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AutopilotSteps for FakeSteps {
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            let session = ledger.run_council(task_id, self.mode)?;
+            let ready = ledger
+                .get_task(task_id)?
+                .map(|t| t.state == "ready")
+                .unwrap_or(false);
+            Ok(CouncilStep {
+                session_id: Some(session.id),
+                decision: if ready { "proceed" } else { "ask_user" }.to_string(),
+                proceed: ready,
+                reason: (!ready).then(|| "fixture council did not resolve".to_string()),
+            })
+        }
+
+        fn work(
+            &self,
+            _ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            if let Some(err) = &self.work_error {
+                return Err(CoreError::InvalidState(err.clone()));
+            }
+            let (provider, _, _) = worker_route(employee, assignment);
+            self.worked
+                .borrow_mut()
+                .push((employee.id.clone(), provider));
+            Ok(WorkStep {
+                run_id: format!("run-for-{task_id}"),
+                final_state: "ready_for_human_merge".to_string(),
+                failure_reason: None,
+                preserved_commit: Some("abc123".to_string()),
+            })
+        }
+
+        fn merge(&self, _ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            if let Some(err) = &self.merge_error {
+                return Err(CoreError::InvalidState(err.clone()));
+            }
+            self.merged.borrow_mut().push(run_id.to_string());
+            Ok(MergeStep {
+                merge_commit: "m3rge".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn verified_work_merges_by_itself() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(*steps.merged.borrow(), vec![format!("run-for-{task_id}")]);
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["merge"]["status"], "merged");
+        assert_eq!(finished["merge"]["merge_commit"], "m3rge");
+    }
+
+    #[test]
+    fn a_merge_conflict_goes_to_the_ceo() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let mut steps = FakeSteps::new(FixtureMode::Agree);
+        steps.merge_error = Some(
+            "merge not done: the change conflicts with what is on the base branch now. git merge"
+                .to_string(),
+        );
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["merge"]["status"], "needs_ceo");
+        assert_eq!(finished["merge"]["kind"], "conflict");
+    }
+
+    fn setup() -> (tempfile::TempDir, Ledger, String) {
+        let dir = tempdir().expect("dir");
+        let mut ledger = Ledger::open(dir.path().join("ledger.sqlite3")).expect("ledger");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj".to_string()),
+                name: "Project".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: String::new(),
+                objective: "Keep it working".to_string(),
+                scope: vec!["src".to_string()],
+                prohibited_scope: Vec::new(),
+                constraints: Vec::new(),
+                acceptance: vec!["tests pass".to_string()],
+            })
+            .expect("project");
+        for (id, provider) in [("jean", "claude-cli"), ("sasha", "gemini-cli")] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.to_string(),
+                    display_name: id.to_string(),
+                    default_provider: provider.to_string(),
+                    default_model_id: "model".to_string(),
+                    default_reasoning_effort: "medium".to_string(),
+                    capabilities: Vec::new(),
+                    availability: "available".to_string(),
+                })
+                .expect("employee");
+        }
+        let task = new_task(&mut ledger, "Fix the thing", "auto_allowed");
+        (dir, ledger, task)
+    }
+
+    fn new_task(ledger: &mut Ledger, title: &str, policy: &str) -> String {
+        ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: title.to_string(),
+                description: "details".to_string(),
+                policy_state: policy.to_string(),
+            })
+            .expect("task")
+            .id
+    }
+
+    fn assign(ledger: &mut Ledger, employee: &str, provider_override: Option<&str>) {
+        ledger
+            .create_project_assignment(ProjectAssignmentInput {
+                project_id: "proj".to_string(),
+                task_id: None,
+                employee_id: employee.to_string(),
+                reviewer: "levi".to_string(),
+                scope: Vec::new(),
+                provider_override: provider_override.map(str::to_string),
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assignment");
+    }
+
+    fn events(ledger: &Ledger, task_id: &str) -> Vec<(String, Value)> {
+        ledger
+            .list_events(Some(task_id), 500)
+            .expect("events")
+            .into_iter()
+            .filter(|e| e.event_type.starts_with("autopilot_"))
+            .map(|e| {
+                let payload: Value = serde_json::from_str(&e.payload_json).expect("payload");
+                (e.event_type, payload["detail"].clone())
+            })
+            .collect()
+    }
+
+    fn last_detail(ledger: &Ledger, task_id: &str) -> Value {
+        events(ledger, task_id).pop().expect("event").1
+    }
+
+    fn job(task_id: &str, assign_to: Option<&str>) -> AutopilotJob {
+        AutopilotJob {
+            task_id: task_id.to_string(),
+            assign_to: assign_to.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn agreed_council_hands_the_task_to_the_project_employee() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let stages = RefCell::new(Vec::new());
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(
+            *steps.worked.borrow(),
+            vec![("jean".to_string(), "claude-cli".to_string())]
+        );
+        assert_eq!(
+            *stages.borrow(),
+            vec![
+                ("council".to_string(), None),
+                ("waiting".to_string(), Some("jean".to_string())),
+                ("work".to_string(), Some("jean".to_string())),
+                ("merge".to_string(), Some("jean".to_string()))
+            ]
+        );
+        let kinds: Vec<String> = events(&ledger, &task_id).into_iter().map(|e| e.0).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EVENT_COUNCIL_STARTED,
+                EVENT_COUNCIL_FINISHED,
+                EVENT_DISPATCHED,
+                EVENT_FINISHED
+            ]
+        );
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["final_state"], "ready_for_human_merge");
+        assert_eq!(finished["employee_id"], "jean");
+    }
+
+    #[test]
+    fn disagreement_resolved_by_hange_still_dispatches() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Disagree);
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(steps.worked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn unresolved_council_stops_before_any_worker() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Unresolved);
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_STOPPED);
+        assert!(steps.worked.borrow().is_empty());
+        assert_eq!(last_detail(&ledger, &task_id)["stage"], "council");
+    }
+
+    #[test]
+    fn no_assigned_employee_stops_with_a_reason() {
+        let (_dir, mut ledger, task_id) = setup();
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_STOPPED);
+        assert!(steps.worked.borrow().is_empty());
+        let stopped = last_detail(&ledger, &task_id);
+        assert_eq!(stopped["stage"], "dispatch");
+        assert!(stopped["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no assigned employee"));
+    }
+
+    #[test]
+    fn the_owners_assignment_override_routes_the_worker() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", Some("gemini-cli"));
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(
+            *steps.worked.borrow(),
+            vec![("jean".to_string(), "gemini-cli".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_directly_named_employee_takes_the_task_without_the_owners_overrides() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", Some("openai-codex"));
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        run_job(
+            &mut ledger,
+            &job(&task_id, Some("sasha")),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(
+            *steps.worked.borrow(),
+            vec![("sasha".to_string(), "gemini-cli".to_string())]
+        );
+        let dispatched = events(&ledger, &task_id)
+            .into_iter()
+            .find(|e| e.0 == EVENT_DISPATCHED)
+            .expect("dispatched")
+            .1;
+        assert_eq!(dispatched["direct"], true);
+        assert_eq!(dispatched["employee_id"], "sasha");
+    }
+
+    #[test]
+    fn worker_error_and_unknown_employee_become_stops() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let mut steps = FakeSteps::new(FixtureMode::Agree);
+        steps.work_error = Some("text-only".to_string());
+        assert_eq!(
+            run_job(
+                &mut ledger,
+                &job(&task_id, None),
+                &steps,
+                &Unlimited,
+                &|_, _| {}
+            )
+            .expect("job"),
+            EVENT_STOPPED
+        );
+        assert_eq!(last_detail(&ledger, &task_id)["stage"], "work");
+
+        // Sent again: the council already left it ready, so it is not held a second time.
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        assert_eq!(
+            run_job(
+                &mut ledger,
+                &job(&task_id, Some("nobody")),
+                &steps,
+                &Unlimited,
+                &|_, _| {}
+            )
+            .expect("job"),
+            EVENT_STOPPED
+        );
+        let kinds: Vec<String> = events(&ledger, &task_id).into_iter().map(|e| e.0).collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| k.as_str() == EVENT_COUNCIL_STARTED)
+                .count(),
+            1
+        );
+        assert_eq!(last_detail(&ledger, &task_id)["stage"], "dispatch");
+    }
+
+    #[test]
+    fn a_task_that_waits_for_approval_is_not_run() {
+        let (_dir, mut ledger, _) = setup();
+        let task_id = new_task(&mut ledger, "Needs approval", "approval_pending");
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        assert_eq!(
+            run_job(
+                &mut ledger,
+                &job(&task_id, None),
+                &steps,
+                &Unlimited,
+                &|_, _| {}
+            )
+            .expect("job"),
+            EVENT_STOPPED
+        );
+        assert!(steps.worked.borrow().is_empty());
+        assert!(ledger
+            .get_latest_council_session_for_task(&task_id)
+            .expect("session")
+            .is_none());
+    }
+
+    #[test]
+    fn the_screen_gets_each_tasks_last_autopilot_event() {
+        let (_dir, mut ledger, first) = setup();
+        let second = new_task(&mut ledger, "Second", "auto_allowed");
+        record(&mut ledger, &first, "proj", None, EVENT_QUEUED, json!({})).expect("q1");
+        record(&mut ledger, &second, "proj", None, EVENT_QUEUED, json!({})).expect("q2");
+        record(
+            &mut ledger,
+            &first,
+            "proj",
+            None,
+            EVENT_STOPPED,
+            json!({ "stage": "dispatch" }),
+        )
+        .expect("s1");
+        let latest = latest_by_task(&ledger).expect("latest");
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].task_id, first);
+        assert_eq!(latest[0].event_type, EVENT_STOPPED);
+        assert_eq!(latest[0].detail["stage"], "dispatch");
+        assert_eq!(latest[1].event_type, EVENT_QUEUED);
+    }
+
+    #[test]
+    fn unfinished_jobs_are_found_after_a_restart() {
+        let (_dir, mut ledger, task_id) = setup();
+        record(&mut ledger, &task_id, "proj", None, EVENT_QUEUED, json!({})).expect("q");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_COUNCIL_STARTED,
+            json!({}),
+        )
+        .expect("c");
+        assert_eq!(
+            unfinished_tasks(&ledger).expect("unfinished"),
+            vec![(task_id.clone(), "proj".to_string())]
+        );
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_STOPPED,
+            json!({}),
+        )
+        .expect("s");
+        assert!(unfinished_tasks(&ledger).expect("unfinished").is_empty());
+    }
+
+    #[test]
+    fn switch_defaults_on_and_turns_off_by_word() {
+        assert!(switch_is_on("1"));
+        assert!(switch_is_on("yes"));
+        assert!(!switch_is_on("off"));
+        assert!(!switch_is_on(" 0 "));
+        assert!(!switch_is_on("FALSE"));
+    }
+}

@@ -1,11 +1,16 @@
+mod attachments;
+mod autopilot;
 mod channels;
 mod cli;
 mod core;
 mod council;
 mod errors;
 mod isolation;
+mod limits;
 mod memory;
+mod merge;
 mod probe;
+mod project_admin;
 mod providers;
 mod recovery;
 mod review;
