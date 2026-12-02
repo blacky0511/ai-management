@@ -1,8 +1,8 @@
 //! Gate C minimal single Worker Run execution with real Git Worktree isolation.
 
 use crate::core::{
-    now, path_is_allowed, ArtifactRecord, AssignmentSnapshotRecord, Ledger, ReviewInput,
-    ReviewRecord, RunRecord, WorkerArtifactInput, WorkerRunInput,
+    now, path_is_allowed, ArtifactRecord, AssignmentSnapshotRecord, InterventionInput, Ledger,
+    ReviewInput, ReviewRecord, RunRecord, WorkerArtifactInput, WorkerRunInput,
 };
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
@@ -686,6 +686,7 @@ fn execute_single_worker_run_with_gate(
     if !worktree_isolated {
         let reason = "worktree failed isolation verification against repository root".to_string();
         let blocked_run = ledger.fail_or_block_run(&run.id, "blocked", &reason)?;
+        record_run_stop(ledger, &project.id, &task.id, &run.id, &reason);
         let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "blocked");
         let main_unchanged = verify_main_unchanged(
             &repo_root,
@@ -775,6 +776,7 @@ fn execute_single_worker_run_with_gate(
             let safe_reason = redact_diagnostic_text(&raw_reason)
                 .unwrap_or_else(|| "worker execution failed".to_string());
             let failed_run = ledger.fail_or_block_run(&run.id, terminal_state, &safe_reason)?;
+            record_run_stop(ledger, &project.id, &task.id, &run.id, &safe_reason);
             let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), terminal_state);
             let main_unchanged = verify_main_unchanged(
                 &repo_root,
@@ -812,6 +814,7 @@ fn execute_single_worker_run_with_gate(
         ($state:expr, $reason:expr, $changed:expr, $artifact:expr, $checks:expr) => {{
             let reason: String = $reason;
             let stopped_run = ledger.fail_or_block_run(&run.id, $state, &reason)?;
+            record_run_stop(ledger, &project.id, &task.id, &run.id, &reason);
             let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), $state);
             let main_unchanged = verify_main_unchanged(
                 &repo_root,
@@ -1503,6 +1506,59 @@ fn preserve_run_commit(
     Ok(commit)
 }
 
+/// Issue key for why a Worker Run stopped, so repeats are counted without a person writing
+/// them down (D-027 step 3). Matches the reasons this module and the provider adapters write.
+pub fn classify_run_stop(reason: &str) -> &'static str {
+    let r = reason.to_ascii_lowercase();
+    if r.contains("refused action") || r.contains("auto-denied") {
+        "worker.shell_command_refused"
+    } else if r.contains("timeout") || r.contains("timed out") {
+        "worker.timeout"
+    } else if r.contains("outside the allowed paths") || r.contains("outside v2/") {
+        "worker.out_of_scope_change"
+    } else if r.contains("created git commits")
+        || r.contains("switched")
+        || r.contains("detached")
+        || r.contains("moved the work branch")
+        || r.contains("nested git repository")
+    {
+        "worker.git_history_change"
+    } else if r.contains("no file changes") {
+        "worker.no_changes"
+    } else if r.contains("verification gate failed") || r.contains("verification changed") {
+        "worker.verification_failed"
+    } else if r.contains("text-only") {
+        "assignment.text_only_worker"
+    } else if r.contains("agent instruction files") {
+        "worker.instruction_files_hide_failed"
+    } else if r.contains("empty text") || r.contains("empty stdout") {
+        "worker.empty_answer"
+    } else if r.contains("isolation") {
+        "worker.worktree_isolation_failed"
+    } else {
+        "worker.run_stopped"
+    }
+}
+
+/// Best effort: a failed intervention write must never change how the Run ended.
+fn record_run_stop(
+    ledger: &mut Ledger,
+    project_id: &str,
+    task_id: &str,
+    run_id: &str,
+    reason: &str,
+) {
+    let _ = ledger.record_intervention(InterventionInput {
+        project_id: project_id.to_string(),
+        task_id: Some(task_id.to_string()),
+        run_id: Some(run_id.to_string()),
+        kind: "defect".to_string(),
+        issue_key: classify_run_stop(reason).to_string(),
+        reason: reason.chars().take(1_000).collect(),
+        actor: "v2-core".to_string(),
+    });
+}
+
 /// File names the coding CLIs (Codex, Claude Code, Gemini/agy, Cursor) read as instructions or
 /// project configuration. Matched on the file name, case-insensitively, at any depth.
 const AGENT_INSTRUCTION_FILE_NAMES: &[&str] = &[
@@ -2177,6 +2233,15 @@ mod tests {
             .contains("outside the allowed paths (tests)")
             && r.contains("ops/util.py")));
         assert!(report.preserved_commit.is_none());
+        // D-027 step 3: the stop is recorded without a person, under a countable key.
+        let summary = ledger
+            .summarize_interventions(Some(&project_id))
+            .expect("summary");
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.issues[0].issue_key, "worker.out_of_scope_change");
+        let rows = ledger.list_interventions(Some(&project_id)).expect("list");
+        assert_eq!(rows[0].actor, "v2-core");
+        assert_eq!(rows[0].run_id.as_deref(), Some(report.run.id.as_str()));
     }
 
     #[test]
@@ -2207,6 +2272,47 @@ mod tests {
         assert_eq!(report.verification_checks[1].exit_code, 127);
         assert!(report.preserved_commit.is_none());
         assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    #[test]
+    fn run_stop_reasons_map_to_stable_issue_keys() {
+        for (reason, key) in [
+            (
+                "Gemini CLI stopped after a refused action: command (Bash) (headless ...)",
+                "worker.shell_command_refused",
+            ),
+            (
+                "timeout after 900s: Codex command timed out",
+                "worker.timeout",
+            ),
+            (
+                "worker modified files outside the allowed paths (tests): ops/x.py",
+                "worker.out_of_scope_change",
+            ),
+            (
+                "worker created git commits on the work branch (HEAD a != base b)",
+                "worker.git_history_change",
+            ),
+            (
+                "worker produced no file changes inside worktree",
+                "worker.no_changes",
+            ),
+            (
+                "worker verification gate failed: pytest (exit 1)",
+                "worker.verification_failed",
+            ),
+            (
+                "provider inferhub is text-only and cannot run as a coding worker",
+                "assignment.text_only_worker",
+            ),
+            (
+                "Gemini CLI JSON output contained empty text",
+                "worker.empty_answer",
+            ),
+            ("something new", "worker.run_stopped"),
+        ] {
+            assert_eq!(classify_run_stop(reason), key, "{reason}");
+        }
     }
 
     #[test]

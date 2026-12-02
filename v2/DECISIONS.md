@@ -255,3 +255,14 @@ D-027 3항이 "2단계에서 `v2/**` 고정 범위와 cargo 고정 검증을 프
 3. 병합 대기열의 `review_id`는 자동 게이트 리뷰를 가리킨다. 독립 검수 리뷰는 대기열에 연결되지 않는다.
 4. 운영 서버(19:31 빌드)에는 D-028이 없다. 이번 워커는 새 바이너리 CLI로 돌렸다. 서버 경유(`/tasks/{id}/execute`) 워커가 프로젝트 설정을 쓰려면 재배포가 필요하다.
 5. agy는 모델 이름을 돌려주지 않아 엘빈 응답의 모델 식별이 `unobserved`다.
+
+## D-027 3단계 결과 (2026-12-02): 반려·개입 기록과 반복 실수 기계 검사
+
+1. **기록 장치** (`3c2ff44`): 추가 전용 테이블 `interventions`(종류: `rejection`·`human_intervention`·`defect`, 반복을 세는 `issue_key`, 사유, 행위자, 선택적 과제·Run). 수정·삭제는 트리거로 막는다. `intervention record|list|summary`. `summary`는 키별 횟수를 세고 2회 이상이면 `machine_check_candidate`로 표시한다. `review create --verdict reject`는 `--reason`과 `--issue-key`가 있어야 하고, 둘 다 리뷰를 쓰기 전에 검사한다(사유 없는 반려가 남지 않는다).
+2. **과거 기록**: 1·2단계에서 확인한 18건을 운영 원장에 넣었다(결함 13, 사람 개입 5, 행위자 `cto-claude-code`). 1단계 연습 Run은 연습 원장에 있어 사유에 Run ID를 적었다.
+3. **2회 이상 반복된 항목 판정**:
+   - `worker.instruction_files_leak` (3회): 1단계에서 코어가 지시 파일을 숨기는 기계 차단으로 이미 처리했다.
+   - `worker.shell_command_refused` (2회): 지시문 금지 외에 기계 검사를 추가했다. agy가 거부한 동작(`denied_actions`)을 읽어 "빈 응답" 대신 "거부된 동작: command (Bash)"로 실패 사유를 남긴다.
+4. **자동 기록**: 워커 Run이 실패·차단으로 끝나면 코어가 사유를 고정 키로 분류해(`worker.timeout`, `worker.out_of_scope_change`, `worker.git_history_change`, `worker.no_changes`, `worker.verification_failed`, `worker.shell_command_refused`, `worker.empty_answer`, `assignment.text_only_worker` 등) `interventions`에 행위자 `v2-core`로 남긴다. 기록 실패는 Run 결과를 바꾸지 않는다. 이후 반복 횟수는 사람이 적지 않아도 쌓인다.
+5. **1회만 나온 항목은 규칙대로 기계 검사를 넣지 않았다**: `council.truncated_spec`, `ledger.base_branch_missing`, `merge_queue.review_link_gate_only`, `project.repository_path_stale`, `project.verification_scope_manual`, `review.independent_review_manual`, `worker.cli_binary_not_deployed`, `assignment.text_only_worker`, Codex 2건, 기타. 이 중 앞의 둘은 실수가 아니라 매번 재현되는 결함이라 반복을 기다리지 않고 고칠지 대표가 정한다.
+6. 검증: `cargo test --locked` 163 passed, fmt·clippy PASS. 운영 서버에는 D-028·3단계가 아직 없다(CLI만 새 빌드).

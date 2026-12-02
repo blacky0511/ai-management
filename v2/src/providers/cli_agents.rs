@@ -837,10 +837,18 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         let (output_text, observed_model_id, request_id, usage) =
             parse_cli_output(self.config.kind, trimmed);
         if output_text.trim().is_empty() {
-            let msg = format!(
-                "{} JSON output contained empty text",
-                self.config.kind.display_name()
-            );
+            // agy reports tools it auto-denied in headless mode and then ends the turn with an
+            // empty answer. Say so, instead of a generic "empty text" (D-027 step 3).
+            let msg = match denied_actions_summary(trimmed) {
+                Some(denied) => format!(
+                    "{} stopped after a refused action: {denied} (headless mode refuses shell commands; the core runs verification itself)",
+                    self.config.kind.display_name()
+                ),
+                None => format!(
+                    "{} JSON output contained empty text",
+                    self.config.kind.display_name()
+                ),
+            };
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -882,6 +890,24 @@ fn extract_embedded_json(raw: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// `denied_actions` of an agy JSON answer as `command (Bash), write_file (Write)`, if any.
+fn denied_actions_summary(stdout: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(stdout).ok()?;
+    let items: Vec<String> = val
+        .get("denied_actions")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            let action = item.get("action").and_then(Value::as_str)?;
+            Some(match item.get("display_name").and_then(Value::as_str) {
+                Some(name) => format!("{action} ({name})"),
+                None => action.to_string(),
+            })
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join(", "))
 }
 
 fn parse_cli_output(
@@ -1086,6 +1112,21 @@ mod tests {
             compose_agy_model_id("gemini-4-neon-medium", Some("high")),
             "gemini-4-neon-medium"
         );
+    }
+
+    #[test]
+    fn agy_denied_actions_are_named_instead_of_empty_text() {
+        // Shape measured from agy 1.5.21 when a shell command was auto-denied (2026-12-02).
+        let denied = r#"{"conversation_id":"c","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#;
+        assert_eq!(
+            denied_actions_summary(denied).as_deref(),
+            Some("command (Bash)")
+        );
+        assert_eq!(
+            denied_actions_summary(r#"{"response":"","denied_actions":[]}"#),
+            None
+        );
+        assert_eq!(denied_actions_summary("not json"), None);
     }
 
     #[test]
