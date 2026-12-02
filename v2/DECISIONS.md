@@ -222,7 +222,7 @@ Gate B-2.1 live regression 및 Gate C 최소 단일 Worker Run 구현 과정에�
    - `V2_GEMINI_HOME`: 설정되면 agy 자식 프로세스의 `USERPROFILE`/`HOME`을 그 폴더로 바꿔 개인 `~/.gemini`(GEMINI.md, MCP, 플러그인)를 읽지 않게 한다. 로그인은 프로필 밖에 있어 그대로 된다(실측). 전용 폴더: `%USERPROFILE%\.v2-worker\gemini-home`.
    - 워커 지시문: "파일 읽기·검색·편집 도구만 쓰고 셸 명령(빌드·테스트·포맷·git)은 실행하지 말라, 검증은 코어가 한다"를 추가했다. agy는 명령이 거부되면 대화를 오류로 끝내 빈 응답을 돌려줬다(Run `ad27de74`: 편집은 했지만 `failed`).
    - 결과(연습 저장소, 루트에 총괄 헌장 `AGENTS.md` 있음): Claude Run(`d4c1282` 보존) — 워커가 "작업 폴더에 지시 파일 없음"이라고 보고, cargo 4단계 통과. Gemini Run(`fc78488` 보존, 51초) — 대화 기록에 헌장 내용 0건, cargo 4단계 통과. 두 커밋 모두 `v2/src/worker.rs` 테스트 추가만 담고 기준 브랜치 불변. `cargo test --locked` 156 passed.
-   - 남은 것: ① Claude 워커 전용 폴더는 아직 로그인 사본으로만 시험했다. 상시 운영 전에 전용 폴더에 별도 로그인이 필요하다(사본은 토큰 갱신 때 원본 로그인과 충돌할 수 있다). ② agy는 응답에 모델 이름을 주지 않아 모델 식별이 `unobserved`다. ③ Codex 워커는 9항대로 보류. ④ 운영 바이너리 교체는 하지 않았다.
+   - 남은 것: ① (해결 19:2x) Claude 워커 전용 폴더 `%USERPROFILE%\.v2-worker\claude-home`에 대표가 별도 로그인했다. 시험 때 쓴 로그인 사본은 모두 지웠다. ② agy는 응답에 모델 이름을 주지 않아 모델 식별이 `unobserved`다. ③ Codex 워커는 9항대로 보류. ④ (해결 19:31) 운영 바이너리를 `6d0eda7` 빌드로 교체했다(PROGRESS 참조).
    - 추가 관찰: PowerShell처럼 stdin을 열어 둔 채 `codex exec`를 부르면 "Reading additional input from stdin"에서 멈춘다. 코어는 `Stdio::null()`이라 해당 없다.
 
 
