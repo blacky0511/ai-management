@@ -52,6 +52,9 @@ const SPRITE_REINER: &[u8] = include_bytes!("../assets/sprites/reiner.png");
 const SPRITE_YMIR: &[u8] = include_bytes!("../assets/sprites/ymir.png");
 const SPRITE_HANGE: &[u8] = include_bytes!("../assets/sprites/hange.png");
 const SPRITE_ARMIN: &[u8] = include_bytes!("../assets/sprites/armin.png");
+const SPRITE_ELD: &[u8] = include_bytes!("../assets/sprites/eld.png");
+const SPRITE_MICHE: &[u8] = include_bytes!("../assets/sprites/miche.png");
+const SPRITE_OLUO: &[u8] = include_bytes!("../assets/sprites/oluo.png");
 const BG_VILLAGE: &[u8] = include_bytes!("../assets/sprites/village.webp");
 const BG_FOREST: &[u8] = include_bytes!("../assets/sprites/forest.png");
 const BG_SCOUT_YARD: &[u8] = include_bytes!("../assets/sprites/scout-yard.webp");
@@ -559,6 +562,9 @@ pub fn route_request_with_auth(
         ("GET", "/sprites/ymir.png") => return HttpResponse::ok_bytes("image/png", SPRITE_YMIR),
         ("GET", "/sprites/hange.png") => return HttpResponse::ok_bytes("image/png", SPRITE_HANGE),
         ("GET", "/sprites/armin.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ARMIN),
+        ("GET", "/sprites/eld.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ELD),
+        ("GET", "/sprites/miche.png") => return HttpResponse::ok_bytes("image/png", SPRITE_MICHE),
+        ("GET", "/sprites/oluo.png") => return HttpResponse::ok_bytes("image/png", SPRITE_OLUO),
         ("GET", "/sprites/village.webp") => {
             return HttpResponse::ok_bytes("image/webp", BG_VILLAGE);
         }

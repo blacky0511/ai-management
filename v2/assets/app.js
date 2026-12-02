@@ -61,28 +61,88 @@
     { id: "openai-codex", label: "openai-codex (Codex CLI · GPT)" },
     { id: "claude-cli", label: "claude-cli (Claude Code CLI)" },
     { id: "gemini-cli", label: "gemini-cli (Antigravity / Gemini Ultra)" },
-    { id: "inferhub", label: "inferhub (DeepSeek / Kimi)" },
+    { id: "inferhub", label: "inferhub (DeepSeek / Kimi / Qwen)" },
     { id: "fixture", label: "fixture (로컬 테스트)" },
   ];
 
-  const MODEL_PRESETS = [
-    "gpt-6.1-sol",
-    "gpt-5.4",
-    "gpt-5.3-codex",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-    "claude-haiku-4-5",
-    "gemini-4-neon-high",
-    "gemini-4-neon-medium",
-    "gemini-4-carbon-high",
-    "gemini-4-hydrogen-high",
-    "claude-opus-5-5-high",
-    "claude-sonnet-5-5-high",
-    "deepseek-v4.1-flash",
-    "deepseek-reasoner",
-    "kimi-k3.1-pro",
-    "fixture-model",
-  ];
+  const PROVIDER_MODELS = {
+    "openai-codex": [
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (최신 플래그십)" },
+      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+      { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+      { id: "gpt-6-sol", label: "GPT-6 Sol" },
+      { id: "gpt-6-astra", label: "GPT-6 Astra" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna" },
+      { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
+      { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
+      { id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
+    ],
+    "claude-cli": [
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5 (최신 플래그십)" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 (최신 밸런스)" },
+      { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 (고속)" },
+      { id: "opus", label: "opus (최신 Opus 별칭)" },
+      { id: "sonnet", label: "sonnet (최신 Sonnet 별칭)" },
+      { id: "haiku", label: "haiku (최신 Haiku 별칭)" },
+    ],
+    "gemini-cli": [
+      { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh · 최고 추론)" },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High · 추천)" },
+      { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+      { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low · 고속)" },
+      { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+      { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+      { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)" },
+      { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
+      { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+      { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+      { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 High (AGY 경유)" },
+      { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 High (AGY 경유)" },
+    ],
+    "inferhub": [
+      { id: "combo/ds1017", label: "DeepSeek Max (combo/ds1017 · 추천)" },
+      { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+      { id: "ali/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" },
+      { id: "ali/deepseek-v4-pro-0813", label: "DeepSeek V4 Pro 0813" },
+      { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" },
+      { id: "combo/kimi-3-1-pro", label: "Kimi 3.1 Pro (combo)" },
+      { id: "ali/kimi-k3", label: "Kimi K3" },
+      { id: "ali/qwen4-max", label: "Qwen 4 Max" },
+      { id: "ali/glm-5.3", label: "GLM 5.3" },
+    ],
+    "fixture": [
+      { id: "fixture-model", label: "fixture-model (로컬 테스트)" },
+    ],
+  };
+
+  const AVATAR_MAP = {
+    elvin: "/sprites/erwin.png",
+    erwin: "/sprites/erwin.png",
+    levi: "/sprites/levi.png",
+    hange: "/sprites/hange.png",
+    jean: "/sprites/jean.png",
+    mikasa: "/sprites/mikasa.png",
+    eren: "/sprites/eren.png",
+    petra: "/sprites/petra.png",
+    oluo: "/sprites/oluo.png",
+    connie: "/sprites/connie.png",
+    eld: "/sprites/eld.png",
+    historia: "/sprites/historia.png",
+    miche: "/sprites/miche.png",
+    sasha: "/sprites/sasha.png",
+    moblit: "/sprites/moblit.png",
+    armin: "/sprites/armin.png",
+    reiner: "/sprites/reiner.png",
+    ymir: "/sprites/ymir.png",
+  };
+
+  function avatarUrlFor(empId) {
+    return AVATAR_MAP[String(empId || "").toLowerCase()] || "/crest.svg";
+  }
 
   function providerOptionsHtml(selected, allowEmpty = false) {
     const opts = allowEmpty
@@ -98,8 +158,21 @@
     return opts.join("");
   }
 
-  function modelPresetsDatalistHtml() {
-    return `<datalist id="v2ModelPresets">${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist>`;
+  function modelOptionsHtml(providerId, selectedModel, allowEmpty = false) {
+    const list = PROVIDER_MODELS[providerId] || [];
+    const opts = allowEmpty
+      ? [`<option value="" ${!selectedModel ? "selected" : ""}>직원 기본값 유지</option>`]
+      : [];
+    const known = list.some((m) => m.id === selectedModel);
+    if (selectedModel && !known) {
+      opts.push(`<option value="${esc(selectedModel)}" selected>${esc(selectedModel)} (현재 설정)</option>`);
+    }
+    for (const m of list) {
+      const isSelected = selectedModel ? m.id === selectedModel : (!allowEmpty && opts.length === 0);
+      opts.push(`<option value="${esc(m.id)}" ${isSelected ? "selected" : ""}>${esc(m.label)}</option>`);
+    }
+    opts.push(`<option value="__custom__">✏ 직접 입력...</option>`);
+    return opts.join("");
   }
 
   function csvList(raw) {
@@ -423,17 +496,20 @@
             <div class="form-row">
               <div class="form-field">
                 <label for="empProvider">기본 Provider</label>
-                <select id="empProvider">
+                <select id="empProvider" class="js-provider-select">
                   ${providerOptionsHtml("openai-codex")}
                 </select>
               </div>
-              <div class="form-field"><label for="empModel">기본 모델 ID *</label><input id="empModel" list="v2ModelPresets" required value="gpt-6.1-sol"></div>
+              <div class="form-field">
+                <label for="empModel">기본 모델 *</label>
+                <select id="empModel" class="js-model-select">${modelOptionsHtml("openai-codex", "gpt-6.2-sol")}</select>
+                <input id="empModelCustom" class="custom-model-input" placeholder="직접 모델 ID 입력" style="display:none;">
+              </div>
               <div class="form-field">
                 <label for="empReason">추론 강도</label>
-                <select id="empReason"><option value="medium">medium</option><option value="high">high</option><option value="low">low</option><option value="standard">standard</option></select>
+                <select id="empReason"><option value="high">high</option><option value="xhigh">xhigh</option><option value="medium">medium</option><option value="low">low</option><option value="standard">standard</option></select>
               </div>
             </div>
-            ${modelPresetsDatalistHtml()}
             <div class="form-field"><label for="empCaps">역량 (쉼표 구분)</label><input id="empCaps" value="rust,backend,testing"></div>
             <button class="btn btn-brass" type="submit">직원 등록</button>
           </form>
@@ -453,8 +529,12 @@
               </div>
             </div>
             <div class="form-row">
-              <div class="form-field"><label for="assignProv">Provider Override (선택)</label><select id="assignProv">${providerOptionsHtml("", true)}</select></div>
-              <div class="form-field"><label for="assignModel">Model Override (선택)</label><input id="assignModel" list="v2ModelPresets" placeholder="예: claude-sonnet-4-6, gemini-2.5-pro"></div>
+              <div class="form-field"><label for="assignProv">Provider Override (선택)</label><select id="assignProv" class="js-provider-select" data-allow-empty="1">${providerOptionsHtml("", true)}</select></div>
+              <div class="form-field">
+                <label for="assignModel">Model Override (선택)</label>
+                <select id="assignModel" class="js-model-select" data-allow-empty="1">${modelOptionsHtml("", "", true)}</select>
+                <input id="assignModelCustom" class="custom-model-input" placeholder="직접 모델 ID 입력" style="display:none;">
+              </div>
               <div class="form-field"><label for="assignScope">허용 Scope</label><input id="assignScope" value="v2/**"></div>
             </div>
             <button class="btn" type="submit">배정 저장</button>
@@ -472,38 +552,63 @@
         <article class="card">
           <div class="row-header" style="margin-bottom:0.5rem;">
             <h2>병단 명부 & 모델 자유 교체 (${emps.length})</h2>
-            <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명(엘빈·리바이·한지) 자동 등록</button>
+            <div class="btn-row">
+              <button class="btn btn-sm" type="button" id="toggleAllEmpsBtn">전체 펼치기</button>
+              <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명 등록</button>
+            </div>
           </div>
-          <p class="card-meta">Codex · Claude · Gemini · DeepSeek 중 원하는 Provider와 최신 모델 ID로 언제든 갈아끼울 수 있습니다.</p>
+          <p class="card-meta">직원을 클릭해 펼친 뒤 Provider를 바꾸면 해당 최신 모델 목록이 자동으로 연동됩니다.</p>
           <div class="list">${emps.map((e) => {
             const isLead = ["elvin", "levi", "hange"].includes(e.id);
-            return `<div class="row-item" style="${isLead ? "border-left:4px solid #b58d3d;" : ""}">
-            <div class="row-header">
-              <strong>${isLead ? "★ [원탁 팀장] " : ""}${esc(e.display_name)} (${esc(e.id)})</strong>
-              <div class="btn-row">${badge(e.availability)}<span class="card-meta">활성 Run ${e.active_run_count} / 누적 ${e.total_run_count}</span></div>
+            const avatar = avatarUrlFor(e.id);
+            return `<details class="emp-accordion ${isLead ? "emp-lead" : ""}">
+            <summary class="emp-summary">
+              <img class="emp-avatar" src="${esc(avatar)}" alt="${esc(e.display_name)}" loading="lazy">
+              <div class="emp-summary-info">
+                <div class="emp-summary-title">
+                  ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
+                  <span>${esc(e.display_name)}</span>
+                  <span class="card-meta">(${esc(e.id)})</span>
+                </div>
+                <div class="emp-summary-sub">${esc(e.default_provider)} / ${esc(e.default_model_id)} (${esc(e.default_reasoning_effort)}) · 활성 ${e.active_run_count} / 누적 ${e.total_run_count}</div>
+              </div>
+              <div class="emp-summary-right">
+                ${badge(e.availability)}
+                <span class="emp-chevron">▼</span>
+              </div>
+            </summary>
+            <div class="emp-body">
+              <p class="card-meta" style="margin:0 0 0.45rem;">역량: ${esc((e.capabilities || []).join(", ") || "-")}</p>
+              <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="align-items:end;">
+                <div class="form-field">
+                  <label>Provider</label>
+                  <select name="default_provider" class="js-provider-select">${providerOptionsHtml(e.default_provider)}</select>
+                </div>
+                <div class="form-field">
+                  <label>Model ID</label>
+                  <select name="default_model_id" class="js-model-select">${modelOptionsHtml(e.default_provider, e.default_model_id)}</select>
+                  <input name="custom_model_id" class="custom-model-input" placeholder="직접 모델 ID 입력" style="display:none;">
+                </div>
+                <div class="form-field"><label>추론 강도</label>
+                  <select name="default_reasoning_effort">
+                    <option value="xhigh" ${e.default_reasoning_effort === "xhigh" ? "selected" : ""}>xhigh</option>
+                    <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>high</option>
+                    <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>medium</option>
+                    <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>low</option>
+                    <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>standard</option>
+                  </select>
+                </div>
+                <div class="form-field"><label>상태</label>
+                  <select name="availability">
+                    <option value="available" ${e.availability === "available" ? "selected" : ""}>available</option>
+                    <option value="busy" ${e.availability === "busy" ? "selected" : ""}>busy</option>
+                    <option value="paused" ${e.availability === "paused" ? "selected" : ""}>paused</option>
+                  </select>
+                </div>
+                <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
+              </form>
             </div>
-            <p class="mono">현재: ${esc(e.default_provider)} / ${esc(e.default_model_id)} (${esc(e.default_reasoning_effort)}) · [${esc((e.capabilities || []).join(", "))}]</p>
-            <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="margin-top:0.45rem;align-items:end;">
-              <div class="form-field"><label>Provider</label><select name="default_provider">${providerOptionsHtml(e.default_provider)}</select></div>
-              <div class="form-field"><label>Model ID</label><input name="default_model_id" list="v2ModelPresets" value="${esc(e.default_model_id)}"></div>
-              <div class="form-field"><label>추론 강도</label>
-                <select name="default_reasoning_effort">
-                  <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>high</option>
-                  <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>medium</option>
-                  <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>low</option>
-                  <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>standard</option>
-                </select>
-              </div>
-              <div class="form-field"><label>상태</label>
-                <select name="availability">
-                  <option value="available" ${e.availability === "available" ? "selected" : ""}>available</option>
-                  <option value="busy" ${e.availability === "busy" ? "selected" : ""}>busy</option>
-                  <option value="paused" ${e.availability === "paused" ? "selected" : ""}>paused</option>
-                </select>
-              </div>
-              <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
-            </form>
-          </div>`;
+          </details>`;
           }).join("")}</div>
         </article>
 
@@ -823,10 +928,46 @@
     }
   });
 
+  els.viewHost.addEventListener("change", (e) => {
+    if (e.target.classList.contains("js-provider-select")) {
+      const form = e.target.closest("form");
+      if (!form) return;
+      const modelSel = form.querySelector(".js-model-select");
+      const customInput = form.querySelector(".custom-model-input");
+      if (modelSel) {
+        const allowEmpty = modelSel.dataset.allowEmpty === "1";
+        const provider = e.target.value;
+        const firstModel = !allowEmpty && PROVIDER_MODELS[provider]?.[0]?.id ? PROVIDER_MODELS[provider][0].id : "";
+        modelSel.innerHTML = modelOptionsHtml(provider, firstModel, allowEmpty);
+      }
+      if (customInput) {
+        customInput.style.display = "none";
+        customInput.value = "";
+      }
+      return;
+    }
+    if (e.target.classList.contains("js-model-select")) {
+      const field = e.target.closest(".form-field");
+      const customInput = field?.querySelector(".custom-model-input");
+      if (customInput) {
+        const isCustom = e.target.value === "__custom__";
+        customInput.style.display = isCustom ? "block" : "none";
+        if (isCustom) customInput.focus();
+      }
+    }
+  });
+
   els.viewHost.addEventListener("click", async (e) => {
     const btn = e.target.closest("button");
     if (!btn) return;
     try {
+      if (btn.id === "toggleAllEmpsBtn") {
+        const cards = Array.from(els.viewHost.querySelectorAll("details.emp-accordion"));
+        const anyClosed = cards.some((d) => !d.open);
+        cards.forEach((d) => { d.open = anyClosed; });
+        btn.textContent = anyClosed ? "전체 접기" : "전체 펼치기";
+        return;
+      }
       if (btn.id === "seedCouncilLeadsBtn") {
         await api("/api/v1/employees/seed-council", { method: "POST", body: "{}" });
         showToast("팀장 3명(엘빈·리바이·한지) 명부 등록 완료!");
@@ -1032,13 +1173,17 @@
         return;
       }
       if (form.id === "createEmployeeForm") {
+        const rawModel = document.getElementById("empModel").value;
+        const resolvedModel = rawModel === "__custom__"
+          ? document.getElementById("empModelCustom").value.trim()
+          : rawModel.trim();
         await api("/api/v1/employees", {
           method: "POST",
           body: JSON.stringify({
             employee_id: document.getElementById("empId").value.trim(),
             display_name: document.getElementById("empName").value.trim(),
             default_provider: document.getElementById("empProvider").value,
-            default_model_id: document.getElementById("empModel").value.trim(),
+            default_model_id: resolvedModel,
             default_reasoning_effort: document.getElementById("empReason").value,
             capabilities: csvList(document.getElementById("empCaps").value),
             availability: "available",
@@ -1051,28 +1196,39 @@
       if (form.classList.contains("emp-update-form")) {
         const empId = form.dataset.empId;
         const fd = new FormData(form);
+        const selModel = String(fd.get("default_model_id") || "").trim();
+        const customModel = String(fd.get("custom_model_id") || "").trim();
+        const finalModel = selModel === "__custom__" ? customModel : selModel;
+        if (!finalModel) {
+          showToast("모델 ID를 입력해 주세요.", true);
+          return;
+        }
         await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
           method: "POST",
           body: JSON.stringify({
             default_provider: fd.get("default_provider"),
-            default_model_id: fd.get("default_model_id"),
+            default_model_id: finalModel,
             default_reasoning_effort: fd.get("default_reasoning_effort"),
             availability: fd.get("availability"),
             actor: "operator",
           }),
         });
-        showToast(`직원 ${empId} 설정 변경 완료!`);
+        showToast(`직원 ${empId} 모델(${fd.get("default_provider")} / ${finalModel}) 변경 완료!`);
         await renderRoster();
         return;
       }
       if (form.id === "createAssignForm") {
+        const rawAssignModel = document.getElementById("assignModel").value;
+        const resolvedAssignModel = rawAssignModel === "__custom__"
+          ? document.getElementById("assignModelCustom").value.trim()
+          : rawAssignModel.trim();
         await api(`/api/v1/projects/${encodeURIComponent(state.projectId)}/assignments`, {
           method: "POST",
           body: JSON.stringify({
             employee_id: document.getElementById("assignEmp").value,
             task_id: document.getElementById("assignTask").value || null,
             provider_override: document.getElementById("assignProv").value.trim() || null,
-            model_override: document.getElementById("assignModel").value.trim() || null,
+            model_override: resolvedAssignModel || null,
             scope: csvList(document.getElementById("assignScope").value),
           }),
         });

@@ -388,6 +388,101 @@ pre.code-box {
   grid-column: 1 / -1;
 }
 
+details.emp-accordion {
+  background: var(--parchment-deep);
+  border: 1px solid rgba(90, 62, 40, 0.38);
+  border-radius: 10px;
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+details.emp-accordion.emp-lead {
+  border-left: 4px solid var(--brass);
+}
+
+details.emp-accordion[open] {
+  border-color: var(--brass);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+
+summary.emp-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.65rem 0.85rem;
+  user-select: none;
+}
+
+summary.emp-summary::-webkit-details-marker {
+  display: none;
+}
+
+summary.emp-summary:hover {
+  background: rgba(181, 141, 61, 0.12);
+}
+
+.emp-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: top center;
+  border: 2px solid var(--brass);
+  background: #1c2c23;
+  flex-shrink: 0;
+}
+
+.emp-summary-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.emp-summary-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.emp-summary-sub {
+  margin-top: 0.18rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+.emp-summary-right {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+}
+
+.emp-chevron {
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+  transition: transform 0.15s ease;
+}
+
+details.emp-accordion[open] .emp-chevron {
+  transform: rotate(180deg);
+}
+
+.emp-body {
+  padding: 0.65rem 0.85rem 0.85rem;
+  border-top: 1px dashed rgba(90, 62, 40, 0.3);
+  background: rgba(255, 251, 240, 0.55);
+}
+
+.custom-model-input {
+  margin-top: 0.35rem;
+}
+
 @media (max-width: 480px) {
   .topbar { padding: 0.7rem 0.85rem; }
   main { padding: 0.75rem 0.85rem 2.5rem; }
