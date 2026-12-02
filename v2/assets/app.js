@@ -5,7 +5,7 @@
     selectedRunId: "",
     eventFilter: "",
     probeResults: null,
-    token: sessionStorage.getItem("v2_api_token") || "",
+    token: localStorage.getItem("v2_api_token") || sessionStorage.getItem("v2_api_token") || "",
     dashboard: null,
   };
 
@@ -747,6 +747,7 @@
   els.authForm.addEventListener("submit", (e) => {
     e.preventDefault();
     state.token = els.tokenInput.value.trim();
+    localStorage.setItem("v2_api_token", state.token);
     sessionStorage.setItem("v2_api_token", state.token);
     els.authDialog.close();
     render();

@@ -61,6 +61,7 @@ pub struct ServerConfig {
     pub bind_addr: String,
     pub db_path: PathBuf,
     pub api_token: String,
+    pub local_auto_auth: bool,
 }
 
 impl ServerConfig {
@@ -73,10 +74,15 @@ impl ServerConfig {
                     .filter(|t| !t.trim().is_empty())
             })
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let require_local_auth = std::env::var("V2_REQUIRE_LOCAL_AUTH")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         Self {
             bind_addr,
             db_path,
             api_token,
+            local_auto_auth: !require_local_auth,
         }
     }
 }
@@ -460,6 +466,11 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     println!("v2-core PWA & API listening on http://{}", config.bind_addr);
     println!("V2_API_TOKEN={}", config.api_token);
+    if config.local_auto_auth {
+        println!(
+            "LOCAL_AUTO_AUTH=enabled (127.0.0.1/::1 auto-authenticated; external requests require Bearer token)"
+        );
+    }
     for stream in listener.incoming().flatten() {
         let cfg = config.clone();
         std::thread::spawn(move || {
@@ -470,16 +481,31 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
 }
 
 fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult<()> {
+    let peer_is_loopback = stream
+        .peer_addr()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
     };
     let mut ledger = Ledger::open(&config.db_path)?;
-    let resp = route_request(&mut ledger, &req, &config.api_token);
+    let allow_loopback_bypass = peer_is_loopback && config.local_auto_auth;
+    let resp = route_request_with_auth(&mut ledger, &req, &config.api_token, allow_loopback_bypass);
     write_http_response(&mut stream, &resp)?;
     Ok(())
 }
 
+#[cfg(test)]
 pub fn route_request(ledger: &mut Ledger, req: &HttpRequest, api_token: &str) -> HttpResponse {
+    route_request_with_auth(ledger, req, api_token, false)
+}
+
+pub fn route_request_with_auth(
+    ledger: &mut Ledger,
+    req: &HttpRequest,
+    api_token: &str,
+    allow_loopback_bypass: bool,
+) -> HttpResponse {
     let path = req.path.split('?').next().unwrap_or("/");
     match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -553,7 +579,7 @@ pub fn route_request(ledger: &mut Ledger, req: &HttpRequest, api_token: &str) ->
     }
 
     if path.starts_with("/api/v1/") {
-        if !is_authorized(req, api_token) {
+        if !allow_loopback_bypass && !is_authorized(req, api_token) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
         return match dispatch_api(ledger, &req.method, path, &req.body) {
@@ -1581,5 +1607,20 @@ mod tests {
         assert_eq!(tg_ready.status, 200);
         let ready_json: Value = serde_json::from_slice(&tg_ready.body).expect("ready_json");
         assert!(ready_json["readiness"]["status"].is_string());
+    }
+
+    #[test]
+    fn loopback_auto_auth_bypasses_token_while_remote_still_requires_bearer() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let token = "secret-remote-token";
+        let req = make_req("GET", "/api/v1/dashboard", None, &[]);
+
+        // Remote request (allow_loopback_bypass = false) must be blocked with 401
+        let remote_resp = route_request_with_auth(&mut ledger, &req, token, false);
+        assert_eq!(remote_resp.status, 401);
+
+        // Local loopback request (allow_loopback_bypass = true) succeeds with 200 without token
+        let local_resp = route_request_with_auth(&mut ledger, &req, token, true);
+        assert_eq!(local_resp.status, 200);
     }
 }

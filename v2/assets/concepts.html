@@ -1923,7 +1923,7 @@
       if (cmdFormEl && cmdInputEl) {
         cmdFormEl.addEventListener("submit", async () => {
           const text = (cmdInputEl.value || "").trim();
-          if (!liveEnabled || !liveProjectId || !text || !getToken()) return;
+          if (!liveEnabled || !liveProjectId || !text) return;
           try {
             await v2Fetch(
               `/api/v1/projects/${encodeURIComponent(liveProjectId)}/tasks`,
