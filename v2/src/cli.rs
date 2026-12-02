@@ -15,7 +15,7 @@ use crate::providers::{
     codex::CodexExecAdapter,
     fixture::FixtureProvider,
     inferhub::InferHubAdapter,
-    provider_catalog, ModelProvider,
+    provider_catalog, resolve_provider_with_effort, ModelProvider,
 };
 use crate::server::{run_server, ServerConfig};
 use crate::worker::{
@@ -302,6 +302,9 @@ pub enum WorkerCommand {
 pub enum WorkerExecutorArg {
     Deterministic,
     Codex,
+    /// The employee's default provider/model, or `--provider` / `--model` when given
+    /// (openai-codex, claude-cli, gemini-cli). Same resolution as the HTTP worker route.
+    Provider,
 }
 
 #[derive(Debug, Args)]
@@ -844,6 +847,58 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                             args.instruction
                         };
                         let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                        execute_single_worker_run(&mut ledger, &req, &executor)?
+                    }
+                    WorkerExecutorArg::Provider => {
+                        let employee =
+                            match req.employee_id.as_deref() {
+                                Some(id) => Some(ledger.get_employee(id)?.ok_or_else(|| {
+                                    CoreError::NotFound(format!("employee {id}"))
+                                })?),
+                                None => None,
+                            };
+                        let provider_id = req
+                            .provider_override
+                            .clone()
+                            .or_else(|| employee.as_ref().map(|e| e.default_provider.clone()))
+                            .ok_or_else(|| {
+                                CoreError::InvalidState(
+                                    "--executor provider needs --employee-id or --provider"
+                                        .to_string(),
+                                )
+                            })?;
+                        let model_id = req
+                            .model_override
+                            .clone()
+                            .or_else(|| employee.as_ref().map(|e| e.default_model_id.clone()))
+                            .ok_or_else(|| {
+                                CoreError::InvalidState(
+                                    "--executor provider needs --employee-id or --model"
+                                        .to_string(),
+                                )
+                            })?;
+                        let effort = req.reasoning_override.clone().or_else(|| {
+                            employee
+                                .as_ref()
+                                .map(|e| e.default_reasoning_effort.clone())
+                        });
+                        let adapter = resolve_provider_with_effort(
+                            &provider_id,
+                            &model_id,
+                            effort.as_deref(),
+                        )
+                        .map_err(CoreError::InvalidState)?;
+                        if !adapter.capability().supports_tools {
+                            return Err(CoreError::InvalidState(format!(
+                                "provider {provider_id} is text-only and cannot run as a coding worker (use codex, claude, or gemini)"
+                            )));
+                        }
+                        let instruction = if args.instruction.trim().is_empty() {
+                            "Complete the approved task strictly inside v2/**.".to_string()
+                        } else {
+                            args.instruction
+                        };
+                        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
                         execute_single_worker_run(&mut ledger, &req, &executor)?
                     }
                 };

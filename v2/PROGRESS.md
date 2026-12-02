@@ -13,6 +13,8 @@
 - **현재 Blocker**: 없음 (디자인 리뉴얼 및 외부 도메인 `scout.andgivemarketing.com` 컷오버는 추후 별도 선택 사항)
 - **정정 (2026-12-02, 원장 실측)**: 위 "실전 시범 운전"에서 실제로 모델을 호출한 구간은 3자 원탁회의까지다. 그 뒤의 Run → Artifact → 검수 `pass` → 병합 대기열은 수동 기록 API로 남긴 원장 기록이다. 해당 Run(`a63c478b`)은 `actual_worktree_created=false`이고 도구 실행 기록이 0건이며, 대기열이 가리키는 브랜치 `codex/v2/f3d022b6-…`는 저장소에 없다. 즉 코드를 작성·검증한 Run은 아니었다. 실제 모델이 워커로 코드를 고쳐 검증까지 통과한 사례는 아직 없다(D-027 1단계).
 - **D-027 0단계 (2026-12-02, 구현됨·미커밋·미배포)**: 통과한 Run의 코드 보존, 워커 지시문 전달, 워커 시간 제한 분리, 글 전용 모델 워커 차단, 변경 해시 누락 수정, 자동 게이트의 검수자 표기 정정. `cargo test --locked` **151 passed; 0 failed**, `cargo fmt --check`·`cargo clippy --locked --all-targets -- -D warnings` PASS. 저장소 사본에서 실제 cargo 4단계 검증을 포함한 Worker Run 1회 통과(커밋 1건 보존, 기준 브랜치 불변). 운영 중인 `v2/bin/v2-core.exe`에는 아직 반영되지 않았다.
+- **D-027 1단계 (2026-12-02, 실행함·`blocked`·결정 대기)**: 저장소 복제본 + 로그인만 둔 전용 `CODEX_HOME`으로 실제 Codex 워커 1회 실행 → 900초 시간 초과, 변경 0건, 원본 불변. Windows 샌드박스가 꺼진 상태에서 셸 명령이 전부 거부되고 모델이 멈췄다. 격리 구멍 3개(저장소 `AGENTS.md` 유입, 계정 앱 도구 60개, 개인 skill)를 확인했고 앞의 둘은 V2 전용 설정으로 막힌다. 셸 샌드박스는 관리자 1회 설정(`elevated`)이 필요해 대표 결정 대기. 상세: `DECISIONS.md` D-027 7항.
+- **D-027 1단계 Claude CLI 워커 통과 (2026-12-02)**: 작업 폴더가 8.3 짧은 이름 경로라 Claude가 편집을 못 하던 문제를 고친 뒤(`worktree_base_dir`), 전용 `CLAUDE_CONFIG_DIR`로 실제 Claude 워커 1회 실행 → 82초, cargo 4단계 통과, 보존 커밋 1건, `ready_for_human_merge`. `worker execute --executor provider` 추가. `cargo test --locked` **153 passed; 0 failed**, fmt·clippy PASS. 실제 모델이 워커로 코드를 고쳐 검증까지 통과한 첫 사례다(연습 저장소). 미커밋·미배포. 상세: D-027 8항.
 
 ---
 

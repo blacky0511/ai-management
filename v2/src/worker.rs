@@ -534,7 +534,7 @@ fn execute_single_worker_run_with_gate(
 
     let worktree_id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let branch_name = format!("codex/v2-worker/{worktree_id}");
-    let worktree_path = std::env::temp_dir().join(format!("v2-worker-wt-{worktree_id}"));
+    let worktree_path = worktree_base_dir().join(format!("v2-worker-wt-{worktree_id}"));
     create_git_worktree(&repo_root, &worktree_path, &branch_name, &base_commit)?;
 
     let mut worktree_guard = WorktreeCleanupGuard {
@@ -1359,6 +1359,28 @@ fn preserve_run_commit(
     Ok(commit)
 }
 
+/// Directory that holds Worker worktrees: the system temp directory, written in its full
+/// long form. On Windows `%TEMP%` is often an 8.3 short name (`C:\Users\ABCDEF~1\...`);
+/// Claude Code treats such paths as suspicious and refuses to read or write inside them, so a
+/// worktree created there cannot be edited at all (D-027 step 1).
+fn worktree_base_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    match fs::canonicalize(&temp) {
+        Ok(resolved) => strip_verbatim_prefix(resolved),
+        Err(_) => temp,
+    }
+}
+
+/// `fs::canonicalize` returns `\\?\C:\...` on Windows. Child processes and git expect the
+/// ordinary `C:\...` form, so the verbatim prefix is removed for plain drive paths.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> CoreResult<String> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if !output.status.success() {
@@ -1551,6 +1573,39 @@ mod tests {
     use super::*;
     use crate::core::{EmployeeInput, FixtureMode, ProjectInput, TaskInput};
     use tempfile::TempDir;
+
+    #[test]
+    fn worktree_base_dir_is_an_existing_long_form_path() {
+        let base = worktree_base_dir();
+        assert!(base.is_dir());
+        let text = base.to_string_lossy();
+        assert!(!text.starts_with(r"\\?\"));
+        if cfg!(windows) {
+            // An 8.3 short component such as `ABCDEF~1` makes Claude Code refuse the worktree.
+            assert!(
+                !base
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().contains('~')),
+                "worktree base still contains a short-name component: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_keeps_unc_and_plain_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\x\AppData\Local\Temp")),
+            PathBuf::from(r"C:\Users\x\AppData\Local\Temp")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/tmp")),
+            PathBuf::from("/tmp")
+        );
+    }
 
     fn create_temp_git_repo_with_v2_stub() -> (TempDir, PathBuf) {
         let dir = TempDir::new().expect("tempdir");

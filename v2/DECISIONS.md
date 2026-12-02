@@ -192,5 +192,22 @@ Gate B-2.1 live regression 및 Gate C 최소 단일 Worker Run 구현 과정에�
    - PWA는 자동 게이트 통과를 "검수 pass"로 표시한다. 화면 문구는 디자인 수정 때 고친다.
    - 반려 후 재작업, 독립 검수, 프로젝트별 검증 명령은 2단계 범위다.
    - `worker execute --cargo-target-dir`에 원본 작업 폴더의 `v2/target`을 주면 안 된다. 워커 작업 폴더에서 빌드한 산출물을 cargo가 원본의 최신 빌드로 재사용해, 원본에서 `cargo test`가 옛 코드로 돈다(실측: 151개가 137개로 보임, `cargo clean -p v2-core`로 복구).
+7. **1단계 결과 (2026-12-02): 실행함 · 워커 Run `blocked` · 결정 대기**
+   - 조건: 저장소 복제본(원격 제거, 기준 `12a5093`), `auth.json`만 둔 전용 `CODEX_HOME`, `codex-cli 0.171.0-alpha.13.2` / `gpt-6.1-sol`, 과제 "`worker.rs`의 `single_line` 단위 테스트 1개 추가", 원탁회의는 fixture 합의.
+   - 결과: Run `36f08856` 900초 시간 초과로 `blocked`. 변경 0건, 커밋·push 0건, 기준 브랜치 불변, 작업 폴더·브랜치 정리됨. 원본 저장소와 `~/.codex/auth.json` 불변(확인함).
+   - 원인(재현으로 확인): 설정이 없으면 Codex의 Windows 샌드박스가 `disabled`로 선택되고, `approval=never`에서 셸 명령이 작업 폴더 안 읽기·쓰기까지 전부 `blocked by policy`로 거부된다. 거부 뒤 모델은 응답 없이 시간 초과까지 멈춘다.
+   - 격리 구멍 3개(확인함): ① 저장소 루트 `AGENTS.md`(총괄 헌장)가 워커 지시로 들어가 워커가 첫 명령으로 `state/STATUS.md`·`inbox/INBOX.md`·`hq/APPROVALS.md`를 읽으려 했다. ② 로그인 파일만 있어도 ChatGPT 계정의 앱·원격 플러그인 도구 60개(gmail, 사이트 배포·삭제, 앱 권한 변경 등)와 skills가 내려온다. ③ `USERPROFILE`을 넘기므로 `~/.agents/skills`의 개인 skill(`aside-browser`)이 보인다.
+   - 시험한 보완(V2 전용 최소 `config.toml`, 개인 설정 미복사): `project_doc_max_bytes = 0`으로 ①이 사라지고, `features.apps/plugins/remote_plugin/browser_use*/computer_use/image_generation/in_app_browser = false`로 ②가 사라졌다(자기 보고 + 앱 캐시 미생성으로 확인). ③은 남는다. 그러나 셸은 여전히 동작하지 않는다: `windows.sandbox = "elevated"`는 전용 폴더마다 최초 1회 관리자(UAC) 설정이 필요해 비대화형 실행에서 오류 1223(취소)로 실패하고, `"unelevated"`는 명령 시작 전에 멈춘다.
+   - 긴 경로(8.3 짧은 이름 없음) 폴더에서도 `unelevated`는 똑같이 멈췄다. 경로 문제가 아니다. Codex 워커는 `elevated` 1회 관리자 설정 전까지 보류한다.
+8. **1단계 결과 2 (2026-12-02, 대표 지시 "전부 CLI로"): Claude CLI 워커 통과**
+   - 조건: 위와 같은 복제본·과제. `CLAUDE_CONFIG_DIR`에 `.credentials.json`의 `claudeAiOauth` 항목만 둔 전용 폴더(MCP 인증·설정·skills·hooks 미복사), `claude 2.1.285` / `claude-sonnet-4-6`, `--permission-mode acceptEdits`.
+   - 첫 실행 Run `c6ee3c33`: 14분 뒤 `failed`(변경 0건). 원인은 작업 폴더가 `%TEMP%`의 8.3 짧은 이름(`C:\Users\앤기브~1\...`)으로 만들어져 Claude Code가 "의심스러운 Windows 경로"로 보고 작업 폴더 안 읽기·쓰기를 모두 막은 것이다. 막힌 동안 모델은 16진수 이스케이프로 검사를 피하려 하고, `update-config` skill로 권한을 늘리려 하고, `.claude` 폴더 생성과 개인 `~/.claude/settings.json` 읽기를 시도했다. 모두 차단됐다. 자율 워커는 막히면 우회를 시도한다는 실측이다.
+   - 수정(`src/worker.rs`): 작업 폴더 상위 경로를 `fs::canonicalize`로 긴 이름으로 바꾸고 `\\?\` 접두어를 뗀다(`worktree_base_dir`). 테스트 2개 추가.
+   - 수정(`src/cli.rs`): `worker execute --executor provider`를 추가했다. 직원의 기본 provider/model(또는 `--provider`/`--model`)로 HTTP 워커 경로와 같은 방식으로 고르고, 글 전용 provider는 거부한다.
+   - 재실행 Run `e2e6d2fc`: 82초, `ready_for_human_merge` / `approval_pending`. 변경 `v2/src/worker.rs` 1개(테스트 7줄), cargo fmt·check·test·clippy 4단계 통과, 보존 커밋 `0ea753b`(작성자 `v2-core`), 기준 브랜치 불변, push·자동 병합 0. 워커는 cargo 직접 실행이 거부되자 우회 없이 멈췄다.
+   - 남은 구멍: Claude도 저장소 루트 `AGENTS.md`(총괄 헌장)를 읽는다(자기 보고). MCP·개인 skills·hooks는 보이지 않았다.
+   - Gemini(`agy 1.5.21`) 점검(워커 실행 안 함): `USERPROFILE`을 빈 폴더로 바꿔도 로그인된다(파일 복사 불필요). MCP 0개, 기본 skills만 보이나 `AGENTS.md`는 읽는다. V2가 넘기는 `--mode plan`/`accept-edits`는 `--disable-slash-commands`와 함께 쓰면 효과가 없다고 agy가 경고한다. 원탁회의의 읽기 전용 보호가 실제로는 걸리지 않는다는 뜻이다. Gemini 워커 전에 어댑터의 모드 인자와 전용 홈 전달을 고쳐야 한다.
+   - 결론: 1단계 격리 확인은 Claude CLI 경로로 통과했다. 2단계 전에 저장소 `AGENTS.md`가 워커에게 들어가는 문제를 막아야 한다.
+   - 추가 관찰: PowerShell처럼 stdin을 열어 둔 채 `codex exec`를 부르면 "Reading additional input from stdin"에서 멈춘다. 코어는 `Stdio::null()`이라 해당 없다.
 
 
