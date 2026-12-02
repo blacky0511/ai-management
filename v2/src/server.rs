@@ -5,7 +5,7 @@
 //! and mutations pass through authenticated `/api/v1/**` endpoints.
 
 use crate::attachments;
-use crate::limits;
+use crate::autopilot;
 use crate::channels::{ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput};
 use crate::core::{
     ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
@@ -14,6 +14,7 @@ use crate::core::{
 use crate::council::run_dynamic_live_council;
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
+use crate::limits;
 use crate::memory::{ExplicitMemoryInput, MemoryReviseInput};
 use crate::probe::{run_all as run_all_probes, run_selected as run_selected_probe, ProbeSelection};
 use crate::providers::{
@@ -259,6 +260,12 @@ struct TaskCreateBody {
     request_hash: Option<String>,
     #[serde(default = "default_policy_state")]
     policy_state: String,
+    /// Hand the task to the autopilot (council -> Elvin dispatches -> employee works). On by
+    /// default; it only runs when the server started the autopilot runner (D-032).
+    #[serde(default = "default_true")]
+    autopilot: bool,
+    /// The CEO named an employee directly instead of leaving the choice to Elvin.
+    assign_to: Option<String>,
 }
 
 fn default_pwa_origin() -> String {
@@ -484,6 +491,12 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
         println!(
             "LOCAL_AUTO_AUTH=enabled (127.0.0.1/::1 auto-authenticated; external requests require Bearer token)"
         );
+    }
+    if autopilot::enabled_from_env() {
+        autopilot::start(config.db_path.clone())?;
+        println!("AUTOPILOT=on (tasks go to the council and the assigned employee by themselves)");
+    } else {
+        println!("AUTOPILOT=off (V2_AUTOPILOT)");
     }
     for stream in listener.incoming().flatten() {
         let cfg = config.clone();
@@ -845,7 +858,45 @@ fn dispatch_api(
                 description: parsed.description,
                 policy_state: parsed.policy_state,
             })?;
-            Ok(HttpResponse::json(200, &json!(task)))
+            let queued = parsed.autopilot
+                && autopilot::enqueue(
+                    ledger,
+                    autopilot::AutopilotJob {
+                        task_id: task.id.clone(),
+                        assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
+                    },
+                )?;
+            let mut out = json!(task);
+            out["autopilot"] = json!(if queued { "queued" } else { "off" });
+            Ok(HttpResponse::json(200, &out))
+        }
+        // Send a stopped task through the autopilot again (after fixing what stopped it).
+        ("POST", ["api", "v1", "tasks", task_id, "autopilot"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                assign_to: Option<String>,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let queued = autopilot::enqueue(
+                ledger,
+                autopilot::AutopilotJob {
+                    task_id: (*task_id).to_string(),
+                    assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
+                },
+            )?;
+            if !queued {
+                return Err(CoreError::InvalidState(
+                    "autopilot is off on this server (V2_AUTOPILOT)".to_string(),
+                ));
+            }
+            Ok(HttpResponse::json(200, &json!({ "autopilot": "queued" })))
+        }
+        ("GET", ["api", "v1", "autopilot"]) => {
+            Ok(HttpResponse::json(200, &json!(autopilot::status())))
         }
         ("GET", ["api", "v1", "projects", project_id, "councils"]) => {
             let sessions = ledger.list_council_sessions_for_project(project_id)?;
@@ -1329,13 +1380,15 @@ fn dispatch_api(
     }
 }
 
-type CouncilProviderTriplet = (
+pub(crate) type CouncilProviderTriplet = (
     Box<dyn ModelProvider>,
     Box<dyn ModelProvider>,
     Box<dyn ModelProvider>,
 );
 
-fn resolve_council_providers_from_ledger(ledger: &Ledger) -> CoreResult<CouncilProviderTriplet> {
+pub(crate) fn resolve_council_providers_from_ledger(
+    ledger: &Ledger,
+) -> CoreResult<CouncilProviderTriplet> {
     let pick = |id: &str,
                 fallback_provider: &str,
                 fallback_model: &str,

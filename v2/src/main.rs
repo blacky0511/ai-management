@@ -1,4 +1,5 @@
 mod attachments;
+mod autopilot;
 mod channels;
 mod cli;
 mod core;

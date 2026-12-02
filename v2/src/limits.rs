@@ -8,7 +8,9 @@
 //!
 //! 명령을 실행해 받는 값은 몇 초 걸려서 5분 동안 기억해 둔다. 언제 잰 값인지(`observed_at`)를 함께 돌려준다.
 
-use crate::providers::cli_agents::{discover_cli_command, find_executable_in_path, SubscriptionCliKind};
+use crate::providers::cli_agents::{
+    discover_cli_command, find_executable_in_path, SubscriptionCliKind,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -39,7 +41,9 @@ pub struct LimitSources {
 impl LimitSources {
     pub fn from_env() -> Self {
         let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
-        let home = env("USERPROFILE").or_else(|| env("HOME")).map(PathBuf::from);
+        let home = env("USERPROFILE")
+            .or_else(|| env("HOME"))
+            .map(PathBuf::from);
         Self {
             codex_home: env("CODEX_HOME")
                 .map(PathBuf::from)
@@ -73,7 +77,11 @@ pub fn snapshot(sources: &LimitSources, now: i64) -> Value {
         let claude = scope.spawn(|| claude_limit(sources.claude_command.as_deref(), now));
         let gemini = gemini_limit(sources.agy_command.as_deref(), now);
         let claude = claude.join().unwrap_or_else(|_| {
-            unknown(CLAUDE_ID, CLAUDE_NAME, "한도를 확인하다가 문제가 생겼습니다.")
+            unknown(
+                CLAUDE_ID,
+                CLAUDE_NAME,
+                "한도를 확인하다가 문제가 생겼습니다.",
+            )
         });
         (claude, gemini)
     });
@@ -139,7 +147,8 @@ fn cached(
     if !fresh {
         *slot = Some((now, fetch()));
     }
-    slot.clone().unwrap_or((now, Err("아직 확인하지 못했습니다.".to_string())))
+    slot.clone()
+        .unwrap_or((now, Err("아직 확인하지 못했습니다.".to_string())))
 }
 
 /// 명령을 실행해 표준 출력을 글로 돌려준다. 제때 끝나지 않으면 멈추게 한다.
@@ -187,7 +196,9 @@ fn run_for_output(program: &Path, args: &[&str], label: &str) -> Result<String, 
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{label}가 제때 답하지 않았습니다. 잠시 뒤 다시 확인합니다."));
+                return Err(format!(
+                    "{label}가 제때 답하지 않았습니다. 잠시 뒤 다시 확인합니다."
+                ));
             }
         }
     }
@@ -221,7 +232,10 @@ fn parse_time_seconds(text: &str) -> Option<i64> {
             let sign = if rest.as_bytes()[i] == b'-' { -1 } else { 1 };
             let zone = &rest[i + 1..];
             let hours = zone.get(0..2)?.parse::<i64>().ok()?;
-            let minutes = zone.get(3..5).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+            let minutes = zone
+                .get(3..5)
+                .and_then(|m| m.parse::<i64>().ok())
+                .unwrap_or(0);
             Some(sign * (hours * 3600 + minutes * 60))
         })
         .unwrap_or(0);
@@ -231,7 +245,11 @@ fn parse_time_seconds(text: &str) -> Option<i64> {
 fn as_seconds(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| parse_time_seconds(s)),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| parse_time_seconds(s)),
         _ => None,
     }
     // 밀리초로 적힌 값이면 초로 바꾼다.
@@ -298,7 +316,8 @@ fn claude_from_output(text: &str, observed_at: i64, now: i64) -> Value {
             "Claude Code 가 사용량을 알려 주지 않았습니다. 구독 계정으로 로그인되어 있는지 확인해 주세요.",
         );
     };
-    let kind_is = |limit: &Value, kind: &str| limit.get("kind").and_then(Value::as_str) == Some(kind);
+    let kind_is =
+        |limit: &Value, kind: &str| limit.get("kind").and_then(Value::as_str) == Some(kind);
     let weekly = limits
         .iter()
         .find(|l| kind_is(l, "weekly_all"))
@@ -312,7 +331,11 @@ fn claude_from_output(text: &str, observed_at: i64, now: i64) -> Value {
         .and_then(|l| l.get("percent"))
         .and_then(Value::as_f64)
     else {
-        return unknown(CLAUDE_ID, CLAUDE_NAME, "주간 한도가 없는 계정이거나 아직 사용 기록이 없습니다.");
+        return unknown(
+            CLAUDE_ID,
+            CLAUDE_NAME,
+            "주간 한도가 없는 계정이거나 아직 사용 기록이 없습니다.",
+        );
     };
     known(
         CLAUDE_ID,
@@ -483,7 +506,7 @@ fn newest_rollouts(sessions: &Path) -> Vec<(PathBuf, i64)> {
             }
         }
     }
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
     files.truncate(MAX_FILES);
     files
 }
@@ -549,7 +572,12 @@ mod tests {
     #[test]
     fn codex_weekly_limit_is_read_from_the_newest_session_log() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let day = dir.path().join("sessions").join("2026").join("12").join("02");
+        let day = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("02");
         fs::create_dir_all(&day).expect("mkdir");
         fs::write(
             day.join("rollout-2026-12-02T10-00-00-a.jsonl"),
@@ -581,7 +609,12 @@ mod tests {
     #[test]
     fn a_limit_whose_reset_time_has_passed_counts_as_full_again() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let day = dir.path().join("sessions").join("2026").join("11").join("30");
+        let day = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("30");
         fs::create_dir_all(&day).expect("mkdir");
         fs::write(
             day.join("rollout-x.jsonl"),
@@ -645,19 +678,31 @@ mod tests {
         assert_eq!(gemini["observed_at"], reset - 1000);
 
         assert_eq!(gemini_from_output("not json", 1, 2)["known"], false);
-        assert_eq!(gemini_from_output("{\"status\":\"ERROR\"}", 1, 2)["known"], false);
+        assert_eq!(
+            gemini_from_output("{\"status\":\"ERROR\"}", 1, 2)["known"],
+            false
+        );
     }
 
     #[test]
     fn times_are_converted_to_seconds() {
         assert_eq!(parse_time_seconds("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_time_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
-        assert_eq!(parse_time_seconds("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(
+            parse_time_seconds("2000-03-01T00:00:00Z"),
+            Some(951_868_800)
+        );
+        assert_eq!(
+            parse_time_seconds("2024-02-29T12:00:00Z"),
+            Some(1_709_208_000)
+        );
         assert_eq!(
             parse_time_seconds("2024-02-29T21:00:00.123456+09:00"),
             Some(1_709_208_000)
         );
-        assert_eq!(parse_time_seconds("2024-02-29T07:00:00-05:00"), Some(1_709_208_000));
+        assert_eq!(
+            parse_time_seconds("2024-02-29T07:00:00-05:00"),
+            Some(1_709_208_000)
+        );
         assert_eq!(parse_time_seconds("soon"), None);
     }
 
@@ -672,7 +717,10 @@ mod tests {
             })
         };
         assert_eq!(fetch(1000), (1000, Ok("value 1".to_string())));
-        assert_eq!(fetch(1000 + CACHE_SECONDS - 1), (1000, Ok("value 1".to_string())));
+        assert_eq!(
+            fetch(1000 + CACHE_SECONDS - 1),
+            (1000, Ok("value 1".to_string()))
+        );
         let later = 1000 + CACHE_SECONDS;
         assert_eq!(fetch(later), (later, Ok("value 2".to_string())));
     }
