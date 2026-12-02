@@ -372,6 +372,10 @@ pub fn redact_secrets_in_text(raw: &str) -> Option<String> {
     sanitized = redact_bearer_tokens(&sanitized);
     sanitized = redact_key_value_secrets(&sanitized);
     sanitized = redact_secret_prefixes(&sanitized);
+    sanitized = redact_named_secret_assignments(&sanitized);
+    sanitized = redact_embedded_secret_prefixes(&sanitized);
+    sanitized = redact_url_credentials(&sanitized);
+    sanitized = redact_private_key_blocks(&sanitized);
 
     let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -586,6 +590,204 @@ fn redact_secret_prefixes(input: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// True for a name whose value is a credential: `DB_PASSWORD`, `client_secret`, `GITHUB_TOKEN`,
+/// `ANTHROPIC_API_KEY`, `비밀번호`. `redact_kv_key` only matches such a word when no letter, digit
+/// or `_` precedes it, so `DB_PASSWORD=...` went through unmasked.
+fn is_secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if ["비밀번호", "패스워드", "암호", "비번"]
+        .iter()
+        .any(|word| lower.ends_with(word))
+    {
+        return true;
+    }
+    if [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "secret_key",
+        "access_key",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+    {
+        return true;
+    }
+    // `SOME_KEY` in environment-variable style. Lower-case `primary_key: id` is left alone.
+    name.len() > 4
+        && name.ends_with("_KEY")
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+fn is_secret_value_end(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ',' | ';' | ')' | '}' | '|')
+}
+
+/// Masks the value of `NAME=value` and `NAME: value` when `NAME` reads as a credential name.
+fn redact_named_secret_assignments(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let is_name_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let is_quote_or_space = |ch: char| matches!(ch, '"' | '\'' | '`' | ' ');
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if !is_name_char(chars[index]) {
+            output.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let name_start = index;
+        while index < chars.len() && is_name_char(chars[index]) {
+            index += 1;
+        }
+        let name: String = chars[name_start..index].iter().collect();
+        output.push_str(&name);
+        if !is_secret_name(&name) {
+            continue;
+        }
+        // An optional closing quote of the name, `=` or `:`, then spaces and an opening quote.
+        let mut cursor = index;
+        while cursor < chars.len() && is_quote_or_space(chars[cursor]) {
+            cursor += 1;
+        }
+        if cursor >= chars.len() || !matches!(chars[cursor], '=' | ':') {
+            continue;
+        }
+        cursor += 1;
+        while cursor < chars.len() && is_quote_or_space(chars[cursor]) {
+            cursor += 1;
+        }
+        let value_start = cursor;
+        while cursor < chars.len() && !is_secret_value_end(chars[cursor]) {
+            cursor += 1;
+        }
+        if cursor == value_start {
+            continue;
+        }
+        output.extend(&chars[index..value_start]);
+        output.push_str("[REDACTED]");
+        index = cursor;
+    }
+    output
+}
+
+/// Masks a token that starts with a known credential prefix wherever a word can start, not only
+/// after whitespace: inside backticks, after `=` or `:`, in a URL query.
+fn redact_embedded_secret_prefixes(input: &str) -> String {
+    const PREFIXES: [&str; 9] = [
+        "sk-",
+        "ghp_",
+        "ghs_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+    ];
+    let is_token_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut previous: Option<char> = None;
+    while let Some(first) = rest.chars().next() {
+        let at_word_start = !previous.is_some_and(is_token_char);
+        let matched = if at_word_start {
+            PREFIXES.iter().find(|prefix| rest.starts_with(**prefix))
+        } else {
+            None
+        };
+        if let Some(prefix) = matched {
+            let token_len: usize = rest
+                .chars()
+                .take_while(|ch| is_token_char(*ch))
+                .map(char::len_utf8)
+                .sum();
+            let token = &rest[..token_len];
+            // A real key is long and carries digits; `sk-learn` and `AKIA` alone are words.
+            if token_len >= prefix.len() + 12 && token.chars().any(|ch| ch.is_ascii_digit()) {
+                output.push_str("[REDACTED]");
+                previous = Some(']');
+                rest = &rest[token_len..];
+                continue;
+            }
+        }
+        output.push(first);
+        previous = Some(first);
+        rest = &rest[first.len_utf8()..];
+    }
+    output
+}
+
+/// Masks the password of `scheme://user:password@host`.
+fn redact_url_credentials(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_at) = rest.find("://") {
+        let authority_start = scheme_at + "://".len();
+        output.push_str(&rest[..authority_start]);
+        rest = &rest[authority_start..];
+        let authority_len = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '"' | '\'' | '`' | '|'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_len];
+        let password = authority
+            .rfind('@')
+            .and_then(|at| authority[..at].find(':').map(|colon| (colon, at)));
+        if let Some((colon, at)) = password {
+            output.push_str(&authority[..=colon]);
+            output.push_str("[REDACTED]");
+            output.push_str(&authority[at..]);
+        } else {
+            output.push_str(authority);
+        }
+        rest = &rest[authority_len..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Masks a PEM private key block. A block without its end line is masked to the end of the text.
+fn redact_private_key_blocks(input: &str) -> String {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    const DASHES: &str = "-----";
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin) = rest.find(BEGIN) {
+        let label_start = begin + BEGIN.len();
+        let header_end = rest[label_start..]
+            .find(DASHES)
+            .filter(|label_len| rest[label_start..label_start + label_len].contains("PRIVATE KEY"))
+            .map(|label_len| label_start + label_len + DASHES.len());
+        let Some(header_end) = header_end else {
+            output.push_str(&rest[..label_start]);
+            rest = &rest[label_start..];
+            continue;
+        };
+        output.push_str(&rest[..begin]);
+        output.push_str("[REDACTED]");
+        let body = &rest[header_end..];
+        rest = body
+            .find(END)
+            .and_then(|end| {
+                let footer = &body[end + END.len()..];
+                footer
+                    .find(DASHES)
+                    .map(|close| &footer[close + DASHES.len()..])
+            })
+            .unwrap_or("");
+    }
+    output.push_str(rest);
+    output
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1253,6 +1455,53 @@ mod tests {
         assert!(!summary.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(summary.contains("[REDACTED]"));
         assert!(summary.contains("unexpected argument"));
+    }
+
+    #[test]
+    fn redaction_masks_named_credentials_embedded_keys_url_passwords_and_private_keys() {
+        let raw = concat!(
+            "NAVER_PASSWORD=hunter2-not-real | DB_PASSWORD: pg-not-real | client_secret=cs-not-real\n",
+            "ANTHROPIC_API_KEY=sk-ant-not-real-000000000000 | GITHUB_TOKEN=ghs_notreal0000000000000000\n",
+            "키는 `sk-notareal0123456789key` 입니다 | 비밀번호: korean-not-real\n",
+            "postgres://app:url-not-real@db.internal:5432/main\n",
+            "-----BEGIN RSA PRIVATE KEY----- MIIEnot-real-key-body -----END RSA PRIVATE KEY----- 뒤 문장\n",
+            "{\"password\": \"json-not-real\"}"
+        );
+        let masked = redact_secrets_in_text(raw).expect("masked");
+        for secret in [
+            "hunter2-not-real",
+            "pg-not-real",
+            "cs-not-real",
+            "sk-ant-not-real-000000000000",
+            "ghs_notreal0000000000000000",
+            "sk-notareal0123456789key",
+            "korean-not-real",
+            "url-not-real",
+            "MIIEnot-real-key-body",
+            "json-not-real",
+        ] {
+            assert!(!masked.contains(secret), "{secret} in {masked}");
+        }
+        // The names and everything that is not a credential stay readable.
+        assert!(masked.contains("NAVER_PASSWORD=[REDACTED]"), "{masked}");
+        assert!(
+            masked.contains("postgres://app:[REDACTED]@db.internal:5432/main"),
+            "{masked}"
+        );
+        assert!(masked.contains("뒤 문장"), "{masked}");
+    }
+
+    #[test]
+    fn redaction_leaves_ordinary_words_alone_and_is_stable_when_applied_twice() {
+        let plain = "primary_key: user_id | sk-learn 기반 | https://example.com/a?b=1 | AKIA 지역 | -----BEGIN CERTIFICATE----- abc -----END CERTIFICATE-----";
+        assert_eq!(redact_secrets_in_text(plain).as_deref(), Some(plain));
+
+        let once = redact_secrets_in_text("DB_PASSWORD=not-real-1 Bearer abc.def api_key=zzz")
+            .expect("once");
+        assert_eq!(
+            redact_secrets_in_text(&once).as_deref(),
+            Some(once.as_str())
+        );
     }
 
     #[test]

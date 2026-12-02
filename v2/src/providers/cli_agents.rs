@@ -98,6 +98,25 @@ pub struct CliCommandResult {
     pub timed_out: bool,
 }
 
+/// Longest command line `CreateProcessW` accepts, in UTF-16 units, terminator included.
+pub const WINDOWS_COMMAND_LINE_MAX_UNITS: usize = 32_767;
+
+/// Upper bound, in UTF-16 units, of the command line Windows gets for this program and these
+/// arguments. Rust wraps an argument in quotes and puts a backslash before each `"` in it; a
+/// backslash is at most doubled. Characters outside the BMP (emoji) take two units. A prompt
+/// is one argument, so pasted JSON or logs full of quotes can pass a character-count limit and
+/// still be refused by the OS.
+pub fn windows_command_line_units(command: &str, args: &[String]) -> usize {
+    std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .map(|arg| {
+            let escapes = arg.chars().filter(|ch| matches!(ch, '"' | '\\')).count();
+            // Two quotes and the separating space (or the terminator after the last one).
+            arg.encode_utf16().count() + escapes + 3
+        })
+        .sum()
+}
+
 pub trait CliProcessRunner: Send + Sync {
     fn run(
         &self,
@@ -734,6 +753,22 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
+        // Windows refuses a longer command line with an error that reads like a missing
+        // program. Stop here with the real reason instead of starting a process that cannot
+        // start.
+        let command_line_units = windows_command_line_units(command, &args);
+        if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
+            let msg = format!(
+                "the prompt does not fit in one Windows command line: it needs up to {command_line_units} UTF-16 units and the limit is {WINDOWS_COMMAND_LINE_MAX_UNITS}; shorten the task text (quotes, backslashes and emoji count double)"
+            );
+            return failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::ProviderError,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+        }
         let timeout_secs = if request.timeout_seconds > 0 {
             request.timeout_seconds
         } else {
@@ -1043,6 +1078,72 @@ mod tests {
         let args = adapter.runner.seen_args.lock().expect("args");
         assert!(args.contains(&"--tools".to_string()));
         assert!(!args.contains(&"acceptEdits".to_string()));
+    }
+
+    #[test]
+    fn windows_command_line_units_count_escapes_and_wide_characters() {
+        // One program name: its text, two quotes, one separator.
+        assert_eq!(windows_command_line_units("a", &[]), 4);
+        // 12 characters, one of them an emoji (two UTF-16 units), two quotes and one backslash
+        // that each may need an escape.
+        let args = vec!["say \"hi\" \\ 😀".to_string()];
+        assert_eq!(windows_command_line_units("a", &args), 4 + 13 + 3 + 3);
+    }
+
+    #[test]
+    fn a_prompt_too_long_for_one_command_line_is_refused_before_any_process_starts() {
+        let adapter_with = |user_prompt: String| {
+            let adapter = ClaudeCliAdapter::with_runner(
+                SubscriptionCliConfig::for_test(
+                    SubscriptionCliKind::Claude,
+                    Some("claude".to_string()),
+                    Some("claude-sonnet-4-6".to_string()),
+                ),
+                FakeCliRunner::new(CliCommandResult {
+                    exit_success: true,
+                    exit_code: Some(0),
+                    stdout: json!({ "result": "done" }).to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                }),
+            );
+            let response = adapter.complete(&ModelRequest {
+                provider_id: CLAUDE_PROVIDER_ID.to_string(),
+                model_id: "claude-sonnet-4-6".to_string(),
+                system_prompt: "Follow the rules".to_string(),
+                user_prompt,
+                frozen_packet_hash: "hash-long".to_string(),
+                timeout_seconds: 30,
+                execution_mode: ExecutionMode::WorkerExecution,
+                metadata: json!({}),
+            });
+            let started = !adapter.runner.seen_args.lock().expect("args").is_empty();
+            (response, started)
+        };
+
+        // 20,000 characters of Korean fit.
+        let (fits, started) = adapter_with("가".repeat(20_000));
+        assert_eq!(fits.status, ModelResponseStatus::Succeeded);
+        assert!(started);
+
+        // The same number of characters passes every character limit, but each quote needs an
+        // escape and each emoji two units: Windows would refuse to start the process.
+        for prompt in ["\"".repeat(20_000), "😀".repeat(20_000)] {
+            let (refused, started) = adapter_with(prompt);
+            if cfg!(windows) {
+                assert_eq!(refused.status, ModelResponseStatus::Failed);
+                assert!(
+                    refused
+                        .error_message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("does not fit in one Windows command line"),
+                    "{:?}",
+                    refused.error_message
+                );
+                assert!(!started);
+            }
+        }
     }
 
     #[test]

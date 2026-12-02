@@ -354,6 +354,27 @@ pub struct EmployeeSeedArgs {
 #[derive(Debug, Subcommand)]
 pub enum WorkerCommand {
     Execute(WorkerExecuteArgs),
+    /// Set the working rules added to the Worker prompt of every project, from a UTF-8 file (D-030).
+    SetCommonGuide(WorkerSetCommonGuideArgs),
+    /// Remove the common Worker guide.
+    ClearCommonGuide(ActorArgs),
+    /// Show the common Worker guide.
+    ShowCommonGuide,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerSetCommonGuideArgs {
+    /// UTF-8 text file holding the guide (at most 2,000 characters).
+    #[arg(long)]
+    pub file: PathBuf,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ActorArgs {
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -867,21 +888,14 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     "project_id": args.project_id,
                     "settings": settings,
                     "default_when_unset": "allowed path v2, cargo fmt/check/test/clippy in v2/",
-                    "guide": guide
+                    "guide": guide,
+                    "common_guide": ledger.get_worker_common_guide()?
                 }))?;
             }
             ProjectCommand::SetWorkerGuide(args) => {
-                let text = std::fs::read_to_string(&args.file).map_err(|err| {
-                    CoreError::InvalidState(format!(
-                        "could not read guide file {}: {err}",
-                        args.file.display()
-                    ))
-                })?;
-                let guide = ledger.set_project_worker_guide(
-                    &args.project_id,
-                    text.trim_start_matches('\u{feff}'),
-                    &args.actor,
-                )?;
+                let text = read_guide_file(&args.file)?;
+                let guide =
+                    ledger.set_project_worker_guide(&args.project_id, &text, &args.actor)?;
                 print_json(&guide)?;
             }
             ProjectCommand::ClearWorkerGuide(args) => {
@@ -968,6 +982,18 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
         },
         Commands::Worker { command } => match command {
+            WorkerCommand::SetCommonGuide(args) => {
+                let text = read_guide_file(&args.file)?;
+                let guide = ledger.set_worker_common_guide(&text, &args.actor)?;
+                print_json(&guide)?;
+            }
+            WorkerCommand::ClearCommonGuide(args) => {
+                let removed = ledger.clear_worker_common_guide(&args.actor)?;
+                print_json(&json!({ "removed": removed }))?;
+            }
+            WorkerCommand::ShowCommonGuide => {
+                print_json(&json!({ "common_guide": ledger.get_worker_common_guide()? }))?;
+            }
             WorkerCommand::Execute(args) => {
                 let mut req = WorkerRunRequest::for_task(args.task_id);
                 req.employee_id = args.employee_id;
@@ -984,12 +1010,10 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     }
                     WorkerExecutorArg::Codex => {
                         let codex = CodexExecAdapter::from_env();
-                        let instruction = if args.instruction.trim().is_empty() {
-                            "Complete the approved task strictly inside v2/**.".to_string()
-                        } else {
-                            args.instruction
-                        };
-                        let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                        // An empty instruction is filled in by `build_worker_prompts`. The
+                        // default used to name `v2/**`, which contradicts the allowed paths of
+                        // every project that has its own Worker settings (D-028).
+                        let executor = ProviderWorkerExecutor::new(&codex, args.instruction);
                         execute_single_worker_run(&mut ledger, &req, &executor)?
                     }
                     WorkerExecutorArg::Provider => {
@@ -1036,12 +1060,8 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                                 "provider {provider_id} is text-only and cannot run as a coding worker (use codex, claude, or gemini)"
                             )));
                         }
-                        let instruction = if args.instruction.trim().is_empty() {
-                            "Complete the approved task strictly inside v2/**.".to_string()
-                        } else {
-                            args.instruction
-                        };
-                        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
+                        let executor =
+                            ProviderWorkerExecutor::new(adapter.as_ref(), args.instruction);
                         execute_single_worker_run(&mut ledger, &req, &executor)?
                     }
                 };
@@ -1483,7 +1503,34 @@ fn optional_values(values: Vec<String>) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
+/// Reads a Worker guide file as UTF-8, without a leading byte-order mark.
+fn read_guide_file(path: &std::path::Path) -> CoreResult<String> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        CoreError::InvalidState(format!(
+            "could not read guide file {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> CoreResult<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_file_is_read_as_utf8_without_its_byte_order_mark() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("guide.md");
+        std::fs::write(&path, "\u{feff}- 규칙 하나\n").expect("write");
+        assert_eq!(read_guide_file(&path).expect("read"), "- 규칙 하나\n");
+
+        let missing = read_guide_file(&directory.path().join("none.md")).expect_err("missing");
+        assert!(missing.to_string().contains("could not read guide file"));
+    }
 }

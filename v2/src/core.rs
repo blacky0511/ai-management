@@ -87,6 +87,44 @@ pub struct ProjectWorkerGuide {
     pub updated_at: String,
 }
 
+/// Longest common Worker guide accepted, in characters (D-030). It rides in the Worker system
+/// prompt together with the project guide, and both caps plus the clipped user prompt must stay
+/// inside the Windows command line, so it is the smaller of the two.
+pub const WORKER_COMMON_GUIDE_MAX_CHARS: usize = 2_000;
+
+/// Working rules handed to the Workers of every project (D-030). One guide for the whole ledger;
+/// a project's own guide (D-029) is added next to it and wins where the two differ.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerCommonGuide {
+    pub guide_text: String,
+    pub guide_sha256: String,
+    pub updated_at: String,
+}
+
+/// Aggregate the common Worker guide's events are filed under.
+pub const WORKER_COMMON_GUIDE_AGGREGATE: &str = "worker_common_guide";
+
+/// Longest Worker summary kept on a Run, in characters (D-030).
+pub const WORKER_SUMMARY_MAX_CHARS: usize = 4_000;
+
+/// Trims a guide and checks it against its limit. A guide is refused when it is set rather than
+/// clipped when a Worker runs, so a Worker never reads half a rule.
+fn normalize_guide_text(raw: &str, max_chars: usize) -> CoreResult<(String, usize)> {
+    let text = raw.trim().replace("\r\n", "\n");
+    if text.is_empty() {
+        return Err(CoreError::InvalidState(
+            "the worker guide is empty; use clear to remove a guide".to_string(),
+        ));
+    }
+    let chars = text.chars().count();
+    if chars > max_chars {
+        return Err(CoreError::InvalidState(format!(
+            "the worker guide has {chars} characters; the limit is {max_chars}"
+        )));
+    }
+    Ok((text, chars))
+}
+
 /// Normalises one allowed path: forward slashes, no leading `./` or `/`, no trailing `/`.
 /// Rejects empty, absolute and parent-escaping paths.
 pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
@@ -919,6 +957,13 @@ impl Ledger {
 
             CREATE TABLE IF NOT EXISTS project_worker_guides (
                 project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                guide_text TEXT NOT NULL,
+                guide_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS worker_common_guide (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
                 guide_text TEXT NOT NULL,
                 guide_sha256 TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -2548,18 +2593,7 @@ impl Ledger {
         if self.get_project(project_id)?.is_none() {
             return Err(CoreError::NotFound(format!("project {project_id}")));
         }
-        let text = guide_text.trim().replace("\r\n", "\n");
-        if text.is_empty() {
-            return Err(CoreError::InvalidState(
-                "the worker guide is empty; use clear to remove a guide".to_string(),
-            ));
-        }
-        let chars = text.chars().count();
-        if chars > PROJECT_WORKER_GUIDE_MAX_CHARS {
-            return Err(CoreError::InvalidState(format!(
-                "the worker guide has {chars} characters; the limit is {PROJECT_WORKER_GUIDE_MAX_CHARS}"
-            )));
-        }
+        let (text, chars) = normalize_guide_text(guide_text, PROJECT_WORKER_GUIDE_MAX_CHARS)?;
         let guide_sha256 = hash_text(&text);
         let updated_at = now();
         let tx = self.immediate_transaction()?;
@@ -2669,6 +2703,136 @@ impl Ledger {
                 "guide_sha256": guide.guide_sha256,
                 "guide_updated_at": guide.updated_at,
             }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets the common Worker guide (D-030): the rules every project's Workers receive. Same
+    /// handling as a project guide: trimmed, refused when empty or over
+    /// `WORKER_COMMON_GUIDE_MAX_CHARS`, and every version kept in the event log with its text.
+    pub fn set_worker_common_guide(
+        &mut self,
+        guide_text: &str,
+        actor: &str,
+    ) -> CoreResult<WorkerCommonGuide> {
+        let (text, chars) = normalize_guide_text(guide_text, WORKER_COMMON_GUIDE_MAX_CHARS)?;
+        let guide_sha256 = hash_text(&text);
+        let updated_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO worker_common_guide (id, guide_text, guide_sha256, updated_at) VALUES (1, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET guide_text = excluded.guide_text, guide_sha256 = excluded.guide_sha256, updated_at = excluded.updated_at",
+            params![text, guide_sha256, updated_at],
+        )?;
+        append_event(
+            &tx,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            None,
+            None,
+            "worker_common_guide_updated",
+            actor,
+            json!({ "guide_sha256": guide_sha256, "chars": chars, "guide_text": text }),
+        )?;
+        tx.commit()?;
+        Ok(WorkerCommonGuide {
+            guide_text: text,
+            guide_sha256,
+            updated_at,
+        })
+    }
+
+    /// Removes the common Worker guide. Returns whether one was set. The guide being removed is
+    /// read inside the write transaction, like the project guide's.
+    pub fn clear_worker_common_guide(&mut self, actor: &str) -> CoreResult<bool> {
+        let tx = self.immediate_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT guide_sha256 FROM worker_common_guide WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous_sha256) = previous else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM worker_common_guide WHERE id = 1", [])?;
+        append_event(
+            &tx,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            WORKER_COMMON_GUIDE_AGGREGATE,
+            None,
+            None,
+            "worker_common_guide_cleared",
+            actor,
+            json!({ "previous_guide_sha256": previous_sha256 }),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_worker_common_guide(&self) -> CoreResult<Option<WorkerCommonGuide>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT guide_text, guide_sha256, updated_at FROM worker_common_guide WHERE id = 1",
+                [],
+                |row| {
+                    Ok(WorkerCommonGuide {
+                        guide_text: row.get(0)?,
+                        guide_sha256: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Records on the Run which common guide was handed to its Worker (D-030).
+    pub fn record_worker_common_guide_supplied(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        guide: &WorkerCommonGuide,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_common_guide_supplied",
+            "v2-core",
+            json!({
+                "guide_sha256": guide.guide_sha256,
+                "guide_updated_at": guide.updated_at,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keeps what the Worker reported when it finished (D-030). The report used to reach only
+    /// the caller's output, clipped to 200 characters, and was dropped when the Run stopped
+    /// afterwards, so a Worker that explained why it changed nothing left no trace.
+    pub fn record_worker_summary(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        summary: &str,
+    ) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(task_id),
+            Some(run_id),
+            "worker_summary_recorded",
+            "v2-core",
+            json!({ "summary": summary, "chars": summary.chars().count() }),
         )?;
         tx.commit()?;
         Ok(())
@@ -3323,6 +3487,25 @@ mod tests {
     use super::*;
     use rusqlite::params;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_ledger_file_from_before_the_common_guide_gains_its_table_on_open() {
+        let directory = tempdir().expect("temp directory");
+        let path = directory.path().join("core.sqlite3");
+        drop(Ledger::open(&path).expect("ledger"));
+        // What an older binary left behind: every table but this one.
+        let conn = rusqlite::Connection::open(&path).expect("raw connection");
+        conn.execute("DROP TABLE worker_common_guide", [])
+            .expect("drop");
+        drop(conn);
+
+        let mut ledger = Ledger::open(&path).expect("reopen");
+        assert!(ledger.get_worker_common_guide().expect("get").is_none());
+        let saved = ledger
+            .set_worker_common_guide("- rule", "test")
+            .expect("set");
+        assert_eq!(saved.guide_text, "- rule");
+    }
 
     fn test_ledger() -> (tempfile::TempDir, Ledger) {
         let directory = tempdir().expect("temp directory");

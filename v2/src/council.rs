@@ -1869,8 +1869,23 @@ fn hash_text(value: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Two planning rules every Council member is given (D-030, from the workcraft rules the
+/// representative adopted). They sit in the plan, not in the Worker guide, because the Council
+/// writes the acceptance conditions and the scope the Worker and the reviewer then follow:
+/// a counterexample tells both what must be prevented, and over-building is cheapest to stop
+/// before any code is written.
+macro_rules! council_planning_rules {
+    () => {
+        "Make at least one acceptance condition a counterexample: a concrete, observable result that would mean the task has failed. Begin that condition with \"Fails if\" (or the same words in the task's language) so that nobody reads it as a result to achieve, and keep it under 200 characters. If the task changes structure, storage or permissions, first judge whether keeping the current design or a small adjustment would meet the objective; if it would, limit scope to that. "
+    };
+}
+
 fn independent_council_system_prompt() -> &'static str {
-    "You are an independent all-in-one Council reviewer in packet-only review mode. Use ONLY the provided packet and approved evidence summary to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Analyze the entire problem holistically without splitting roles. Do not include chain-of-thought, reasoning traces, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    concat!(
+        "You are an independent all-in-one Council reviewer in packet-only review mode. Use ONLY the provided packet and approved evidence summary to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Analyze the entire problem holistically without splitting roles. Do not include chain-of-thought, reasoning traces, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    )
 }
 
 fn independent_council_user_prompt(packet_json: &str) -> String {
@@ -1880,7 +1895,11 @@ fn independent_council_user_prompt(packet_json: &str) -> String {
 }
 
 fn hange_council_system_prompt() -> &'static str {
-    "You are Hange, a neutral single-round Council reviewer in packet-only review mode. Use ONLY the provided CouncilContextPacket and the two compact proposals (proposal_a, proposal_b) to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. Do NOT generate long explanations, chain-of-thought, raw reasoning, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"1 concise sentence\"}."
+    concat!(
+        "You are Hange, a neutral single-round Council reviewer in packet-only review mode. Use ONLY the provided CouncilContextPacket and the two compact proposals (proposal_a, proposal_b) to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. Do NOT generate long explanations, chain-of-thought, raw reasoning, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"1 concise sentence\"}."
+    )
 }
 
 fn hange_council_user_prompt(hange_input_json: &str) -> String {
@@ -1890,7 +1909,11 @@ fn hange_council_user_prompt(hange_input_json: &str) -> String {
 }
 
 fn elvin_final_decision_system_prompt() -> &'static str {
-    "You are Elvin, the final decision maker of the Council in packet-only review mode. Use ONLY the provided frozen context packet, approved evidence summary, and three structured council packets to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Synthesize one final structured decision without chain-of-thought, reasoning traces, markdown prose, or secrets. Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    concat!(
+        "You are Elvin, the final decision maker of the Council in packet-only review mode. Use ONLY the provided frozen context packet, approved evidence summary, and three structured council packets to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Synthesize one final structured decision without chain-of-thought, reasoning traces, markdown prose, or secrets. ",
+        council_planning_rules!(),
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+    )
 }
 
 fn elvin_final_decision_user_prompt(elvin_final_input_json: &str) -> String {
@@ -2707,6 +2730,39 @@ mod tests {
             .conflict_reasons
             .iter()
             .any(|r| r == "one_sided_high_risk:levi:secret-leak"));
+    }
+
+    #[test]
+    fn every_council_prompt_carries_the_planning_rules_before_the_output_schema() {
+        for prompt in [
+            independent_council_system_prompt(),
+            hange_council_system_prompt(),
+            elvin_final_decision_system_prompt(),
+        ] {
+            let counterexample_at = prompt
+                .find("Make at least one acceptance condition a counterexample")
+                .expect("counterexample rule");
+            let smaller_scope_at = prompt
+                .find("keeping the current design or a small adjustment")
+                .expect("smaller scope rule");
+            // A counterexample sits in the same list as the results to achieve, and the Worker
+            // gets that list as its acceptance checks: it has to say at its start that it is
+            // a failure.
+            let polarity_at = prompt
+                .find("Begin that condition with \"Fails if\"")
+                .expect("polarity rule");
+            assert!(counterexample_at < polarity_at && polarity_at < smaller_scope_at);
+            let schema_at = prompt
+                .find("Output ONLY one compact JSON object")
+                .expect("schema");
+            // The schema stays the last thing the model reads; the rules come right before it.
+            assert!(counterexample_at < smaller_scope_at && smaller_scope_at < schema_at);
+            assert!(prompt
+                .contains("meet the objective; if it would, limit scope to that. Output ONLY"));
+            assert!(prompt.ends_with("}."));
+            // The packet-only review boundary is unchanged.
+            assert!(prompt.contains("Do NOT inspect workspace files"));
+        }
     }
 
     #[test]
