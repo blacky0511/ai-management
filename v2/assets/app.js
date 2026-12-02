@@ -472,7 +472,6 @@
       api("/api/v1/employees"),
       api("/api/v1/assignments"),
     ]);
-    const projects = (state.dashboard && state.dashboard.projects) || [];
     // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 배정이 담당이다 (목록은 최신 순, 마을 화면과 같은 기준).
     const ownerOf = {};
     assignments.forEach((x) => {
@@ -2031,7 +2030,7 @@
   }
 
   function stFx(cls, x, y, ms, vars, text) {
-    if (ST_REDUCED) return;
+    if (ST_REDUCED || st.catchup) return;
     const fx = document.createElement("i");
     fx.className = cls;
     fx.style.left = `${x.toFixed(2)}%`;
@@ -2351,9 +2350,11 @@
 
   // ---------- 거인 (작업 1건 = 거인 1마리) ----------
   function stCreateTitan(job) {
+    const saved = (ui.titans || {})[job.id]; // 페이지를 다시 읽어도 같은 거인이 같은 자리에 있게
     const used = new Set(Array.from(st.titans.values()).map((t) => t.slot));
     let slot = 0;
     while (used.has(slot)) slot += 1;
+    if (saved && Number.isInteger(saved.slot) && !used.has(saved.slot)) slot = saved.slot;
     const col = slot % 4;
     const row = Math.floor(slot / 4) % 2;
     const el = document.createElement("div");
@@ -2367,7 +2368,7 @@
     let looks = [];
     for (let i = 0; i < ST_TITAN_COUNT; i += 1) if (!taken.has(i)) looks.push(i);
     if (!looks.length) for (let i = 0; i < ST_TITAN_COUNT; i += 1) looks.push(i);
-    const pick = looks.length ? looks[Math.floor(Math.random() * looks.length)] : 0;
+    const pick = saved && Number.isInteger(saved.look) && saved.look < ST_TITAN_COUNT ? saved.look : looks.length ? looks[Math.floor(Math.random() * looks.length)] : 0;
     st.lastLook = pick;
     const body = ST_TITAN_COUNT > 0
       ? `<div class="titan-body" style="background-size:${ST_TITAN_COUNT * 100}% 100%;background-position:${ST_TITAN_COUNT > 1 ? (pick / (ST_TITAN_COUNT - 1)) * 100 : 0}% 0"></div>`
@@ -2407,6 +2408,10 @@
     };
     t.x = t.hx;
     t.tx = t.hx;
+    if (saved) {
+      if (Number.isFinite(saved.h)) t.h = saved.h;
+      if (Number.isFinite(saved.x)) t.x = t.tx = saved.x;
+    }
     el.style.setProperty("--h", String(t.h));
     el.style.zIndex = String(Math.round(t.y * 10) - 5);
     stApplyTitan(t);
@@ -2547,22 +2552,14 @@
   let clockSig = "";
   function renderClock() {
     if (!els.clockBox) return;
-    const projects = (state.dashboard && state.dashboard.projects) || [];
     const now = new Date();
     const hour = now.getHours();
     const day = ["일", "월", "화", "수", "목", "금", "토"][now.getDay()];
     const clock = `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const first = Math.min(...projects.map((p) => Number(p.created_at) / 1000).filter((v) => v > 0));
-    let nth = "";
-    if (Number.isFinite(first)) {
-      const d0 = new Date(first);
-      const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d0.getFullYear(), d0.getMonth(), d0.getDate())) / 86400000) + 1;
-      nth = `<i title="첫 프로젝트를 등록한 날부터 센 날짜">원정 ${days}일째</i>`;
-    }
     const icon = hour >= 6 && hour < 18
       ? '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
       : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 10.8A5.5 5.5 0 0 1 6 2.2a6 6 0 1 0 7.6 7.4 5.4 5.4 0 0 1-2.1 1.2z" fill="currentColor"/></svg>';
-    const html = `${icon}<b>${now.getMonth() + 1}월 ${now.getDate()}일 (${day}) · ${clock}</b>${nth}`;
+    const html = `${icon}<b>${now.getMonth() + 1}월 ${now.getDate()}일 (${day}) · ${clock}</b>`;
     if (html !== clockSig) {
       clockSig = html;
       els.clockBox.innerHTML = html;
@@ -3363,7 +3360,8 @@
   function stTick(ts) {
     if (!st.mounted) return;
     // 프레임이 느려져도(백그라운드 탭 등) 실제 흐른 시간만큼 진행한다.
-    let remain = Math.min(2, Math.max(0, (ts - (st.last || ts)) / 1000));
+    let remain = Math.min(30, Math.max(0, (ts - (st.last || ts)) / 1000));
+    st.catchup = remain > 1; // 안 보던 동안의 시간을 따라잡는 중에는 효과(증기·베기)를 만들지 않는다
     st.last = ts;
     while (remain > 0.0005) {
       const dt = Math.min(0.05, remain);
@@ -3563,9 +3561,14 @@
     ui.followId = st.followId || "";
     const pos = {};
     st.actors.forEach((a, id) => {
-      if (a.loc === "village" && Number.isFinite(a.x) && Number.isFinite(a.y)) pos[id] = [Math.round(a.x * 100) / 100, Math.round(a.y * 100) / 100];
+      if ((a.loc === "village" || a.loc === "battle") && Number.isFinite(a.x) && Number.isFinite(a.y)) pos[id] = [Math.round(a.x * 100) / 100, Math.round(a.y * 100) / 100, a.loc];
     });
     ui.pos = pos;
+    const titans = {};
+    st.titans.forEach((tt, id) => {
+      if (!tt.dying) titans[id] = { look: tt.look, h: Math.round(tt.h * 100) / 100, slot: tt.slot, x: Math.round(tt.x * 100) / 100 };
+    });
+    ui.titans = titans;
     ui.at = Date.now();
     uiSave();
   }
@@ -3593,7 +3596,15 @@
     const pos = ui.pos || {};
     st.actors.forEach((a, id) => {
       const p = pos[id];
-      if (!p || a.loc !== "village") return;
+      if (!p) return;
+      if (a.loc === "battle" && p[2] === "battle") {
+        // 전장 대원: 같은 거인 곁 대기 자리에서 이어 싸운다 (날아오는 과정 없이)
+        a.x = p[0];
+        a.y = p[1];
+        stApply(a);
+        return;
+      }
+      if (a.loc !== "village" || p[2] === "battle") return;
       a.x = p[0];
       a.y = p[1];
       a.at = stNearestNode(p[0], p[1]);
@@ -3620,7 +3631,21 @@
 
   window.addEventListener("pagehide", uiSnap);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) uiSnap();
+    if (document.hidden) {
+      uiSnap();
+      return;
+    }
+    // 다시 보면 바로 새 정보를 받는다 (안 보는 동안에는 받지 않았다).
+    renderClock();
+    if (st.mounted && !st.loading) {
+      st.loading = true;
+      stLoad()
+        .then(() => stRefresh())
+        .catch(() => {})
+        .finally(() => {
+          st.loading = false;
+        });
+    }
   });
   setInterval(() => {
     if (st.mounted) uiSnap();

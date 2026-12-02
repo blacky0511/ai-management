@@ -123,7 +123,7 @@ body {
 /* AI 주간 한도 남은 양 */
 .limits { display: flex; align-items: center; gap: 6px; }
 .limits[hidden] { display: none; }
-.limits::before { content: "주간 한도 남은 양"; margin-right: 3px; font-size: 0.8rem; line-height: 1.25; color: #b9b3a1; white-space: nowrap; }
+/* 머리말 글자는 없앴다 (대표 지시 2026-12-03): 클로드·제미나이·코덱스 % 만 보인다 */
 .limit {
   display: grid;
   grid-template-columns: auto auto;
@@ -1752,7 +1752,6 @@ button.st-sign:hover { background: linear-gradient(#63442a, #3a2716); border-col
 /* 위쪽 막대의 날짜·시각 (마을 왼쪽 위에서 옮겨 옴) */
 .topbar-clock { font-size: 0.86rem; padding: 0.3em 0.9em 0.3em 0.65em; box-shadow: none; }
 .topbar-clock[hidden] { display: none; }
-@media (max-width: 1280px) { .topbar-clock i { display: none; } }
 @media (max-width: 1080px) { .topbar-clock { display: none; } }
 
 /* 단추·입력칸도 같은 글꼴 (브라우저 기본 글꼴로 돌아가지 않게) */
