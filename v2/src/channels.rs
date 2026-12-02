@@ -10,7 +10,8 @@ use crate::core::{append_event, hash_text, new_id, now, Ledger};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
-    codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text, ModelProvider,
+    codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text, resolve_provider,
+    ExecutionMode, ModelProvider, ModelRequest, ModelResponseStatus,
 };
 use reqwest::blocking::Client;
 use rusqlite::{params, OptionalExtension};
@@ -70,6 +71,7 @@ pub struct TelegramIngressReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelegramCommand {
+    Start,
     Projects,
     Summary {
         project_id: String,
@@ -93,17 +95,23 @@ pub enum TelegramCommand {
         to_employee_id: String,
     },
     Probe,
+    NaturalChat(String),
     Unknown(String),
 }
 
 impl TelegramCommand {
     pub fn parse(raw: &str) -> Self {
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let trimmed = raw.trim();
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         let Some(head) = tokens.first() else {
             return Self::Unknown(String::new());
         };
+        if !head.starts_with('/') {
+            return Self::NaturalChat(trimmed.to_string());
+        }
         let cmd = head.split('@').next().unwrap_or(head).to_ascii_lowercase();
         match cmd.as_str() {
+            "/start" => Self::Start,
             "/projects" => Self::Projects,
             "/summary" if tokens.len() >= 2 => Self::Summary {
                 project_id: tokens[1].to_string(),
@@ -133,6 +141,7 @@ impl TelegramCommand {
 
     pub fn name(&self) -> &str {
         match self {
+            Self::Start => "/start",
             Self::Projects => "/projects",
             Self::Summary { .. } => "/summary",
             Self::Goal { .. } => "/goal",
@@ -141,6 +150,7 @@ impl TelegramCommand {
             Self::Assign { .. } => "/assign",
             Self::Handover { .. } => "/handover",
             Self::Probe => "/probe",
+            Self::NaturalChat(_) => "chat",
             Self::Unknown(_) => "/unknown",
         }
     }
@@ -161,6 +171,21 @@ impl Ledger {
     pub fn ingest_telegram_command(
         &mut self,
         input: TelegramIngressInput,
+    ) -> CoreResult<TelegramIngressReport> {
+        self.ingest_telegram_command_internal(input, false)
+    }
+
+    pub fn ingest_telegram_live(
+        &mut self,
+        input: TelegramIngressInput,
+    ) -> CoreResult<TelegramIngressReport> {
+        self.ingest_telegram_command_internal(input, true)
+    }
+
+    fn ingest_telegram_command_internal(
+        &mut self,
+        input: TelegramIngressInput,
+        enable_live_ai_chat: bool,
     ) -> CoreResult<TelegramIngressReport> {
         let request_hash = hash_text(&format!(
             "telegram|{}|{}|{}",
@@ -193,6 +218,17 @@ impl Ledger {
             .collect::<String>();
 
         let (resolved_project_id, reply_body, status) = match &parsed {
+            TelegramCommand::Start => {
+                let project_count = self.list_projects().map(|v| v.len()).unwrap_or(0);
+                let emp_count = self.list_employees().map(|v| v.len()).unwrap_or(0);
+                (
+                    None,
+                    format!(
+                        "안녕하십니까, 대표님! 조사병단 V2 지휘소 총괄 엘빈입니다.\n현재 프로젝트 {project_count}개, 병단 대원 {emp_count}명이 대기 중입니다.\n\n편하게 자연어로 질문하거나 지시해 주세요.\n(빠른 조회 명령: /projects, /summary <id>, /runs <id>, /probe)"
+                    ),
+                    "processed",
+                )
+            }
             TelegramCommand::Projects => {
                 let projects = self.list_projects()?;
                 if projects.is_empty() {
@@ -408,11 +444,24 @@ impl Ledger {
                     "processed",
                 )
             }
+            TelegramCommand::NaturalChat(user_text) => {
+                if enable_live_ai_chat {
+                    let (reply, chat_status) =
+                        self.answer_natural_telegram_chat(&input.chat_id, user_text);
+                    (None, reply, chat_status)
+                } else {
+                    (
+                        None,
+                        "자연어 대화는 실시간 텔레그램 데몬에서 엘빈 AI가 응답합니다. (즉시 명령: /projects, /summary <project_id>, /probe)".to_string(),
+                        "processed",
+                    )
+                }
+            }
             TelegramCommand::Unknown(_) => (
                 parsed
                     .project_id()
                     .and_then(|pid| self.get_project(pid).ok().flatten().map(|p| p.id)),
-                "지원 명령: /projects, /summary <project_id>, /goal <project_id>, /runs <project_id>, /logs <project_id>, /assign <project_id> <employee_id>, /handover <run_id> <employee_id>, /probe".to_string(),
+                "지원 명령: /start, /projects, /summary <project_id>, /goal <project_id>, /runs <project_id>, /logs <project_id>, /assign <project_id> <employee_id>, /handover <run_id> <employee_id>, /probe\n일반 대화는 슬래시(/) 없이 편하게 자연어로 말씀해 주세요.".to_string(),
                 "ask_user",
             ),
         };
@@ -621,6 +670,155 @@ impl Ledger {
             .optional()?)
     }
 
+    fn answer_natural_telegram_chat(
+        &self,
+        chat_id: &str,
+        user_text: &str,
+    ) -> (String, &'static str) {
+        let (provider_id, model_id, effort) = self
+            .get_employee("elvin")
+            .ok()
+            .flatten()
+            .map(|e| {
+                (
+                    e.default_provider,
+                    e.default_model_id,
+                    e.default_reasoning_effort,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "inferhub".to_string(),
+                    "deepseek-v4.1-flash".to_string(),
+                    "medium".to_string(),
+                )
+            });
+
+        let adapter = match resolve_provider(&provider_id, &model_id) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    format!(
+                        "엘빈 AI 설정을 불러올 수 없습니다 ({provider_id}/{model_id}): {err}\n지휘소 웹(병단 명부)에서 엘빈 모델을 확인해 주세요."
+                    ),
+                    "blocked",
+                );
+            }
+        };
+
+        let projects = self.list_projects().unwrap_or_default();
+        let project_lines: Vec<String> = projects
+            .iter()
+            .take(20)
+            .map(|p| {
+                let goal = self
+                    .get_active_goal(&p.id)
+                    .ok()
+                    .map(|g| g.objective)
+                    .unwrap_or_else(|| "-".to_string());
+                format!("- {} ({}): {}", p.name, p.id, goal)
+            })
+            .collect();
+
+        let employees = self.list_employees().unwrap_or_default();
+        let emp_lines: Vec<String> = employees
+            .iter()
+            .take(20)
+            .map(|e| {
+                format!(
+                    "- {} ({}): {}/{} [{}]",
+                    e.display_name, e.id, e.default_provider, e.default_model_id, e.availability
+                )
+            })
+            .collect();
+
+        let mut history_lines = Vec::new();
+        if let Ok(mut stmt) = self.conn().prepare(
+            "SELECT m.redacted_summary, o.body_text
+             FROM telegram_messages m
+             JOIN telegram_outbox o ON o.inbound_message_id = m.id
+             WHERE m.chat_id = ?1 AND m.command_name = 'chat'
+             ORDER BY m.created_at DESC LIMIT 4",
+        ) {
+            if let Ok(rows) = stmt.query_map([chat_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                let mut pairs: Vec<(String, String)> = rows.flatten().collect();
+                pairs.reverse();
+                for (q, a) in pairs {
+                    let short_a: String = a.chars().take(240).collect();
+                    history_lines.push(format!("대표님: {q}\n엘빈: {short_a}"));
+                }
+            }
+        }
+
+        let system_prompt = "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램 개인방에서 자연어로 대화 중입니다.\n\
+규칙:\n\
+1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주 3~6줄).\n\
+2. 프로젝트, 직원, 모델 현황은 반드시 아래 제공된 실시간 V2 장부 데이터만 근거로 말하고, 장부에 없는 사실은 추측하지 마세요.\n\
+3. 복잡한 개발 용어는 비개발자인 대표님이 바로 이해할 수 있게 쉬운 일상 비유로 설명하세요.\n\
+4. 마크다운 기호를 과도하게 쓰지 말고 텔레그램에서 읽기 편한 일반 텍스트로 답하세요.";
+
+        let user_prompt = format!(
+            "[실시간 V2 지휘소 장부]\n\
+프로젝트 ({}):\n{}\n\n\
+병단 직원 ({}):\n{}\n\n\
+최근 대화:\n{}\n\n\
+[대표님 새 메시지]\n{}",
+            projects.len(),
+            if project_lines.is_empty() {
+                "(없음)".to_string()
+            } else {
+                project_lines.join("\n")
+            },
+            employees.len(),
+            if emp_lines.is_empty() {
+                "(없음)".to_string()
+            } else {
+                emp_lines.join("\n")
+            },
+            if history_lines.is_empty() {
+                "(첫 대화)".to_string()
+            } else {
+                history_lines.join("\n---\n")
+            },
+            user_text
+        );
+
+        let req = ModelRequest {
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            system_prompt: system_prompt.to_string(),
+            user_prompt,
+            frozen_packet_hash: hash_text(&format!("tg-chat|{chat_id}|{user_text}")),
+            timeout_seconds: 60,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "actor": "elvin",
+                "channel": "telegram_chat",
+                "reasoning_effort": effort,
+            }),
+        };
+
+        let resp = adapter.complete(&req);
+        if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
+            let trimmed: String = resp.text.trim().chars().take(3800).collect();
+            (trimmed, "processed")
+        } else {
+            let reason = resp
+                .error_message
+                .as_deref()
+                .and_then(redact_diagnostic_text)
+                .unwrap_or_else(|| "모델 응답을 받지 못했습니다".to_string());
+            (
+                format!(
+                    "엘빈 AI({provider_id}/{model_id}) 호출이 일시 실패했습니다: {reason}\n지휘소 웹(병단 명부)에서 엘빈 모델을 Claude/Gemini/DeepSeek 등으로 바꾸면 즉시 반영됩니다. (/projects 등 명령어는 계속 동작합니다)"
+                ),
+                "blocked",
+            )
+        }
+    }
+
     fn get_telegram_outbox_by_inbound(
         &self,
         inbound_id: &str,
@@ -720,7 +918,7 @@ impl Ledger {
                 continue;
             };
 
-            let report = self.ingest_telegram_command(TelegramIngressInput {
+            let report = self.ingest_telegram_live(TelegramIngressInput {
                 chat_id: update.chat_id.clone(),
                 origin_message_id: update.message_id.clone(),
                 actor: update.actor.clone(),
@@ -1511,5 +1709,37 @@ mod tests {
         assert_eq!(reports[0].dispatched_sent, 1);
         assert_eq!(reports[1].updates_fetched, 0);
         assert_eq!(reports[1].dispatched_sent, 0);
+    }
+
+    #[test]
+    fn telegram_parses_start_and_natural_language_chat() {
+        assert_eq!(TelegramCommand::parse("/start"), TelegramCommand::Start);
+        assert_eq!(
+            TelegramCommand::parse("안녕? 셀프배포 어때?"),
+            TelegramCommand::NaturalChat("안녕? 셀프배포 어때?".to_string())
+        );
+
+        let mut ledger = seeded_ledger();
+        let start_rep = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".to_string(),
+                origin_message_id: "701".to_string(),
+                actor: "@commander".to_string(),
+                text: "/start".to_string(),
+            })
+            .expect("start");
+        assert_eq!(start_rep.message.status, "processed");
+        assert!(start_rep.outbox.body_text.contains("엘빈"));
+
+        let chat_rep = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".to_string(),
+                origin_message_id: "702".to_string(),
+                actor: "@commander".to_string(),
+                text: "안녕?".to_string(),
+            })
+            .expect("chat");
+        assert_eq!(chat_rep.message.command_name, "chat");
+        assert_eq!(chat_rep.message.status, "processed");
     }
 }
