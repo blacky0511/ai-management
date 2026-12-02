@@ -57,6 +57,48 @@
     return `<span class="badge badge-info">• ${esc(s)}</span>`;
   }
 
+  const PROVIDER_OPTIONS = [
+    { id: "openai-codex", label: "openai-codex (Codex CLI · GPT)" },
+    { id: "claude-cli", label: "claude-cli (Claude Code CLI)" },
+    { id: "gemini-cli", label: "gemini-cli (Gemini CLI)" },
+    { id: "inferhub", label: "inferhub (DeepSeek / Kimi)" },
+    { id: "fixture", label: "fixture (로컬 테스트)" },
+  ];
+
+  const MODEL_PRESETS = [
+    "gpt-6.1-sol",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-haiku-4-5",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-3-pro",
+    "deepseek-v4.1-flash",
+    "deepseek-reasoner",
+    "kimi-k3.1-pro",
+    "fixture-model",
+  ];
+
+  function providerOptionsHtml(selected, allowEmpty = false) {
+    const opts = allowEmpty
+      ? [`<option value="" ${!selected ? "selected" : ""}>직원 기본값 유지</option>`]
+      : [];
+    const known = PROVIDER_OPTIONS.some((p) => p.id === selected);
+    for (const p of PROVIDER_OPTIONS) {
+      opts.push(`<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(p.label)}</option>`);
+    }
+    if (selected && !known) {
+      opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  function modelPresetsDatalistHtml() {
+    return `<datalist id="v2ModelPresets">${MODEL_PRESETS.map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist>`;
+  }
+
   function csvList(raw) {
     return String(raw || "")
       .split(",")
@@ -379,17 +421,16 @@
               <div class="form-field">
                 <label for="empProvider">기본 Provider</label>
                 <select id="empProvider">
-                  <option value="openai-codex">openai-codex</option>
-                  <option value="inferhub">inferhub</option>
-                  <option value="fixture">fixture</option>
+                  ${providerOptionsHtml("openai-codex")}
                 </select>
               </div>
-              <div class="form-field"><label for="empModel">기본 모델 ID *</label><input id="empModel" required value="gpt-6.1-sol"></div>
+              <div class="form-field"><label for="empModel">기본 모델 ID *</label><input id="empModel" list="v2ModelPresets" required value="gpt-6.1-sol"></div>
               <div class="form-field">
                 <label for="empReason">추론 강도</label>
                 <select id="empReason"><option value="medium">medium</option><option value="high">high</option><option value="low">low</option><option value="standard">standard</option></select>
               </div>
             </div>
+            ${modelPresetsDatalistHtml()}
             <div class="form-field"><label for="empCaps">역량 (쉼표 구분)</label><input id="empCaps" value="rust,backend,testing"></div>
             <button class="btn btn-brass" type="submit">직원 등록</button>
           </form>
@@ -409,8 +450,8 @@
               </div>
             </div>
             <div class="form-row">
-              <div class="form-field"><label for="assignProv">Provider Override (선택)</label><input id="assignProv" placeholder="비우면 직원 기본값"></div>
-              <div class="form-field"><label for="assignModel">Model Override (선택)</label><input id="assignModel" placeholder="예: deepseek-v4.1-flash"></div>
+              <div class="form-field"><label for="assignProv">Provider Override (선택)</label><select id="assignProv">${providerOptionsHtml("", true)}</select></div>
+              <div class="form-field"><label for="assignModel">Model Override (선택)</label><input id="assignModel" list="v2ModelPresets" placeholder="예: claude-sonnet-4-6, gemini-2.5-pro"></div>
               <div class="form-field"><label for="assignScope">허용 Scope</label><input id="assignScope" value="v2/**"></div>
             </div>
             <button class="btn" type="submit">배정 저장</button>
@@ -426,18 +467,32 @@
 
       <div class="grid" style="margin-top:1rem;">
         <article class="card">
-          <h2>병단 명부 & 기본 모델 설정 (${emps.length})</h2>
-          <div class="list">${emps.map((e) => `<div class="row-item">
+          <div class="row-header" style="margin-bottom:0.5rem;">
+            <h2>병단 명부 & 모델 자유 교체 (${emps.length})</h2>
+            <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명(엘빈·리바이·한지) 자동 등록</button>
+          </div>
+          <p class="card-meta">Codex · Claude · Gemini · DeepSeek 중 원하는 Provider와 최신 모델 ID로 언제든 갈아끼울 수 있습니다.</p>
+          <div class="list">${emps.map((e) => {
+            const isLead = ["elvin", "levi", "hange"].includes(e.id);
+            return `<div class="row-item" style="${isLead ? "border-left:4px solid #b58d3d;" : ""}">
             <div class="row-header">
-              <strong>${esc(e.display_name)} (${esc(e.id)})</strong>
+              <strong>${isLead ? "★ [원탁 팀장] " : ""}${esc(e.display_name)} (${esc(e.id)})</strong>
               <div class="btn-row">${badge(e.availability)}<span class="card-meta">활성 Run ${e.active_run_count} / 누적 ${e.total_run_count}</span></div>
             </div>
             <p class="mono">현재: ${esc(e.default_provider)} / ${esc(e.default_model_id)} (${esc(e.default_reasoning_effort)}) · [${esc((e.capabilities || []).join(", "))}]</p>
-            <details>
+            <details ${isLead ? "open" : ""}>
               <summary>기본 모델 / 상태 변경</summary>
               <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="margin-top:0.45rem;align-items:end;">
-                <div class="form-field"><label>Provider</label><input name="default_provider" value="${esc(e.default_provider)}"></div>
-                <div class="form-field"><label>Model ID</label><input name="default_model_id" value="${esc(e.default_model_id)}"></div>
+                <div class="form-field"><label>Provider</label><select name="default_provider">${providerOptionsHtml(e.default_provider)}</select></div>
+                <div class="form-field"><label>Model ID</label><input name="default_model_id" list="v2ModelPresets" value="${esc(e.default_model_id)}"></div>
+                <div class="form-field"><label>추론 강도</label>
+                  <select name="default_reasoning_effort">
+                    <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>high</option>
+                    <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>medium</option>
+                    <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>low</option>
+                    <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>standard</option>
+                  </select>
+                </div>
                 <div class="form-field"><label>상태</label>
                   <select name="availability">
                     <option value="available" ${e.availability === "available" ? "selected" : ""}>available</option>
@@ -445,10 +500,11 @@
                     <option value="paused" ${e.availability === "paused" ? "selected" : ""}>paused</option>
                   </select>
                 </div>
-                <button class="btn btn-sm" type="submit">변경 저장</button>
+                <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
               </form>
             </details>
-          </div>`).join("")}</div>
+          </div>`;
+          }).join("")}</div>
         </article>
 
         <article class="card">
@@ -660,12 +716,19 @@
     els.viewHost.innerHTML = `
       <div class="grid">
         <article class="card">
-          <h2>동결 Provider & 실시간 Model Probe</h2>
-          <p class="card-meta">기준 거점: <strong>시안 2 (${esc(settings.default_concept || "shiganshina")})</strong> · 자동 fallback 없음 · 실패 시 fail-closed</p>
-          <div class="list">${(settings.readiness || []).map((r) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(r.provider_id)} (${esc(r.requested_model_id || "unconfirmed")})</strong>${badge(r.status)}</div>
-            <p class="card-meta">${esc(r.message || "OK")}</p>
+          <h2>4대 AI 두뇌 상태 (Codex · Claude · Gemini · DeepSeek)</h2>
+          <p class="card-meta">기준 거점: <strong>시안 2 (${esc(settings.default_concept || "shiganshina")})</strong> · 팀장·직원별 모델을 병단 명부에서 자유롭게 교체 가능 · 실패 시 fail-closed</p>
+          <div class="list">${(settings.provider_catalog || []).map((c) => `<div class="row-item">
+            <div class="row-header"><strong>${esc(c.label)} (${esc(c.provider_id)})</strong>${badge(c.readiness?.status || "blocked")}</div>
+            <p class="card-meta">${esc(c.readiness?.message || "준비 완료")}</p>
+            <p class="mono">추천 모델: ${esc((c.recommended_models || []).join(", "))}</p>
           </div>`).join("")}</div>
+
+          ${(settings.council_leads || []).length ? `<hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
+          <h3>현재 원탁 팀장 배정 모델</h3>
+          <div class="list">${settings.council_leads.map((l) => `<div class="row-item">
+            <div class="row-header"><strong>${esc(l.display_name)} (${esc(l.id)})</strong><span class="mono">${esc(l.default_provider)} / ${esc(l.default_model_id)}</span></div>
+          </div>`).join("")}</div>` : ""}
 
           <div class="btn-row" style="margin-top:0.75rem;">
             <button class="btn btn-brass" type="button" data-run-probe="all">전체 Probe 실행</button>
@@ -764,6 +827,12 @@
     const btn = e.target.closest("button");
     if (!btn) return;
     try {
+      if (btn.id === "seedCouncilLeadsBtn") {
+        await api("/api/v1/employees/seed-council", { method: "POST", body: "{}" });
+        showToast("팀장 3명(엘빈·리바이·한지) 명부 등록 완료!");
+        await renderRoster();
+        return;
+      }
       if (btn.dataset.goto) {
         switchView(btn.dataset.goto);
         return;
@@ -987,6 +1056,7 @@
           body: JSON.stringify({
             default_provider: fd.get("default_provider"),
             default_model_id: fd.get("default_model_id"),
+            default_reasoning_effort: fd.get("default_reasoning_effort"),
             availability: fd.get("availability"),
             actor: "operator",
           }),

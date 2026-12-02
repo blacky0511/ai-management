@@ -171,13 +171,13 @@ impl WorkerExecutor for ProviderContractTestWorker {
 /// Phase 3 (Gate D) live/provider-backed WorkerExecutor.
 /// Uses `ExecutionMode::WorkerExecution` bound strictly to the isolated `worktree_dir`,
 /// enforces layered `TimeoutPolicy`, and performs zero auto-retry or model fallback.
-pub struct ProviderWorkerExecutor<'a, P: ModelProvider> {
+pub struct ProviderWorkerExecutor<'a, P: ModelProvider + ?Sized> {
     pub provider: &'a P,
     pub task_instruction: String,
     pub timeout_overrides: TimeoutOverrides,
 }
 
-impl<'a, P: ModelProvider> ProviderWorkerExecutor<'a, P> {
+impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
     pub fn new(provider: &'a P, task_instruction: impl Into<String>) -> Self {
         Self {
             provider,
@@ -187,7 +187,7 @@ impl<'a, P: ModelProvider> ProviderWorkerExecutor<'a, P> {
     }
 }
 
-impl<P: ModelProvider> WorkerExecutor for ProviderWorkerExecutor<'_, P> {
+impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P> {
     fn execute(
         &self,
         worktree_dir: &Path,

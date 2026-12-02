@@ -9,13 +9,16 @@ use crate::core::{
     ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
     GoalRevisionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
 };
-use crate::council::run_live_council_dry_run;
+use crate::council::run_dynamic_live_council;
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
 use crate::memory::{ExplicitMemoryInput, MemoryReviseInput};
 use crate::probe::{run_all as run_all_probes, run_selected as run_selected_probe, ProbeSelection};
 use crate::providers::{
-    codex::CodexExecAdapter, inferhub::InferHubAdapter, ModelProvider, TimeoutPolicy,
+    cli_agents::{ClaudeCliAdapter, GeminiCliAdapter},
+    codex::CodexExecAdapter,
+    inferhub::InferHubAdapter,
+    provider_catalog, resolve_provider, ModelProvider, TimeoutPolicy,
 };
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -767,10 +770,14 @@ fn dispatch_api(
             Ok(HttpResponse::json(200, &json!(enriched)))
         }
         ("POST", ["api", "v1", "tasks", task_id, "council", "dry-run"]) => {
-            let elvin = CodexExecAdapter::from_env();
-            let levi = InferHubAdapter::deepseek_from_env();
-            let hange = InferHubAdapter::kimi_from_env();
-            let report = run_live_council_dry_run(ledger, task_id, &elvin, &levi, &hange)?;
+            let (elvin, levi, hange) = resolve_council_providers_from_ledger(ledger)?;
+            let report = run_dynamic_live_council(
+                ledger,
+                task_id,
+                elvin.as_ref(),
+                levi.as_ref(),
+                hange.as_ref(),
+            )?;
             Ok(HttpResponse::json(200, &json!(report)))
         }
         ("POST", ["api", "v1", "tasks", task_id, "council"]) => {
@@ -785,16 +792,27 @@ fn dispatch_api(
                     Ok(HttpResponse::json(200, &json!(session)))
                 }
                 "live" => {
-                    let elvin = CodexExecAdapter::from_env();
-                    let levi = InferHubAdapter::deepseek_from_env();
-                    let hange = InferHubAdapter::kimi_from_env();
-                    let report = run_live_council_dry_run(ledger, task_id, &elvin, &levi, &hange)?;
+                    let (elvin, levi, hange) = resolve_council_providers_from_ledger(ledger)?;
+                    let report = run_dynamic_live_council(
+                        ledger,
+                        task_id,
+                        elvin.as_ref(),
+                        levi.as_ref(),
+                        hange.as_ref(),
+                    )?;
                     Ok(HttpResponse::json(200, &json!(report)))
                 }
                 other => Err(CoreError::InvalidState(format!(
                     "unsupported council mode {other} (use agree, disagree, or live)"
                 ))),
             }
+        }
+        ("GET", ["api", "v1", "providers", "catalog"]) => {
+            Ok(HttpResponse::json(200, &json!(provider_catalog())))
+        }
+        ("POST", ["api", "v1", "employees", "seed-council"]) => {
+            let leads = ledger.ensure_council_leads_seeded()?;
+            Ok(HttpResponse::json(200, &json!(leads)))
         }
         ("GET", ["api", "v1", "employees"]) => {
             let employees = ledger.list_employees()?;
@@ -910,19 +928,38 @@ fn dispatch_api(
                 "deterministic" => {
                     execute_single_worker_run(ledger, &req, &ProviderContractTestWorker)?
                 }
-                "codex" => {
-                    let codex = CodexExecAdapter::from_env();
+                "provider" | "auto" | "codex" | "openai-codex" | "claude" | "claude-cli"
+                | "gemini" | "gemini-cli" | "deepseek" | "inferhub" => {
+                    let (emp_provider, emp_model) = req
+                        .employee_id
+                        .as_deref()
+                        .and_then(|id| ledger.get_employee(id).ok().flatten())
+                        .map(|e| (e.default_provider, e.default_model_id))
+                        .unwrap_or_else(|| {
+                            ("openai-codex".to_string(), "gpt-6.1-sol".to_string())
+                        });
+                    let chosen_provider = if matches!(
+                        parsed.executor.to_ascii_lowercase().as_str(),
+                        "provider" | "auto"
+                    ) {
+                        req.provider_override.clone().unwrap_or(emp_provider)
+                    } else {
+                        parsed.executor.clone()
+                    };
+                    let chosen_model = req.model_override.clone().unwrap_or(emp_model);
+                    let adapter = resolve_provider(&chosen_provider, &chosen_model)
+                        .map_err(CoreError::InvalidState)?;
                     let instruction = if parsed.instruction.trim().is_empty() {
                         "Complete the approved task strictly inside v2/**.".to_string()
                     } else {
                         parsed.instruction
                     };
-                    let executor = ProviderWorkerExecutor::new(&codex, instruction);
+                    let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction);
                     execute_single_worker_run(ledger, &req, &executor)?
                 }
                 other => {
                     return Err(CoreError::InvalidState(format!(
-                        "unsupported executor {other} (use deterministic or codex)"
+                        "unsupported executor {other} (use deterministic, provider, codex, claude, gemini, or deepseek)"
                     )))
                 }
             };
@@ -1139,10 +1176,18 @@ fn dispatch_api(
         }
         ("GET", ["api", "v1", "settings"]) => {
             let readiness = vec![
-                CodexExecAdapter::from_env().readiness(),
+                CodexExecAdapter::from_env_with_model("gpt-6.1-sol").readiness(),
+                ClaudeCliAdapter::claude_from_env().readiness(),
+                GeminiCliAdapter::gemini_from_env().readiness(),
                 InferHubAdapter::deepseek_from_env().readiness(),
                 InferHubAdapter::kimi_from_env().readiness(),
             ];
+            let catalog = provider_catalog();
+            let council_leads: Vec<Value> = ["elvin", "levi", "hange"]
+                .iter()
+                .filter_map(|id| ledger.get_employee(id).ok().flatten())
+                .map(|emp| json!(emp))
+                .collect();
             let policy = TimeoutPolicy::default();
             let outbox = ledger.list_telegram_outbox(20)?;
             let telegram_cfg = TelegramBotConfig::from_env();
@@ -1153,6 +1198,8 @@ fn dispatch_api(
                 &json!({
                     "default_concept": "shiganshina",
                     "readiness": readiness,
+                    "provider_catalog": catalog,
+                    "council_leads": council_leads,
                     "timeout_defaults_seconds": {
                         "elvin_gpt_6_1_sol": policy.resolve("openai-codex", Some("gpt-6.1-sol"), &Default::default()),
                         "levi_deepseek_v4_1_flash": policy.resolve("inferhub", Some("deepseek-v4.1-flash"), &Default::default()),
@@ -1169,6 +1216,29 @@ fn dispatch_api(
             format!("unknown API route {path}"),
         )),
     }
+}
+
+type CouncilProviderTriplet = (
+    Box<dyn ModelProvider>,
+    Box<dyn ModelProvider>,
+    Box<dyn ModelProvider>,
+);
+
+fn resolve_council_providers_from_ledger(ledger: &Ledger) -> CoreResult<CouncilProviderTriplet> {
+    let pick = |id: &str,
+                fallback_provider: &str,
+                fallback_model: &str|
+     -> CoreResult<Box<dyn ModelProvider>> {
+        let (provider_id, model_id) = match ledger.get_employee(id)? {
+            Some(emp) => (emp.default_provider, emp.default_model_id),
+            None => (fallback_provider.to_string(), fallback_model.to_string()),
+        };
+        resolve_provider(&provider_id, &model_id).map_err(CoreError::InvalidState)
+    };
+    let elvin = pick("elvin", "openai-codex", "gpt-6.1-sol")?;
+    let levi = pick("levi", "claude-cli", "claude-sonnet-4-6")?;
+    let hange = pick("hange", "inferhub", "deepseek-v4.1-flash")?;
+    Ok((elvin, levi, hange))
 }
 
 fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> {
@@ -1622,5 +1692,63 @@ mod tests {
         // Local loopback request (allow_loopback_bypass = true) succeeds with 200 without token
         let local_resp = route_request_with_auth(&mut ledger, &req, token, true);
         assert_eq!(local_resp.status, 200);
+    }
+
+    #[test]
+    fn council_leads_can_be_seeded_and_switched_across_all_four_providers() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let token = "test-token";
+
+        // Catalog must expose Codex, Claude, Gemini, and DeepSeek/InferHub
+        let cat_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/providers/catalog", Some(token), &[]),
+            token,
+        );
+        assert_eq!(cat_resp.status, 200);
+        let catalog: Value = serde_json::from_slice(&cat_resp.body).expect("catalog");
+        let ids: Vec<&str> = catalog
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|e| e["provider_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"openai-codex"));
+        assert!(ids.contains(&"claude-cli"));
+        assert!(ids.contains(&"gemini-cli"));
+        assert!(ids.contains(&"inferhub"));
+
+        // Seed Elvin, Levi, Hange into employees roster
+        let seed_resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/employees/seed-council", Some(token), b"{}"),
+            token,
+        );
+        assert_eq!(seed_resp.status, 200);
+        let leads: Value = serde_json::from_slice(&seed_resp.body).expect("leads");
+        assert_eq!(leads.as_array().expect("leads arr").len(), 3);
+
+        // Reassign Hange to Gemini CLI freely
+        let upd_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/employees/hange/update",
+                Some(token),
+                br#"{"default_provider":"gemini-cli","default_model_id":"gemini-2.5-pro","actor":"operator"}"#,
+            ),
+            token,
+        );
+        assert_eq!(upd_resp.status, 200);
+        let hange: Value = serde_json::from_slice(&upd_resp.body).expect("hange");
+        assert_eq!(hange["default_provider"], "gemini-cli");
+        assert_eq!(hange["default_model_id"], "gemini-2.5-pro");
+
+        // Dynamic council resolver picks up the updated provider/model without error
+        let (elvin, levi, hange_p) = resolve_council_providers_from_ledger(&ledger).expect("res");
+        assert_eq!(elvin.provider_id(), "openai-codex");
+        assert_eq!(levi.provider_id(), "claude-cli");
+        assert_eq!(hange_p.provider_id(), "gemini-cli");
+        assert_eq!(hange_p.model_id(), Some("gemini-2.5-pro"));
     }
 }

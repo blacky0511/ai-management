@@ -89,6 +89,34 @@ impl InferHubConfig {
         }
     }
 
+    pub fn from_env_with_model(model_id: &str) -> Self {
+        let trimmed = model_id.trim();
+        let kind = if trimmed.to_ascii_lowercase().contains("kimi") {
+            InferHubModel::Kimi
+        } else {
+            InferHubModel::DeepSeek
+        };
+        let resolved_model = if trimmed.is_empty() {
+            first_env(&[kind.model_id_env()])
+        } else {
+            Some(trimmed.to_string())
+        };
+        let profile_model = resolved_model
+            .as_deref()
+            .unwrap_or_else(|| kind.timeout_profile_model_id());
+        let timeout_seconds = resolve_timeout_from_env(PROVIDER_ID, Some(profile_model));
+        Self {
+            base_url: first_env(&["V2_INFERHUB_BASE_URL", "INFERHUB_BASE_URL"]),
+            api_key: first_env(&[
+                "V2_INFERHUB_API_KEY",
+                "INFERHUB_API_KEY",
+                "DSH_INFERHUB_API_KEY",
+            ]),
+            model_id: resolved_model,
+            timeout_seconds,
+        }
+    }
+
     pub fn for_test(
         base_url: Option<String>,
         api_key: Option<String>,
@@ -193,6 +221,19 @@ impl InferHubAdapter<ReqwestTransport> {
         Self::new(
             InferHubModel::Kimi,
             InferHubConfig::from_env(InferHubModel::Kimi),
+            ReqwestTransport,
+        )
+    }
+
+    pub fn from_env_with_model(model_id: &str) -> Self {
+        let kind = if model_id.to_ascii_lowercase().contains("kimi") {
+            InferHubModel::Kimi
+        } else {
+            InferHubModel::DeepSeek
+        };
+        Self::new(
+            kind,
+            InferHubConfig::from_env_with_model(model_id),
             ReqwestTransport,
         )
     }

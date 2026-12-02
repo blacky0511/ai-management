@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod cli_agents;
 pub mod codex;
 pub mod codex_app_server;
 pub mod fixture;
@@ -897,6 +898,104 @@ fn first_positive_u64_env(names: &[&str]) -> Option<u64> {
     first_env(names)
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCatalogEntry {
+    pub provider_id: String,
+    pub label: String,
+    pub transport: String,
+    pub recommended_models: Vec<String>,
+    pub readiness: Readiness,
+}
+
+pub fn normalize_provider_id(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai-codex" | "codex" | "codex-cli" => "openai-codex",
+        "claude-cli" | "claude" | "anthropic-claude" => "claude-cli",
+        "gemini-cli" | "gemini" | "google-gemini" => "gemini-cli",
+        "inferhub" | "deepseek" | "deepseek-api" | "kimi" => "inferhub",
+        "fixture" => "fixture",
+        _ => "unknown",
+    }
+}
+
+pub fn resolve_provider(
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Box<dyn ModelProvider>, String> {
+    match normalize_provider_id(provider_id) {
+        "openai-codex" => Ok(Box::new(codex::CodexExecAdapter::from_env_with_model(
+            model_id,
+        ))),
+        "claude-cli" => Ok(Box::new(
+            cli_agents::ClaudeCliAdapter::claude_from_env_with_model(model_id),
+        )),
+        "gemini-cli" => Ok(Box::new(
+            cli_agents::GeminiCliAdapter::gemini_from_env_with_model(model_id),
+        )),
+        "inferhub" => Ok(Box::new(inferhub::InferHubAdapter::from_env_with_model(
+            model_id,
+        ))),
+        "fixture" => Ok(Box::new(fixture::FixtureProvider)),
+        _ => Err(format!(
+            "unsupported provider `{provider_id}` (supported: openai-codex, claude-cli, gemini-cli, inferhub, fixture)"
+        )),
+    }
+}
+
+pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
+    let codex_adapter = codex::CodexExecAdapter::from_env_with_model("gpt-6.1-sol");
+    let claude_adapter = cli_agents::ClaudeCliAdapter::claude_from_env();
+    let gemini_adapter = cli_agents::GeminiCliAdapter::gemini_from_env();
+    let deepseek_adapter = inferhub::InferHubAdapter::from_env_with_model("deepseek-v4.1-flash");
+
+    vec![
+        ProviderCatalogEntry {
+            provider_id: "openai-codex".to_string(),
+            label: "Codex CLI (GPT 구독)".to_string(),
+            transport: "codex_cli".to_string(),
+            recommended_models: vec![
+                "gpt-6.1-sol".to_string(),
+                "gpt-5.4".to_string(),
+                "gpt-5.3-codex".to_string(),
+            ],
+            readiness: codex_adapter.readiness(),
+        },
+        ProviderCatalogEntry {
+            provider_id: "claude-cli".to_string(),
+            label: "Claude Code CLI (Claude 구독)".to_string(),
+            transport: "claude_cli".to_string(),
+            recommended_models: vec![
+                "claude-sonnet-4-6".to_string(),
+                "claude-opus-4-6".to_string(),
+                "claude-haiku-4-5".to_string(),
+            ],
+            readiness: claude_adapter.readiness(),
+        },
+        ProviderCatalogEntry {
+            provider_id: "gemini-cli".to_string(),
+            label: "Gemini CLI (Gemini 구독)".to_string(),
+            transport: "gemini_cli".to_string(),
+            recommended_models: vec![
+                "gemini-2.5-pro".to_string(),
+                "gemini-2.5-flash".to_string(),
+                "gemini-3-pro".to_string(),
+            ],
+            readiness: gemini_adapter.readiness(),
+        },
+        ProviderCatalogEntry {
+            provider_id: "inferhub".to_string(),
+            label: "DeepSeek / Kimi (InferHub API)".to_string(),
+            transport: "inferhub_http".to_string(),
+            recommended_models: vec![
+                "deepseek-v4.1-flash".to_string(),
+                "deepseek-reasoner".to_string(),
+                "kimi-k3.1-pro".to_string(),
+            ],
+            readiness: deepseek_adapter.readiness(),
+        },
+    ]
 }
 
 #[cfg(test)]

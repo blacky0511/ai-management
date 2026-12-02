@@ -243,6 +243,25 @@ impl CodexConfig {
         }
     }
 
+    pub fn from_env_with_model(model_id: &str) -> Self {
+        let resolved_model = if model_id.trim().is_empty() {
+            first_env(&["V2_CODEX_MODEL_ID"]).or_else(|| Some(TARGET_MODEL_ID.to_string()))
+        } else {
+            Some(model_id.trim().to_string())
+        };
+        let command = first_env(&["V2_CODEX_COMMAND"]).or_else(|| {
+            super::cli_agents::find_executable_in_path(&["codex.exe", "codex.cmd", "codex"])
+        });
+        let timeout_seconds = resolve_timeout_from_env(PROVIDER_ID, resolved_model.as_deref());
+        Self {
+            command,
+            model_id: resolved_model,
+            timeout_seconds,
+            auth_configured: codex_auth_configured(),
+            output_mode: CodexOutputMode::JsonLines,
+        }
+    }
+
     pub fn for_test(command: Option<String>, model_id: Option<String>) -> Self {
         let timeout_seconds = TimeoutPolicy::default().resolve(
             PROVIDER_ID,
@@ -284,6 +303,13 @@ impl CodexAdapter<ProcessRunner> {
     pub fn from_env() -> Self {
         Self {
             config: CodexConfig::from_env(),
+            runner: ProcessRunner,
+        }
+    }
+
+    pub fn from_env_with_model(model_id: &str) -> Self {
+        Self {
+            config: CodexConfig::from_env_with_model(model_id),
             runner: ProcessRunner,
         }
     }

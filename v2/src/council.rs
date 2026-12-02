@@ -364,6 +364,21 @@ pub fn run_live_council_dry_run_with_timeouts(
     )
 }
 
+pub fn run_dynamic_live_council(
+    ledger: &mut Ledger,
+    task_id: &str,
+    elvin: &dyn ModelProvider,
+    levi: &dyn ModelProvider,
+    hange: &dyn ModelProvider,
+) -> CoreResult<LiveCouncilDryRunReport> {
+    let policy = TimeoutPolicy::from_env();
+    let overrides = TimeoutOverrides::from_env();
+    let limits = CouncilContextLimits::default();
+    run_live_council_internal(
+        ledger, task_id, elvin, levi, hange, &policy, &overrides, None, &limits, false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_live_council_dry_run_with_options(
     ledger: &mut Ledger,
@@ -375,6 +390,33 @@ pub fn run_live_council_dry_run_with_options(
     timeout_overrides: &TimeoutOverrides,
     investigation_summary: Option<&str>,
     context_limits: &CouncilContextLimits,
+) -> CoreResult<LiveCouncilDryRunReport> {
+    run_live_council_internal(
+        ledger,
+        task_id,
+        elvin,
+        levi,
+        hange,
+        timeout_policy,
+        timeout_overrides,
+        investigation_summary,
+        context_limits,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_council_internal(
+    ledger: &mut Ledger,
+    task_id: &str,
+    elvin: &dyn ModelProvider,
+    levi: &dyn ModelProvider,
+    hange: &dyn ModelProvider,
+    timeout_policy: &TimeoutPolicy,
+    timeout_overrides: &TimeoutOverrides,
+    investigation_summary: Option<&str>,
+    context_limits: &CouncilContextLimits,
+    strict_frozen_contract: bool,
 ) -> CoreResult<LiveCouncilDryRunReport> {
     let task = ledger
         .get_task(task_id)?
@@ -402,19 +444,55 @@ pub fn run_live_council_dry_run_with_options(
     let mut provider_attempts: Vec<ProviderAttemptAudit> = Vec::new();
     let mut external_provider_calls: usize = 0;
 
-    let elvin_timeout =
-        timeout_policy.resolve(ELVIN_PROVIDER_ID, Some(ELVIN_MODEL_ID), timeout_overrides);
-    let levi_timeout =
-        timeout_policy.resolve(LEVI_PROVIDER_ID, Some(LEVI_MODEL_ID), timeout_overrides);
-    let hange_timeout =
-        timeout_policy.resolve(HANGE_PROVIDER_ID, Some(HANGE_MODEL_ID), timeout_overrides);
+    let elvin_provider_id = if strict_frozen_contract {
+        ELVIN_PROVIDER_ID
+    } else {
+        elvin.provider_id()
+    };
+    let elvin_model_id = if strict_frozen_contract {
+        ELVIN_MODEL_ID
+    } else {
+        elvin.model_id().unwrap_or(ELVIN_MODEL_ID)
+    };
+    let levi_provider_id = if strict_frozen_contract {
+        LEVI_PROVIDER_ID
+    } else {
+        levi.provider_id()
+    };
+    let levi_model_id = if strict_frozen_contract {
+        LEVI_MODEL_ID
+    } else {
+        levi.model_id().unwrap_or(LEVI_MODEL_ID)
+    };
+    let hange_provider_id = if strict_frozen_contract {
+        HANGE_PROVIDER_ID
+    } else {
+        hange.provider_id()
+    };
+    let hange_model_id = if strict_frozen_contract {
+        HANGE_MODEL_ID
+    } else {
+        hange.model_id().unwrap_or(HANGE_MODEL_ID)
+    };
 
-    // 1. Validate fixed provider contracts and readiness before any external call.
-    if let Err((actor, error_type, reason)) = validate_provider_contracts(elvin, levi, hange) {
+    let elvin_timeout =
+        timeout_policy.resolve(elvin_provider_id, Some(elvin_model_id), timeout_overrides);
+    let levi_timeout =
+        timeout_policy.resolve(levi_provider_id, Some(levi_model_id), timeout_overrides);
+    let hange_timeout =
+        timeout_policy.resolve(hange_provider_id, Some(hange_model_id), timeout_overrides);
+
+    // 1. Validate provider contracts/readiness before any external call.
+    let validation = if strict_frozen_contract {
+        validate_provider_contracts(elvin, levi, hange)
+    } else {
+        validate_dynamic_providers(elvin, levi, hange)
+    };
+    if let Err((actor, error_type, reason)) = validation {
         let (provider_id, model_id, timeout_seconds) = match actor {
-            "elvin" => (ELVIN_PROVIDER_ID, ELVIN_MODEL_ID, elvin_timeout),
-            "levi" => (LEVI_PROVIDER_ID, LEVI_MODEL_ID, levi_timeout),
-            _ => (HANGE_PROVIDER_ID, HANGE_MODEL_ID, hange_timeout),
+            "elvin" => (elvin_provider_id, elvin_model_id, elvin_timeout),
+            "levi" => (levi_provider_id, levi_model_id, levi_timeout),
+            _ => (hange_provider_id, hange_model_id, hange_timeout),
         };
         provider_attempts.push(ProviderAttemptAudit {
             actor: actor.to_string(),
@@ -461,8 +539,8 @@ pub fn run_live_council_dry_run_with_options(
     let independent_user = independent_council_user_prompt(&packet_json);
 
     let elvin_request = ModelRequest {
-        provider_id: ELVIN_PROVIDER_ID.to_string(),
-        model_id: ELVIN_MODEL_ID.to_string(),
+        provider_id: elvin_provider_id.to_string(),
+        model_id: elvin_model_id.to_string(),
         system_prompt: independent_system.to_string(),
         user_prompt: independent_user.clone(),
         frozen_packet_hash: packet_hash.clone(),
@@ -532,8 +610,8 @@ pub fn run_live_council_dry_run_with_options(
     });
 
     let levi_request = ModelRequest {
-        provider_id: LEVI_PROVIDER_ID.to_string(),
-        model_id: LEVI_MODEL_ID.to_string(),
+        provider_id: levi_provider_id.to_string(),
+        model_id: levi_model_id.to_string(),
         system_prompt: independent_system.to_string(),
         user_prompt: independent_user.clone(),
         frozen_packet_hash: packet_hash.clone(),
@@ -670,8 +748,8 @@ pub fn run_live_council_dry_run_with_options(
     let hange_system = hange_council_system_prompt();
     let hange_user = hange_council_user_prompt(&hange_input_json);
     let hange_request = ModelRequest {
-        provider_id: HANGE_PROVIDER_ID.to_string(),
-        model_id: HANGE_MODEL_ID.to_string(),
+        provider_id: hange_provider_id.to_string(),
+        model_id: hange_model_id.to_string(),
         system_prompt: hange_system.to_string(),
         user_prompt: hange_user.clone(),
         frozen_packet_hash: packet_hash.clone(),
@@ -750,8 +828,8 @@ pub fn run_live_council_dry_run_with_options(
     let elvin_final_system = elvin_final_decision_system_prompt();
     let elvin_final_user = elvin_final_decision_user_prompt(&elvin_final_input_json);
     let elvin_final_request = ModelRequest {
-        provider_id: ELVIN_PROVIDER_ID.to_string(),
-        model_id: ELVIN_MODEL_ID.to_string(),
+        provider_id: elvin_provider_id.to_string(),
+        model_id: elvin_model_id.to_string(),
         system_prompt: elvin_final_system.to_string(),
         user_prompt: elvin_final_user.clone(),
         frozen_packet_hash: packet_hash.clone(),
@@ -1246,6 +1324,39 @@ fn persist_blocked_session(
         blocked_actor: Some(blocked_actor.to_string()),
         blocked_error_type: Some(blocked_error_type),
     })
+}
+
+fn validate_dynamic_providers(
+    elvin: &dyn ModelProvider,
+    levi: &dyn ModelProvider,
+    hange: &dyn ModelProvider,
+) -> Result<(), (&'static str, ProviderError, String)> {
+    for (actor, provider) in [("elvin", elvin), ("levi", levi), ("hange", hange)] {
+        if provider
+            .model_id()
+            .map(|m| m.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err((
+                actor,
+                ProviderError::UnconfirmedModelId,
+                format!("{actor} has no configured model_id"),
+            ));
+        }
+        let readiness = provider.readiness();
+        if readiness.status != ReadinessStatus::Ready {
+            return Err((
+                actor,
+                readiness
+                    .error_type
+                    .unwrap_or(ProviderError::MissingConfiguration),
+                readiness
+                    .message
+                    .unwrap_or_else(|| format!("{actor} provider is not ready")),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_provider_contracts(

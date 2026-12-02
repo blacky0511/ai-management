@@ -2322,6 +2322,58 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn ensure_council_leads_seeded(&mut self) -> CoreResult<Vec<EmployeeRecord>> {
+        let leads = [
+            EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "엘빈 단장 (원탁 총괄)".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.1-sol".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec![
+                    "council".to_string(),
+                    "lead".to_string(),
+                    "architecture".to_string(),
+                    "decision".to_string(),
+                ],
+                availability: "available".to_string(),
+            },
+            EmployeeInput {
+                employee_id: "levi".to_string(),
+                display_name: "리바이 병장 (원탁 검수)".to_string(),
+                default_provider: "claude-cli".to_string(),
+                default_model_id: "claude-sonnet-4-6".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec![
+                    "council".to_string(),
+                    "lead".to_string(),
+                    "review".to_string(),
+                    "implementation".to_string(),
+                ],
+                availability: "available".to_string(),
+            },
+            EmployeeInput {
+                employee_id: "hange".to_string(),
+                display_name: "한지 분대장 (원탁 중재)".to_string(),
+                default_provider: "inferhub".to_string(),
+                default_model_id: "deepseek-v4.1-flash".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec![
+                    "council".to_string(),
+                    "lead".to_string(),
+                    "research".to_string(),
+                    "arbitration".to_string(),
+                ],
+                availability: "available".to_string(),
+            },
+        ];
+        let mut out = Vec::with_capacity(leads.len());
+        for lead in leads {
+            out.push(self.seed_employee(lead)?);
+        }
+        Ok(out)
+    }
+
     pub fn list_employees(&self) -> CoreResult<Vec<EmployeeRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees ORDER BY created_at, id",

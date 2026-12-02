@@ -1,0 +1,879 @@
+//! Subscription CLI adapters for Claude Code CLI (`claude-cli`) and Gemini CLI (`gemini-cli`).
+//!
+//! Both adapters follow the common `ModelProvider` contract:
+//! - `CouncilReview` executes in an isolated empty temporary directory with no workspace write tools.
+//! - `WorkerExecution` executes inside the isolated Git Worktree path provided via `metadata["working_dir"]`.
+//! - No automatic fallback, no automatic retry, and no raw reasoning or secret retention.
+
+#![allow(dead_code)]
+
+use super::{
+    blocked_readiness, blocked_response, command_basename, failed_response, first_env,
+    ready_readiness, redact_diagnostic_text, resolve_timeout_from_env, success_response,
+    ExecutionMode, ModelProvider, ModelRequest, ModelResponse, ProviderCapability, ProviderError,
+    Readiness, SubprocessDiagnostic, TimeoutOverrides, TimeoutPolicy, Usage,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const CLAUDE_PROVIDER_ID: &str = "claude-cli";
+pub const GEMINI_PROVIDER_ID: &str = "gemini-cli";
+
+pub const DEFAULT_CLAUDE_MODEL_ID: &str = "claude-sonnet-4-6";
+pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-2.5-pro";
+
+const CLI_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "ComSpec",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CONFIG_DIR",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionCliKind {
+    Claude,
+    Gemini,
+}
+
+impl SubscriptionCliKind {
+    pub const fn provider_id(self) -> &'static str {
+        match self {
+            Self::Claude => CLAUDE_PROVIDER_ID,
+            Self::Gemini => GEMINI_PROVIDER_ID,
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code CLI",
+            Self::Gemini => "Gemini CLI",
+        }
+    }
+
+    pub const fn default_model_id(self) -> &'static str {
+        match self {
+            Self::Claude => DEFAULT_CLAUDE_MODEL_ID,
+            Self::Gemini => DEFAULT_GEMINI_MODEL_ID,
+        }
+    }
+
+    pub const fn command_env(self) -> &'static str {
+        match self {
+            Self::Claude => "V2_CLAUDE_COMMAND",
+            Self::Gemini => "V2_GEMINI_COMMAND",
+        }
+    }
+
+    pub const fn model_env(self) -> &'static str {
+        match self {
+            Self::Claude => "V2_CLAUDE_MODEL_ID",
+            Self::Gemini => "V2_GEMINI_MODEL_ID",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliCommandResult {
+    pub exit_success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+pub trait CliProcessRunner: Send + Sync {
+    fn run(
+        &self,
+        command: &str,
+        args: &[String],
+        environment: &HashMap<String, String>,
+        working_dir: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<CliCommandResult, ProviderError>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsCliRunner;
+
+impl CliProcessRunner for OsCliRunner {
+    fn run(
+        &self,
+        command: &str,
+        args: &[String],
+        environment: &HashMap<String, String>,
+        working_dir: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<CliCommandResult, ProviderError> {
+        let mut cmd = if cfg!(windows)
+            && (command.to_ascii_lowercase().ends_with(".cmd")
+                || command.to_ascii_lowercase().ends_with(".bat"))
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(command);
+            c
+        } else {
+            Command::new(command)
+        };
+        cmd.args(args)
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        let child = cmd.spawn().map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                ProviderError::ToolUnavailable
+            } else {
+                ProviderError::ProviderError
+            }
+        })?;
+        collect_child(child, timeout)
+    }
+}
+
+fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult, ProviderError> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || read_pipe(stdout_pipe));
+    let stderr_handle = thread::spawn(move || read_pipe(stderr_pipe));
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(CliCommandResult {
+        exit_success: status.map(|s| s.success()).unwrap_or(false),
+        exit_code: status.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+fn read_pipe<R: Read>(pipe: Option<R>) -> String {
+    let Some(mut reader) = pipe else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = reader.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub fn find_executable_in_path(candidates: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for candidate in candidates {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn discover_cli_command(kind: SubscriptionCliKind) -> Option<String> {
+    if let Some(explicit) = first_env(&[kind.command_env()]) {
+        return Some(explicit);
+    }
+    match kind {
+        SubscriptionCliKind::Claude => {
+            if let Some(found) = find_executable_in_path(&["claude.exe", "claude.cmd", "claude"]) {
+                return Some(found);
+            }
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                let local_bin = PathBuf::from(profile)
+                    .join(".local")
+                    .join("bin")
+                    .join("claude.exe");
+                if local_bin.is_file() {
+                    return Some(local_bin.to_string_lossy().into_owned());
+                }
+            }
+            None
+        }
+        SubscriptionCliKind::Gemini => {
+            find_executable_in_path(&["gemini.exe", "gemini.cmd", "gemini"])
+        }
+    }
+}
+
+pub fn command_exists_on_host(command: &str) -> bool {
+    let path = Path::new(command);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    let lower = command.to_ascii_lowercase();
+    let candidates: Vec<String> =
+        if cfg!(windows) && !lower.ends_with(".exe") && !lower.ends_with(".cmd") {
+            vec![
+                format!("{command}.exe"),
+                format!("{command}.cmd"),
+                format!("{command}.bat"),
+                command.to_string(),
+            ]
+        } else {
+            vec![command.to_string()]
+        };
+    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    find_executable_in_path(&refs).is_some()
+}
+
+pub fn build_cli_args(
+    kind: SubscriptionCliKind,
+    model_id: &str,
+    prompt: &str,
+    execution_mode: ExecutionMode,
+) -> Vec<String> {
+    match kind {
+        SubscriptionCliKind::Claude => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+                "--model".to_string(),
+                model_id.to_string(),
+            ];
+            match execution_mode {
+                ExecutionMode::WorkerExecution => {
+                    args.extend(["--permission-mode".to_string(), "acceptEdits".to_string()]);
+                }
+                ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => {
+                    args.extend(["--tools".to_string(), String::new()]);
+                }
+            }
+            args.push(prompt.to_string());
+            args
+        }
+        SubscriptionCliKind::Gemini => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+                "-m".to_string(),
+                model_id.to_string(),
+            ];
+            if execution_mode == ExecutionMode::WorkerExecution {
+                args.push("--yolo".to_string());
+            }
+            args
+        }
+    }
+}
+
+struct IsolatedTempDir {
+    path: PathBuf,
+}
+
+impl IsolatedTempDir {
+    fn create(prefix: &str) -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("v2-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for IsolatedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionCliConfig {
+    pub kind: SubscriptionCliKind,
+    pub command: Option<String>,
+    pub model_id: Option<String>,
+    pub timeout_seconds: u64,
+    pub verify_command_exists: bool,
+}
+
+impl SubscriptionCliConfig {
+    pub fn from_env(kind: SubscriptionCliKind, override_model_id: Option<&str>) -> Self {
+        let model_id = override_model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| first_env(&[kind.model_env()]))
+            .or_else(|| Some(kind.default_model_id().to_string()));
+        let timeout_seconds = resolve_timeout_from_env(kind.provider_id(), model_id.as_deref());
+        Self {
+            kind,
+            command: discover_cli_command(kind),
+            model_id,
+            timeout_seconds,
+            verify_command_exists: true,
+        }
+    }
+
+    pub fn for_test(
+        kind: SubscriptionCliKind,
+        command: Option<String>,
+        model_id: Option<String>,
+    ) -> Self {
+        let timeout_seconds = TimeoutPolicy::default().resolve(
+            kind.provider_id(),
+            model_id.as_deref(),
+            &TimeoutOverrides::default(),
+        );
+        Self {
+            kind,
+            command,
+            model_id,
+            timeout_seconds,
+            verify_command_exists: false,
+        }
+    }
+}
+
+pub struct SubscriptionCliAdapter<R: CliProcessRunner = OsCliRunner> {
+    config: SubscriptionCliConfig,
+    runner: R,
+}
+
+pub type ClaudeCliAdapter<R = OsCliRunner> = SubscriptionCliAdapter<R>;
+pub type GeminiCliAdapter<R = OsCliRunner> = SubscriptionCliAdapter<R>;
+
+impl SubscriptionCliAdapter<OsCliRunner> {
+    pub fn claude_from_env() -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Claude, None),
+            runner: OsCliRunner,
+        }
+    }
+
+    pub fn claude_from_env_with_model(model_id: &str) -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Claude, Some(model_id)),
+            runner: OsCliRunner,
+        }
+    }
+
+    pub fn gemini_from_env() -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Gemini, None),
+            runner: OsCliRunner,
+        }
+    }
+
+    pub fn gemini_from_env_with_model(model_id: &str) -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Gemini, Some(model_id)),
+            runner: OsCliRunner,
+        }
+    }
+}
+
+impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
+    pub fn with_runner(config: SubscriptionCliConfig, runner: R) -> Self {
+        Self { config, runner }
+    }
+
+    fn build_environment(&self) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        for key in CLI_ENV_ALLOWLIST {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    env.insert((*key).to_string(), value);
+                }
+            }
+        }
+        env
+    }
+}
+
+impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
+    fn provider_id(&self) -> &str {
+        self.config.kind.provider_id()
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        self.config.model_id.as_deref()
+    }
+
+    fn capability(&self) -> ProviderCapability {
+        ProviderCapability {
+            supports_structured_json: true,
+            supports_tools: true,
+            transport: format!("{}_subprocess", self.config.kind.provider_id()),
+        }
+    }
+
+    fn readiness(&self) -> Readiness {
+        let model_id = self.config.model_id.as_deref();
+        let Some(command) = self
+            .config
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            let install_hint = match self.config.kind {
+                SubscriptionCliKind::Claude => {
+                    "claude CLI not found (set V2_CLAUDE_COMMAND or install Claude Code CLI)"
+                }
+                SubscriptionCliKind::Gemini => {
+                    "gemini CLI not found (set V2_GEMINI_COMMAND or install: npm i -g @google/gemini-cli)"
+                }
+            };
+            return blocked_readiness(
+                self.provider_id(),
+                self.config.kind.display_name(),
+                model_id,
+                ProviderError::ToolUnavailable,
+                install_hint,
+            );
+        };
+        if self.config.verify_command_exists && !command_exists_on_host(command) {
+            let msg = format!(
+                "{} executable `{}` does not exist on host",
+                self.config.kind.display_name(),
+                command_basename(command)
+            );
+            return blocked_readiness(
+                self.provider_id(),
+                self.config.kind.display_name(),
+                model_id,
+                ProviderError::ToolUnavailable,
+                &msg,
+            );
+        }
+        if model_id.is_none() {
+            let msg = format!("{} is missing a model_id", self.config.kind.display_name());
+            return blocked_readiness(
+                self.provider_id(),
+                self.config.kind.display_name(),
+                None,
+                ProviderError::UnconfirmedModelId,
+                &msg,
+            );
+        }
+        ready_readiness(
+            self.provider_id(),
+            self.config.kind.display_name(),
+            model_id,
+        )
+    }
+
+    fn complete(&self, request: &ModelRequest) -> ModelResponse {
+        let started = Instant::now();
+        let requested_model_id = if request.model_id.trim().is_empty() {
+            self.config
+                .model_id
+                .as_deref()
+                .unwrap_or(self.config.kind.default_model_id())
+        } else {
+            request.model_id.trim()
+        };
+
+        let ready = self.readiness();
+        if ready.status != super::ReadinessStatus::Ready {
+            return blocked_response(
+                self.provider_id(),
+                requested_model_id,
+                ready.error_type.unwrap_or(ProviderError::ToolUnavailable),
+                ready
+                    .message
+                    .as_deref()
+                    .unwrap_or("CLI provider is not ready"),
+                started.elapsed().as_millis(),
+            );
+        }
+
+        let command = self.config.command.as_deref().unwrap_or("");
+        let prompt = if request.system_prompt.trim().is_empty() {
+            request.user_prompt.clone()
+        } else {
+            format!(
+                "System Instructions:\n{}\n\nUser Task:\n{}",
+                request.system_prompt.trim(),
+                request.user_prompt.trim()
+            )
+        };
+
+        let _isolated_dir: Option<IsolatedTempDir>;
+        let working_dir_buf: Option<PathBuf>;
+        match request.execution_mode {
+            ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => {
+                match IsolatedTempDir::create(self.provider_id()) {
+                    Ok(dir) => {
+                        working_dir_buf = Some(dir.path.clone());
+                        _isolated_dir = Some(dir);
+                    }
+                    Err(_) => {
+                        return failed_response(
+                            self.provider_id(),
+                            requested_model_id,
+                            ProviderError::ProviderError,
+                            "failed to allocate isolated temporary directory",
+                            started.elapsed().as_millis(),
+                        );
+                    }
+                }
+            }
+            ExecutionMode::WorkerExecution => {
+                _isolated_dir = None;
+                working_dir_buf = request
+                    .metadata
+                    .get("working_dir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+            }
+        }
+
+        let args = build_cli_args(
+            self.config.kind,
+            requested_model_id,
+            &prompt,
+            request.execution_mode,
+        );
+        let timeout_secs = if request.timeout_seconds > 0 {
+            request.timeout_seconds
+        } else {
+            self.config.timeout_seconds
+        };
+        let env = self.build_environment();
+        let result = match self.runner.run(
+            command,
+            &args,
+            &env,
+            working_dir_buf.as_deref(),
+            Duration::from_secs(timeout_secs.max(1)),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = format!(
+                    "{} subprocess launch failed",
+                    self.config.kind.display_name()
+                );
+                return failed_response(
+                    self.provider_id(),
+                    requested_model_id,
+                    err,
+                    &msg,
+                    started.elapsed().as_millis(),
+                );
+            }
+        };
+
+        let diag = SubprocessDiagnostic {
+            command_basename: command_basename(command),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            stderr_summary: redact_diagnostic_text(&result.stderr),
+            stdout_summary: redact_diagnostic_text(&result.stdout),
+        };
+
+        if result.timed_out {
+            let msg = format!(
+                "{} timed out after {}s",
+                self.config.kind.display_name(),
+                timeout_secs
+            );
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::Timeout,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return resp;
+        }
+
+        if !result.exit_success {
+            let lower = format!("{}\n{}", result.stderr, result.stdout).to_ascii_lowercase();
+            let err = if lower.contains("unauthorized")
+                || lower.contains("not logged in")
+                || lower.contains("authentication")
+                || lower.contains("login")
+                || lower.contains("api key")
+            {
+                ProviderError::AuthenticationFailed
+            } else if lower.contains("model") && lower.contains("not found") {
+                ProviderError::ModelNotFound
+            } else {
+                ProviderError::ProviderError
+            };
+            let msg = diag
+                .stderr_summary
+                .clone()
+                .or_else(|| diag.stdout_summary.clone())
+                .unwrap_or_else(|| {
+                    format!("{} exited with failure", self.config.kind.display_name())
+                });
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                err,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return resp;
+        }
+
+        let trimmed = result.stdout.trim();
+        if trimmed.is_empty() {
+            let msg = format!("{} returned empty stdout", self.config.kind.display_name());
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::InvalidResponse,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return resp;
+        }
+
+        let (output_text, observed_model_id, request_id, usage) =
+            parse_cli_output(self.config.kind, trimmed);
+        if output_text.trim().is_empty() {
+            let msg = format!(
+                "{} JSON output contained empty text",
+                self.config.kind.display_name()
+            );
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::InvalidResponse,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return resp;
+        }
+
+        let structured_json = serde_json::from_str::<Value>(output_text.trim()).ok();
+        let mut resp = success_response(
+            self.provider_id(),
+            requested_model_id,
+            observed_model_id,
+            output_text,
+            structured_json,
+            request_id,
+            usage,
+            started.elapsed().as_millis(),
+        );
+        resp.diagnostic = Some(diag);
+        resp
+    }
+}
+
+fn parse_cli_output(
+    kind: SubscriptionCliKind,
+    stdout: &str,
+) -> (String, Option<String>, Option<String>, Option<Usage>) {
+    if let Ok(val) = serde_json::from_str::<Value>(stdout) {
+        match kind {
+            SubscriptionCliKind::Claude => {
+                let text = val
+                    .get("result")
+                    .or_else(|| val.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let request_id = val
+                    .get("session_id")
+                    .or_else(|| val.get("uuid"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let observed_model = val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        val.get("modelUsage")
+                            .and_then(Value::as_object)
+                            .and_then(|map| map.keys().next().cloned())
+                    });
+                let usage = Usage::from_json_value(&val);
+                return (text, observed_model, request_id, usage);
+            }
+            SubscriptionCliKind::Gemini => {
+                let text = val
+                    .get("response")
+                    .or_else(|| val.get("text"))
+                    .or_else(|| val.get("result"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let request_id = val
+                    .get("session_id")
+                    .or_else(|| val.get("request_id"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let observed_model = val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let usage = Usage::from_json_value(&val);
+                return (text, observed_model, request_id, usage);
+            }
+        }
+    }
+    (stdout.to_string(), None, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{ModelIdentityStatus, ModelResponseStatus, ReadinessStatus};
+    use serde_json::json;
+
+    struct FakeCliRunner {
+        result: CliCommandResult,
+        seen_args: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeCliRunner {
+        fn new(result: CliCommandResult) -> Self {
+            Self {
+                result,
+                seen_args: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CliProcessRunner for FakeCliRunner {
+        fn run(
+            &self,
+            _command: &str,
+            args: &[String],
+            _environment: &HashMap<String, String>,
+            _working_dir: Option<&Path>,
+            _timeout: Duration,
+        ) -> Result<CliCommandResult, ProviderError> {
+            *self.seen_args.lock().expect("lock args") = args.to_vec();
+            Ok(self.result.clone())
+        }
+    }
+
+    #[test]
+    fn claude_cli_adapter_parses_json_and_restricts_tools_in_council_review() {
+        let runner = FakeCliRunner::new(CliCommandResult {
+            exit_success: true,
+            exit_code: Some(0),
+            stdout: json!({
+                "result": "{\"decision\":\"proceed\"}",
+                "session_id": "claude-sess-1",
+                "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 42 } },
+                "usage": { "input_tokens": 42, "output_tokens": 18, "total_tokens": 60 }
+            })
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        });
+        let adapter = ClaudeCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Claude,
+                Some("claude".to_string()),
+                Some("claude-sonnet-4-6".to_string()),
+            ),
+            runner,
+        );
+        assert_eq!(adapter.readiness().status, ReadinessStatus::Ready);
+
+        let resp = adapter.complete(&ModelRequest {
+            provider_id: CLAUDE_PROVIDER_ID.to_string(),
+            model_id: "claude-sonnet-4-6".to_string(),
+            system_prompt: "Review carefully".to_string(),
+            user_prompt: "Return JSON".to_string(),
+            frozen_packet_hash: "hash-1".to_string(),
+            timeout_seconds: 30,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({}),
+        });
+        assert_eq!(resp.status, ModelResponseStatus::Succeeded);
+        assert_eq!(resp.model_identity_status, ModelIdentityStatus::Verified);
+        assert_eq!(resp.request_id.as_deref(), Some("claude-sess-1"));
+        assert_eq!(resp.text, "{\"decision\":\"proceed\"}");
+
+        let args = adapter.runner.seen_args.lock().expect("args");
+        assert!(args.contains(&"--tools".to_string()));
+        assert!(!args.contains(&"acceptEdits".to_string()));
+    }
+
+    #[test]
+    fn gemini_cli_adapter_uses_yolo_only_in_worker_execution_and_reports_missing_cli() {
+        let missing = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                None,
+                Some("gemini-2.5-pro".to_string()),
+            ),
+            FakeCliRunner::new(CliCommandResult {
+                exit_success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            }),
+        );
+        assert_eq!(missing.readiness().status, ReadinessStatus::Blocked);
+        assert_eq!(
+            missing.readiness().error_type,
+            Some(ProviderError::ToolUnavailable)
+        );
+
+        let council_args = build_cli_args(
+            SubscriptionCliKind::Gemini,
+            "gemini-2.5-pro",
+            "analyze",
+            ExecutionMode::CouncilReview,
+        );
+        assert!(!council_args.contains(&"--yolo".to_string()));
+
+        let worker_args = build_cli_args(
+            SubscriptionCliKind::Gemini,
+            "gemini-2.5-pro",
+            "edit file",
+            ExecutionMode::WorkerExecution,
+        );
+        assert!(worker_args.contains(&"--yolo".to_string()));
+    }
+}

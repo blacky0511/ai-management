@@ -11,7 +11,11 @@ use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignme
 use crate::memory::{AutoMemoryInput, ExplicitMemoryInput, MemoryReviseInput};
 use crate::probe::{run_all, run_selected, strict_exit_code, ProbeSelection};
 use crate::providers::{
-    codex::CodexExecAdapter, fixture::FixtureProvider, inferhub::InferHubAdapter, ModelProvider,
+    cli_agents::{ClaudeCliAdapter, GeminiCliAdapter},
+    codex::CodexExecAdapter,
+    fixture::FixtureProvider,
+    inferhub::InferHubAdapter,
+    provider_catalog, ModelProvider,
 };
 use crate::server::{run_server, ServerConfig};
 use crate::worker::{
@@ -268,6 +272,7 @@ pub struct RunCreateArgs {
 #[derive(Debug, Subcommand)]
 pub enum EmployeeCommand {
     Seed(EmployeeSeedArgs),
+    SeedCouncil,
 }
 
 #[derive(Debug, Args)]
@@ -658,6 +663,7 @@ pub struct EventsListArgs {
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
     Readiness(ProviderReadinessArgs),
+    Catalog,
 }
 
 #[derive(Debug, Args)]
@@ -671,6 +677,8 @@ pub enum ProviderSelectionArg {
     All,
     Fixture,
     Codex,
+    Claude,
+    Gemini,
     Deepseek,
     Kimi,
 }
@@ -807,6 +815,10 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     availability: args.availability,
                 })?;
                 print_json(&record)?;
+            }
+            EmployeeCommand::SeedCouncil => {
+                let leads = ledger.ensure_council_leads_seeded()?;
+                print_json(&leads)?;
             }
         },
         Commands::Worker { command } => match command {
@@ -1097,7 +1109,13 @@ fn run_provider(command: &ProviderCommand) -> CoreResult<i32> {
                 readiness.push(FixtureProvider.readiness());
             }
             if all || matches!(args.only, ProviderSelectionArg::Codex) {
-                readiness.push(CodexExecAdapter::from_env().readiness());
+                readiness.push(CodexExecAdapter::from_env_with_model("gpt-6.1-sol").readiness());
+            }
+            if all || matches!(args.only, ProviderSelectionArg::Claude) {
+                readiness.push(ClaudeCliAdapter::claude_from_env().readiness());
+            }
+            if all || matches!(args.only, ProviderSelectionArg::Gemini) {
+                readiness.push(GeminiCliAdapter::gemini_from_env().readiness());
             }
             if all || matches!(args.only, ProviderSelectionArg::Deepseek) {
                 readiness.push(InferHubAdapter::deepseek_from_env().readiness());
@@ -1106,6 +1124,9 @@ fn run_provider(command: &ProviderCommand) -> CoreResult<i32> {
                 readiness.push(InferHubAdapter::kimi_from_env().readiness());
             }
             print_json(&readiness)?;
+        }
+        ProviderCommand::Catalog => {
+            print_json(&provider_catalog())?;
         }
     }
     Ok(0)
