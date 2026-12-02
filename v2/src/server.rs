@@ -4,6 +4,8 @@
 //! offline-locked. Design code (`v2/assets/**`) never calls business logic directly — all reads
 //! and mutations pass through authenticated `/api/v1/**` endpoints.
 
+use crate::attachments;
+use crate::limits;
 use crate::channels::{ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput};
 use crate::core::{
     ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
@@ -65,6 +67,8 @@ const BG_STAGE_VILLAGE: &[u8] = include_bytes!("../assets/sprites/bg-village.web
 const BG_STAGE_BATTLE: &[u8] = include_bytes!("../assets/sprites/bg-battle.webp");
 const CAST_ATLAS: &[u8] = include_bytes!("../assets/sprites/cast.webp");
 const TITAN_ATLAS: &[u8] = include_bytes!("../assets/sprites/titans.webp");
+const FONT_MARUBURI_REGULAR: &[u8] = include_bytes!("../assets/fonts/MaruBuri-Regular.woff2");
+const FONT_MARUBURI_BOLD: &[u8] = include_bytes!("../assets/fonts/MaruBuri-Bold.woff2");
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -498,11 +502,79 @@ fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
     };
-    let mut ledger = Ledger::open(&config.db_path)?;
     let allow_loopback_bypass = peer_is_loopback && config.local_auto_auth;
+    let authorized = allow_loopback_bypass || is_authorized(&req, &config.api_token);
+    if let Some(resp) = handle_attachment_request(&req, &config.db_path, authorized) {
+        write_http_response(&mut stream, &resp)?;
+        return Ok(());
+    }
+    let mut ledger = Ledger::open(&config.db_path)?;
     let resp = route_request_with_auth(&mut ledger, &req, &config.api_token, allow_loopback_bypass);
     write_http_response(&mut stream, &resp)?;
     Ok(())
+}
+
+/// 첨부 파일 올리기·내려받기. 원장을 쓰지 않고 DB 옆 폴더에 파일로 둔다 (`attachments.rs`).
+///   POST /api/v1/attachments?name=<파일명>   본문 = 파일 내용 그대로
+///   GET  /api/v1/attachments/<id>/<파일명>
+/// 이 주소가 아니면 `None` 을 돌려 평소 경로로 넘긴다.
+pub fn handle_attachment_request(
+    req: &HttpRequest,
+    db_path: &std::path::Path,
+    authorized: bool,
+) -> Option<HttpResponse> {
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let resp = match (req.method.as_str(), segs.as_slice()) {
+        ("POST", ["api", "v1", "attachments"]) => {
+            if !authorized {
+                return Some(HttpResponse::error(401, "missing or invalid bearer token"));
+            }
+            if req.headers.contains_key(BODY_TOO_LARGE_HEADER) {
+                return Some(HttpResponse::error(
+                    400,
+                    format!(
+                        "파일이 너무 큽니다 (최대 {}MB)",
+                        attachments::MAX_ATTACHMENT_BYTES / 1024 / 1024
+                    ),
+                ));
+            }
+            let raw_name = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("name="))
+                .map(attachments::percent_decode)
+                .unwrap_or_default();
+            match attachments::store(db_path, &raw_name, &req.body) {
+                Ok(saved) => HttpResponse::json(
+                    200,
+                    &json!({
+                        "id": saved.id,
+                        "name": saved.name,
+                        "size": saved.size,
+                        "content_type": saved.content_type,
+                        "path": saved.path.to_string_lossy(),
+                    }),
+                ),
+                Err(CoreError::InvalidState(msg)) => HttpResponse::error(400, msg),
+                Err(err) => HttpResponse::error(500, err.to_string()),
+            }
+        }
+        ("GET", ["api", "v1", "attachments", id, name]) => {
+            if !authorized {
+                return Some(HttpResponse::error(401, "missing or invalid bearer token"));
+            }
+            match attachments::load(db_path, id, &attachments::percent_decode(name)) {
+                Ok((body, content_type)) => HttpResponse {
+                    status: 200,
+                    content_type,
+                    body,
+                },
+                Err(_) => HttpResponse::error(404, "attachment not found"),
+            }
+        }
+        _ => return None,
+    };
+    Some(resp)
 }
 
 #[cfg(test)]
@@ -594,6 +666,12 @@ pub fn route_request_with_auth(
         ("GET", "/sprites/cast.webp") => return HttpResponse::ok_bytes("image/webp", CAST_ATLAS),
         ("GET", "/sprites/titans.webp") => {
             return HttpResponse::ok_bytes("image/webp", TITAN_ATLAS);
+        }
+        ("GET", "/fonts/MaruBuri-Regular.woff2") => {
+            return HttpResponse::ok_bytes("font/woff2", FONT_MARUBURI_REGULAR);
+        }
+        ("GET", "/fonts/MaruBuri-Bold.woff2") => {
+            return HttpResponse::ok_bytes("font/woff2", FONT_MARUBURI_BOLD);
         }
         ("GET", "/health") => {
             return HttpResponse::json(200, &json!({ "status": "ok", "service": "v2-core" }));
@@ -1175,6 +1253,11 @@ fn dispatch_api(
             })?;
             Ok(HttpResponse::json(200, &json!(item)))
         }
+        // 구독형 AI의 주간 한도 남은 양 (로그인 정보는 읽지 않고, PC에 남은 사용량 숫자만 읽는다)
+        ("GET", ["api", "v1", "limits"]) => Ok(HttpResponse::json(
+            200,
+            &limits::snapshot(&limits::LimitSources::from_env(), limits::now_seconds()),
+        )),
         ("GET", ["api", "v1", "probe"]) => {
             let results: Vec<Value> = run_all_probes()
                 .into_iter()
@@ -1281,6 +1364,9 @@ fn resolve_council_providers_from_ledger(ledger: &Ledger) -> CoreResult<CouncilP
     Ok((elvin, levi, hange))
 }
 
+/// 서버가 내부에서만 붙이는 표시: 올린 파일이 허용 크기를 넘어 본문을 읽지 않았다.
+const BODY_TOO_LARGE_HEADER: &str = "x-v2-internal-body-too-large";
+
 fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -1295,6 +1381,9 @@ fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> 
     let path = parts[1].to_string();
     let mut headers = HashMap::new();
     let mut content_length = 0usize;
+    // 평소 요청은 1MB 까지만 읽는다. 첨부 파일 올리기만 더 크게 받는다.
+    let is_upload = method == "POST" && path.starts_with("/api/v1/attachments");
+    let mut too_large = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -1308,10 +1397,19 @@ fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> 
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_length = val.parse().unwrap_or(0).min(1_048_576);
+                let declared: usize = val.parse().unwrap_or(0);
+                if is_upload {
+                    too_large = declared > attachments::MAX_ATTACHMENT_BYTES;
+                    content_length = if too_large { 0 } else { declared };
+                } else {
+                    content_length = declared.min(1_048_576);
+                }
             }
             headers.insert(key, val);
         }
+    }
+    if too_large {
+        headers.insert(BODY_TOO_LARGE_HEADER.to_string(), "1".to_string());
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
@@ -1684,6 +1782,55 @@ mod tests {
         assert_eq!(mem_rev.status, 200);
         let rev_m: Value = serde_json::from_slice(&mem_rev.body).expect("rev_m");
         assert_eq!(rev_m["supersedes_memory_id"], mem_id);
+    }
+
+    #[test]
+    fn attachments_upload_and_download_require_auth_and_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("v2.sqlite3");
+        let upload = make_req(
+            "POST",
+            "/api/v1/attachments?name=%EC%BA%A1%EC%B3%90.png",
+            None,
+            b"fake-png",
+        );
+        let denied = handle_attachment_request(&upload, &db, false).expect("handled");
+        assert_eq!(denied.status, 401);
+
+        let saved = handle_attachment_request(&upload, &db, true).expect("handled");
+        assert_eq!(saved.status, 200);
+        let meta: Value = serde_json::from_slice(&saved.body).expect("json");
+        assert_eq!(meta["name"], "캡쳐.png");
+        assert_eq!(meta["size"], 8);
+        let id = meta["id"].as_str().expect("id");
+
+        let get = make_req(
+            "GET",
+            &format!("/api/v1/attachments/{id}/%EC%BA%A1%EC%B3%90.png"),
+            None,
+            &[],
+        );
+        assert_eq!(
+            handle_attachment_request(&get, &db, false)
+                .expect("handled")
+                .status,
+            401
+        );
+        let got = handle_attachment_request(&get, &db, true).expect("handled");
+        assert_eq!(got.status, 200);
+        assert_eq!(got.content_type, "image/png");
+        assert_eq!(got.body, b"fake-png");
+
+        let missing = make_req("GET", "/api/v1/attachments/zz/nope.png", None, &[]);
+        assert_eq!(
+            handle_attachment_request(&missing, &db, true)
+                .expect("handled")
+                .status,
+            404
+        );
+        // 다른 주소는 건드리지 않는다
+        let other = make_req("GET", "/api/v1/dashboard", None, &[]);
+        assert!(handle_attachment_request(&other, &db, true).is_none());
     }
 
     #[test]
