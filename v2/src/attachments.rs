@@ -80,7 +80,9 @@ fn is_valid_id(id: &str) -> bool {
 
 pub fn store(db_path: &Path, raw_name: &str, bytes: &[u8]) -> CoreResult<StoredAttachment> {
     if bytes.is_empty() {
-        return Err(CoreError::InvalidState("빈 파일은 첨부할 수 없습니다".to_string()));
+        return Err(CoreError::InvalidState(
+            "빈 파일은 첨부할 수 없습니다".to_string(),
+        ));
     }
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(CoreError::InvalidState(format!(
