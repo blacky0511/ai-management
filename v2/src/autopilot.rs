@@ -458,6 +458,61 @@ pub fn run_job(
     }
 }
 
+/// The last autopilot event of a task, for the screen.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TaskProgress {
+    pub task_id: String,
+    pub project_id: String,
+    pub event_type: String,
+    pub detail: Value,
+    pub at: String,
+}
+
+/// The last autopilot event of every task that went through the autopilot.
+pub fn latest_by_task(ledger: &Ledger) -> CoreResult<Vec<TaskProgress>> {
+    let mut statement = ledger.conn().prepare(
+        "SELECT e.task_id, t.project_id, e.event_type, e.payload_json, e.created_at FROM events e
+         INNER JOIN tasks t ON t.id = e.task_id
+         WHERE e.event_type LIKE 'autopilot_%'
+         ORDER BY e.created_at, e.event_id",
+    )?;
+    let rows = statement.query_map(params![], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut order: Vec<String> = Vec::new();
+    let mut last: HashMap<String, TaskProgress> = HashMap::new();
+    for row in rows {
+        let (task_id, project_id, event_type, payload, at) = row?;
+        let detail = serde_json::from_str::<Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("detail").cloned())
+            .unwrap_or(Value::Null);
+        if !last.contains_key(&task_id) {
+            order.push(task_id.clone());
+        }
+        last.insert(
+            task_id.clone(),
+            TaskProgress {
+                task_id,
+                project_id,
+                event_type,
+                detail,
+                at,
+            },
+        );
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|id| last.remove(&id))
+        .collect())
+}
+
 /// Tasks whose last autopilot event says they were still moving: the server stopped mid-job.
 pub fn unfinished_tasks(ledger: &Ledger) -> CoreResult<Vec<(String, String)>> {
     let mut statement = ledger.conn().prepare(
@@ -1281,6 +1336,29 @@ mod tests {
             .get_latest_council_session_for_task(&task_id)
             .expect("session")
             .is_none());
+    }
+
+    #[test]
+    fn the_screen_gets_each_tasks_last_autopilot_event() {
+        let (_dir, mut ledger, first) = setup();
+        let second = new_task(&mut ledger, "Second", "auto_allowed");
+        record(&mut ledger, &first, "proj", None, EVENT_QUEUED, json!({})).expect("q1");
+        record(&mut ledger, &second, "proj", None, EVENT_QUEUED, json!({})).expect("q2");
+        record(
+            &mut ledger,
+            &first,
+            "proj",
+            None,
+            EVENT_STOPPED,
+            json!({ "stage": "dispatch" }),
+        )
+        .expect("s1");
+        let latest = latest_by_task(&ledger).expect("latest");
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].task_id, first);
+        assert_eq!(latest[0].event_type, EVENT_STOPPED);
+        assert_eq!(latest[0].detail["stage"], "dispatch");
+        assert_eq!(latest[1].event_type, EVENT_QUEUED);
     }
 
     #[test]

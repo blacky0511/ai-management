@@ -10,6 +10,7 @@ mod limits;
 mod memory;
 mod merge;
 mod probe;
+mod project_admin;
 mod providers;
 mod recovery;
 mod server;

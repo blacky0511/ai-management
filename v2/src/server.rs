@@ -222,8 +222,9 @@ struct ProjectCreateBody {
     name: String,
     #[serde(default = "default_repo_root")]
     repository_root: String,
-    #[serde(default = "default_base_branch")]
-    base_branch: String,
+    /// Read from the repository when left out (`main`, `master`, or the checked-out branch).
+    #[serde(default)]
+    base_branch: Option<String>,
     #[serde(default = "default_dev_branch")]
     development_branch: String,
     #[serde(default)]
@@ -777,8 +778,16 @@ fn dispatch_api(
             let project = ledger.init_project(ProjectInput {
                 project_id: parsed.project_id.filter(|s| !s.trim().is_empty()),
                 name: parsed.name,
+                base_branch: parsed
+                    .base_branch
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        crate::project_admin::detect_base_branch(std::path::Path::new(
+                            parsed.repository_root.trim(),
+                        ))
+                    })
+                    .unwrap_or_else(default_base_branch),
                 repository_root: parsed.repository_root,
-                base_branch: parsed.base_branch,
                 development_branch: parsed.development_branch,
                 summary: parsed.summary,
                 objective: parsed.objective,
@@ -896,7 +905,58 @@ fn dispatch_api(
             Ok(HttpResponse::json(200, &json!({ "autopilot": "queued" })))
         }
         ("GET", ["api", "v1", "autopilot"]) => {
-            Ok(HttpResponse::json(200, &json!(autopilot::status())))
+            let mut out = json!(autopilot::status());
+            out["auto_merge"] = json!(autopilot::auto_merge_from_env());
+            out["recent"] = json!(autopilot::latest_by_task(ledger)?);
+            Ok(HttpResponse::json(200, &out))
+        }
+        // Project page (D-035): rename, move folder, worker guide.
+        ("POST", ["api", "v1", "projects", project_id, "update"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                name: Option<String>,
+                repository_root: Option<String>,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let project = ledger.update_project_identity(
+                project_id,
+                parsed.name.as_deref(),
+                parsed.repository_root.as_deref(),
+                &parsed.actor,
+            )?;
+            Ok(HttpResponse::json(200, &json!(project)))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "worker"]) => {
+            ledger
+                .get_project(project_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "settings": ledger.get_project_worker_settings(project_id)?,
+                    "guide": ledger.get_project_worker_guide(project_id)?,
+                    "guide_max_chars": crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS
+                }),
+            ))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "worker-guide"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                #[serde(default)]
+                guide_text: String,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            if parsed.guide_text.trim().is_empty() {
+                let cleared = ledger.clear_project_worker_guide(project_id, &parsed.actor)?;
+                return Ok(HttpResponse::json(200, &json!({ "cleared": cleared })));
+            }
+            let guide =
+                ledger.set_project_worker_guide(project_id, &parsed.guide_text, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!({ "guide": guide })))
         }
         ("GET", ["api", "v1", "projects", project_id, "councils"]) => {
             let sessions = ledger.list_council_sessions_for_project(project_id)?;
