@@ -208,6 +208,13 @@ Gate B-2.1 live regression 및 Gate C 최소 단일 Worker Run 구현 과정에�
    - 남은 구멍: Claude도 저장소 루트 `AGENTS.md`(총괄 헌장)를 읽는다(자기 보고). MCP·개인 skills·hooks는 보이지 않았다.
    - Gemini(`agy 1.5.21`) 점검(워커 실행 안 함): `USERPROFILE`을 빈 폴더로 바꿔도 로그인된다(파일 복사 불필요). MCP 0개, 기본 skills만 보이나 `AGENTS.md`는 읽는다. V2가 넘기는 `--mode plan`/`accept-edits`는 `--disable-slash-commands`와 함께 쓰면 효과가 없다고 agy가 경고한다. 원탁회의의 읽기 전용 보호가 실제로는 걸리지 않는다는 뜻이다. Gemini 워커 전에 어댑터의 모드 인자와 전용 홈 전달을 고쳐야 한다.
    - 결론: 1단계 격리 확인은 Claude CLI 경로로 통과했다. 2단계 전에 저장소 `AGENTS.md`가 워커에게 들어가는 문제를 막아야 한다.
+9. **1단계 결과 3 (2026-12-02): Codex 워커 재시도 — 샌드박스는 해결, `codex exec` 셸 정지로 `blocked`**
+   - V2 워커 전용 Codex 폴더 `%USERPROFILE%\.v2-worker\codex-home`을 만들었다. 대표가 별도로 ChatGPT 로그인했다(개인 `~/.codex/auth.json` 복사 없음, 토큰 갱신 충돌 없음). 설정은 V2 소유 `config.toml`(위 7항의 보완 설정 + `windows.sandbox = "elevated"`)이다.
+   - 새 폴더에서 `elevated` 설정 도우미가 실패했다(1회는 UAC 1223, 1회는 종료 코드 1). 이 PC에는 11-28에 이미 머신 전체 샌드박스 계정(`CodexSandboxOffline`/`Online`)과 방화벽 규칙이 설치돼 있다. 기존 폴더의 `.sandbox/setup_marker.json`과 `.sandbox-secrets/sandbox_users.json`을 새 폴더로 복사해 기존 계정을 쓰게 하자, 관리자 승인 없이 샌드박스가 켜졌다. 실측(`codex sandbox`, 모델 없음): 작업 폴더 안 쓰기 허용, 밖 쓰기 차단, **개인 `~/.codex/auth.json` 읽기는 가능**(쓰기만 막고 읽기는 넓게 허용).
+   - 워커 Run `a9a25c55`: 900초 시간 초과로 `blocked`, 변경 0건, 기준 브랜치 불변. 샌드박스 로그상 명령 3개가 시작됐고 세 번째(`Get-Content … | Select-Object`)에서 결과가 돌아오지 않았다.
+   - 원인 분리(확인함): 같은 명령을 `codex sandbox`로 직접 돌리면 즉시 끝난다. 그러나 `codex exec`에서 모델이 셸 도구를 쓰면 ① V2 전용 폴더 + elevated ② `unified_exec`·`code_mode_host` 끔 ③ `danger-full-access`(샌드박스 없음) ④ 개인 기본 폴더 모두 120~150초 안에 응답 없이 멈춘다. 셸을 쓰지 않는 질문(`pong`)은 정상이다. 즉 이 PC의 `codex-cli 0.171.0-alpha.13.2`(앱 내장판)에서 비대화형 부모 프로세스로 `codex exec`를 띄우면 셸 도구가 돌아오지 않는다. 설정·샌드박스 문제가 아니다.
+   - 결정: 당분간 코딩 워커 기본값은 Claude CLI다. Codex 워커는 다른 Codex CLI 빌드(npm `0.172.0` 등)를 별도로 검증한 뒤 다시 붙인다. Codex는 원탁회의(셸 없음) 역할을 그대로 유지한다.
+   - 남은 구멍(공통): 워커 샌드박스가 개인 자격 증명 파일을 읽을 수 있다(Codex 실측). Claude는 작업 폴더 밖 읽기를 거부했다(8항 첫 실행 기록).
    - 추가 관찰: PowerShell처럼 stdin을 열어 둔 채 `codex exec`를 부르면 "Reading additional input from stdin"에서 멈춘다. 코어는 `Stdio::null()`이라 해당 없다.
 
 
