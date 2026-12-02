@@ -182,7 +182,32 @@ pub struct MergeQueueItem {
     /// Whether the Run's recorded commit was compared with its base at all. `false` for a Run
     /// that predates the check or that an older core executed.
     pub check_weakenings_scanned: bool,
+    /// Status of the Run's latest independent review (D-036): `pass`, `fail`, `needs_human`
+    /// or `unavailable`. `None` when the Run was never reviewed.
+    pub independent_review_status: Option<String>,
+    /// Employee that made that review.
+    pub independent_reviewer: Option<String>,
+    /// The reviewer's summary in plain Korean, for the person who decides.
+    pub independent_review_summary_ko: Option<String>,
+    /// The reviewer's reading of the weakened tests and checks, in plain Korean.
+    pub independent_review_weakening_summary_ko: Option<String>,
+    /// While `true` only a person can approve this item: a review ended in `fail` or
+    /// `needs_human`, or the latest one gave no verdict.
+    pub automatic_approval_blocked: bool,
 }
+
+/// Columns of a merge queue item with what the D-031 and D-036 tables say about its Run.
+const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, \
+    (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), \
+    (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), \
+    EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id), \
+    (SELECT r.status FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
+    (SELECT NULLIF(r.reviewer, '') FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
+    (SELECT NULLIF(r.summary_ko, '') FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
+    (SELECT r.weakening_summary_ko FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
+    (EXISTS (SELECT 1 FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id AND r.status IN ('fail', 'needs_human')) \
+        OR COALESCE((SELECT r.status <> 'pass' OR r.artifact_id IS NOT merge_queue.artifact_id FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), 0)) \
+    FROM merge_queue";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolExecutionRecord {
@@ -937,6 +962,9 @@ impl Ledger {
         // A Run that changed existing tests or checks is approved only after a person has
         // acknowledged the findings (D-031).
         self.require_check_weakenings_acknowledged(&item.run_id)?;
+        // A Run whose independent review did not pass is approved by a person only, never by
+        // a standing or automatic approval (D-036).
+        self.require_person_when_review_did_not_pass(&item.run_id, actor)?;
         let timestamp = now();
         let tx = self.immediate_transaction()?;
         tx.execute(
@@ -955,7 +983,11 @@ impl Ledger {
                 "queue_id": item.id,
                 "run_id": item.run_id,
                 "diff_hash": item.diff_hash,
-                "status": "approved_for_human_merge"
+                "status": "approved_for_human_merge",
+                "independent_review_status": item.independent_review_status,
+                // `true`: a review kept automatic approval away and this person approved
+                // all the same.
+                "approved_over_independent_review": item.automatic_approval_blocked
             }),
         )?;
         tx.commit()?;
@@ -1023,7 +1055,7 @@ impl Ledger {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE id = ?",
+                &format!("{MERGE_QUEUE_SELECT} WHERE id = ?"),
                 [id],
                 merge_queue_from_row,
             )
@@ -1034,7 +1066,7 @@ impl Ledger {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE run_id = ?",
+                &format!("{MERGE_QUEUE_SELECT} WHERE run_id = ?"),
                 [run_id],
                 merge_queue_from_row,
             )
@@ -1042,9 +1074,9 @@ impl Ledger {
     }
 
     pub fn list_merge_queue(&self, project_id: Option<&str>) -> CoreResult<Vec<MergeQueueItem>> {
-        let mut statement = self.conn().prepare(
-            "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), EXISTS (SELECT 1 FROM run_check_weakening_scans s WHERE s.run_id = merge_queue.run_id) FROM merge_queue WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC, id",
-        )?;
+        let mut statement = self.conn().prepare(&format!(
+            "{MERGE_QUEUE_SELECT} WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC, id"
+        ))?;
         let rows = statement.query_map([project_id], merge_queue_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -1220,6 +1252,11 @@ fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueI
         check_weakening_count: row.get(18)?,
         check_weakenings_acknowledged_by: row.get(19)?,
         check_weakenings_scanned: row.get(20)?,
+        independent_review_status: row.get(21)?,
+        independent_reviewer: row.get(22)?,
+        independent_review_summary_ko: row.get(23)?,
+        independent_review_weakening_summary_ko: row.get(24)?,
+        automatic_approval_blocked: row.get(25)?,
     })
 }
 

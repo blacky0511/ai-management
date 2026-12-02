@@ -3732,12 +3732,39 @@ fn is_non_human_actor(actor: &str) -> bool {
         "deepseek",
         "kimi",
         "copilot",
+        "scheduler",
+        "cron",
+        "daemon",
+        "server",
+        "service",
+        "supervisor",
+        "policy",
+        "pipeline",
+        "script",
+    ];
+    // Written together or in another script, the same names: `ceoStandingApproval`,
+    // `automerge`, `자동승인`, `상시승인`.
+    const NOT_A_PERSON_PARTS: &[&str] = &[
+        "standing",
+        "autopilot",
+        "automatic",
+        "automerge",
+        "autoapprov",
+        "자동",
+        "상시",
+        "시스템",
     ];
     let words = actor_words(actor);
+    let joined: String = actor
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect();
     words.is_empty()
         || words
             .iter()
             .any(|word| NOT_A_PERSON.contains(&word.as_str()))
+        || NOT_A_PERSON_PARTS.iter().any(|part| joined.contains(part))
 }
 
 impl Ledger {
@@ -3888,27 +3915,7 @@ impl Ledger {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
-        // An employee's id or display name, alone or as one word of the name (`Jean #2`).
-        let mut employee_names: Vec<String> = Vec::new();
-        {
-            let mut statement = self
-                .conn()
-                .prepare("SELECT lower(id), lower(display_name) FROM employees")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, display_name) = row?;
-                employee_names.push(id);
-                employee_names.push(display_name);
-            }
-        }
-        let whole = actor.trim().to_lowercase();
-        let words = actor_words(actor);
-        let is_employee = employee_names
-            .iter()
-            .any(|name| !name.is_empty() && (*name == whole || words.contains(name)));
-        if is_non_human_actor(actor) || is_employee {
+        if !self.is_person_actor(actor)? {
             return Err(CoreError::PolicyBlocked(
                 "acknowledging weakened tests or checks requires an explicit human actor: a person's name, not the system, a model or a registered employee"
                     .to_string(),
@@ -3962,6 +3969,35 @@ impl Ledger {
         tx.commit()?;
         self.get_check_weakening_ack(&run.id)?
             .ok_or_else(|| CoreError::NotFound(format!("acknowledgement for run {}", run.id)))
+    }
+
+    /// True when the name can stand for a person who looked: not empty, none of its words
+    /// names the system, a model or a standing approval, and it is not a registered employee
+    /// (an AI worker), by id or display name, alone or as one word of the name (`Jean #2`).
+    /// Whether it really is a person cannot be checked here.
+    pub(crate) fn is_person_actor(&self, actor: &str) -> CoreResult<bool> {
+        if is_non_human_actor(actor) {
+            return Ok(false);
+        }
+        let mut employee_names: Vec<String> = Vec::new();
+        {
+            let mut statement = self
+                .conn()
+                .prepare("SELECT lower(id), lower(display_name) FROM employees")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, display_name) = row?;
+                employee_names.push(id);
+                employee_names.push(display_name);
+            }
+        }
+        let whole = actor.trim().to_lowercase();
+        let words = actor_words(actor);
+        Ok(!employee_names
+            .iter()
+            .any(|name| !name.is_empty() && (*name == whole || words.contains(name))))
     }
 
     /// Refuses when the Run has findings nobody acknowledged. Used by the merge approval gate.

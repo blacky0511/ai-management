@@ -426,6 +426,79 @@ pub fn build_cli_args_for_command(
     }
 }
 
+/// `ModelRequest.metadata` key of a file to place in the review's working directory:
+/// `{"name": "<plain file name>", "content": "<text>"}`.
+pub const EVIDENCE_FILE_METADATA_KEY: &str = "evidence_file";
+
+/// Writes the evidence file of a review into the model's isolated working directory. The name
+/// must be a plain file name: nothing is ever written outside that directory.
+fn place_evidence_file(dir: &Path, file: &Value) -> Result<(), String> {
+    let name = file
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let content = file.get("content").and_then(Value::as_str);
+    // Windows opens a device, not a file, for these names with any extension, and drops a
+    // trailing dot or space from a name.
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device_name = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.ends_with(|ch: char| ch.is_ascii_digit()));
+    let plain_name = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with(['.', ' '])
+        && !device_name
+        && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name);
+    let (true, Some(content)) = (plain_name, content) else {
+        return Err("the evidence file needs a plain file name and text content".to_string());
+    };
+    fs::write(dir.join(name), content)
+        .map_err(|_| "failed to write the evidence file into the isolated directory".to_string())
+}
+
+/// A review that reads its evidence from a file needs the read tool and nothing else. Claude
+/// runs reviews with no tools at all, so the read tool is switched on for this call (reads
+/// outside the working directory stay refused: measured 2026-12-03, claude 2.1.285). agy reads
+/// files inside its working directory with the review flags as they are (measured the same
+/// day, agy 1.5.22).
+fn allow_reading_the_evidence_file(kind: SubscriptionCliKind, args: &mut [String]) {
+    if kind != SubscriptionCliKind::Claude {
+        return;
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+        if let Some(value) = args.get_mut(index + 1) {
+            *value = "Read".to_string();
+        }
+    }
+}
+
+/// The same directory with Windows short names (`USERNA~1`) written out. Where `%TEMP%` is
+/// in the short form, Claude refuses to read a file of its own working directory: it compares
+/// the path it is asked for with the directory it was started in, and the two are spelled
+/// differently (measured 2026-12-03, claude 2.1.285: both spellings of the evidence file were
+/// refused from a short-form directory, the read went through from the long form). A path that
+/// cannot be resolved is returned as it is.
+fn long_form_of(path: &Path) -> PathBuf {
+    let Ok(resolved) = fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    // `canonicalize` answers in the `\\?\C:\...` form on Windows, which some programs do not
+    // take as a working directory. Only the plain drive form is unwrapped.
+    match resolved
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+    {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => resolved,
+    }
+}
+
 struct IsolatedTempDir {
     path: PathBuf,
 }
@@ -616,6 +689,10 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         }
     }
 
+    fn accepts_evidence_file(&self) -> bool {
+        true
+    }
+
     fn readiness(&self) -> Readiness {
         let model_id = self.config.model_id.as_deref();
         let Some(command) = self
@@ -710,11 +787,31 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
 
         let _isolated_dir: Option<IsolatedTempDir>;
         let working_dir_buf: Option<PathBuf>;
+        let mut evidence_file_placed = false;
         match request.execution_mode {
             ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => {
                 match IsolatedTempDir::create(self.provider_id()) {
                     Ok(dir) => {
-                        working_dir_buf = Some(dir.path.clone());
+                        // A review's evidence can be far longer than one command line. It is
+                        // put into the otherwise empty directory the model runs in, and the
+                        // prompt only says to read it (D-036).
+                        if let Some(file) = request.metadata.get(EVIDENCE_FILE_METADATA_KEY) {
+                            if let Err(msg) = place_evidence_file(&dir.path, file) {
+                                return failed_response(
+                                    self.provider_id(),
+                                    requested_model_id,
+                                    ProviderError::ProviderError,
+                                    &msg,
+                                    started.elapsed().as_millis(),
+                                );
+                            }
+                            evidence_file_placed = true;
+                        }
+                        working_dir_buf = Some(if evidence_file_placed {
+                            long_form_of(&dir.path)
+                        } else {
+                            dir.path.clone()
+                        });
                         _isolated_dir = Some(dir);
                     }
                     Err(_) => {
@@ -745,7 +842,7 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             .get("reasoning_effort")
             .and_then(Value::as_str)
             .or(self.config.reasoning_effort.as_deref());
-        let args = build_cli_args_for_command(
+        let mut args = build_cli_args_for_command(
             self.config.kind,
             command,
             requested_model_id,
@@ -753,6 +850,9 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
+        if evidence_file_placed {
+            allow_reading_the_evidence_file(self.config.kind, &mut args);
+        }
         // Windows refuses a longer command line with an error that reads like a missing
         // program. Stop here with the real reason instead of starting a process that cannot
         // start.
@@ -1248,5 +1348,182 @@ mod tests {
         assert_eq!(env["USERPROFILE"], r"C:\v2\gemini-home");
         assert_eq!(env["HOME"], r"C:\v2\gemini-home");
         assert_eq!(env["LOCALAPPDATA"], r"C:\Users\me\AppData\Local");
+    }
+
+    /// Looks into the working directory while the "CLI" runs: the directory is gone afterwards.
+    struct EvidenceReadingRunner {
+        seen_args: std::sync::Mutex<Vec<String>>,
+        seen_files: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl CliProcessRunner for EvidenceReadingRunner {
+        fn run(
+            &self,
+            _command: &str,
+            args: &[String],
+            _environment: &HashMap<String, String>,
+            working_dir: Option<&Path>,
+            _timeout: Duration,
+        ) -> Result<CliCommandResult, ProviderError> {
+            *self.seen_args.lock().expect("args") = args.to_vec();
+            let mut files = Vec::new();
+            for entry in fs::read_dir(working_dir.expect("isolated dir")).expect("read dir") {
+                let entry = entry.expect("entry");
+                files.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read_to_string(entry.path()).expect("file"),
+                ));
+            }
+            *self.seen_files.lock().expect("files") = files;
+            Ok(CliCommandResult {
+                exit_success: true,
+                exit_code: Some(0),
+                stdout: json!({ "result": "{\"verdict\":\"pass\"}", "response": "{\"verdict\":\"pass\"}" })
+                    .to_string(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    fn review_request(metadata: Value) -> ModelRequest {
+        ModelRequest {
+            provider_id: CLAUDE_PROVIDER_ID.to_string(),
+            model_id: "claude-sonnet-4-6".to_string(),
+            system_prompt: "Review".to_string(),
+            user_prompt: "Read REVIEW_EVIDENCE.md".to_string(),
+            frozen_packet_hash: "hash".to_string(),
+            timeout_seconds: 30,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata,
+        }
+    }
+
+    fn evidence_adapter(
+        kind: SubscriptionCliKind,
+        command: &str,
+    ) -> SubscriptionCliAdapter<EvidenceReadingRunner> {
+        SubscriptionCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                kind,
+                Some(command.to_string()),
+                Some("claude-sonnet-4-6".to_string()),
+            ),
+            EvidenceReadingRunner {
+                seen_args: std::sync::Mutex::new(Vec::new()),
+                seen_files: std::sync::Mutex::new(Vec::new()),
+            },
+        )
+    }
+
+    #[test]
+    fn a_review_gets_its_evidence_as_the_only_file_of_the_isolated_directory() {
+        let evidence = "# REVIEW EVIDENCE\n+changed line with \"quotes\" and \\ backslashes\nEND-OF-EVIDENCE n1";
+        let metadata = json!({
+            EVIDENCE_FILE_METADATA_KEY: { "name": "REVIEW_EVIDENCE.md", "content": evidence }
+        });
+
+        // Claude reviews without tools; with an evidence file it gets the read tool only.
+        let claude = evidence_adapter(SubscriptionCliKind::Claude, "claude");
+        assert!(claude.accepts_evidence_file());
+        let resp = claude.complete(&review_request(metadata.clone()));
+        assert_eq!(resp.status, ModelResponseStatus::Succeeded);
+        assert_eq!(
+            *claude.runner.seen_files.lock().expect("files"),
+            vec![("REVIEW_EVIDENCE.md".to_string(), evidence.to_string())]
+        );
+        let args = claude.runner.seen_args.lock().expect("args").clone();
+        let tools_at = args.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(args[tools_at + 1], "Read");
+        assert!(!args.contains(&"acceptEdits".to_string()));
+        // The evidence is not on the command line.
+        assert!(args.iter().all(|arg| !arg.contains("changed line with")));
+
+        // Without an evidence file nothing changes: no tools, an empty directory.
+        let plain = evidence_adapter(SubscriptionCliKind::Claude, "claude");
+        plain.complete(&review_request(json!({})));
+        assert!(plain.runner.seen_files.lock().expect("files").is_empty());
+        let args = plain.runner.seen_args.lock().expect("args").clone();
+        let tools_at = args.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(args[tools_at + 1], "");
+
+        // agy keeps its review flags and reads the file with them.
+        let agy = evidence_adapter(SubscriptionCliKind::Gemini, "agy");
+        agy.complete(&review_request(metadata));
+        assert_eq!(agy.runner.seen_files.lock().expect("files").len(), 1);
+        let args = agy.runner.seen_args.lock().expect("args").clone();
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(!args.contains(&"accept-edits".to_string()));
+    }
+
+    #[test]
+    fn the_review_directory_is_spelled_without_windows_short_names() {
+        let dir = IsolatedTempDir::create("long-form-test").unwrap();
+        let long = long_form_of(&dir.path);
+        assert!(long.is_dir());
+        assert_eq!(
+            fs::canonicalize(&long).unwrap(),
+            fs::canonicalize(&dir.path).unwrap(),
+            "it is the same directory"
+        );
+        let text = long.to_str().unwrap();
+        assert!(!text.starts_with(r"\\?\"), "plain form: {text}");
+        // Spelling it out again changes nothing: no short name is left in it.
+        assert_eq!(long_form_of(&long), long);
+
+        let missing = dir.path.join("not-there");
+        assert_eq!(long_form_of(&missing), missing);
+    }
+
+    #[test]
+    fn an_evidence_file_name_that_windows_reads_as_a_device_is_refused() {
+        let dir = IsolatedTempDir::create("device-name-test").unwrap();
+        for name in ["NUL", "nul", "con.md", "COM1", "lpt9.txt", "evidence.md."] {
+            let file = json!({ "name": name, "content": "x" });
+            assert!(place_evidence_file(&dir.path, &file).is_err(), "{name}");
+        }
+        // Names that only look alike are files.
+        for name in ["NULL.md", "COMMA.md", "console.md"] {
+            let file = json!({ "name": name, "content": "x" });
+            place_evidence_file(&dir.path, &file).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(dir.path.join(name).is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_evidence_file_is_never_written_outside_the_isolated_directory() {
+        for name in [
+            "",
+            " ",
+            ".",
+            "..",
+            "../evidence.md",
+            "sub/evidence.md",
+            r"sub\evidence.md",
+            r"C:\evidence.md",
+            "/tmp/evidence.md",
+            "evidence.md:stream",
+        ] {
+            let adapter = evidence_adapter(SubscriptionCliKind::Claude, "claude");
+            let resp = adapter.complete(&review_request(json!({
+                EVIDENCE_FILE_METADATA_KEY: { "name": name, "content": "x" }
+            })));
+            assert_eq!(resp.status, ModelResponseStatus::Failed, "{name}");
+            assert!(
+                resp.error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("plain file name"),
+                "{name}"
+            );
+            // The CLI was never started.
+            assert!(adapter.runner.seen_args.lock().expect("args").is_empty());
+        }
+        // Content that is not text is refused the same way.
+        let adapter = evidence_adapter(SubscriptionCliKind::Claude, "claude");
+        let resp = adapter.complete(&review_request(json!({
+            EVIDENCE_FILE_METADATA_KEY: { "name": "evidence.md", "content": 7 }
+        })));
+        assert_eq!(resp.status, ModelResponseStatus::Failed);
     }
 }

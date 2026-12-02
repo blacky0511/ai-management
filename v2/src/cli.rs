@@ -17,6 +17,9 @@ use crate::providers::{
     inferhub::InferHubAdapter,
     provider_catalog, resolve_provider_with_effort, ModelProvider,
 };
+use crate::review::{
+    build_review_evidence, load_review_subject, run_independent_review, LiveReviewers,
+};
 use crate::server::{run_server, ServerConfig};
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -749,6 +752,30 @@ pub struct ArtifactCreateArgs {
 #[derive(Debug, Subcommand)]
 pub enum ReviewCommand {
     Create(ReviewCreateArgs),
+    /// Ask a reviewer of another model family to review a verified Run that waits for its
+    /// merge, and record the outcome (D-036). Calls a real model.
+    Independent(ReviewIndependentArgs),
+    /// The independent reviews recorded for a Run and whether they keep automatic approval
+    /// away.
+    Show(ReviewRunArgs),
+    /// Print the evidence a reviewer of the Run would be given. Calls no model.
+    Evidence(ReviewRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewIndependentArgs {
+    #[arg(long)]
+    pub run_id: String,
+    /// Employee to ask first. Without it: the reviewer of the project's assignment, then the
+    /// council leads. A reviewer of the author's own model family is passed over.
+    #[arg(long)]
+    pub reviewer: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewRunArgs {
+    #[arg(long)]
+    pub run_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -1400,6 +1427,31 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     None => None,
                 };
                 print_json(&json!({ "review": record, "intervention": intervention }))?;
+            }
+            ReviewCommand::Independent(args) => {
+                let record = run_independent_review(
+                    &mut ledger,
+                    &args.run_id,
+                    &LiveReviewers,
+                    args.reviewer.as_deref(),
+                )?;
+                print_json(&record)?;
+            }
+            ReviewCommand::Show(args) => {
+                ledger
+                    .get_run(&args.run_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("run {}", args.run_id)))?;
+                print_json(&ledger.independent_review_status(&args.run_id)?)?;
+            }
+            ReviewCommand::Evidence(args) => {
+                let subject = load_review_subject(&ledger, &args.run_id)?;
+                if let Some(err) = subject.diff_error.as_deref() {
+                    return Err(CoreError::InvalidState(format!(
+                        "the diff of the recorded commit could not be read from git: {err}"
+                    )));
+                }
+                let evidence = build_review_evidence(&subject.input, "preview", "preview-end");
+                println!("{}", evidence.text);
             }
         },
         Commands::Events { command } => match command {

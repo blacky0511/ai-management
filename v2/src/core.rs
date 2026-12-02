@@ -1125,6 +1125,57 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'weakened tests or checks of this run were not acknowledged by a person');
             END;
 
+            -- Independent reviews of verified Runs (D-036): one row per review that was made
+            -- or attempted. Only checked, structured fields; never a model's raw answer.
+            CREATE TABLE IF NOT EXISTS run_independent_reviews (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                artifact_id TEXT,
+                checked_artifact_hash TEXT,
+                status TEXT NOT NULL
+                    CHECK (status IN ('started', 'pass', 'fail', 'needs_human', 'unavailable')),
+                reviewer TEXT NOT NULL,
+                reviewer_provider TEXT NOT NULL,
+                reviewer_model TEXT NOT NULL,
+                author_provider TEXT NOT NULL,
+                author_model TEXT NOT NULL,
+                summary_ko TEXT NOT NULL,
+                weakening_summary_ko TEXT,
+                weakening_judgement TEXT,
+                findings_json TEXT NOT NULL,
+                notes_json TEXT NOT NULL,
+                failure_reason TEXT,
+                evidence_hash TEXT NOT NULL,
+                evidence_bytes INTEGER NOT NULL,
+                evidence_truncated INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                review_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_independent_reviews_run
+                ON run_independent_reviews(run_id);
+
+            CREATE TRIGGER IF NOT EXISTS run_independent_reviews_no_update
+            BEFORE UPDATE ON run_independent_reviews
+            BEGIN
+                SELECT RAISE(ABORT, 'independent reviews are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_independent_reviews_no_delete
+            BEFORE DELETE ON run_independent_reviews
+            BEGIN
+                SELECT RAISE(ABORT, 'independent reviews are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_independent_reviews_no_replace
+            BEFORE INSERT ON run_independent_reviews
+            WHEN EXISTS (SELECT 1 FROM run_independent_reviews WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'independent reviews are append-only');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

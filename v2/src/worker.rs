@@ -10,6 +10,10 @@ use crate::providers::{
     redact_diagnostic_text, redact_secrets_in_text, resolve_worker_timeout_from_env, ExecutionMode,
     ModelProvider, ModelRequest, ModelResponseStatus, ProviderError,
 };
+use crate::review::{
+    review_enabled_from_env, run_independent_review, IndependentReviewRecord, LiveReviewers,
+    ReviewerSource,
+};
 use crate::weakening::{scan_commit, WeakeningFinding};
 use serde::Serialize;
 use serde_json::json;
@@ -32,6 +36,9 @@ pub struct WorkerRunRequest {
     pub cleanup_worktree: bool,
     pub enqueue_merge_queue: bool,
     pub cargo_target_dir: Option<PathBuf>,
+    /// Ask a reviewer of another model family to review the verified result (D-036). On by
+    /// default; `V2_INDEPENDENT_REVIEW=0` switches the step off for the whole process.
+    pub independent_review: bool,
 }
 
 impl WorkerRunRequest {
@@ -48,6 +55,7 @@ impl WorkerRunRequest {
             cleanup_worktree: true,
             enqueue_merge_queue: false,
             cargo_target_dir: None,
+            independent_review: true,
         }
     }
 }
@@ -139,6 +147,13 @@ pub trait WorkerExecutor {
         worktree_dir: &Path,
         context: &WorkerExecutionContext,
     ) -> Result<WorkerExecutionOutput, WorkerFailure>;
+
+    /// `true` for an executor that writes a fixed change without asking a model. Its result
+    /// is not sent to a reviewer: there is no author to be independent of, and a contract
+    /// test must not start real model calls.
+    fn writes_a_fixed_change(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic Gate C first worker task: appends 1 deterministic Provider contract
@@ -179,6 +194,10 @@ const GATE_C_PROVIDER_CONTRACT_TEST: &str = r#"
 "#;
 
 impl WorkerExecutor for ProviderContractTestWorker {
+    fn writes_a_fixed_change(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         worktree_dir: &Path,
@@ -487,6 +506,26 @@ pub struct VerificationCommandResult {
     pub exit_code: i64,
     pub passed: bool,
     pub output_hash: String,
+    /// Last lines of the command's output, secrets masked. Kept for the independent reviewer,
+    /// who has to see that tests really ran: an exit code alone does not show it (D-036).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tail: Option<String>,
+}
+
+const VERIFICATION_OUTPUT_TAIL_MAX_LINES: usize = 40;
+const VERIFICATION_OUTPUT_TAIL_LINE_MAX_CHARS: usize = 300;
+
+/// The last lines of a verification command's output, each with secrets masked and bounded.
+fn verification_output_tail(combined: &str) -> Option<String> {
+    let lines: Vec<String> = combined
+        .lines()
+        .filter_map(redact_secrets_in_text)
+        .map(|line| clip_chars(&line, VERIFICATION_OUTPUT_TAIL_LINE_MAX_CHARS))
+        .collect();
+    let start = lines
+        .len()
+        .saturating_sub(VERIFICATION_OUTPUT_TAIL_MAX_LINES);
+    Some(lines[start..].join("\n")).filter(|tail| !tail.is_empty())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -519,9 +558,12 @@ pub struct WorkerRunReport {
     /// How the recorded review was produced. `automatic_verification_gate` means no person or
     /// model reviewed the result.
     pub review_kind: Option<String>,
-    /// Reviewer that was asked for on this Run. An independent review by this reviewer has
-    /// not been performed; it is reported so the gap stays visible.
+    /// Reviewer that was asked for on this Run. Whether a reviewer looked at the result, and
+    /// which one, is in `independent_review`.
     pub requested_reviewer: Option<String>,
+    /// The independent review of the verified result (D-036). `None` when the step did not
+    /// run: the Run was not verified, or the step is switched off.
+    pub independent_review: Option<IndependentReviewRecord>,
     /// Set when the caller asked for the merge queue but the Run was not queued.
     pub merge_queue_skipped_reason: Option<String>,
     /// Changes in this Run that weaken, or may weaken, the project's tests or checks (D-031).
@@ -575,7 +617,7 @@ impl VerificationGate for ProjectCommandGate {
                 continue;
             };
             let label = command.join(" ");
-            let (code, passed, output_hash) = match Command::new(program)
+            let (code, passed, output_hash, output_tail) = match Command::new(program)
                 .args(args)
                 .current_dir(worktree_path)
                 .stdin(std::process::Stdio::null())
@@ -591,10 +633,19 @@ impl VerificationGate for ProjectCommandGate {
                         i64::from(output.status.code().unwrap_or(1)),
                         output.status.success(),
                         sha256_hex(&combined),
+                        verification_output_tail(&combined),
                     )
                 }
                 // A command that cannot start is a failed check, not an error of the core.
-                Err(err) => (127, false, sha256_hex(&format!("spawn failed: {err}"))),
+                Err(err) => {
+                    let message = format!("spawn failed: {err}");
+                    (
+                        127,
+                        false,
+                        sha256_hex(&message),
+                        verification_output_tail(&message),
+                    )
+                }
             };
             summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
             checks.push(VerificationCommandResult {
@@ -602,6 +653,7 @@ impl VerificationGate for ProjectCommandGate {
                 exit_code: code,
                 passed,
                 output_hash,
+                output_tail,
             });
             if !passed {
                 all_passed = false;
@@ -629,6 +681,7 @@ impl VerificationGate for SkippedVerificationGate {
                 exit_code: 0,
                 passed: true,
                 output_hash: sha256_hex("ok"),
+                output_tail: None,
             }],
             all_passed: true,
             summary: "verification_skipped_in_unit_fixture: exit=0".to_string(),
@@ -642,12 +695,38 @@ pub fn execute_single_worker_run(
     request: &WorkerRunRequest,
     executor: &dyn WorkerExecutor,
 ) -> CoreResult<WorkerRunReport> {
+    // The independent review calls real models. Unit tests never do: they hand in their own
+    // reviewers through `execute_single_worker_run_reviewed_by`.
+    let live = LiveReviewers;
+    let reviewers: Option<&dyn ReviewerSource> = if live_review_applies(executor) {
+        Some(&live)
+    } else {
+        None
+    };
+    execute_single_worker_run_reviewed_by(ledger, request, executor, reviewers)
+}
+
+/// Whether a Run of this executor is sent to the real reviewers: never from a test build,
+/// not when the step is switched off, and not for a fixed change no model wrote.
+fn live_review_applies(executor: &dyn WorkerExecutor) -> bool {
+    !cfg!(test) && review_enabled_from_env() && !executor.writes_a_fixed_change()
+}
+
+/// `execute_single_worker_run` with the reviewers to ask for the independent review of a
+/// verified result. `None` skips the review.
+pub fn execute_single_worker_run_reviewed_by(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    reviewers: Option<&dyn ReviewerSource>,
+) -> CoreResult<WorkerRunReport> {
     if !request.run_cargo_checks {
-        return execute_single_worker_run_with_gate(
+        return execute_run_with_gate_and_review(
             ledger,
             request,
             executor,
             &SkippedVerificationGate,
+            reviewers,
         );
     }
     // A project with Worker settings is verified by its own commands (D-028); every other
@@ -659,26 +738,38 @@ pub fn execute_single_worker_run(
         None => None,
     };
     match project_commands {
-        Some(commands) => execute_single_worker_run_with_gate(
+        Some(commands) => execute_run_with_gate_and_review(
             ledger,
             request,
             executor,
             &ProjectCommandGate { commands },
+            reviewers,
         ),
         None => {
             let gate = CargoVerificationGate {
                 cargo_target_dir: request.cargo_target_dir.as_deref(),
             };
-            execute_single_worker_run_with_gate(ledger, request, executor, &gate)
+            execute_run_with_gate_and_review(ledger, request, executor, &gate, reviewers)
         }
     }
 }
 
+#[cfg(test)]
 fn execute_single_worker_run_with_gate(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
     executor: &dyn WorkerExecutor,
     gate: &dyn VerificationGate,
+) -> CoreResult<WorkerRunReport> {
+    execute_run_with_gate_and_review(ledger, request, executor, gate, None)
+}
+
+fn execute_run_with_gate_and_review(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    gate: &dyn VerificationGate,
+    reviewers: Option<&dyn ReviewerSource>,
 ) -> CoreResult<WorkerRunReport> {
     let task = ledger
         .get_task(&request.task_id)?
@@ -1234,6 +1325,7 @@ fn execute_single_worker_run_with_gate(
             all_checks_passed,
             verified,
             enqueue: request.enqueue_merge_queue && merge_queue_skipped_reason.is_none(),
+            review_follows: verified && request.independent_review && reviewers.is_some(),
             requested_scope: &requested_scope,
             verification_tool_name,
         },
@@ -1272,10 +1364,6 @@ fn execute_single_worker_run_with_gate(
 
     let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "verified");
 
-    let final_run = ledger
-        .get_run(&run.id)?
-        .ok_or_else(|| CoreError::NotFound(format!("run {} after review", run.id)))?;
-
     // Remove only the worktree directory. A verified Run keeps its work branch (it holds the
     // preserved commit) until a human merges or discards it; an unverified one keeps nothing.
     drop(worktree_guard);
@@ -1288,6 +1376,30 @@ fn execute_single_worker_run_with_gate(
     } else {
         SKIPPED_GATE_REVIEW_KIND
     };
+
+    // The gate showed that the project's commands pass. Whether the change does what the
+    // task asked is put to a reviewer of another model family, on evidence the core
+    // assembles from the ledger and from git (D-036). The verified result is already
+    // preserved and queued; the review decides only whether it may be approved without a
+    // person. A reviewer that cannot be asked or does not answer is recorded as such. A
+    // ledger failure ends here in an error; the "review started" row written before the
+    // result was queued then keeps automatic approval away.
+    let requested_reviewer = Some(request.reviewer.clone()).filter(|name| {
+        !name.trim().is_empty() && name != AUTO_GATE_REVIEWER && name != SKIPPED_GATE_REVIEWER
+    });
+    let independent_review = match reviewers {
+        Some(source) if verified && request.independent_review => Some(run_independent_review(
+            ledger,
+            &run.id,
+            source,
+            requested_reviewer.as_deref(),
+        )?),
+        _ => None,
+    };
+    // A passing review writes its own row in the Run's review list; read the Run again.
+    let final_run = ledger
+        .get_run(&run.id)?
+        .ok_or_else(|| CoreError::NotFound(format!("run {} after review", run.id)))?;
 
     Ok(WorkerRunReport {
         project_id: project.id,
@@ -1315,9 +1427,8 @@ fn execute_single_worker_run_with_gate(
         failure_reason: None,
         preserved_commit,
         review_kind: Some(review_kind.to_string()),
-        requested_reviewer: Some(request.reviewer.clone()).filter(|name| {
-            !name.trim().is_empty() && name != AUTO_GATE_REVIEWER && name != SKIPPED_GATE_REVIEWER
-        }),
+        requested_reviewer,
+        independent_review,
         merge_queue_skipped_reason,
         check_weakenings,
     })
@@ -1336,6 +1447,8 @@ struct RunOutcomeRecord<'a> {
     all_checks_passed: bool,
     verified: bool,
     enqueue: bool,
+    /// An independent review of this result follows (D-036).
+    review_follows: bool,
     requested_scope: &'a str,
     verification_tool_name: &'static str,
 }
@@ -1401,6 +1514,13 @@ fn record_run_outcome(
     } else {
         SKIPPED_GATE_REVIEWER
     };
+    // The gate's review below makes the Run ready for its merge, and the queue entry makes
+    // it approvable. Before either exists the ledger says that an independent review is
+    // under way, so no automatic approval can slip in while the reviewer is still answering
+    // or after a process that died in between (D-036).
+    if record.review_follows {
+        ledger.begin_independent_review(&run_id, &artifact.id, &artifact.diff_hash)?;
+    }
     let review = ledger.create_review(ReviewInput {
         run_id: run_id.clone(),
         artifact_id: artifact.id.clone(),
@@ -1462,6 +1582,7 @@ fn build_failure_report(
         preserved_commit: None,
         review_kind: None,
         requested_reviewer: None,
+        independent_review: None,
         merge_queue_skipped_reason: None,
         check_weakenings: Vec::new(),
     }
@@ -1980,6 +2101,7 @@ fn run_v2_cargo_verification_gate(
             exit_code: code,
             passed,
             output_hash,
+            output_tail: verification_output_tail(&combined),
         });
         if !passed {
             all_passed = false;
@@ -2197,6 +2319,7 @@ mod tests {
                     exit_code: 0,
                     passed: true,
                     output_hash: sha256_hex("test gate ok"),
+                    output_tail: Some("running 3 tests\ntest result: ok. 3 passed".to_string()),
                 }],
                 all_passed: true,
                 summary: "test_gate: exit=0".to_string(),
@@ -2214,6 +2337,7 @@ mod tests {
                     exit_code: 101,
                     passed: false,
                     output_hash: sha256_hex("test gate failed"),
+                    output_tail: None,
                 }],
                 all_passed: false,
                 summary: "test_gate: exit=101".to_string(),
@@ -3934,6 +4058,7 @@ mod tests {
                     exit_code: if present { 0 } else { 1 },
                     passed: present,
                     output_hash: sha256_hex("needs ignored file"),
+                    output_tail: None,
                 }],
                 all_passed: present,
                 summary: format!("needs_ignored_file: present={present}"),
@@ -4020,6 +4145,7 @@ mod tests {
                     exit_code: 0,
                     passed: true,
                     output_hash: sha256_hex("changed"),
+                    output_tail: None,
                 }],
                 all_passed: true,
                 summary: "tree_changing_gate: exit=0".to_string(),
@@ -4481,5 +4607,917 @@ mod tests {
         assert!(system_prompt.contains("name it with the reason in your summary"));
         // It is one block with single spaces: the string continuations left no gaps.
         assert!(!WORKER_CHECK_WEAKENING_RULE.contains("  "));
+    }
+
+    use crate::review::test_support::{evidence_of, Script, ScriptedReviewers};
+    use crate::review::{
+        load_review_subject, IndependentReviewInput, REVIEW_FAIL, REVIEW_NEEDS_HUMAN, REVIEW_PASS,
+        REVIEW_STARTED, REVIEW_UNAVAILABLE,
+    };
+
+    /// Council leads as they are in production on this machine: Elvin on Gemini, Levi on
+    /// Claude. The author of the change (`worker-unassigned-1`) is on GPT.
+    fn seed_reviewers(ledger: &mut Ledger) {
+        for (id, provider, model) in [
+            ("elvin", "gemini-cli", "gemini-4-neon"),
+            ("levi", "claude-cli", "claude-sonnet-4-6"),
+        ] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.to_string(),
+                    display_name: format!("{id} lead"),
+                    default_provider: provider.to_string(),
+                    default_model_id: model.to_string(),
+                    default_reasoning_effort: "high".to_string(),
+                    capabilities: vec!["council".to_string()],
+                    availability: "available".to_string(),
+                })
+                .expect("lead");
+        }
+    }
+
+    /// A Worker that adds a function to the stub and leaves a report.
+    fn adding_worker() -> PathWriterWorker {
+        PathWriterWorker {
+            files: vec![(
+                "v2/src/providers/mod.rs",
+                "pub fn provider_count() -> usize {\n    4\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn stub() {}\n}\n",
+            )],
+        }
+    }
+
+    fn reviewed_run(
+        ledger: &mut Ledger,
+        task_id: &str,
+        worker: &PathWriterWorker,
+        reviewers: &ScriptedReviewers,
+    ) -> WorkerRunReport {
+        let mut req = fixture_request(task_id);
+        req.enqueue_merge_queue = true;
+        execute_run_with_gate_and_review(ledger, &req, worker, &PassingTestGate, Some(reviewers))
+            .expect("run")
+    }
+
+    fn blocking_answer(quote: &str) -> Script {
+        Script::Answer(json!({
+            "verdict": "fail",
+            "summary_ko": "함수가 요청과 다른 값을 돌려줍니다.",
+            "weakening_summary_ko": null,
+            "weakening_judgement": null,
+            "findings": [{
+                "severity": "blocking",
+                "path": "v2/src/providers/mod.rs",
+                "quote": quote,
+                "problem_ko": "과제는 5를 요구했는데 4를 돌려줍니다."
+            }]
+        }))
+    }
+
+    #[test]
+    fn a_verified_run_is_reviewed_by_another_model_family_on_evidence_from_the_core() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        let review = report.independent_review.clone().expect("reviewed");
+        assert_eq!(review.status, REVIEW_PASS);
+        // The author runs on GPT, so the first lead of another family reviews.
+        assert_eq!(review.reviewer, "elvin");
+        assert_eq!(review.reviewer_provider, "gemini-cli");
+        assert_eq!(review.reviewer_model, "gemini-4-neon");
+        assert_eq!(review.author_provider, report.run.resolved_provider);
+        assert_eq!(
+            review.summary_ko,
+            "요청한 대로 바뀌었습니다. 걱정되는 점은 없습니다."
+        );
+        assert!(!review.evidence_truncated);
+        assert_eq!(
+            review.checked_artifact_hash.as_deref(),
+            Some(
+                report
+                    .artifact
+                    .as_ref()
+                    .expect("artifact")
+                    .diff_hash
+                    .as_str()
+            )
+        );
+
+        // What the reviewer was given: the task, the verification the core ran with its
+        // output, the Worker's report as a claim, and the diff read from git.
+        let requests = reviewers.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].execution_mode, ExecutionMode::CouncilReview);
+        let evidence = evidence_of(&requests[0]);
+        for part in [
+            "Add 1 deterministic test in v2/src/providers/mod.rs",
+            "`test_gate` -> exit code 0 (passed)",
+            "test result: ok. 3 passed",
+            "<<<DATA worker-report",
+            "wrote files",
+            "diff --git a/v2/src/providers/mod.rs b/v2/src/providers/mod.rs",
+            "+pub fn provider_count() -> usize {",
+            "Compared: no deleted or skipped tests",
+        ] {
+            assert!(evidence.contains(part), "missing in evidence: {part}");
+        }
+
+        // The pass stands in the Run's review list under the reviewer's name, next to the
+        // gate's own review, and the Run still waits for its merge.
+        let reviews = ledger
+            .list_reviews_for_run(&report.run.id)
+            .expect("reviews");
+        assert_eq!(
+            reviews
+                .iter()
+                .map(|r| r.reviewer.as_str())
+                .collect::<Vec<_>>(),
+            vec![AUTO_GATE_REVIEWER, "elvin"]
+        );
+        assert_eq!(review.review_id.as_deref(), Some(reviews[1].id.as_str()));
+        assert_eq!(report.run.state, "ready_for_human_merge");
+        assert!(event_types_for_run(&ledger, &report.run.id)
+            .contains(&"independent_review_recorded".to_string()));
+
+        // The queue item carries the outcome, and an automatic approval goes through.
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert_eq!(item.independent_review_status.as_deref(), Some("pass"));
+        assert_eq!(item.independent_reviewer.as_deref(), Some("elvin"));
+        assert!(item
+            .independent_review_summary_ko
+            .as_deref()
+            .is_some_and(|s| s.contains("요청한 대로")));
+        assert!(!item.automatic_approval_blocked);
+        let approved = ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect("automatic approval after a pass");
+        assert_eq!(approved.status, "approved_for_human_merge");
+    }
+
+    #[test]
+    fn a_failed_review_keeps_automatic_approval_away_and_leaves_the_decision_to_a_person() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers =
+            ScriptedReviewers::new(blocking_answer("pub fn provider_count() -> usize {"));
+
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        // The verified result is kept and queued as before: the review ends nothing.
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.preserved_commit.is_some());
+        let review = report.independent_review.clone().expect("reviewed");
+        assert_eq!(review.status, REVIEW_FAIL);
+        assert_eq!(review.findings.len(), 1);
+        assert!(review.findings[0].quote_verified);
+        assert!(review.review_id.is_none());
+        assert_eq!(
+            ledger
+                .list_reviews_for_run(&report.run.id)
+                .expect("reviews")
+                .len(),
+            1,
+            "a failed review writes no reject row: that would end the Run"
+        );
+
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert_eq!(item.independent_review_status.as_deref(), Some("fail"));
+        assert!(item.automatic_approval_blocked);
+
+        // The standing approval of the automatic merge, the system and registered employees
+        // are refused; the queue item stays where it was.
+        for actor in [
+            "ceo-standing-approval",
+            "autopilot",
+            "v2-core",
+            "elvin",
+            "levi lead",
+        ] {
+            match ledger
+                .approve_merge_queue_item(&item.id, actor)
+                .expect_err("automatic approval must be refused")
+            {
+                CoreError::PolicyBlocked(message) => {
+                    assert!(
+                        message.contains("independent review did not pass"),
+                        "{message}"
+                    );
+                    assert!(message.contains("status fail"), "{message}");
+                    assert!(message.contains("review show --run-id"), "{message}");
+                }
+                other => panic!("expected PolicyBlocked for {actor}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            ledger
+                .get_merge_queue_item(&item.id)
+                .expect("queue")
+                .expect("item")
+                .status,
+            "queued"
+        );
+
+        // A second review that passes does not wash the failed one out.
+        reviewers.set(Script::Answer(json!({
+            "verdict": "pass", "summary_ko": "괜찮습니다.", "findings": []
+        })));
+        let second = run_independent_review(&mut ledger, &report.run.id, &reviewers, None)
+            .expect("second review");
+        assert_eq!(second.status, REVIEW_PASS);
+        let status = ledger
+            .independent_review_status(&report.run.id)
+            .expect("status");
+        assert_eq!(status.reviews.len(), 2);
+        assert_eq!(status.latest.as_ref().expect("latest").status, REVIEW_PASS);
+        assert!(status.automatic_approval_blocked);
+        assert!(ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .is_err());
+
+        // Names that stand for an automatic approval are refused however they are written.
+        for automatic in [
+            "ceoStandingApproval",
+            "standingapproval",
+            "automerge",
+            "merge_policy",
+            "scheduler",
+            "v2-server",
+            "hq-supervisor",
+            "자동승인",
+            "상시승인",
+            "elvin",
+        ] {
+            assert!(
+                ledger
+                    .approve_merge_queue_item(&item.id, automatic)
+                    .is_err(),
+                "{automatic}"
+            );
+        }
+
+        // A person decides, and the approval record says that it went over the review.
+        let approved = ledger
+            .approve_merge_queue_item(&item.id, "ceo")
+            .expect("a person may approve");
+        assert_eq!(approved.status, "approved_for_human_merge");
+        let approval = ledger
+            .list_events(Some(&item.id), 50)
+            .expect("events")
+            .into_iter()
+            .find(|event| event.event_type == "merge_human_approved")
+            .expect("approval event");
+        assert!(approval
+            .payload_json
+            .contains("\"independent_review_status\":\"pass\""));
+        assert!(approval
+            .payload_json
+            .contains("\"approved_over_independent_review\":true"));
+    }
+
+    #[test]
+    fn a_reviewer_that_cannot_answer_is_recorded_as_unavailable_never_as_a_pass() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+
+        // The call fails.
+        let reviewers = ScriptedReviewers::new(Script::Fail);
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        let review = report.independent_review.clone().expect("recorded");
+        assert_eq!(review.status, REVIEW_UNAVAILABLE);
+        assert_eq!(review.reviewer, "elvin");
+        assert!(
+            review.failure_reason.as_deref().is_some_and(|reason| reason
+                .contains("did not succeed")
+                && reason.contains("timeout"))
+        );
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert_eq!(
+            item.independent_review_status.as_deref(),
+            Some("unavailable")
+        );
+        assert!(item.automatic_approval_blocked);
+        assert!(ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .is_err());
+
+        // An answer that is not the agreed object, one without the end marker of the
+        // evidence, and one whose marker is wrong: no verdict either.
+        for raw in [
+            "LGTM, ship it".to_string(),
+            r#"{"verdict":"pass","summary_ko":"좋습니다.","findings":[]}"#.to_string(),
+            r#"{"verdict":"pass","evidence_end_marker":"guessed","summary_ko":"좋습니다.","findings":[]}"#
+                .to_string(),
+        ] {
+            reviewers.set(Script::Raw(raw.clone()));
+            let again = run_independent_review(&mut ledger, &report.run.id, &reviewers, None)
+                .expect("recorded");
+            assert_eq!(again.status, REVIEW_UNAVAILABLE, "{raw}");
+            assert!(again.failure_reason.is_some());
+            assert!(again.review_id.is_none());
+        }
+
+        // "No verdict" is replaced by a verdict once a reviewer does answer: automatic
+        // approval is possible again. (A `fail` would have stayed, see the test above.)
+        reviewers.set(Script::Answer(json!({
+            "verdict": "pass", "summary_ko": "요청대로입니다.", "findings": []
+        })));
+        let answered = run_independent_review(&mut ledger, &report.run.id, &reviewers, None)
+            .expect("answered");
+        assert_eq!(answered.status, REVIEW_PASS);
+        let status = ledger
+            .independent_review_status(&report.run.id)
+            .expect("status");
+        assert_eq!(status.reviews.len(), 5);
+        assert!(!status.automatic_approval_blocked);
+        ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect("automatic approval after a later pass");
+    }
+
+    #[test]
+    fn nobody_of_another_model_family_to_ask_is_recorded_too() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        // The only lead runs on the author's own model family (GPT).
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "elvin lead".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.1-sol".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["council".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("lead");
+        let reviewers = ScriptedReviewers::passing();
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        let review = report.independent_review.expect("recorded");
+        assert_eq!(review.status, REVIEW_UNAVAILABLE);
+        assert_eq!(review.reviewer, "");
+        let reason = review.failure_reason.expect("reason");
+        assert!(
+            reason.contains("no reviewer of another model family"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("elvin: same model family as the author (openai)"),
+            "{reason}"
+        );
+        // No model was called.
+        assert!(reviewers.requests().is_empty());
+    }
+
+    #[test]
+    fn the_requested_reviewer_and_the_assignments_reviewer_come_before_the_leads() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        ledger
+            .create_project_assignment(crate::isolation::ProjectAssignmentInput {
+                project_id: project_id.clone(),
+                task_id: None,
+                employee_id: "worker-unassigned-1".to_string(),
+                reviewer: "levi".to_string(),
+                scope: vec!["v2/**".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assignment");
+        let reviewers = ScriptedReviewers::passing();
+
+        // The assignment names Levi; nothing was requested for this Run.
+        let mut req = fixture_request(&task_id);
+        req.employee_id = Some("worker-unassigned-1".to_string());
+        let report = execute_run_with_gate_and_review(
+            &mut ledger,
+            &req,
+            &adding_worker(),
+            &PassingTestGate,
+            Some(&reviewers),
+        )
+        .expect("run");
+        assert_eq!(report.independent_review.expect("review").reviewer, "levi");
+
+        // Asked for by name on a later review: that reviewer goes first.
+        let second = run_independent_review(&mut ledger, &report.run.id, &reviewers, Some("elvin"))
+            .expect("second");
+        assert_eq!(second.reviewer, "elvin");
+        // A name that is no employee is passed by, not an error.
+        let third = run_independent_review(&mut ledger, &report.run.id, &reviewers, Some("nobody"))
+            .expect("third");
+        assert_eq!(third.reviewer, "levi");
+    }
+
+    #[test]
+    fn the_reviewer_reads_the_weakening_findings_but_cannot_acknowledge_them() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::new(Script::Answer(json!({
+            "verdict": "pass",
+            "summary_ko": "함수를 추가했습니다.",
+            "weakening_summary_ko": "기존 테스트 하나를 지웠습니다. 워커는 이유를 적지 않았습니다. 대신하는 테스트가 없어 받아들이기 어렵습니다.",
+            "weakening_judgement": "not_acceptable",
+            "findings": []
+        })));
+
+        let report = reviewed_run(&mut ledger, &task_id, &test_removing_worker(), &reviewers);
+        assert_eq!(report.check_weakenings.len(), 1);
+        let evidence = evidence_of(&reviewers.requests()[0]);
+        assert!(evidence.contains("Compared: 1 finding(s)"));
+        assert!(evidence.contains("kind=test_cases_removed path=v2/src/providers/mod.rs"));
+
+        let review = report.independent_review.expect("review");
+        assert_eq!(review.status, REVIEW_PASS);
+        assert_eq!(
+            review.weakening_judgement.as_deref(),
+            Some("not_acceptable")
+        );
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert!(item
+            .independent_review_weakening_summary_ko
+            .as_deref()
+            .is_some_and(|s| s.contains("기존 테스트 하나를 지웠습니다")));
+
+        // Whatever the reviewer said, the findings wait for a person (D-031): a pass does not
+        // open the approval, and the reviewer's name is refused as the one who acknowledges.
+        assert!(
+            ledger
+                .check_weakening_status(&report.run.id)
+                .expect("status")
+                .approval_blocked
+        );
+        for actor in ["ceo", "ceo-standing-approval"] {
+            assert!(
+                ledger.approve_merge_queue_item(&item.id, actor).is_err(),
+                "{actor}"
+            );
+        }
+        assert!(ledger
+            .acknowledge_check_weakenings(&report.run.id, "elvin", "the reviewer says it is fine")
+            .is_err());
+        ledger
+            .acknowledge_check_weakenings(
+                &report.run.id,
+                "ceo",
+                "검수 요약을 읽고 되돌려 보내지 않기로 함",
+            )
+            .expect("a person acknowledges");
+        ledger
+            .approve_merge_queue_item(&item.id, "ceo")
+            .expect("approved after the acknowledgement");
+    }
+
+    #[test]
+    fn a_blocking_finding_the_diff_does_not_carry_goes_to_a_person_not_to_a_fail() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::new(blocking_answer("fn that_is_not_in_the_diff()"));
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        let review = report.independent_review.expect("review");
+        assert_eq!(review.status, REVIEW_NEEDS_HUMAN);
+        assert_eq!(review.findings[0].severity, "advisory");
+        assert!(!review.findings[0].quote_verified);
+        assert!(review
+            .notes
+            .iter()
+            .any(|n| n.contains("lowered to advisory")));
+        assert!(
+            ledger
+                .independent_review_status(&report.run.id)
+                .expect("status")
+                .automatic_approval_blocked
+        );
+    }
+
+    #[test]
+    fn no_review_without_a_verified_result() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+
+        // The gate failed: nothing is preserved, nothing is reviewed.
+        let failed = execute_run_with_gate_and_review(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &adding_worker(),
+            &FailingTestGate,
+            Some(&reviewers),
+        )
+        .expect("run");
+        assert_eq!(failed.final_state, "failed");
+        assert!(failed.independent_review.is_none());
+        assert!(run_independent_review(&mut ledger, &failed.run.id, &reviewers, None).is_err());
+        assert!(reviewers.requests().is_empty());
+        let status = ledger
+            .independent_review_status(&failed.run.id)
+            .expect("status");
+        assert!(!status.reviewed);
+        assert!(!status.automatic_approval_blocked);
+    }
+
+    #[test]
+    fn the_step_can_be_switched_off_per_run() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+        let mut req = fixture_request(&task_id);
+        req.independent_review = false;
+        req.enqueue_merge_queue = true;
+        let report = execute_run_with_gate_and_review(
+            &mut ledger,
+            &req,
+            &adding_worker(),
+            &PassingTestGate,
+            Some(&reviewers),
+        )
+        .expect("run");
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(report.independent_review.is_none());
+        assert!(reviewers.requests().is_empty());
+        // Never reviewed is not held at the gate: the step may be off, and Runs made before
+        // it existed must stay approvable.
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        assert!(item.independent_review_status.is_none());
+        assert!(!item.automatic_approval_blocked);
+        ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect("approved as before");
+        assert!(WorkerRunRequest::for_task("t").independent_review);
+    }
+
+    #[test]
+    fn live_reviewers_are_never_asked_from_a_test_build_or_for_a_fixed_change() {
+        // This is the switch `execute_single_worker_run` reads. In a test build it is off
+        // whatever the environment says, so no test can start a real model call.
+        assert!(!live_review_applies(&adding_worker()));
+        assert!(!live_review_applies(&ProviderContractTestWorker));
+        // The contract-test worker writes a fixed change: nothing a model wrote, so nothing
+        // is sent to a reviewer outside tests either.
+        assert!(ProviderContractTestWorker.writes_a_fixed_change());
+        assert!(!adding_worker().writes_a_fixed_change());
+    }
+
+    /// A verified, queued Run that no review has touched yet.
+    fn queued_run_without_review(
+        ledger: &mut Ledger,
+        task_id: &str,
+    ) -> (WorkerRunReport, crate::isolation::MergeQueueItem) {
+        let mut req = fixture_request(task_id);
+        req.independent_review = false;
+        req.enqueue_merge_queue = true;
+        let report = execute_run_with_gate_and_review(
+            ledger,
+            &req,
+            &adding_worker(),
+            &PassingTestGate,
+            None,
+        )
+        .expect("run");
+        let item = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("queue")
+            .expect("queued");
+        (report, item)
+    }
+
+    #[test]
+    fn the_ledger_says_a_review_started_before_the_result_can_be_approved() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+
+        // "Review started" is written before the gate's own review makes the Run ready and
+        // before it is queued: there is no moment at which the result is approvable and the
+        // ledger does not know that a review is coming.
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        let events: Vec<String> = {
+            let mut statement = ledger
+                .conn()
+                .prepare("SELECT event_type FROM events WHERE run_id = ?1 ORDER BY rowid")
+                .expect("statement");
+            let rows = statement
+                .query_map([&report.run.id], |row| row.get::<_, String>(0))
+                .expect("rows");
+            rows.collect::<Result<_, _>>().expect("events")
+        };
+        let at = |name: &str| {
+            events
+                .iter()
+                .position(|event| event == name)
+                .unwrap_or_else(|| panic!("no {name} in {events:?}"))
+        };
+        assert!(at("independent_review_started") < at("review_created"));
+        assert!(at("independent_review_started") < at("merge_queue_enqueued"));
+        assert!(at("merge_queue_enqueued") < at("independent_review_recorded"));
+        // One started row and its outcome; the list shows the outcome.
+        assert_eq!(
+            ledger
+                .list_independent_reviews(&report.run.id)
+                .expect("rows")
+                .iter()
+                .map(|r| r.status.as_str())
+                .collect::<Vec<_>>(),
+            vec![REVIEW_STARTED, REVIEW_PASS]
+        );
+        let status = ledger
+            .independent_review_status(&report.run.id)
+            .expect("status");
+        assert_eq!(status.reviews.len(), 1);
+        assert!(status.reviewed);
+        assert!(!status.automatic_approval_blocked);
+    }
+
+    #[test]
+    fn a_review_that_never_finished_keeps_automatic_approval_away() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+
+        // The process ended after "started" and before any outcome.
+        let (stuck, item) = queued_run_without_review(&mut ledger, &task_id);
+        ledger
+            .begin_independent_review(&stuck.run.id, &item.artifact_id, &item.diff_hash)
+            .expect("started");
+        // Saying it twice writes one row.
+        ledger
+            .begin_independent_review(&stuck.run.id, &item.artifact_id, &item.diff_hash)
+            .expect("started again");
+        let status = ledger
+            .independent_review_status(&stuck.run.id)
+            .expect("status");
+        assert_eq!(status.reviews.len(), 1);
+        assert_eq!(
+            status.latest.as_ref().expect("latest").status,
+            REVIEW_STARTED
+        );
+        assert!(!status.reviewed, "started is not looked at");
+        assert!(status.automatic_approval_blocked);
+        let item = ledger
+            .get_merge_queue_item(&item.id)
+            .expect("queue")
+            .expect("item");
+        assert_eq!(item.independent_review_status.as_deref(), Some("started"));
+        assert!(item.automatic_approval_blocked);
+        let refused = ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect_err("no automatic approval while nobody finished looking");
+        assert!(refused
+            .to_string()
+            .contains("independent review did not pass"));
+        assert!(refused.to_string().contains("status started"));
+
+        // A review that then does finish replaces it.
+        let finished =
+            run_independent_review(&mut ledger, &stuck.run.id, &reviewers, None).expect("review");
+        assert_eq!(finished.status, REVIEW_PASS);
+        assert_eq!(
+            ledger
+                .list_independent_reviews(&stuck.run.id)
+                .expect("rows")
+                .len(),
+            2,
+            "the started row that was there is the one this review continues"
+        );
+        ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect("automatic approval after the pass");
+    }
+
+    #[test]
+    fn a_pass_counts_only_for_the_result_that_waits_in_the_queue() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let (report, item) = queued_run_without_review(&mut ledger, &task_id);
+
+        // The review looks at what is queued.
+        let subject = load_review_subject(&ledger, &report.run.id).expect("subject");
+        assert_eq!(subject.artifact_id, item.artifact_id);
+
+        // A pass that was given for some other result of the Run opens nothing.
+        ledger
+            .record_independent_review(IndependentReviewInput {
+                run_id: report.run.id.clone(),
+                project_id,
+                task_id,
+                artifact_id: Some("another-artifact".to_string()),
+                status: REVIEW_PASS.to_string(),
+                reviewer: "elvin".to_string(),
+                ..IndependentReviewInput::default()
+            })
+            .expect("recorded");
+        let item = ledger
+            .get_merge_queue_item(&item.id)
+            .expect("queue")
+            .expect("item");
+        assert_eq!(item.independent_review_status.as_deref(), Some("pass"));
+        assert!(item.automatic_approval_blocked);
+        assert!(
+            ledger
+                .independent_review_status(&report.run.id)
+                .expect("status")
+                .automatic_approval_blocked
+        );
+        let refused = ledger
+            .approve_merge_queue_item(&item.id, "ceo-standing-approval")
+            .expect_err("a pass for another result");
+        assert!(refused.to_string().contains("another result"));
+        ledger
+            .approve_merge_queue_item(&item.id, "operator")
+            .expect("a person may approve");
+    }
+
+    #[test]
+    fn an_answer_from_the_authors_model_family_is_not_an_independent_review() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+
+        // Elvin (Gemini) was asked, and the answer came from the author's own model.
+        reviewers.answer_as("gpt-6.1-sol");
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        let review = report.independent_review.expect("review");
+        assert_eq!(review.status, REVIEW_UNAVAILABLE);
+        assert!(review
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("author's model family")));
+        assert!(review.review_id.is_none());
+
+        // Another model of the reviewer's own family answered: taken, and said.
+        reviewers.answer_as("gemini-4-carbon");
+        let again =
+            run_independent_review(&mut ledger, &report.run.id, &reviewers, None).expect("review");
+        assert_eq!(again.status, REVIEW_PASS);
+        assert!(again
+            .notes
+            .iter()
+            .any(|note| note.contains("answered by gemini-4-carbon")));
+    }
+
+    #[test]
+    fn a_pass_that_arrives_after_a_person_decided_does_not_reopen_the_run() {
+        let (dir, repo) = create_temp_git_repo_with_v2_stub();
+        let db = dir.path().join("ledger.sqlite3");
+        let mut ledger = Ledger::open(&db).expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let (report, item) = queued_run_without_review(&mut ledger, &task_id);
+
+        // While the reviewer is answering, a person rejects the result from elsewhere.
+        let reviewers = ScriptedReviewers::passing();
+        let (other_db, run_id, artifact_id) =
+            (db.clone(), report.run.id.clone(), item.artifact_id.clone());
+        reviewers.meanwhile(move || {
+            let mut other = Ledger::open(&other_db).expect("second connection");
+            other
+                .create_review(ReviewInput {
+                    run_id: run_id.clone(),
+                    artifact_id: artifact_id.clone(),
+                    verdict: "reject".to_string(),
+                    reviewer: "operator".to_string(),
+                    checked_artifact_hash: None,
+                })
+                .expect("rejected by a person");
+        });
+        let late =
+            run_independent_review(&mut ledger, &report.run.id, &reviewers, None).expect("review");
+        assert_eq!(late.status, REVIEW_PASS);
+        assert!(
+            late.review_id.is_none(),
+            "no review row that would reopen the run"
+        );
+        assert!(late.notes.iter().any(|note| note.contains("was rejected")));
+        let run = ledger.get_run(&report.run.id).expect("run").expect("run");
+        assert_eq!(run.state, "rejected");
+    }
+
+    #[test]
+    fn independent_reviews_are_append_only_and_secrets_in_them_are_masked() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::new(Script::Answer(json!({
+            "verdict": "needs_human",
+            "summary_ko": "코드에 비밀값이 들어 있습니다: Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456",
+            "findings": [{
+                "severity": "blocking",
+                "path": "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456",
+                "quote": "not in the diff",
+                "problem_ko": "경로 칸에 비밀값을 적었습니다."
+            }]
+        })));
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        let review = report.independent_review.expect("review");
+        assert_eq!(review.status, REVIEW_NEEDS_HUMAN);
+        assert!(!review
+            .summary_ko
+            .contains("abcdefghijklmnopqrstuvwxyz123456"));
+        // The note about the lowered finding names its path: masked like the rest.
+        assert!(review
+            .notes
+            .iter()
+            .any(|n| n.contains("lowered to advisory")));
+        assert!(!serde_json::to_string(&review)
+            .expect("json")
+            .contains("abcdefghijklmnopqrstuvwxyz123456"));
+        let stored: String = ledger
+            .conn()
+            .query_row(
+                "SELECT group_concat(payload_json, ' ') FROM events WHERE run_id = ?1",
+                [&report.run.id],
+                |row| row.get(0),
+            )
+            .expect("events");
+        assert!(!stored.contains("abcdefghijklmnopqrstuvwxyz123456"));
+
+        for statement in [
+            "UPDATE run_independent_reviews SET status = 'pass' WHERE id = ?1",
+            "DELETE FROM run_independent_reviews WHERE id = ?1",
+            "INSERT OR REPLACE INTO run_independent_reviews (id, run_id, project_id, task_id, status, reviewer, reviewer_provider, reviewer_model, author_provider, author_model, summary_ko, findings_json, notes_json, evidence_hash, evidence_bytes, evidence_truncated, latency_ms, created_at) SELECT id, run_id, project_id, task_id, 'pass', reviewer, reviewer_provider, reviewer_model, author_provider, author_model, summary_ko, findings_json, notes_json, evidence_hash, evidence_bytes, evidence_truncated, latency_ms, created_at FROM run_independent_reviews WHERE id = ?1",
+        ] {
+            let refused = ledger
+                .conn()
+                .execute(statement, [&review.id])
+                .expect_err("append-only");
+            assert!(refused.to_string().contains("append-only"), "{statement}");
+        }
+        // A status the core does not know is refused by the table itself.
+        assert!(ledger
+            .conn()
+            .execute(
+                "INSERT INTO run_independent_reviews (id, run_id, project_id, task_id, status, reviewer, reviewer_provider, reviewer_model, author_provider, author_model, summary_ko, findings_json, notes_json, evidence_hash, evidence_bytes, evidence_truncated, latency_ms, created_at) VALUES ('x', ?1, 'p', 't', 'approved', '', '', '', '', '', '', '[]', '[]', '', 0, 0, 0, '0')",
+                [&report.run.id],
+            )
+            .is_err());
+        assert_eq!(
+            ledger
+                .independent_review_status(&report.run.id)
+                .expect("status")
+                .latest
+                .expect("latest")
+                .status,
+            REVIEW_NEEDS_HUMAN
+        );
+    }
+
+    #[test]
+    fn verification_output_tail_keeps_the_last_lines_with_secrets_masked() {
+        let mut output = String::new();
+        for index in 0..60 {
+            output.push_str(&format!("test case_{index} ... ok\n"));
+        }
+        output.push_str("OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n");
+        output.push_str("test result: ok. 60 passed; 0 failed\n");
+        let tail = verification_output_tail(&output).expect("tail");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), VERIFICATION_OUTPUT_TAIL_MAX_LINES);
+        assert_eq!(lines.last(), Some(&"test result: ok. 60 passed; 0 failed"));
+        assert!(!tail.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!tail.contains("case_0 "));
+        assert!(verification_output_tail("\n  \n").is_none());
     }
 }

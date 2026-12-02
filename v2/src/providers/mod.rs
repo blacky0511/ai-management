@@ -835,6 +835,12 @@ pub trait ModelProvider: Send + Sync {
     fn capability(&self) -> ProviderCapability;
     fn complete(&self, request: &ModelRequest) -> ModelResponse;
     fn readiness(&self) -> Readiness;
+    /// True when the adapter can put a file into the model's working directory for a review
+    /// (`metadata["evidence_file"]` = `{"name", "content"}`) and let the model read it. Used
+    /// for evidence that does not fit in one command-line argument (D-036).
+    fn accepts_evidence_file(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn ready_readiness(

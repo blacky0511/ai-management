@@ -999,6 +999,7 @@ fn dispatch_api(
             let lease = ledger.get_run_lease(run_id)?;
             let merge_item = ledger.get_merge_queue_by_run(run_id)?;
             let check_weakenings = ledger.check_weakening_status(run_id)?;
+            let independent_review = ledger.independent_review_status(run_id)?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -1008,7 +1009,8 @@ fn dispatch_api(
                     "tool_executions": tool_executions,
                     "lease": lease,
                     "merge_queue_item": merge_item,
-                    "check_weakenings": check_weakenings
+                    "check_weakenings": check_weakenings,
+                    "independent_review": independent_review
                 }),
             ))
         }
@@ -1659,6 +1661,63 @@ mod tests {
         let ack_json: Value = serde_json::from_slice(&acked.body).expect("ack");
         assert_eq!(ack_json["actor"], "ceo");
         assert_eq!(ack_json["finding_count"], 1);
+
+        // D-036: an independent review that did not pass shows on the Run and on its queue
+        // item, and an automatic approval is refused while a person's goes through.
+        ledger
+            .record_independent_review(crate::review::IndependentReviewInput {
+                run_id: run_id.to_string(),
+                project_id: "shiganshina".to_string(),
+                task_id: task_id.to_string(),
+                status: crate::review::REVIEW_FAIL.to_string(),
+                reviewer: "elvin".to_string(),
+                reviewer_provider: "gemini-cli".to_string(),
+                reviewer_model: "gemini-4-neon".to_string(),
+                summary_ko: "요청한 기능 중 하나가 빠졌습니다.".to_string(),
+                ..crate::review::IndependentReviewInput::default()
+            })
+            .expect("independent review");
+        let run_detail = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{run_id}"), Some(token), b""),
+            token,
+        );
+        let detail_json: Value = serde_json::from_slice(&run_detail.body).expect("detail");
+        assert_eq!(detail_json["independent_review"]["reviewed"], true);
+        assert_eq!(
+            detail_json["independent_review"]["automatic_approval_blocked"],
+            true
+        );
+        assert_eq!(
+            detail_json["independent_review"]["latest"]["status"],
+            "fail"
+        );
+        assert_eq!(
+            detail_json["independent_review"]["latest"]["summary_ko"],
+            "요청한 기능 중 하나가 빠졌습니다."
+        );
+        assert_eq!(
+            detail_json["merge_queue_item"]["independent_review_status"],
+            "fail"
+        );
+        assert_eq!(
+            detail_json["merge_queue_item"]["automatic_approval_blocked"],
+            true
+        );
+        let automatic = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &approve_path,
+                Some(token),
+                br#"{"actor":"ceo-standing-approval"}"#,
+            ),
+            token,
+        );
+        assert_eq!(automatic.status, 403);
+        assert!(
+            String::from_utf8_lossy(&automatic.body).contains("independent review did not pass")
+        );
 
         let mq_app = route_request(
             &mut ledger,
