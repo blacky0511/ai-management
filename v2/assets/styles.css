@@ -1751,3 +1751,11 @@ button.st-sign:hover { background: linear-gradient(#63442a, #3a2716); border-col
 /* 단추·입력칸도 같은 글꼴 (브라우저 기본 글꼴로 돌아가지 않게) */
 button, input, select, textarea, dialog { font-family: inherit; }
 
+
+/* 대원 창: AI 고르기 (AI 종류 · 모델 · 생각 깊이) */
+.st-ai { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 130px; gap: 0.6rem; align-items: end; margin: 0.2rem 0 0.9rem; padding: 0.75rem 0.85rem; border: 1px solid rgba(90, 62, 40, 0.3); border-radius: 10px; background: rgba(255, 255, 255, 0.45); }
+.st-ai-field { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; font-size: 0.8rem; color: var(--ink-muted); font-weight: 600; }
+.st-ai-field select, .st-ai-field input { width: 100%; min-width: 0; font-size: 0.92rem; color: var(--ink); background: #fffaf0; border: 1px solid rgba(90, 62, 40, 0.5); border-radius: 8px; padding: 0.4rem 0.55rem; }
+.st-ai-note { grid-column: 1 / -1; margin: 0; font-size: 0.78rem; color: var(--ink-muted); }
+.st-ai-note b { color: var(--crimson); font-weight: 600; }
+@media (max-width: 760px) { .st-ai { grid-template-columns: 1fr; } }

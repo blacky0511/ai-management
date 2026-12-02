@@ -841,7 +841,7 @@
       return;
     }
     if (e.target.classList.contains("js-model-select")) {
-      const field = e.target.closest(".form-field");
+      const field = e.target.closest(".form-field, .st-ai-field");
       const customInput = field?.querySelector(".custom-model-input");
       if (customInput) {
         const isCustom = e.target.value === "__custom__";
@@ -849,6 +849,19 @@
         if (isCustom) customInput.focus();
       }
     }
+  });
+
+  // 대원 창의 AI 고르기는 바꾸는 즉시 저장한다 (위 처리로 모델 목록이 먼저 바뀐 뒤).
+  els.viewHost.addEventListener("change", (e) => {
+    const form = e.target.closest && e.target.closest("form.emp-ai-form");
+    if (form) stSaveAi(form);
+  });
+  els.viewHost.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.target.classList || !e.target.classList.contains("custom-model-input")) return;
+    const form = e.target.closest("form.emp-ai-form");
+    if (!form) return;
+    e.preventDefault();
+    stSaveAi(form);
   });
 
   els.viewHost.addEventListener("click", async (e) => {
@@ -3030,6 +3043,50 @@
     stClearFiles();
   }
 
+  // 대원 창의 AI 고르기: AI 종류 · 모델 · 생각 깊이. 바꾸는 즉시 저장되고 다음 일부터 적용된다.
+  function stAiForm(emp) {
+    const textOnly = emp.default_provider === "inferhub" && !["elvin", "levi", "hange"].includes(emp.id);
+    return `<form class="st-ai emp-ai-form" data-emp-id="${esc(emp.id)}" onsubmit="return false">
+      <label class="st-ai-field"><span>AI</span>
+        <select name="default_provider" class="js-provider-select">${providerOptionsHtml(emp.default_provider)}</select></label>
+      <label class="st-ai-field st-ai-model"><span>모델</span>
+        <select name="default_model_id" class="js-model-select">${modelOptionsHtml(emp.default_provider, emp.default_model_id)}</select>
+        <input name="custom_model_id" class="custom-model-input" placeholder="모델 이름을 적고 Enter" style="display:none;"></label>
+      <label class="st-ai-field"><span>생각 깊이</span>
+        <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${emp.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></label>
+      <p class="st-ai-note">${textOnly ? `<b>딥시크·키미는 글만 쓰는 AI라 파일을 고치는 일은 맡을 수 없습니다.</b> ` : ""}바꾸면 바로 저장되고 다음 일부터 적용됩니다.</p>
+    </form>`;
+  }
+
+  async function stSaveAi(form) {
+    const empId = form.dataset.empId;
+    const fd = new FormData(form);
+    const sel = String(fd.get("default_model_id") || "").trim();
+    const model = sel === "__custom__" ? String(fd.get("custom_model_id") || "").trim() : sel;
+    if (!model) return; // 직접 입력을 고른 뒤 아직 이름을 안 적었으면 기다린다
+    try {
+      const saved = await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
+        method: "POST",
+        body: JSON.stringify({
+          default_provider: fd.get("default_provider"),
+          default_model_id: model,
+          default_reasoning_effort: fd.get("default_reasoning_effort"),
+          actor: "ceo",
+        }),
+      });
+      const emp = stEmp(empId);
+      if (emp && saved) Object.assign(emp, saved);
+      showToast(`${stName(empId)}: ${stAiName(fd.get("default_provider"), model) || model} · 생각 깊이 ${(SET_EFFORT.find(([v]) => v === fd.get("default_reasoning_effort")) || [, ""])[1]}로 바꿨습니다.`);
+      const note = form.querySelector(".st-ai-note");
+      if (note) {
+        const textOnly = fd.get("default_provider") === "inferhub" && !["elvin", "levi", "hange"].includes(empId);
+        note.innerHTML = `${textOnly ? "<b>딥시크·키미는 글만 쓰는 AI라 파일을 고치는 일은 맡을 수 없습니다.</b> " : ""}저장했습니다. 다음 일부터 적용됩니다.`;
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   // 자동 진행이 멈추거나 합병이 안 된 일에만 나오는 단추. 겹침이 있을 때만 대표님께 묻는다 (D-034).
   function stAutoActions(j) {
     if (j.demo) return "";
@@ -3084,11 +3141,12 @@
       m.innerHTML = `
         <header class="st-modal-head">
           <div class="st-modal-title"><span class="st-chip st-chip-info">${isChief ? "총괄" : "대원 정보"}</span><h2>${esc(emp.display_name)}</h2>
-            <p>쓰는 AI: ${esc(stAiName(emp.default_provider, emp.default_model_id) || "정해지지 않음")} · 담당 프로젝트: ${esc(projNames.join(", ") || "없음")}</p></div>
+            <p>담당 프로젝트: ${esc(projNames.join(", ") || "없음")}</p></div>
           ${closeBtn}
         </header>
         <div class="st-modal-body">
           <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p></div>
+          ${stAiForm(emp)}
           ${order}
           ${sec(isChief ? 2 : 1, "맡은 일", `${mine.length}건`, jobsHtml)}
           ${isChief ? "" : sec(2, `${esc(name)}에게 일 요청하기`, `보고는 ${esc(stName(ST_CHIEF))}이 합니다`, stOpinionForm({
