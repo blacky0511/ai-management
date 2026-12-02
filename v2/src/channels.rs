@@ -18,6 +18,10 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fmt;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -918,12 +922,52 @@ impl Ledger {
                 continue;
             };
 
+            let is_natural = matches!(
+                TelegramCommand::parse(text),
+                TelegramCommand::NaturalChat(_)
+            );
+            let stop_typing = Arc::new(AtomicBool::new(false));
+            let typing_handle = if is_natural {
+                let _ = transport.send_chat_action(config, &update.chat_id, "typing");
+                let stop_flag = Arc::clone(&stop_typing);
+                let cfg_clone = config.clone();
+                let chat_clone = update.chat_id.clone();
+                let use_reqwest = transport.supports_background_typing();
+                if use_reqwest {
+                    Some(std::thread::spawn(move || {
+                        let bg_transport = ReqwestTelegramTransport;
+                        for _ in 0..20 {
+                            for _ in 0..40 {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            if stop_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let _ =
+                                bg_transport.send_chat_action(&cfg_clone, &chat_clone, "typing");
+                        }
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let report = self.ingest_telegram_live(TelegramIngressInput {
                 chat_id: update.chat_id.clone(),
                 origin_message_id: update.message_id.clone(),
                 actor: update.actor.clone(),
                 text: text.to_string(),
             })?;
+
+            stop_typing.store(true, Ordering::Relaxed);
+            if let Some(handle) = typing_handle {
+                let _ = handle.join();
+            }
 
             if report.deduplicated {
                 deduplicated += 1;
@@ -1177,6 +1221,19 @@ pub trait TelegramTransport: Send + Sync {
         reply_to_message_id: &str,
         text: &str,
     ) -> CoreResult<String>;
+
+    fn send_chat_action(
+        &self,
+        _config: &TelegramBotConfig,
+        _chat_id: &str,
+        _action: &str,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn supports_background_typing(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1346,6 +1403,29 @@ impl TelegramTransport for ReqwestTelegramTransport {
             .map(|id| format!("tg-msg-{id}"))
             .unwrap_or_else(|| format!("tg-sent-{}", new_id()));
         Ok(receipt_id)
+    }
+
+    fn send_chat_action(
+        &self,
+        config: &TelegramBotConfig,
+        chat_id: &str,
+        action: &str,
+    ) -> CoreResult<()> {
+        let url = Self::endpoint(config, "sendChatAction")?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| CoreError::InvalidState("failed to initialize HTTP client".to_string()))?;
+        let payload = json!({
+            "chat_id": chat_id,
+            "action": action,
+        });
+        let _ = client.post(url).json(&payload).send();
+        Ok(())
+    }
+
+    fn supports_background_typing(&self) -> bool {
+        true
     }
 }
 
