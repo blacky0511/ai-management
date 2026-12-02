@@ -854,6 +854,7 @@ impl TimeoutPolicy {
                 Some(self.inferhub_deepseek_v4_1_flash_seconds)
             }
             ("inferhub", Some("kimi-k3.1-pro")) => Some(self.inferhub_kimi_k3_1_pro_seconds),
+            ("gemini-cli", _) | ("claude-cli", _) => Some(120),
             _ => None,
         }
         .filter(|value| *value > 0)
@@ -924,15 +925,29 @@ pub fn resolve_provider(
     provider_id: &str,
     model_id: &str,
 ) -> Result<Box<dyn ModelProvider>, String> {
+    resolve_provider_with_effort(provider_id, model_id, None)
+}
+
+pub fn resolve_provider_with_effort(
+    provider_id: &str,
+    model_id: &str,
+    reasoning_effort: Option<&str>,
+) -> Result<Box<dyn ModelProvider>, String> {
     match normalize_provider_id(provider_id) {
         "openai-codex" => Ok(Box::new(codex::CodexExecAdapter::from_env_with_model(
             model_id,
         ))),
         "claude-cli" => Ok(Box::new(
-            cli_agents::ClaudeCliAdapter::claude_from_env_with_model(model_id),
+            cli_agents::ClaudeCliAdapter::claude_from_env_with_model_and_effort(
+                model_id,
+                reasoning_effort,
+            ),
         )),
         "gemini-cli" => Ok(Box::new(
-            cli_agents::GeminiCliAdapter::gemini_from_env_with_model(model_id),
+            cli_agents::GeminiCliAdapter::gemini_from_env_with_model_and_effort(
+                model_id,
+                reasoning_effort,
+            ),
         )),
         "inferhub" => Ok(Box::new(inferhub::InferHubAdapter::from_env_with_model(
             model_id,

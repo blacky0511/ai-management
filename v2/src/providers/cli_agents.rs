@@ -328,6 +328,7 @@ pub fn build_cli_args_for_command(
         SubscriptionCliKind::Claude => {
             let mut args = vec![
                 "-p".to_string(),
+                prompt.to_string(),
                 "--output-format".to_string(),
                 "json".to_string(),
                 "--model".to_string(),
@@ -353,7 +354,6 @@ pub fn build_cli_args_for_command(
                     args.extend(["--tools".to_string(), String::new()]);
                 }
             }
-            args.push(prompt.to_string());
             args
         }
         SubscriptionCliKind::Gemini => {
@@ -416,12 +416,21 @@ pub struct SubscriptionCliConfig {
     pub kind: SubscriptionCliKind,
     pub command: Option<String>,
     pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub timeout_seconds: u64,
     pub verify_command_exists: bool,
 }
 
 impl SubscriptionCliConfig {
     pub fn from_env(kind: SubscriptionCliKind, override_model_id: Option<&str>) -> Self {
+        Self::from_env_with_effort(kind, override_model_id, None)
+    }
+
+    pub fn from_env_with_effort(
+        kind: SubscriptionCliKind,
+        override_model_id: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
         let model_id = override_model_id
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -433,6 +442,10 @@ impl SubscriptionCliConfig {
             kind,
             command: discover_cli_command(kind),
             model_id,
+            reasoning_effort: reasoning_effort
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
             timeout_seconds,
             verify_command_exists: true,
         }
@@ -452,6 +465,7 @@ impl SubscriptionCliConfig {
             kind,
             command,
             model_id,
+            reasoning_effort: None,
             timeout_seconds,
             verify_command_exists: false,
         }
@@ -475,8 +489,19 @@ impl SubscriptionCliAdapter<OsCliRunner> {
     }
 
     pub fn claude_from_env_with_model(model_id: &str) -> Self {
+        Self::claude_from_env_with_model_and_effort(model_id, None)
+    }
+
+    pub fn claude_from_env_with_model_and_effort(
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
         Self {
-            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Claude, Some(model_id)),
+            config: SubscriptionCliConfig::from_env_with_effort(
+                SubscriptionCliKind::Claude,
+                Some(model_id),
+                reasoning_effort,
+            ),
             runner: OsCliRunner,
         }
     }
@@ -489,8 +514,19 @@ impl SubscriptionCliAdapter<OsCliRunner> {
     }
 
     pub fn gemini_from_env_with_model(model_id: &str) -> Self {
+        Self::gemini_from_env_with_model_and_effort(model_id, None)
+    }
+
+    pub fn gemini_from_env_with_model_and_effort(
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
         Self {
-            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Gemini, Some(model_id)),
+            config: SubscriptionCliConfig::from_env_with_effort(
+                SubscriptionCliKind::Gemini,
+                Some(model_id),
+                reasoning_effort,
+            ),
             runner: OsCliRunner,
         }
     }
@@ -658,7 +694,8 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         let reasoning_effort = request
             .metadata
             .get("reasoning_effort")
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .or(self.config.reasoning_effort.as_deref());
         let args = build_cli_args_for_command(
             self.config.kind,
             command,
@@ -785,7 +822,7 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             return resp;
         }
 
-        let structured_json = serde_json::from_str::<Value>(output_text.trim()).ok();
+        let structured_json = extract_embedded_json(&output_text);
         let mut resp = success_response(
             self.provider_id(),
             requested_model_id,
@@ -799,6 +836,22 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         resp.diagnostic = Some(diag);
         resp
     }
+}
+
+fn extract_embedded_json(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some(val);
+    }
+    // Strip markdown code fence or leading persona prefixes (e.g., "**[햄봇]**\n```json\n{...}\n```")
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn parse_cli_output(

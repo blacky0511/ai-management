@@ -18,7 +18,7 @@ use crate::providers::{
     cli_agents::{ClaudeCliAdapter, GeminiCliAdapter},
     codex::CodexExecAdapter,
     inferhub::InferHubAdapter,
-    provider_catalog, resolve_provider, ModelProvider, TimeoutPolicy,
+    provider_catalog, resolve_provider, resolve_provider_with_effort, ModelProvider, TimeoutPolicy,
 };
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -1233,17 +1233,27 @@ type CouncilProviderTriplet = (
 fn resolve_council_providers_from_ledger(ledger: &Ledger) -> CoreResult<CouncilProviderTriplet> {
     let pick = |id: &str,
                 fallback_provider: &str,
-                fallback_model: &str|
+                fallback_model: &str,
+                fallback_effort: &str|
      -> CoreResult<Box<dyn ModelProvider>> {
-        let (provider_id, model_id) = match ledger.get_employee(id)? {
-            Some(emp) => (emp.default_provider, emp.default_model_id),
-            None => (fallback_provider.to_string(), fallback_model.to_string()),
+        let (provider_id, model_id, effort) = match ledger.get_employee(id)? {
+            Some(emp) => (
+                emp.default_provider,
+                emp.default_model_id,
+                emp.default_reasoning_effort,
+            ),
+            None => (
+                fallback_provider.to_string(),
+                fallback_model.to_string(),
+                fallback_effort.to_string(),
+            ),
         };
-        resolve_provider(&provider_id, &model_id).map_err(CoreError::InvalidState)
+        resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
+            .map_err(CoreError::InvalidState)
     };
-    let elvin = pick("elvin", "openai-codex", "gpt-6.1-sol")?;
-    let levi = pick("levi", "claude-cli", "claude-sonnet-4-6")?;
-    let hange = pick("hange", "inferhub", "deepseek-v4.1-flash")?;
+    let elvin = pick("elvin", "openai-codex", "gpt-6.1-sol", "high")?;
+    let levi = pick("levi", "claude-cli", "claude-sonnet-4-6", "high")?;
+    let hange = pick("hange", "inferhub", "deepseek-v4.1-flash", "medium")?;
     Ok((elvin, levi, hange))
 }
 
