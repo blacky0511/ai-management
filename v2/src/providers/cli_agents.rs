@@ -27,7 +27,7 @@ pub const CLAUDE_PROVIDER_ID: &str = "claude-cli";
 pub const GEMINI_PROVIDER_ID: &str = "gemini-cli";
 
 pub const DEFAULT_CLAUDE_MODEL_ID: &str = "claude-sonnet-4-6";
-pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-neon-high";
+pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-neon";
 
 const CLI_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -274,13 +274,46 @@ pub fn command_exists_on_host(command: &str) -> bool {
     find_executable_in_path(&refs).is_some()
 }
 
+pub fn compose_agy_model_id(base_model: &str, reasoning_effort: Option<&str>) -> String {
+    let trimmed = base_model.trim();
+    if trimmed.ends_with("-low")
+        || trimmed.ends_with("-medium")
+        || trimmed.ends_with("-high")
+        || trimmed.ends_with("-xhigh")
+    {
+        return trimmed.to_string();
+    }
+    let supports_xhigh = matches!(trimmed, "gemini-4-neon" | "gemini-4-hydrogen");
+    let supports_effort_suffix = matches!(
+        trimmed,
+        "gemini-4-neon"
+            | "gemini-4-carbon"
+            | "gemini-4-hydrogen"
+            | "claude-opus-5-5"
+            | "claude-sonnet-5-5"
+    );
+    if !supports_effort_suffix {
+        return trimmed.to_string();
+    }
+    let raw_effort = reasoning_effort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "high".to_string());
+    let suffix = match raw_effort.as_str() {
+        "low" => "low",
+        "medium" | "standard" => "medium",
+        "xhigh" | "max" if supports_xhigh => "xhigh",
+        _ => "high",
+    };
+    format!("{trimmed}-{suffix}")
+}
+
 pub fn build_cli_args(
     kind: SubscriptionCliKind,
     model_id: &str,
     prompt: &str,
     execution_mode: ExecutionMode,
 ) -> Vec<String> {
-    build_cli_args_for_command(kind, "", model_id, prompt, execution_mode)
+    build_cli_args_for_command(kind, "", model_id, prompt, execution_mode, None)
 }
 
 pub fn build_cli_args_for_command(
@@ -289,6 +322,7 @@ pub fn build_cli_args_for_command(
     model_id: &str,
     prompt: &str,
     execution_mode: ExecutionMode,
+    reasoning_effort: Option<&str>,
 ) -> Vec<String> {
     match kind {
         SubscriptionCliKind::Claude => {
@@ -299,6 +333,18 @@ pub fn build_cli_args_for_command(
                 "--model".to_string(),
                 model_id.to_string(),
             ];
+            if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                let mapped = match eff.to_ascii_lowercase().as_str() {
+                    "low" => Some("low"),
+                    "medium" | "standard" => Some("medium"),
+                    "high" => Some("high"),
+                    "xhigh" | "max" => Some("max"),
+                    _ => None,
+                };
+                if let Some(level) = mapped {
+                    args.extend(["--effort".to_string(), level.to_string()]);
+                }
+            }
             match execution_mode {
                 ExecutionMode::WorkerExecution => {
                     args.extend(["--permission-mode".to_string(), "acceptEdits".to_string()]);
@@ -313,6 +359,7 @@ pub fn build_cli_args_for_command(
         SubscriptionCliKind::Gemini => {
             let base = command_basename(command).to_ascii_lowercase();
             if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
+                let resolved_model = compose_agy_model_id(model_id, reasoning_effort);
                 let mode = match execution_mode {
                     ExecutionMode::WorkerExecution => "accept-edits",
                     ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => "plan",
@@ -323,7 +370,7 @@ pub fn build_cli_args_for_command(
                     "--output-format".to_string(),
                     "json".to_string(),
                     "--model".to_string(),
-                    model_id.to_string(),
+                    resolved_model,
                     "--mode".to_string(),
                     mode.to_string(),
                     "--disable-slash-commands".to_string(),
@@ -608,12 +655,17 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             }
         }
 
+        let reasoning_effort = request
+            .metadata
+            .get("reasoning_effort")
+            .and_then(Value::as_str);
         let args = build_cli_args_for_command(
             self.config.kind,
             command,
             requested_model_id,
             &prompt,
             request.execution_mode,
+            reasoning_effort,
         );
         let timeout_secs = if request.timeout_seconds > 0 {
             request.timeout_seconds
@@ -925,20 +977,28 @@ mod tests {
         let agy_council = build_cli_args_for_command(
             SubscriptionCliKind::Gemini,
             r"C:\Users\me\AppData\Local\agy\bin\agy.exe",
-            "gemini-4-neon-high",
+            "gemini-4-neon",
             "analyze",
             ExecutionMode::CouncilReview,
+            Some("xhigh"),
         );
         assert!(agy_council.contains(&"--mode".to_string()));
         assert!(agy_council.contains(&"plan".to_string()));
+        assert!(agy_council.contains(&"gemini-4-neon-xhigh".to_string()));
 
         let agy_worker = build_cli_args_for_command(
             SubscriptionCliKind::Gemini,
             "agy.exe",
-            "gemini-4-neon-high",
+            "gemini-4-carbon",
             "implement",
             ExecutionMode::WorkerExecution,
+            Some("xhigh"),
         );
         assert!(agy_worker.contains(&"accept-edits".to_string()));
+        assert!(agy_worker.contains(&"gemini-4-carbon-high".to_string()));
+        assert_eq!(
+            compose_agy_model_id("gemini-4-neon-medium", Some("high")),
+            "gemini-4-neon-medium"
+        );
     }
 }
