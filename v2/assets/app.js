@@ -1,6 +1,6 @@
 (() => {
   const state = {
-    view: "home",
+    view: "village",
     projectId: "",
     selectedRunId: "",
     eventFilter: "",
@@ -203,6 +203,7 @@
   }
 
   function switchView(nextView) {
+    if (nextView !== "village") stUnmount();
     state.view = nextView;
     els.tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.view === nextView)));
     render();
@@ -878,7 +879,12 @@
 
       renderAlerts(dash.blocked_runs || []);
 
-      if (state.view === "home") await renderHome(dash, projects);
+      const mainEl = document.getElementById("appMain");
+      if (mainEl) mainEl.classList.toggle("stage-mode", state.view === "village");
+      document.body.classList.toggle("stage-mode", state.view === "village");
+
+      if (state.view === "village") await renderVillage();
+      else if (state.view === "home") await renderHome(dash, projects);
       else if (state.view === "summary") await renderSummary();
       else if (state.view === "council") await renderCouncil();
       else if (state.view === "roster") await renderRoster();
@@ -1345,6 +1351,2083 @@
         await renderSettings();
         return;
       }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // =====================================================================
+  // 병단 마을 · 벽외 전장 스테이지
+  //   대기 = 마을(village), 작업 중 = 전장(battle).
+  //   읽기 API와 작업 등록(POST tasks)만 사용한다. 실행(execute)은 호출하지 않는다.
+  // =====================================================================
+  const ST_POLL_MS = 6000;
+  const ST_RUN_WORKING = ["queued", "running"];
+  const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed"];
+  const ST_ACK_KEY = "v2_stage_acked_jobs";
+  // 마을 길 지도 (배경 bg-village.webp 기준, 단위 %). 0번이 원정 출정 게이트.
+  const ST_NODES = [
+    { x: 48.3, y: 30.5 }, // 0 게이트
+    { x: 48.3, y: 44 }, // 1 게이트 앞길
+    { x: 48.3, y: 53 }, // 2 광장 북
+    { x: 48.2, y: 63.5, plaza: true }, // 3 광장
+    { x: 33.5, y: 64 }, // 4 광장 서
+    { x: 63, y: 64 }, // 5 광장 동
+    { x: 48.3, y: 72.5 }, // 6 광장 남
+    { x: 26.5, y: 46 }, // 7 원정 계획 텐트 앞
+    { x: 73.5, y: 46.5 }, // 8 지휘 본부 앞
+    { x: 28, y: 72 }, // 9 문서 정리 텐트 앞
+    { x: 29.5, y: 88 }, // 10 보급 텐트 앞
+    { x: 69.5, y: 71.5 }, // 11 실험실 앞
+    { x: 66.5, y: 88.5 }, // 12 기억 저장 앞
+    { x: 72.5, y: 58 }, // 13 코드 개발 텐트 앞
+    { x: 26.5, y: 58 }, // 14 리서치 텐트 앞
+  ];
+  // 광장 한가운데(3번, 꽃밭)는 지나가지 않고 둘레로 돈다.
+  const ST_LINKS = [[0, 1], [1, 2], [2, 4], [2, 5], [4, 6], [5, 6], [4, 7], [5, 8], [4, 14], [14, 7], [4, 9], [9, 10], [5, 13], [13, 8], [5, 11], [11, 12]];
+  // 대원마다 정해진 자기 자리. 평소에는 여기 머물고, 가끔 산책만 다녀온다. n = 가까운 길 지점.
+  // 움직임 규칙(자기 자리·한두 걸음 옮기기·산책·마주치면 인사)은 agent-village 의 주민 움직임을 옮긴 것이다.
+  //   https://github.com/kangCCCC/agent-village (MIT License, Copyright (c) 2026 강C)
+  // 위아래 줄이 겹쳐 이름표를 가리지 않게 좌우로 엇갈려 놓았다.
+  // 대원별 자리. 마을 전체에 넓게 흩어 놓고, 몇 명씩은 모여 있게 했다 (대표 요청 2026-12-02).
+  const ST_HOME_BY_ID = {
+    levi: { x: 37.5, y: 58.5, n: 4 }, // 광장 북서
+    jean: { x: 42.5, y: 53, n: 2 }, // 게시판 앞
+    eld: { x: 34, y: 49.5, n: 7 }, // 왼쪽 위 텐트 앞
+    petra: { x: 27.5, y: 62, n: 14 }, // 망원경 옆
+    oluo: { x: 33.5, y: 65.5, n: 4 }, // 광장 서쪽
+    miche: { x: 60.5, y: 43.5, n: 1 }, // 게이트 오른쪽 풀밭 (울타리를 피해서)
+    eren: { x: 64, y: 52.5, n: 5 }, // 에렌·미카사·아르민: 본부 앞 풀밭에 모여 있다
+    mikasa: { x: 68, y: 54, n: 13 },
+    armin: { x: 72, y: 52.5, n: 13 },
+    ymir: { x: 75.5, y: 44, n: 8 }, // 유미르·히스토리아: 본부 계단 앞
+    historia: { x: 79.5, y: 44.5, n: 8 },
+    hange: { x: 67.5, y: 70.5, n: 11 }, // 한지·모블릿: 오른쪽 아래 텐트 앞
+    moblit: { x: 63.5, y: 72.5, n: 5 },
+    sasha: { x: 65.5, y: 88.5, n: 12 }, // 사샤·코니: 연못 오른쪽
+    connie: { x: 69.5, y: 90, n: 12 },
+    annie: { x: 23.5, y: 88, n: 10 }, // 애니·라이너·베르톨트: 왼쪽 아래 길목
+    reiner: { x: 27, y: 90, n: 10 },
+    bertholdt: { x: 30.5, y: 87.5, n: 10 },
+  };
+  // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
+  const ST_HOMES = [
+    { x: 48.3, y: 46, n: 1 }, // 게이트 길
+    { x: 39, y: 70.5, n: 4 }, // 광장 남서
+    { x: 57.5, y: 70.5, n: 5 }, // 광장 남동
+    { x: 48.3, y: 75, n: 6 }, // 광장 남쪽 계단 아래
+    { x: 30, y: 76, n: 9 },
+    { x: 61, y: 45, n: 1 },
+    { x: 73, y: 61, n: 13 },
+    { x: 70, y: 79, n: 11 },
+  ];
+  const ST_GATE = ST_NODES[0];
+  const ST_CHIEF = "elvin"; // 지시를 전하고 보고를 받는 총괄
+  // 마을에 세우지 않는 직원: 시험용 미배정 직원 (대표 지시 2026-12-02). 원장과 상태창의 작업 기록에는 그대로 남는다.
+  const ST_HIDDEN = new Set(["unassigned-dev"]);
+  const ST_POST = { x: 57.5, y: 57.5, n: 2 }; // 총괄의 자리: 광장 북동쪽 포장길
+  // 화면에 꼭 보여야 하는 범위(배경 그림 기준 %): 대원이 서는 곳과 게이트. 이 범위가 화면에 꽉 차게 확대한다.
+  const ST_FOCUS = { x0: 15, x1: 85, y0: 20, y1: 97 };
+  const ST_CELL = { w: 320, h: 240 };
+  // 캐릭터 아틀라스 가로 칸 순서 (ops/build-cast-atlas.py 의 POSES 와 같아야 한다)
+  const ST_POSES = ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"];
+  const ST_DECISION_KO = { proceed: "진행", revise: "수정 후 진행", reject: "반려", block: "차단", hold: "보류" };
+  const ST_VERDICT_KO = { pass: "통과", fail: "불합격", reject: "반려", rejected: "반려" };
+  const ST_MERGE_KO = { queued: "병합 대기열 등록", approved: "병합 승인됨", merged: "병합 완료", rejected: "병합 반려" };
+  const ST_STEPS = ["지시 접수", "원탁 회의", "출격·작업", "검수", "완료"];
+  // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
+  // CAST-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
+  const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "hange", "historia", "jean", "levi", "miche", "mikasa", "moblit", "oluo", "petra", "reiner", "sasha", "ymir"];
+  const ST_CAST_POSES = {
+    "annie": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "armin": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "bertholdt": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "connie": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "eld": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "elvin": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "eren": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "hange": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "historia": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "jean": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "levi": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "miche": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "mikasa": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "moblit": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "oluo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "petra": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "reiner": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "sasha": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "ymir": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+  };
+  // CAST-ATLAS:END
+  // 거인 그림 수(titans.webp 가로 칸 수). 0이면 임시 실루엣을 쓴다.
+  // TITAN-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
+  const ST_TITAN_COUNT = 14;
+  // TITAN-ATLAS:END
+  const ST_REDUCED =!!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const ST_DEMO_TITLES = [
+    "상품 수집 파이프라인 회귀 테스트",
+    "로그인 세션 만료 버그 수정",
+    "순위 수집 워커 타임아웃 조정",
+    "정산 리포트 화면 개선",
+    "텔레그램 알림 문구 정리",
+    "프로필 지문 엔진 점검",
+  ];
+  // 임시 거인: 실제 도트 그림이 준비되기 전까지 쓰는 어두운 실루엣.
+  const ST_TITAN_SVG = `<svg viewBox="0 0 120 200" aria-hidden="true">
+    <ellipse cx="60" cy="197" rx="46" ry="5" fill="rgba(0,0,0,0.35)"/>
+    <path fill="#4a2b24" d="M40 118 h17 l-2 76 h-17 z M63 118 h17 l2 76 h-17 z"/>
+    <path fill="#573329" d="M28 62 q32 -10 64 0 l-4 62 h-56 z"/>
+    <path fill="#4a2b24" d="M28 62 q-14 4 -14 30 l-2 44 h14 l6 -44 z M92 62 q14 4 14 30 l2 44 h-14 l-6 -44 z"/>
+    <rect x="51" y="46" width="18" height="16" fill="#4a2b24"/>
+    <path fill="#613a2e" d="M38 12 q22 -14 44 0 v26 q-22 18 -44 0 z"/>
+    <path fill="#2a1712" d="M35 16 q25 -22 50 0 v6 q-25 -12 -50 0 z"/>
+    <rect x="45" y="24" width="9" height="4" rx="2" fill="#ffd27a"/><rect x="66" y="24" width="9" height="4" rx="2" fill="#ffd27a"/>
+    <path fill="#1c0b09" d="M44 35 h32 v6 q-16 6 -32 0 z"/><rect x="46" y="35" width="28" height="2.5" fill="#e6d9c2"/>
+  </svg>`;
+
+  const st = {
+    mounted: false,
+    scene: "village",
+    tab: "working",
+    tabTouched: false,
+    openJobId: "",
+    openEmpId: "",
+    realJobs: [],
+    jobs: [],
+    employees: [],
+    cast: [],
+    projects: [],
+    owner: {},
+    actors: new Map(),
+    titans: new Map(),
+    acked: new Set(),
+    briefed: new Set(), // 지시 전달이 끝난(또는 건너뛴) 작업
+    reported: new Set(), // 총괄에게 보고가 끝난 작업
+    briefQ: [], // 총괄이 지시하러 갈 대원 대기열
+    errand: null, // 총괄이 지금 지시하러 가는 중인 건
+    greeted: new Map(), // "대원|대원" → 마지막으로 인사한 시각
+    panelHidden: localStorage.getItem("v2_stage_panel_hidden") === "1", // 상태창을 접어 두었는지
+    demo: new URLSearchParams(location.search).has("demo"),
+    demoJobs: [],
+    followId: "",
+    clock: 0,
+    raf: 0,
+    timer: 0,
+    last: 0,
+    loading: false,
+    listSig: "",
+    root: null,
+    dom: {},
+  };
+  try {
+    st.acked = new Set(JSON.parse(localStorage.getItem(ST_ACK_KEY) || "[]"));
+  } catch (_) {
+    st.acked = new Set();
+  }
+
+  const stEnc = encodeURIComponent;
+  const stRand = (a, b) => a + Math.random() * (b - a);
+  const stClamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const stEase = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+  // 길 지도 위의 한 지점(약간 흩뿌림). 광장은 타원 안 아무 곳.
+  function stNodePoint(n, spread) {
+    const node = ST_NODES[n];
+    if (node.plaza && spread) {
+      const ang = stRand(0, 6.283);
+      const r = Math.sqrt(Math.random());
+      return { x: node.x + Math.cos(ang) * r * 14, y: node.y + Math.sin(ang) * r * 8.5, n };
+    }
+    const k = spread ? 1 : 0.35;
+    return { x: node.x + stRand(-1.8, 1.8) * k, y: node.y + stRand(-1.5, 1.5) * k, n };
+  }
+
+  // 길을 따라 from → to 로 가는 노드 순서 (너비 우선 탐색).
+  function stNodePath(from, to) {
+    if (from === to) return [from];
+    const prev = new Map([[from, -1]]);
+    const queue = [from];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (cur === to) break;
+      ST_LINKS.forEach(([a, b]) => {
+        const next = a === cur ? b : b === cur ? a : -1;
+        if (next >= 0 && !prev.has(next)) {
+          prev.set(next, cur);
+          queue.push(next);
+        }
+      });
+    }
+    if (!prev.has(to)) return [from, to];
+    const out = [];
+    for (let cur = to; cur !== -1; cur = prev.get(cur)) out.unshift(cur);
+    return out;
+  }
+
+  // 산책 갈 곳: 광장 둘레(가운데 꽃밭은 피한다) 또는 게이트 앞길.
+  function stStrollPoint() {
+    if (Math.random() < 0.65) {
+      const ang = stRand(0, 6.283);
+      const r = stRand(0.8, 0.94);
+      const p = { x: 48.1 + Math.cos(ang) * 15 * r, y: 63.8 + Math.sin(ang) * 9.6 * r, n: 2 };
+      let best = 1e9;
+      [2, 4, 5, 6].forEach((k) => {
+        const d = Math.hypot((ST_NODES[k].x - p.x) * 16, (ST_NODES[k].y - p.y) * 9);
+        if (d < best) {
+          best = d;
+          p.n = k;
+        }
+      });
+      return p;
+    }
+    return { x: 48.3 + stRand(-1.4, 1.4), y: stRand(43.5, 50), n: 1 };
+  }
+
+  function stAssignHome(a) {
+    if (a.id === ST_CHIEF) {
+      a.home = { x: ST_POST.x, y: ST_POST.y, n: ST_POST.n, slot: -1 };
+      return;
+    }
+    const own = ST_HOME_BY_ID[String(a.id).toLowerCase()];
+    if (own) {
+      a.home = { x: own.x, y: own.y, n: own.n, slot: -1 };
+      return;
+    }
+    const used = new Set();
+    st.actors.forEach((o) => {
+      if (o.home && o.home.slot >= 0) used.add(o.home.slot);
+    });
+    let slot = 0;
+    while (used.has(slot)) slot += 1;
+    const h = ST_HOMES[slot % ST_HOMES.length];
+    const lap = Math.floor(slot / ST_HOMES.length); // 빈자리보다 직원이 많으면 조금씩 비켜 세운다
+    a.home = { x: h.x + lap * 2.4, y: h.y + lap * 1.4, n: h.n, slot };
+  }
+
+  // 마주치면 인사: 쉬는 대원 둘이 가까워지면 서로 마주 보고 손을 든다 (같은 짝은 1분에 한 번).
+  function stCanGreet(a) {
+    // 지시·보고하러 가는 중(hurry)이거나 보고를 기다리는 중(expectT)에는 인사하느라 멈추지 않는다.
+    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0;
+  }
+
+  function stTryGreet(a) {
+    if (a.trip && a.trip.phase === "go") return; // 산책 나가는 길에는 그냥 지나간다
+    for (const o of st.actors.values()) {
+      if (o === a || !stCanGreet(o)) continue;
+      if (Math.hypot((o.x - a.x) * 16, (o.y - a.y) * 9) > 50) continue;
+      const key = a.id < o.id ? `${a.id}|${o.id}` : `${o.id}|${a.id}`;
+      if (st.clock - (st.greeted.get(key) || -1e9) < 60) continue;
+      st.greeted.set(key, st.clock);
+      a.greetT = 1.9;
+      o.greetT = 1.9;
+      a.face = o.x < a.x ? -1 : 1;
+      o.face = a.x < o.x ? -1 : 1;
+      return;
+    }
+  }
+
+  // 지금 위치에서 목적지(노드 번호 또는 흩뿌린 지점)까지 길을 따라 가는 경로.
+  function stWalkTo(a, dest, exact) {
+    const first = a.path.length ? a.path[0] : null;
+    const startNode = first ? first.n : a.at;
+    const nodes = stNodePath(startNode, dest.n);
+    const pts = nodes.slice(1, -1).map((n) => stNodePoint(n, false));
+    if (nodes.length > 1 || !first || exact) pts.push(dest);
+    a.path = first ? [first].concat(pts) : pts;
+    a.mode = "walk";
+  }
+
+  function stAvatar(empId, h, w, cls) {
+    const row = ST_CAST.indexOf(String(empId || "").toLowerCase());
+    if (row < 0) return `<img class="${cls}" src="${esc(stSprite(empId))}" alt="">`;
+    const k = h / ST_CELL.h;
+    const offX = -((ST_CELL.w * k - w) / 2);
+    return `<span class="${cls} hd" style="width:${w}px;height:${h}px;background-size:${(ST_CELL.w * ST_POSES.length * k).toFixed(1)}px ${(ST_CELL.h * ST_CAST.length * k).toFixed(1)}px;background-position:${offX.toFixed(1)}px ${(-h * row).toFixed(1)}px"></span>`;
+  }
+
+  function stShortName(emp) {
+    return String((emp && (emp.display_name || emp.id)) || "대원").split(/[\s(]/)[0];
+  }
+  function stSprite(empId) {
+    return AVATAR_MAP[String(empId || "").toLowerCase()] || "/crest.svg"; // 그림이 없는 직원은 문장으로 표시
+  }
+  function stEmp(empId) {
+    return st.employees.find((e) => e.id === empId) || null;
+  }
+  function stTimeAgo(us) {
+    const ms = Number(us) / 1000;
+    if (!ms) return "";
+    const s = (Date.now() - ms) / 1000;
+    if (s < 60) return "방금";
+    if (s < 3600) return `${Math.floor(s / 60)}분 전`;
+    if (s < 86400) return `${Math.floor(s / 3600)}시간 전`;
+    return `${Math.floor(s / 86400)}일 전`;
+  }
+  function stSaveAcked() {
+    try {
+      localStorage.setItem(ST_ACK_KEY, JSON.stringify(Array.from(st.acked).slice(-500)));
+    } catch (_) {}
+  }
+
+  function stMakeJob(project, task, run, ownerId) {
+    const job = {
+      id: task.id,
+      demo: false,
+      projectId: project.id,
+      projectName: project.name,
+      title: task.title || "(제목 없음)",
+      description: task.description || "",
+      employeeId: (run && run.employee_id) || ownerId || "",
+      runId: run ? run.id : "",
+      runState: run ? run.state : "",
+      taskState: task.state,
+      createdAt: task.created_at,
+      status: "waiting",
+      stuck: false,
+      progress: 0,
+      step: 0,
+      stageLabel: "출격 대기",
+    };
+    if (run && ST_RUN_WORKING.includes(run.state)) {
+      job.status = "working";
+      job.step = 2;
+      job.progress = run.state === "queued" ? 15 : 55;
+      job.stageLabel = run.state === "queued" ? "출격 준비" : "거인 대응 중";
+    } else if (run && ST_RUN_DONE.includes(run.state)) {
+      job.status = "done";
+      job.step = 4;
+      job.progress = 100;
+      job.stageLabel = run.state === "ready_for_human_merge" ? "완료 · 병합 승인 대기" : "완료";
+    } else if (run) {
+      job.stuck = true;
+      job.step = 2;
+      job.stageLabel = `막힘 · 실행 ${run.state}`;
+    } else if (task.state === "blocked" || task.policy_state === "blocked") {
+      job.stuck = true;
+      job.step = 1;
+      job.stageLabel = "막힘 · 원탁 회의에서 차단";
+    }
+    return job;
+  }
+
+  async function stLoad() {
+    const dash = await api("/api/v1/dashboard");
+    state.dashboard = dash;
+    const projects = dash.projects || [];
+    const [employees, assignments, per] = await Promise.all([
+      api("/api/v1/employees"),
+      api("/api/v1/assignments").catch(() => []),
+      Promise.all(
+        projects.map((p) =>
+          Promise.all([
+            api(`/api/v1/projects/${stEnc(p.id)}/tasks`),
+            api(`/api/v1/projects/${stEnc(p.id)}/runs`),
+          ]).catch(() => [[], []])
+        )
+      ),
+    ]);
+    const owner = {};
+    (assignments || []).forEach((a) => {
+      if (a.status === "active" && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
+    });
+    const jobs = [];
+    projects.forEach((p, i) => {
+      const [tasks, runs] = per[i];
+      (tasks || []).forEach((t) => {
+        const mine = (runs || []).filter((r) => r.task_id === t.id);
+        const run =
+          mine.find((r) => ST_RUN_WORKING.includes(r.state)) ||
+          mine.find((r) => ST_RUN_DONE.includes(r.state)) ||
+          mine[mine.length - 1] ||
+          null;
+        jobs.push(stMakeJob(p, t, run, owner[p.id]));
+      });
+    });
+    await Promise.all(
+      jobs
+        .filter((j) => j.status === "working" && j.runId)
+        .map(async (j) => {
+          try {
+            const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
+            if ((d.reviews || []).length) {
+              j.progress = 90;
+              j.step = 3;
+              j.stageLabel = "검수 중";
+            } else if ((d.artifacts || []).length) {
+              j.progress = 75;
+              j.step = 3;
+              j.stageLabel = "결과물 제출 · 검수 대기";
+            }
+          } catch (_) {}
+        })
+    );
+    st.projects = projects;
+    st.employees = employees || [];
+    st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id)); // 마을·전장에 실제로 서는 대원
+    st.owner = owner;
+    st.realJobs = jobs;
+  }
+
+  // ---------- 캐릭터 ----------
+  function stCreateActor(emp) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "actor";
+    el.dataset.st = "actor";
+    el.dataset.emp = emp.id;
+    const castRow = ST_CAST.indexOf(String(emp.id).toLowerCase());
+    const spriteHtml = castRow >= 0
+      ? `<span class="actor-sprite hd" style="background-size:${ST_POSES.length * 100}% ${ST_CAST.length * 100}%"></span>`
+      : `<img class="actor-sprite" src="${esc(stSprite(emp.id))}" alt="" draggable="false">`;
+    el.innerHTML = `<span class="actor-mark"></span>${spriteHtml}<span class="actor-tag"></span><span class="bubble" hidden></span>`;
+    const walkArt = castRow >= 0 ? ST_CAST_POSES[ST_CAST[castRow]] || [] : [];
+    if (walkArt.includes("walkA") && walkArt.includes("walkB")) el.classList.add("has-walk");
+    if (walkArt.includes("sleep")) el.classList.add("has-sleep"); // 조는 그림은 키가 작아 Zz 위치를 낮춘다
+    const wire = document.createElement("i");
+    wire.className = "wire";
+    wire.hidden = true;
+    return {
+      id: emp.id,
+      emp,
+      el,
+      wire,
+      markEl: el.querySelector(".actor-mark"),
+      tagEl: el.querySelector(".actor-tag"),
+      spriteEl: el.querySelector(".actor-sprite"),
+      castRow,
+      poses: (castRow >= 0 && ST_CAST_POSES[ST_CAST[castRow]]) || [],
+      pose: "",
+      cheerT: 0,
+      bubbleEl: el.querySelector(".bubble"),
+      sayT: 0, // 말풍선 남은 시간
+      hold: 0, // 제자리에 서 있을 남은 시간 (지시 듣기·보고)
+      expectT: 0, // 보고하러 오는 대원을 기다리는 시간
+      hurry: false, // 지시·보고하러 갈 때는 조금 빨리 걷는다
+      task: null, // 마을 안 임무: 지시 대기(await-brief) / 보고(report)
+      missionId: "", // 이번에 출격한 작업
+      home: null, // 자기 자리
+      trip: null, // 산책 중이면 { phase: "go" | "stay" | "back", t }
+      nextStroll: 0, // 다음 산책을 생각해 볼 시각
+      greetT: 0, // 인사하는 남은 시간
+      at: 2,
+      vel: 0,
+      loc: "",
+      mode: "idle",
+      x: 50,
+      y: 70,
+      face: 1,
+      tilt: 0,
+      path: [],
+      wait: stRand(0.5, 5),
+      rest: false,
+      leaving: false,
+      pace: stRand(0.85, 1.2),
+      theta: stRand(0, 6.28),
+      orbit: stRand(0.75, 1.1),
+      rad: stRand(0, 4),
+      enter: 1,
+      sx: 0,
+      sy: 0,
+      ret: 0,
+      rx: 0,
+      ry: 0,
+      side: 1,
+      job: null,
+      flagJob: null,
+      stuckJob: null,
+      sig: "",
+    };
+  }
+
+  function stPaintActor(a) {
+    const name = stShortName(a.emp);
+    const inBattle = a.loc === "battle" || a.loc === "returning";
+    const sig = [a.loc, a.job && a.job.id, a.job && Math.floor(a.job.progress), a.flagJob && a.flagJob.id, a.stuckJob && a.stuckJob.id].join("|");
+    if (sig === a.sig) return;
+    a.sig = sig;
+    if (inBattle && a.job) {
+      const pct = Math.floor(a.job.progress);
+      a.tagEl.innerHTML = `<b>${esc(name)}</b><i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
+    } else {
+      a.tagEl.innerHTML = `<b>${esc(name)}</b>`;
+    }
+    let mark = `<span class="mk mk-zz">Zz</span>`;
+    // 이 표시를 누르면 상태창에 그 일의 내용이 열린다.
+    if (!inBattle && a.flagJob) mark = `<span class="mk mk-done" title="눌러서 결과 보기">✓ 완료</span>`;
+    else if (!inBattle && a.stuckJob) mark = `<span class="mk mk-stuck" title="눌러서 막힌 이유 보기">! 막힘</span>`;
+    a.markEl.innerHTML = mark;
+    a.el.classList.toggle("flagged", !inBattle && !!a.flagJob);
+    a.el.classList.toggle("in-battle", inBattle);
+    const label = inBattle && a.job
+      ? `${name} 출격 중 ${Math.floor(a.job.progress)}%: ${a.job.title}`
+      : a.flagJob
+        ? `${name} 완료 보고 대기: ${a.flagJob.title}`
+        : `${name} 대기 중`;
+    a.el.setAttribute("aria-label", label);
+    a.el.title = label;
+  }
+
+  function stPlace(a, want) {
+    a.leaving = false;
+    a.path = [];
+    if (want === "battle") {
+      a.loc = "battle";
+      a.missionId = a.job ? a.job.id : "";
+      a.b = null;
+      a.snapBattle = true;
+      st.dom.battleLayer.appendChild(a.el);
+      st.dom.battleLayer.appendChild(a.wire);
+    } else {
+      a.loc = "village";
+      a.mode = "idle";
+      a.x = a.home.x;
+      a.y = a.home.y;
+      a.at = a.home.n;
+      a.trip = null;
+      a.wait = stRand(2, 12);
+      a.nextStroll = st.clock + stRand(15, 80);
+      a.wire.hidden = true;
+      st.dom.villageLayer.appendChild(a.el);
+    }
+  }
+
+  function stRoute(a, want) {
+    if (want === "battle") {
+      if (a.loc === "village" && !a.leaving) {
+        if (stNeedsBrief(a)) {
+          // 총괄이 와서 지시할 때까지 그 자리에서 기다린다.
+          if (!a.task) {
+            a.task = { kind: "await-brief", t: 0 };
+            a.trip = null;
+            a.path = [];
+            a.mode = "idle";
+            a.vel = 0;
+            a.rest = false;
+            a.hold = 99;
+            st.briefQ.push(a.id);
+          }
+          return;
+        }
+        if (a.task) return; // 보고를 마친 뒤에 출발한다
+        a.trip = null;
+        a.leaving = true;
+        a.rest = false;
+        a.hurry = false;
+        stWalkTo(a, { x: ST_GATE.x, y: ST_GATE.y, n: 0 });
+      }
+    } else if (a.loc === "battle") {
+      a.loc = "returning";
+      a.ret = 0;
+      a.rx = a.x;
+      a.ry = a.y;
+      a.wire.hidden = true;
+    } else if (a.loc === "village" && a.leaving) {
+      a.leaving = false;
+      stWalkTo(a, a.home, true);
+    }
+  }
+
+  function stEnterBattle(a) {
+    a.loc = "battle";
+    a.missionId = a.job ? a.job.id : "";
+    a.leaving = false;
+    a.b = null;
+    a.snapBattle = false;
+    a.x = -6;
+    a.y = stRand(28, 55);
+    st.dom.battleLayer.appendChild(a.el);
+    st.dom.battleLayer.appendChild(a.wire);
+    stPaintActor(a);
+    if (st.followId === a.id) stSetScene("battle", true);
+  }
+
+  function stReturnHome(a) {
+    a.loc = "village";
+    a.x = ST_GATE.x;
+    a.y = ST_GATE.y;
+    a.tilt = 0;
+    a.at = 0;
+    a.path = [];
+    a.rest = false;
+    const mission = st.jobs.find((j) => j.id === a.missionId);
+    const finished = mission && mission.status === "done" && !st.acked.has(mission.id) && !st.reported.has(mission.id);
+    const chief = stChiefHome();
+    if (finished && chief && chief !== a && !ST_REDUCED) {
+      // 총괄에게 걸어가 보고한다.
+      a.task = { kind: "report", jobId: mission.id, phase: "go", t: 0 };
+      a.justBack = false;
+      stWalkNear(a, chief);
+    } else {
+      if (finished) st.reported.add(mission.id);
+      a.justBack = true;
+      stWalkTo(a, a.home, true);
+    }
+    a.wire.hidden = true;
+    st.dom.villageLayer.appendChild(a.el);
+    stPaintActor(a);
+    if (st.followId === a.id) {
+      st.followId = "";
+      stSetScene("village", true);
+    }
+  }
+
+  function stTickVillage(a, dt) {
+    if (a.greetT > 0) {
+      a.greetT -= dt; // 인사하는 동안은 걸음을 멈춘다
+      return;
+    }
+    if (stCanGreet(a)) stTryGreet(a);
+    if (a.task) stTickTask(a, dt);
+    if (a.mode === "walk") {
+      const p = a.path[0];
+      if (!p) {
+        a.mode = "idle";
+        a.wait = 1;
+        return;
+      }
+      const px = (p.x - a.x) * 16;
+      const py = (p.y - a.y) * 9;
+      const d = Math.hypot(px, py);
+      // 출발할 때 서서히 빨라지고, 마지막 지점 앞에서 서서히 느려진다.
+      // 출정 85 · 지시/보고 58 · 산책이나 먼 길 36 · 자기 자리에서 한두 걸음 26
+      const base = (a.leaving ? 85 : a.hurry ? 58 : a.trip || a.path.length > 1 || d > 80 ? 36 : 26) * a.pace;
+      const lastStop = a.path.length === 1 && !a.leaving;
+      const target = lastStop && d < 45 ? base * Math.max(0.3, d / 45) : base;
+      a.vel += (target - a.vel) * Math.min(1, dt * 6);
+      const step = Math.max(a.vel, 8) * dt;
+      if (a.path.length > 1 && d < 12) {
+        // 중간 지점은 정확히 밟지 않고 둥글게 돌아간다.
+        a.at = p.n;
+        a.path.shift();
+      } else if (d <= step) {
+        a.x = p.x;
+        a.y = p.y;
+        a.at = p.n;
+        a.vel = 0;
+        a.path.shift();
+        if (!a.path.length) {
+          if (a.leaving) {
+            stEnterBattle(a);
+            return;
+          }
+          a.mode = "idle";
+          a.hurry = false;
+          if (a.justBack && a.flagJob) a.cheerT = 2.8; // 일 끝내고 돌아와 자리 잡으면 만세
+          a.justBack = false;
+          a.rest = false;
+          if (a.trip && a.trip.phase === "go") {
+            a.trip.phase = "stay"; // 산책 간 곳에서 잠깐 머문다
+            a.trip.t = stRand(5, 8);
+          } else if (a.trip) {
+            a.trip = null; // 산책에서 돌아왔다
+            a.wait = stRand(4, 8);
+          } else {
+            a.wait = stRand(6, 12);
+          }
+        }
+      } else {
+        a.x += ((px / d) * step) / 16;
+        a.y += ((py / d) * step) / 9;
+        if (Math.abs(px) > 2) a.face = px < 0 ? -1 : 1;
+      }
+    } else {
+      if (a.cheerT > 0) a.cheerT -= dt;
+      if (a.expectT > 0) a.expectT -= dt;
+      if (a.hold > 0) {
+        // 지시를 듣거나 보고하는 중: 그 자리에 서 있는다.
+        a.hold -= dt;
+        a.rest = false;
+        return;
+      }
+      if (a.task || a.expectT > 0) return;
+      // 자기 자리에서 멀리 있으면 먼저 자리로 돌아간다 (지시·보고·출정에서 돌아온 뒤).
+      if (!a.trip && Math.hypot((a.home.x - a.x) * 16, (a.home.y - a.y) * 9) > 45) {
+        a.rest = false;
+        stWalkTo(a, a.home, true);
+        return;
+      }
+      if (a.flagJob) return; // 확인을 기다리는 동안은 제자리에 서 있는다
+      if (a.trip) {
+        // 산책 간 곳에서 잠깐 머물다가 자기 자리로 돌아간다.
+        if (a.trip.phase !== "stay") {
+          a.trip = null;
+        } else {
+          a.trip.t -= dt;
+          if (a.trip.t <= 0) {
+            a.trip.phase = "back";
+            stWalkTo(a, a.home, true);
+          }
+        }
+        return;
+      }
+      if (a.id !== ST_CHIEF && !a.rest && st.clock >= a.nextStroll) {
+        // 40~100초마다 한 번씩, 3번에 1번꼴로 광장이나 게이트 앞까지 산책을 다녀온다.
+        a.nextStroll = st.clock + stRand(40, 100);
+        if (Math.random() < 0.35) {
+          a.trip = { phase: "go", t: 0 };
+          stWalkTo(a, stStrollPoint(), true);
+          return;
+        }
+      }
+      a.wait -= dt;
+      if (a.wait > 0) return;
+      if (a.rest) {
+        a.rest = false; // 낮잠에서 깬다
+        a.wait = stRand(5, 10);
+      } else if (a.id !== ST_CHIEF && Math.random() < 0.12) {
+        a.rest = true; // 자기 자리에서 잠깐 존다
+        a.wait = stRand(14, 28);
+      } else {
+        // 자기 자리 근처에서 한두 걸음만 옮긴다.
+        stWalkTo(a, { x: a.home.x + stRand(-1.1, 1.1), y: a.home.y + stRand(-0.7, 0.7), n: a.home.n }, true);
+      }
+    }
+  }
+
+  // ---------- 지시 전달 · 보고 ----------
+  // 흐름: 일이 생기면 총괄(엘빈)이 담당 대원에게 걸어가 말풍선으로 지시 → 대원 출정 →
+  //       돌아온 대원이 총괄에게 걸어가 보고 → 대원 머리 위 "✓ 완료"를 대표가 눌러 내용을 보고 확인한다.
+
+  function stChiefHome() {
+    const c = st.actors.get(ST_CHIEF);
+    return c && c.loc === "village" && !c.leaving ? c : null;
+  }
+
+  function stNeedsBrief(a) {
+    if (ST_REDUCED || !a.job || st.briefed.has(a.job.id) || a.id === ST_CHIEF) return false;
+    return !!stChiefHome();
+  }
+
+  function stPlainTitle(job) {
+    return String(job.title || "").replace(/^\[시연\]\s*/, "");
+  }
+
+  function stSay(a, to, text, secs) {
+    a.bubbleEl.innerHTML = `${to ? `<small>→ ${esc(to)}</small>` : ""}<span>${esc(text)}</span>`;
+    a.bubbleEl.hidden = false;
+    a.sayT = secs;
+    a.el.classList.add("speaking");
+  }
+
+  function stHush(a) {
+    a.sayT = 0;
+    a.bubbleEl.hidden = true;
+    a.el.classList.remove("speaking");
+  }
+
+  // 상대 바로 옆(오는 쪽)에 가서 선다.
+  function stWalkNear(a, target) {
+    const side = a.x < target.x ? -1 : 1;
+    a.hurry = true;
+    a.rest = false;
+    stWalkTo(a, { x: stClamp(target.x + side * 3.6, 6, 94), y: target.y + 0.4, n: target.at }, true);
+  }
+
+  function stEndReport(a, k) {
+    st.reported.add(k.jobId);
+    a.task = null;
+    a.hold = 0;
+    a.hurry = false;
+    a.justBack = false;
+    stWalkTo(a, a.home, true);
+  }
+
+  function stTickTask(a, dt) {
+    const k = a.task;
+    k.t += dt;
+    const c = stChiefHome();
+    if (k.kind === "await-brief") {
+      if (!a.job) {
+        a.task = null;
+        a.hold = 0;
+      } else if (k.t > 18 || !c) {
+        // 총괄이 못 오면 기다리지 않고 바로 출정한다.
+        st.briefed.add(a.job.id);
+        a.task = null;
+        a.hold = 0;
+        stRoute(a, "battle");
+      }
+      return;
+    }
+    const job = st.jobs.find((j) => j.id === k.jobId);
+    if (!job || !c || st.acked.has(k.jobId) || (k.phase === "go" && k.t > 24)) {
+      stEndReport(a, k);
+      return;
+    }
+    if (k.phase === "go") {
+      if (!st.errand) c.expectT = 0.6; // 총괄은 보고하러 오는 대원을 기다린다
+      if (a.mode === "walk") return;
+      if (Math.hypot((c.x - a.x) * 16, (c.y - a.y) * 9) > 110) {
+        stWalkNear(a, c); // 총괄이 자리를 옮겼으면 다시 따라간다
+        return;
+      }
+      k.phase = "talk";
+      k.t = 0;
+      a.hurry = false;
+      a.face = c.x < a.x ? -1 : 1;
+      if (!st.errand) {
+        if (c.mode === "walk") {
+          c.path = [];
+          c.mode = "idle";
+          c.vel = 0;
+        }
+        c.face = a.x < c.x ? -1 : 1;
+        c.rest = false;
+        c.hold = Math.max(c.hold, 3);
+      }
+      stSay(a, stShortName(c.emp), `「${stPlainTitle(job)}」 완료했습니다.`, 3);
+      a.cheerT = 3;
+      a.hold = 3;
+    } else if (k.t >= 3) {
+      stEndReport(a, k);
+    }
+  }
+
+  function stTickChief(dt) {
+    const c = stChiefHome();
+    if (!c) {
+      st.errand = null;
+      return;
+    }
+    const e = st.errand;
+    if (e) {
+      e.t += dt;
+      const w = st.actors.get(e.id);
+      if (!w || w.loc !== "village" || !w.job || !w.task || w.task.kind !== "await-brief") {
+        st.errand = null;
+        c.hurry = false;
+        return;
+      }
+      if (e.phase === "go") {
+        if (c.mode === "walk" && e.t < 16) return;
+        // 도착: 마주 보고 지시한다.
+        e.phase = "talk";
+        e.t = 0;
+        c.path = [];
+        c.mode = "idle";
+        c.vel = 0;
+        c.hurry = false;
+        c.rest = false;
+        c.face = w.x < c.x ? -1 : 1;
+        w.face = c.x < w.x ? -1 : 1;
+        c.hold = 2.8;
+        stSay(c, stShortName(w.emp), stPlainTitle(w.job), 2.8);
+      } else if (e.t >= 2.8) {
+        st.briefed.add(w.job.id);
+        w.task = null;
+        w.hold = 0;
+        stSay(w, "", "출정합니다!", 1.8);
+        stRoute(w, "battle");
+        st.errand = null;
+        c.wait = 1.2;
+      }
+      return;
+    }
+    if (c.hold > 0) return; // 보고를 받는 중
+    while (st.briefQ.length) {
+      const w = st.actors.get(st.briefQ.shift());
+      if (w && w.loc === "village" && w.job && w.task && w.task.kind === "await-brief") {
+        st.errand = { id: w.id, phase: "go", t: 0 };
+        c.path = []; // 하던 걸음을 멈추고 지금 자리에서 바로 대원에게 간다
+        stWalkNear(c, w);
+        return;
+      }
+    }
+  }
+
+  // ---------- 전장 연출 ----------
+  // 대원: 공중 대기 → 접근(호를 그리며 가속) → 목덜미 베기 → 반대편으로 솟구쳐 이탈 → 다시 대기.
+  // 거인: 천천히 걸어 다니다가 가끔 대원에게 팔을 휘두르고(대원은 회피), 베이면 움찔하며 증기를 뿜는다.
+
+  // 거인 몸 위의 한 지점(%). k = 발끝에서부터의 높이 비율 (0.88 머리, 0.8 목덜미)
+  function stTitanPoint(t, k) {
+    return {
+      x: t.x + t.leanX + Math.sin(t.leanRad) * t.h * k * 0.5625,
+      y: t.y - t.lift - Math.cos(t.leanRad) * t.h * k,
+    };
+  }
+
+  // 대원이 떠서 기다리는 자리: 거인 머리 기준 옆·위쪽
+  function stHoverOffset(t, side, high) {
+    const half = t.h * 0.19;
+    return { dx: side * (half + stRand(3, 7.5)), dy: high ? stRand(-12, -4) : stRand(-9, 6) };
+  }
+
+  function stBattlePhase(a, t, phase, T) {
+    const b = a.b || (a.b = { side: Math.random() < 0.5 ? -1 : 1, off: { dx: 0, dy: 0 } });
+    b.phase = phase;
+    b.t = 0;
+    b.bob = 0;
+    b.titanId = t.id;
+    b.p0 = { x: a.x, y: a.y };
+    b.cdy = 0;
+    if (phase === "enter") {
+      b.off = stHoverOffset(t, b.side, true);
+      b.T = 2.4;
+      b.cdy = -8;
+    } else if (phase === "hover") {
+      b.T = T || stRand(1.6, 3.4);
+    } else if (phase === "swing") {
+      b.T = stRand(0.95, 1.2);
+      b.cdy = 9; // 진자처럼 아래로 처졌다가 올라오며 벤다
+    } else if (phase === "retreat") {
+      b.side = -b.side; // 거인을 지나쳐 반대편으로
+      b.off = stHoverOffset(t, b.side, true);
+      b.T = stRand(1.15, 1.5);
+      b.cdy = -10;
+    } else if (phase === "dodge") {
+      b.off = { dx: b.side * (t.h * 0.19 + stRand(10, 15)), dy: stRand(-17, -9) };
+      b.T = 0.55;
+      b.cdy = -3;
+    }
+  }
+
+  function stFx(cls, x, y, ms, vars, text) {
+    if (ST_REDUCED) return;
+    const fx = document.createElement("i");
+    fx.className = cls;
+    fx.style.left = `${x.toFixed(2)}%`;
+    fx.style.top = `${y.toFixed(2)}%`;
+    if (vars) Object.keys(vars).forEach((k) => fx.style.setProperty(k, vars[k]));
+    if (text) fx.textContent = text;
+    st.dom.battleLayer.appendChild(fx);
+    setTimeout(() => fx.remove(), ms);
+  }
+
+  function stSteam(x, y, n, spread) {
+    for (let i = 0; i < n; i += 1) {
+      stFx("steam", x + stRand(-spread, spread), y + stRand(-spread, spread * 0.6), 1500, {
+        "--dx": `${stRand(-2.5, 2.5).toFixed(1)}cqw`,
+        "--sz": `${stRand(3.5, 7).toFixed(1)}cqh`,
+        "--dl": `${(i * 0.07).toFixed(2)}s`,
+      });
+    }
+  }
+
+  // 대원의 칼이 목덜미를 지나갔다
+  function stHit(t, side) {
+    t.flinch = 1;
+    t.flinchSide = side;
+    const p = stTitanPoint(t, 0.8);
+    stFx("slash", p.x, p.y, 380, { "--rot": `${(side * stRand(12, 38)).toFixed(0)}deg` });
+    stSteam(p.x, p.y, 3, 1.8);
+    t.el.classList.add("hit");
+    setTimeout(() => t.el.classList.remove("hit"), 150);
+  }
+
+  // 거인이 팔을 휘두른 순간: 대원이 근처에 떠 있으면 급히 피한다
+  function stTitanStrike(t) {
+    const a = t.attacker;
+    const s = t.atkSide;
+    if (a && a.loc === "battle" && a.b && a.b.phase === "hover") {
+      stFx("swipe", a.x - s * 1.5, a.y - 3.5, 420, { "--side": String(s) });
+      stFx("fx-pop", a.x, a.y - 10, 700, null, "!");
+      stBattlePhase(a, t, "dodge");
+    } else {
+      const hand = stTitanPoint(t, 0.62);
+      stFx("swipe", hand.x + s * t.h * 0.2, hand.y, 420, { "--side": String(s) });
+    }
+  }
+
+  function stTickTitan(t, dt) {
+    const attacking = t.atk >= 0;
+    if (!attacking && t.state === "walk") {
+      const dx = t.tx - t.x;
+      const stepLen = t.speed * dt;
+      if (Math.abs(dx) <= stepLen) {
+        t.x = t.tx;
+        t.state = "idle";
+        t.wait = stRand(1.5, 4.5);
+      } else {
+        t.dir = dx < 0 ? -1 : 1;
+        t.x += t.dir * stepLen;
+      }
+      t.step += dt * 2.7;
+    } else if (!attacking) {
+      t.wait -= dt;
+      if (t.wait <= 0) {
+        t.tx = stClamp(t.hx + stRand(-5, 5), 20, 84);
+        t.speed = stRand(1.2, 2);
+        t.state = "walk";
+      }
+      t.step += dt * 0.9;
+    }
+    const walking = t.state === "walk" && !attacking;
+    // 걸을 때는 한 발씩 딛듯 기우뚱하며 살짝 들썩이고, 서 있을 때는 숨쉬듯 천천히 흔들린다.
+    let lean = walking ? Math.sin(t.step) * 2.4 + t.dir * 1.4 : Math.sin(t.step) * 0.7;
+    const liftWant = walking ? Math.abs(Math.sin(t.step)) * 0.9 : 0;
+    t.lift += (liftWant - t.lift) * Math.min(1, dt * 8);
+    t.breath = 1 + Math.sin(t.step * 1.3) * 0.006;
+    let shift = 0;
+    if (attacking) {
+      // 뒤로 젖혔다가(준비) → 대원 쪽으로 확 숙이며 휘두르고 → 천천히 돌아온다
+      t.atk += dt;
+      const p = t.atk / 1.1;
+      const s = t.atkSide;
+      if (p < 0.4) {
+        lean += -s * 5 * stEase(p / 0.4);
+      } else if (p < 0.58) {
+        const q = (p - 0.4) / 0.18;
+        lean += s * (-5 + 17 * q);
+        shift = s * 1.8 * q;
+      } else {
+        const q = stEase(Math.min(1, (p - 0.58) / 0.42));
+        lean += s * 12 * (1 - q);
+        shift = s * 1.8 * (1 - q);
+      }
+      if (!t.atkDone && p >= 0.5) {
+        t.atkDone = true;
+        stTitanStrike(t);
+      }
+      if (p >= 1) {
+        t.atk = -1;
+        t.nextAtk = stRand(5, 9);
+      }
+    } else {
+      t.nextAtk -= dt;
+      if (t.nextAtk <= 0) {
+        const a = t.attacker;
+        if (a && a.loc === "battle" && a.b && a.b.phase === "hover" && a.b.T - a.b.t > 0.9) {
+          t.atk = 0;
+          t.atkDone = false;
+          t.atkSide = a.x < t.x ? -1 : 1;
+        } else {
+          t.nextAtk = 0.4;
+        }
+      }
+    }
+    if (t.flinch > 0) {
+      t.flinch = Math.max(0, t.flinch - dt * 2.4);
+      lean += -t.flinchSide * 6 * t.flinch * t.flinch;
+    }
+    t.leanRad += ((lean * Math.PI) / 180 - t.leanRad) * Math.min(1, dt * 14);
+    t.leanX += (shift - t.leanX) * Math.min(1, dt * 14);
+  }
+
+  function stTickBattle(a, dt) {
+    const t = a.job ? st.titans.get(a.job.id) : null;
+    if (!t || t.dying) {
+      // 상대할 거인이 없으면 제자리에서 떠 있는다.
+      if (a.snapBattle) {
+        a.x = stRand(30, 70);
+        a.y = stRand(30, 46);
+        a.snapBattle = false;
+      }
+      a.b = null;
+      a.tilt += (0 - a.tilt) * Math.min(1, dt * 6);
+      if (!a.wire.hidden) a.wire.hidden = true;
+      return;
+    }
+    t.attacker = a;
+    if (!a.b || a.b.titanId !== t.id) {
+      if (a.snapBattle) {
+        // 화면을 처음 열었을 때: 날아오는 과정 없이 바로 대기 자리에
+        a.snapBattle = false;
+        stBattlePhase(a, t, "hover");
+        a.b.off = stHoverOffset(t, a.b.side, false);
+        const h0 = stTitanPoint(t, 0.88);
+        a.x = h0.x + a.b.off.dx;
+        a.y = h0.y + a.b.off.dy;
+      } else {
+        stBattlePhase(a, t, "enter");
+      }
+    }
+    const b = a.b;
+    b.t += dt;
+    const head = stTitanPoint(t, 0.88);
+    let nx;
+    let ny;
+    let done = false;
+    if (b.phase === "hover") {
+      b.bob += dt;
+      nx = head.x + b.off.dx + Math.sin(b.bob * 1.1) * 0.35;
+      ny = head.y + b.off.dy + Math.sin(b.bob * 1.9) * 0.7;
+      done = b.t >= b.T;
+    } else {
+      const tt = Math.min(1, b.t / b.T);
+      // 접근은 점점 빨라지고(가속), 이탈·회피는 점점 느려진다(감속)
+      const u = b.phase === "swing" ? tt * tt : b.phase === "enter" ? stEase(tt) : 1 - (1 - tt) * (1 - tt);
+      let target;
+      if (b.phase === "swing") {
+        const nape = stTitanPoint(t, 0.8);
+        target = { x: nape.x + b.side * 1.5, y: nape.y };
+      } else {
+        target = { x: head.x + b.off.dx, y: head.y + b.off.dy };
+      }
+      const cx = (b.p0.x + target.x) / 2;
+      const cy = (b.p0.y + target.y) / 2 + b.cdy;
+      const k = 1 - u;
+      nx = k * k * b.p0.x + 2 * k * u * cx + u * u * target.x;
+      ny = k * k * b.p0.y + 2 * k * u * cy + u * u * target.y;
+      done = tt >= 1;
+    }
+    ny = stClamp(ny, 31, 88);
+    // 왼쪽 위 표지판·날짜·주요 업무 상자 밑으로 들어가지 않게 한다.
+    nx = stClamp(nx, ny < 47 ? 27 : 15, 86);
+    const vx = (nx - a.x) * 16;
+    const vy = (ny - a.y) * 9;
+    const speed = Math.hypot(vx, vy) / Math.max(dt, 0.001);
+    if (b.phase === "hover") a.face = t.x + t.leanX < nx ? -1 : 1; // 거인을 바라본다
+    else if (Math.abs(vx) > 0.02) a.face = vx < 0 ? -1 : 1;
+    // 기울기 = 내려가는 각도(양수면 머리가 아래로). 좌우 반전은 CSS 가 처리한다.
+    const want = speed > 12 ? stClamp((Math.atan2(vy, Math.abs(vx)) * 180) / Math.PI, -32, 32) * 0.85 : 0;
+    a.tilt += (want - a.tilt) * Math.min(1, dt * 9);
+    a.x = nx;
+    a.y = ny;
+    if (done) {
+      if (b.phase === "hover") {
+        stBattlePhase(a, t, "swing");
+      } else if (b.phase === "swing") {
+        stHit(t, b.side);
+        stBattlePhase(a, t, "retreat");
+      } else {
+        stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.8, 1.5) : 0);
+      }
+    }
+    if (b.phase !== "dodge" && !(b.phase === "enter" && b.t < b.T * 0.5)) {
+      const nape = stTitanPoint(t, 0.8);
+      const ax = a.x;
+      const ay = a.y - 3.5;
+      const dxp = ((nape.x - ax) / 100) * st.W;
+      const dyp = ((nape.y - ay) / 100) * st.H;
+      if (a.wire.hidden) a.wire.hidden = false;
+      // 와이어는 길이 100px 짜리 선을 늘이고 돌려서 그린다(배치 계산 없음).
+      a.wire.style.transform = `translate3d(${((ax / 100) * st.W).toFixed(1)}px, ${((ay / 100) * st.H).toFixed(1)}px, 0) rotate(${Math.atan2(dyp, dxp).toFixed(3)}rad) scaleX(${(Math.hypot(dxp, dyp) / 100).toFixed(3)})`;
+    } else if (!a.wire.hidden) {
+      a.wire.hidden = true;
+    }
+  }
+
+  function stTickReturn(a, dt) {
+    a.ret = Math.min(1, a.ret + dt / 1.9);
+    const e = stEase(a.ret);
+    a.x = a.rx + (108 - a.rx) * e;
+    a.y = a.ry + (10 - a.ry) * e;
+    a.face = 1;
+    a.tilt = -14;
+    if (a.ret >= 1) stReturnHome(a);
+  }
+
+  // 지금 상황에 맞는 자세. 그 자세 그림이 없는 대원은 서 있는 모습(또는 비행)으로 대신한다.
+  function stPickPose(a) {
+    const has = (p) => a.poses.includes(p);
+    if (a.loc !== "village") {
+      const b = a.b;
+      const slashing = b && ((b.phase === "swing" && b.t > b.T * 0.6) || (b.phase === "retreat" && b.t < b.T * 0.22));
+      if (slashing && has("slash")) return "slash";
+      return has("fly") ? "fly" : "idle";
+    }
+    if (a.greetT > 0) return has("raise") ? "raise" : "idle";
+    if (a.mode === "walk") {
+      // 걷기 그림 두 장을 번갈아 보여 준다 (0.26초마다)
+      if (has("walkA") && has("walkB")) return Math.floor(st.clock / 0.26) % 2 ? "walkA" : "walkB";
+      return "idle";
+    }
+    if (a.cheerT > 0 && has("cheer")) return "cheer";
+    // 확인 안 된 완료 건이 있는 대원, 그리고 확인 카드를 든 총괄은 손을 들고 기다린다.
+    if (a.flagJob && has("raise")) return "raise";
+    if (a.rest && has("sleep")) return "sleep";
+    return "idle";
+  }
+
+  function stSetPose(a, pose) {
+    if (a.pose === pose) return;
+    a.pose = pose;
+    const rows = ST_CAST.length;
+    a.spriteEl.style.backgroundPosition = `${(ST_POSES.indexOf(pose) / (ST_POSES.length - 1)) * 100}% ${rows > 1 ? (a.castRow / (rows - 1)) * 100 : 0}%`;
+  }
+
+  // 위치는 left/top 이 아니라 transform 으로 옮긴다. 배치 계산·다시 그리기 없이
+  // 합성 단계에서만 움직여서 끊기지 않고, 픽셀 사이 위치도 부드럽게 표현된다.
+  // 나머지 속성은 값이 바뀔 때만 쓴다.
+  function stApply(a) {
+    const inVillage = a.loc === "village";
+    // 전장에서는 거인이 커 보이도록 대원을 작게 그린다 (대표 피드백: 전장 캐릭터가 너무 크다).
+    const s = inVillage ? 0.9 + ((a.y - 30) / 62) * 0.18 : a.castRow >= 0 ? 0.85 : 0.75;
+    const el = a.el;
+    el.style.transform = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)})`;
+    // 전장에서는 대원과 이름표가 거인·거인 이름표에 가리지 않게 항상 앞에 둔다.
+    const z = (inVillage ? 0 : 3000) + (a.sayT > 0 ? 6000 : 0) + Math.round(a.y * 10); // 말하는 대원은 맨 앞
+    if (z !== a.pz) {
+      a.pz = z;
+      el.style.zIndex = String(z);
+    }
+    let flip = a.face;
+    if (a.castRow >= 0) {
+      const pose = stPickPose(a);
+      stSetPose(a, pose);
+      // 옆모습 그림(걷기·비행·베기)만 가는 방향으로 뒤집는다. 정면 그림은 그대로 둔다.
+      if (pose === "idle" || pose === "raise" || pose === "sleep" || pose === "cheer") flip = 1;
+    }
+    if (flip !== a.pf) {
+      a.pf = flip;
+      el.style.setProperty("--f", String(flip));
+    }
+    const cheering = inVillage && a.cheerT > 0;
+    if (cheering !== a.pc) {
+      a.pc = cheering;
+      el.classList.toggle("cheering", cheering);
+    }
+    const r = inVillage ? 0 : Math.round(a.tilt);
+    if (r !== a.pr) {
+      a.pr = r;
+      el.style.setProperty("--r", `${r}deg`);
+    }
+    const o = inVillage ? Math.round(stClamp((a.y - ST_GATE.y + 0.6) / 5, 0, 1) * 20) / 20 : 1;
+    if (o !== a.po) {
+      a.po = o;
+      el.style.opacity = String(o);
+    }
+    const walking = inVillage && a.mode === "walk" && a.greetT <= 0;
+    const greeting = inVillage && a.greetT > 0;
+    if (greeting !== a.pg) {
+      a.pg = greeting;
+      el.classList.toggle("greeting", greeting);
+    }
+    if (walking !== a.pw) {
+      a.pw = walking;
+      el.classList.toggle("walking", walking);
+    }
+    const resting = inVillage && a.mode === "idle" && a.rest;
+    if (resting !== a.prs) {
+      a.prs = resting;
+      el.classList.toggle("resting", resting);
+    }
+  }
+
+  function stApplyTitan(t) {
+    t.el.style.transform = `translate3d(${(((t.x + t.leanX) / 100) * st.W).toFixed(2)}px, ${((t.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%)`;
+    // 몸통: 발끝을 축으로 기울고(걷기·공격·움찔), 걸음마다 살짝 들썩이고, 숨쉬듯 늘었다 줄어든다.
+    t.bodyEl.style.transform = `translateY(${(-(t.lift / 100) * st.H).toFixed(2)}px) rotate(${(t.leanRad * 57.2958).toFixed(2)}deg) scaleY(${t.breath.toFixed(4)})`;
+  }
+
+  // ---------- 거인 (작업 1건 = 거인 1마리) ----------
+  function stCreateTitan(job) {
+    const used = new Set(Array.from(st.titans.values()).map((t) => t.slot));
+    let slot = 0;
+    while (used.has(slot)) slot += 1;
+    const col = slot % 4;
+    const row = Math.floor(slot / 4) % 2;
+    const el = document.createElement("div");
+    el.className = "titan";
+    // 그림이 있으면 거인 그림(자리마다 다른 생김새), 없으면 임시 실루엣.
+    // 생김새는 무작위. 지금 전장에 나와 있는 것과 바로 앞에 나왔던 것은 되도록 피한다.
+    const taken = new Set([st.lastLook]);
+    st.titans.forEach((o) => {
+      if (!o.dying) taken.add(o.look);
+    });
+    let looks = [];
+    for (let i = 0; i < ST_TITAN_COUNT; i += 1) if (!taken.has(i)) looks.push(i);
+    if (!looks.length) for (let i = 0; i < ST_TITAN_COUNT; i += 1) looks.push(i);
+    const pick = looks.length ? looks[Math.floor(Math.random() * looks.length)] : 0;
+    st.lastLook = pick;
+    const body = ST_TITAN_COUNT > 0
+      ? `<div class="titan-body" style="background-size:${ST_TITAN_COUNT * 100}% 100%;background-position:${ST_TITAN_COUNT > 1 ? (pick / (ST_TITAN_COUNT - 1)) * 100 : 0}% 0"></div>`
+      : ST_TITAN_SVG;
+    el.innerHTML = `<button type="button" class="titan-label" data-st="open" data-job="${esc(job.id)}"></button>${body}`;
+    const t = {
+      id: job.id,
+      job,
+      slot,
+      el,
+      labelEl: el.querySelector(".titan-label"),
+      look: pick,
+      bodyEl: el.querySelector(".titan-body") || el.querySelector("svg"),
+      hx: 32 + col * 15.5 + row * 7.5, // 이 거인이 맴도는 자리 (확대된 화면 안쪽)
+      y: 90 - row * 15 - (col % 2) * 2.5,
+      h: (row ? 40 : 52) * stRand(0.5, 1), // 거인마다 키가 다르다: 기준 크기의 0.5~1배 무작위
+      x: 0,
+      tx: 0,
+      state: "idle",
+      wait: stRand(0.3, 2.5),
+      speed: 1.6,
+      dir: 1,
+      step: stRand(0, 6.28),
+      lift: 0,
+      breath: 1,
+      leanRad: 0,
+      leanX: 0,
+      atk: -1,
+      atkDone: false,
+      atkSide: 1,
+      nextAtk: stRand(3, 6),
+      flinch: 0,
+      flinchSide: 1,
+      attacker: null,
+      dying: false,
+      sig: "",
+    };
+    t.x = t.hx;
+    t.tx = t.hx;
+    el.style.setProperty("--h", String(t.h));
+    el.style.zIndex = String(Math.round(t.y * 10) - 5);
+    stApplyTitan(t);
+    st.dom.battleLayer.appendChild(el);
+    return t;
+  }
+
+  function stPaintTitan(t) {
+    const pct = Math.floor(t.job.progress);
+    const sig = `${t.job.title}|${pct}`;
+    if (sig === t.sig) return;
+    t.sig = sig;
+    t.labelEl.innerHTML = `<b>${esc(t.job.projectName)}</b><span>${esc(t.job.title)}</span><i class="st-bar st-bar-hp"><u style="width:${100 - pct}%"></u></i>`;
+    t.labelEl.title = `${t.job.projectName} · ${t.job.title} (${pct}%)`;
+  }
+
+  function stKillTitan(t) {
+    t.dying = true;
+    t.attacker = null;
+    t.el.classList.add("dying");
+    // 쓰러지며 온몸에서 증기가 솟는다
+    [0.85, 0.65, 0.45, 0.25].forEach((k) => {
+      const p = stTitanPoint(t, k);
+      stSteam(p.x, p.y, 2, 3.5);
+    });
+    setTimeout(() => {
+      t.el.remove();
+      if (st.titans.get(t.id) === t) st.titans.delete(t.id);
+    }, 1700);
+  }
+
+  // ---------- 데이터 → 화면 동기화 ----------
+  function stSync(initial) {
+    const byEmp = {};
+    st.jobs.forEach((j) => {
+      if (!j.employeeId) return;
+      (byEmp[j.employeeId] = byEmp[j.employeeId] || []).push(j);
+    });
+    const working = st.jobs.filter((j) => j.status === "working");
+    working.forEach((j) => {
+      let t = st.titans.get(j.id);
+      if (!t || t.dying) {
+        t = stCreateTitan(j);
+        st.titans.set(j.id, t);
+      }
+      t.job = j;
+      stPaintTitan(t);
+    });
+    st.titans.forEach((t, id) => {
+      if (!t.dying && !working.some((j) => j.id === id)) stKillTitan(t);
+    });
+    // 화면을 처음 열었을 때 이미 진행 중인 일은 지시가 끝난 것으로 본다.
+    if (initial || ST_REDUCED) working.forEach((j) => st.briefed.add(j.id));
+    st.cast.forEach((emp) => {
+      let a = st.actors.get(emp.id);
+      if (!a) {
+        a = stCreateActor(emp);
+        stAssignHome(a);
+        st.actors.set(emp.id, a);
+      }
+      a.emp = emp;
+      const list = byEmp[emp.id] || [];
+      a.job = list.find((j) => j.status === "working") || null;
+      a.flagJob = list.find((j) => j.status === "done" && !st.acked.has(j.id)) || null;
+      a.stuckJob = list.find((j) => j.stuck && !st.acked.has(j.id)) || null;
+      if (a.task && a.task.kind === "await-brief" && !a.job) {
+        a.task = null;
+        a.hold = 0;
+      }
+      const want = a.job ? "battle" : "village";
+      if (initial || ST_REDUCED || !a.loc) stPlace(a, want);
+      else stRoute(a, want);
+      stPaintActor(a);
+      stApply(a);
+    });
+    // 완료 건 중 대원이 돌아와 보고할 수 없는 것(처음부터 완료였던 일 등)은 보고가 끝난 것으로 친다.
+    st.jobs.forEach((j) => {
+      if (j.status !== "done" || st.reported.has(j.id)) return;
+      const a = st.actors.get(j.employeeId);
+      const onTheWay = a && a.missionId === j.id && (a.loc === "battle" || a.loc === "returning" || (a.task && a.task.kind === "report"));
+      if (!onTheWay) st.reported.add(j.id);
+    });
+    st.dom.battleEmpty.hidden = working.length > 0;
+  }
+
+  function stCounts() {
+    const c = { waiting: 0, working: 0, done: 0, need: 0, stuck: 0 };
+    st.jobs.forEach((j) => {
+      c[j.status] += 1;
+      if (j.status === "done" && !st.acked.has(j.id)) c.need += 1;
+      if (j.stuck) c.stuck += 1;
+    });
+    c.out = new Set(st.jobs.filter((j) => j.status === "working" && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
+    return c;
+  }
+
+  function stRenderHud() {
+    const c = stCounts();
+    const total = st.cast.length;
+    st.dom.plaque.innerHTML =
+      st.scene === "village"
+        ? `<img src="/crest.svg" alt=""><span><strong>숲속 원정 전진기지</strong><small>대기 중인 대원 ${total - c.out}명</small></span>`
+        : `<img src="/crest.svg" alt=""><span><strong>거인 토벌 작전</strong><small>출격 ${c.out}명 · 진행 중 업무 ${c.working}건</small></span>`;
+    st.dom.sw.innerHTML = `
+      <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
+      <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>`;
+    st.dom.hud.innerHTML = `
+      <span class="st-pill st-pill-static">AI 직원 <b>${c.out}</b> / ${total} 출격</span>
+      <button type="button" class="st-pill" data-st="tab" data-tab="waiting">대기중 <b>${c.waiting}</b>${c.stuck ? `<i class="st-dot st-dot-red">막힘 ${c.stuck}</i>` : ""}</button>
+      <button type="button" class="st-pill" data-st="tab" data-tab="working">진행 중 업무 <b>${c.working}</b></button>
+      <button type="button" class="st-pill ${c.need ? "is-hot" : ""}" data-st="tab" data-tab="done">완료 <b>${c.done}</b>${c.need ? `<i class="st-dot">확인 필요 ${c.need}</i>` : ""}</button>
+      ${st.demo ? `<button type="button" class="st-pill st-pill-demo" data-st="demo">시연: 일 시키기</button>` : ""}`;
+    st.dom.panelTab.innerHTML = `‹ 상태창${c.need ? `<i class="st-dot">확인 필요 ${c.need}</i>` : ""}`;
+    stRenderDate();
+    stRenderToday();
+  }
+
+  // 날짜·시각. "원정 N일째"는 지휘소에 첫 프로젝트를 등록한 날부터 센 날짜다.
+  function stRenderDate() {
+    const now = new Date();
+    const hour = now.getHours();
+    const day = ["일", "월", "화", "수", "목", "금", "토"][now.getDay()];
+    const clock = `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${String(now.getMinutes()).padStart(2, "0")}`;
+    const first = Math.min(...st.projects.map((p) => Number(p.created_at) / 1000).filter((v) => v > 0));
+    let nth = "";
+    if (Number.isFinite(first)) {
+      const d0 = new Date(first);
+      const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d0.getFullYear(), d0.getMonth(), d0.getDate())) / 86400000) + 1;
+      nth = `<i title="지휘소에 첫 프로젝트를 등록한 날부터 센 날짜">원정 ${days}일째</i>`;
+    }
+    const icon = hour >= 6 && hour < 18
+      ? '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
+      : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 10.8A5.5 5.5 0 0 1 6 2.2a6 6 0 1 0 7.6 7.4 5.4 5.4 0 0 1-2.1 1.2z" fill="currentColor"/></svg>';
+    const html = `${icon}<b>${now.getMonth() + 1}월 ${now.getDate()}일 (${day}) · ${clock}</b>${nth}`;
+    if (html !== st.dateSig) {
+      st.dateSig = html;
+      st.dom.date.innerHTML = html;
+    }
+  }
+
+  // 오늘의 주요 업무: 오늘 시킨 일 + 아직 안 끝난 일 + 끝났지만 확인 안 한 일. 급한 순서로 몇 줄만 보여 준다.
+  function stTodayJobs() {
+    const now = new Date();
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const isToday = (j) => Number(j.createdAt) / 1000 >= dayStart;
+    const rank = (j) => (j.status === "working" ? 0 : j.stuck ? 1 : j.status === "done" && !st.acked.has(j.id) ? 2 : j.status === "waiting" ? 3 : 4);
+    return st.jobs
+      .filter((j) => j.status !== "done" || !st.acked.has(j.id) || isToday(j))
+      .sort((a, b) => rank(a) - rank(b) || Number(b.createdAt) - Number(a.createdAt));
+  }
+
+  function stRenderToday() {
+    const all = stTodayJobs();
+    const rows = all.slice(0, 5);
+    const sig = JSON.stringify(rows.map((j) => [j.id, j.status, j.stuck, st.acked.has(j.id), Math.floor(j.progress), j.title])) + all.length;
+    if (sig === st.todaySig) return;
+    st.todaySig = sig;
+    const box = (j) => {
+      if (j.status === "done") return '<svg class="st-check is-done" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="2.5"/><path d="M4.5 8.2l2.4 2.4 4.6-5"/></svg>';
+      if (j.stuck) return '<svg class="st-check is-stuck" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="2.5"/><path d="M8 4.5v4.2M8 11.3v.2"/></svg>';
+      return '<svg class="st-check" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="2.5"/></svg>';
+    };
+    const note = (j) => {
+      if (j.status === "working") return `<em>${Math.floor(j.progress)}%</em>`;
+      if (j.stuck) return '<em class="st-stuck">막힘</em>';
+      if (j.status === "done") return st.acked.has(j.id) ? "" : '<em class="st-need">확인 필요</em>';
+      return "<em>대기</em>";
+    };
+    st.dom.today.innerHTML = `
+      <h3><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.9 4 4.4.5-3.3 3 .9 4.3L8 11.2l-3.9 2.1.9-4.3-3.3-3 4.4-.5z" fill="currentColor"/></svg>오늘의 주요 업무</h3>
+      ${rows.length ? `<ul>${rows.map((j) => {
+        const emp = stEmp(j.employeeId);
+        return `<li><button type="button" data-st="open" data-job="${esc(j.id)}" title="${esc(j.projectName)} · ${esc(emp ? stShortName(emp) : "미배정")} — 눌러서 내용 보기">${box(j)}<span>${esc(stPlainTitle(j))}</span>${note(j)}</button></li>`;
+      }).join("")}</ul>` : '<p>오늘 챙길 일이 없습니다.</p>'}
+      ${all.length > rows.length ? `<button type="button" class="st-today-more" data-st="tab" data-tab="${rows[0] ? rows[0].status : "working"}">외 ${all.length - rows.length}건 더 보기</button>` : ""}`;
+  }
+
+  function stSetScene(scene, keepFollow) {
+    st.scene = scene;
+    if (!keepFollow) st.followId = "";
+    st.dom.village.classList.toggle("is-on", scene === "village");
+    st.dom.battle.classList.toggle("is-on", scene === "battle");
+    stRenderHud();
+  }
+
+  // ---------- 상태창 ----------
+  function stRowsFor(tab) {
+    const rows = st.jobs.filter((j) => j.status === tab);
+    const ts = (j) => Number(j.createdAt) || 0;
+    if (tab === "waiting") rows.sort((a, b) => Number(b.stuck) - Number(a.stuck) || ts(b) - ts(a));
+    else if (tab === "working") rows.sort((a, b) => b.progress - a.progress);
+    else rows.sort((a, b) => Number(st.acked.has(a.id)) - Number(st.acked.has(b.id)) || ts(b) - ts(a));
+    return rows;
+  }
+
+  function stRowSide(j) {
+    if (j.status === "working") {
+      const pct = Math.floor(j.progress);
+      return `<i class="st-bar"><u style="width:${pct}%"></u></i><em class="st-pct">${pct}%</em>`;
+    }
+    if (j.status === "done") {
+      return st.acked.has(j.id) ? `<span class="st-muted">확인함</span>` : `<span class="st-need">확인 필요</span>`;
+    }
+    return j.stuck ? `<span class="st-stuck">막힘</span>` : `<span class="st-muted">대기</span>`;
+  }
+
+  function stRenderPanel(force) {
+    if (st.openJobId || st.openEmpId) {
+      if (force) stRenderDetail();
+      return;
+    }
+    const c = stCounts();
+    if (!st.tabTouched) st.tab = c.need ? "done" : c.working ? "working" : c.waiting ? "waiting" : "done";
+    const rows = stRowsFor(st.tab);
+    const sig = JSON.stringify([st.tab, c, rows.map((j) => [j.id, j.stuck, st.acked.has(j.id), j.title, j.employeeId])]);
+    if (!force && sig === st.listSig) {
+      stPatchProgress();
+      return;
+    }
+    st.listSig = sig;
+    const tabBtn = (id, label, n, extra) =>
+      `<button type="button" class="st-tab" role="tab" data-st="tab" data-tab="${id}" aria-selected="${st.tab === id}">${label} <b>${n}</b>${extra || ""}</button>`;
+    const empty = { waiting: "대기 중인 지시가 없습니다.", working: "지금 일하는 대원이 없습니다.", done: "완료된 일이 없습니다." }[st.tab];
+    st.dom.panel.innerHTML = `
+      <div class="st-panel-in">
+        <header class="st-panel-head"><h2>작전 상태창</h2><span>시킨 일 ${st.jobs.length}건</span><button type="button" class="st-panel-close" data-st="panel-toggle" title="상태창을 접고 마을을 넓게 봅니다">접기 ›</button></header>
+        <div class="st-tabs" role="tablist" aria-label="작업 상태">
+          ${tabBtn("waiting", "대기중", c.waiting, c.stuck ? `<i class="st-dot st-dot-red">${c.stuck}</i>` : "")}
+          ${tabBtn("working", "일하는 중", c.working)}
+          ${tabBtn("done", "완료", c.done, c.need ? `<i class="st-dot">${c.need}</i>` : "")}
+        </div>
+        <ul class="st-rows">
+          ${rows.length ? rows.map((j) => {
+            const emp = stEmp(j.employeeId);
+            const cls = j.status === "done" && !st.acked.has(j.id) ? "need" : j.stuck ? "stuck" : "";
+            return `<li><button type="button" class="st-row ${cls}" data-st="open" data-job="${esc(j.id)}" title="${esc(j.projectName)} · ${esc(j.title)}">
+              ${stAvatar(j.employeeId, 30, 22, "st-row-av")}
+              <span class="st-row-name">${esc(emp ? stShortName(emp) : "미배정")}</span>
+              <span class="st-row-proj">${esc(j.projectName)}</span>
+              <span class="st-row-title">${esc(j.title)}</span>
+              <span class="st-row-side">${stRowSide(j)}</span>
+            </button></li>`;
+          }).join("") : `<li class="st-empty-row">${empty}</li>`}
+        </ul>
+      </div>`;
+  }
+
+  function stPatchProgress() {
+    st.jobs.forEach((j) => {
+      if (j.status !== "working") return;
+      const row = st.dom.panel.querySelector(`.st-row[data-job="${CSS.escape(j.id)}"]`);
+      if (!row) return;
+      const pct = Math.floor(j.progress);
+      const bar = row.querySelector(".st-bar u");
+      const txt = row.querySelector(".st-pct");
+      if (bar) bar.style.width = `${pct}%`;
+      if (txt) txt.textContent = `${pct}%`;
+    });
+  }
+
+  function stStatusBadge(j) {
+    if (j.status === "working") return `<span class="badge badge-warn">▲ 일하는 중</span>`;
+    if (j.status === "done") return `<span class="badge badge-ok">✓ 완료</span>`;
+    return j.stuck ? `<span class="badge badge-blocked">! 막힘</span>` : `<span class="badge badge-info">• 대기중</span>`;
+  }
+
+  function stReorderForm(projectId, placeholder) {
+    const opts = st.projects
+      .map((p) => `<option value="${esc(p.id)}" ${p.id === projectId ? "selected" : ""}>${esc(p.name)}</option>`)
+      .join("");
+    return `<form id="stReorderForm" class="st-form">
+      <h4>이어서 일 시키기</h4>
+      <label class="sr-only" for="stReorderProject">프로젝트</label>
+      <select id="stReorderProject" name="project_id">${opts}</select>
+      <label class="sr-only" for="stReorderText">지시 내용</label>
+      <textarea id="stReorderText" name="text" rows="3" required placeholder="${esc(placeholder)}"></textarea>
+      <button type="submit" class="btn btn-brass">지시 등록</button>
+      <p class="st-hint">첫 줄이 제목이 되고, 대기중 목록에 한 줄로 추가됩니다.</p>
+    </form>`;
+  }
+
+  function stRenderDetail() {
+    if (st.openEmpId) {
+      const emp = stEmp(st.openEmpId);
+      if (!emp) {
+        st.openEmpId = "";
+        stRenderPanel(true);
+        return;
+      }
+      const mine = st.jobs.filter((j) => j.employeeId === emp.id);
+      const projIds = Object.keys(st.owner).filter((pid) => st.owner[pid] === emp.id);
+      const projNames = st.projects.filter((p) => projIds.includes(p.id)).map((p) => p.name);
+      st.dom.panel.innerHTML = `
+        <div class="st-panel-in st-detail">
+          <header class="st-panel-head"><button type="button" class="st-back" data-st="back">← 목록</button><span>대원 정보</span></header>
+          <div class="st-detail-body">
+            <div class="st-emp">${stAvatar(emp.id, 72, 54, "st-emp-av")}<div><h3>${esc(emp.display_name)}</h3>
+              <p class="st-meta">${esc(emp.default_provider)} · ${esc(emp.default_model_id)}</p>
+              <p class="st-meta">담당: ${esc(projNames.join(", ") || "미배정")}</p></div></div>
+            <h4>맡은 일 (${mine.length})</h4>
+            <ul class="st-rows st-rows-inline">${mine.length ? mine.map((j) => `<li><button type="button" class="st-row" data-st="open" data-job="${esc(j.id)}">
+              <span class="st-row-title">${esc(j.title)}</span><span class="st-row-side">${stRowSide(j)}</span></button></li>`).join("") : `<li class="st-empty-row">아직 맡은 일이 없습니다.</li>`}</ul>
+            ${stReorderForm(projIds[0] || (st.projects[0] && st.projects[0].id) || "", `${stShortName(emp)}에게 시킬 일을 적어 주세요`)}
+          </div>
+        </div>`;
+      return;
+    }
+    const j = st.jobs.find((x) => x.id === st.openJobId);
+    if (!j) {
+      st.openJobId = "";
+      stRenderPanel(true);
+      return;
+    }
+    const emp = stEmp(j.employeeId);
+    const pct = Math.floor(j.progress);
+    const acked = st.acked.has(j.id);
+    st.dom.panel.innerHTML = `
+      <div class="st-panel-in st-detail">
+        <header class="st-panel-head"><button type="button" class="st-back" data-st="back">← 목록</button>${stStatusBadge(j)}</header>
+        <div class="st-detail-body">
+          <h3>${esc(j.title)}</h3>
+          <p class="st-meta">${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? emp.display_name : "미배정")} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}</p>
+          <ol class="st-steps">${ST_STEPS.map((s, i) => `<li class="${i < j.step || j.status === "done" ? "is-done" : i === j.step ? (j.stuck ? "is-stuck" : "is-now") : ""}">${s}</li>`).join("")}</ol>
+          <div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>
+          <p class="st-stage-label ${j.stuck ? "st-stuck" : ""}">${esc(j.stageLabel)}</p>
+          ${j.description ? `<h4>지시 내용</h4><p class="st-text">${esc(j.description)}</p>` : ""}
+          <div id="stDetailExtra">${j.demo ? `<p class="st-hint">시연용 가상 작업입니다. 실제 실행·원장 기록은 없습니다.</p>` : `<p class="st-hint">결과를 불러오는 중...</p>`}</div>
+          <div class="btn-row st-actions">
+            ${j.status === "done" ? `<button type="button" class="btn ${acked ? "" : "btn-brass"}" data-st="ack" data-job="${esc(j.id)}">${acked ? "확인 취소" : "확인 완료"}</button>` : ""}
+            ${j.runId ? `<button type="button" class="btn" data-st="goto-run" data-run="${esc(j.runId)}" data-project="${esc(j.projectId)}">작전·병합에서 열기</button>` : ""}
+          </div>
+          ${stReorderForm(j.projectId, j.status === "done" ? "결과 확인했으면 다음 지시를 적어 주세요" : "추가로 시킬 일을 적어 주세요")}
+        </div>
+      </div>`;
+    if (!j.demo) stLoadDetailExtra(j);
+  }
+
+  async function stLoadDetailExtra(j) {
+    let html = "";
+    try {
+      const [detail, councils] = await Promise.all([
+        j.runId ? api(`/api/v1/runs/${stEnc(j.runId)}`) : Promise.resolve(null),
+        api(`/api/v1/projects/${stEnc(j.projectId)}/councils`).catch(() => []),
+      ]);
+      if (detail) {
+        const art = (detail.artifacts || [])[detail.artifacts.length - 1];
+        const rev = (detail.reviews || [])[detail.reviews.length - 1];
+        const mq = detail.merge_queue_item;
+        let summary = "";
+        try {
+          summary = art && art.fixture_payload_json ? JSON.parse(art.fixture_payload_json).summary || "" : "";
+        } catch (_) {}
+        html += `<h4>결과</h4><dl class="st-dl">
+          ${summary ? `<dt>요약</dt><dd>${esc(summary)}</dd>` : ""}
+          ${art ? `<dt>테스트</dt><dd>${esc(art.test_command || "-")} → ${Number(art.test_exit_code) === 0 ? "통과" : `종료코드 ${esc(art.test_exit_code)}`}</dd>` : `<dt>결과물</dt><dd>아직 제출된 결과물이 없습니다.</dd>`}
+          ${rev ? `<dt>검수</dt><dd>${esc(stEmp(rev.reviewer) ? stShortName(stEmp(rev.reviewer)) : rev.reviewer)} · ${esc(ST_VERDICT_KO[rev.verdict] || rev.verdict)}</dd>` : `<dt>검수</dt><dd>아직 없음</dd>`}
+          ${mq ? `<dt>병합</dt><dd>${esc(ST_MERGE_KO[mq.status] || mq.status)}${mq.merged_at || mq.approved_at ? "" : " · 대표 승인 대기"}</dd>` : ""}
+        </dl>`;
+      }
+      const session = (councils || []).filter((s) => s.task_id === j.id).pop();
+      if (session) {
+        let fin = {};
+        try {
+          fin = JSON.parse(session.final_decision_json || "{}");
+        } catch (_) {}
+        const risks = (fin.packet && fin.packet.risks) || [];
+        html += `<h4>엘빈 결정</h4><dl class="st-dl">
+          ${fin.decision ? `<dt>결정</dt><dd>${esc(ST_DECISION_KO[fin.decision] || fin.decision)}${fin.hange_called ? " · 한지 중재 거침" : ""}</dd>` : ""}
+          ${fin.error_type ? `<dt>차단</dt><dd>${esc(fin.blocked_actor || fin.actor || "")} · ${esc(fin.error_type)}${fin.reason ? ` · ${esc(String(fin.reason).slice(0, 160))}` : ""}</dd>` : ""}
+          ${risks.length ? `<dt>위험</dt><dd>${risks.slice(0, 3).map((r) => esc(String(typeof r === "string" ? r : r.statement || r.code || JSON.stringify(r)).slice(0, 180))).join("<br>")}</dd>` : ""}
+        </dl>`;
+      }
+      if (!html) html = `<p class="st-hint">아직 실행 기록이 없습니다. 원탁 회의·출격 전 단계입니다.</p>`;
+    } catch (err) {
+      html = `<p class="st-hint st-stuck">결과를 불러오지 못했습니다: ${esc(err.message)}</p>`;
+    }
+    const host = document.getElementById("stDetailExtra");
+    if (host && st.openJobId === j.id) host.innerHTML = html;
+  }
+
+  function stOpenJob(jobId) {
+    const j = st.jobs.find((x) => x.id === jobId);
+    if (!j) return;
+    stShowPanel();
+    st.openEmpId = "";
+    st.openJobId = jobId;
+    st.tab = j.status;
+    st.tabTouched = true;
+    stRenderDetail();
+  }
+
+  // ---------- 시연 (?demo=1 에서만) ----------
+  function stDemoDispatch(empId, projectId, title) {
+    const busy = new Set(st.jobs.filter((j) => j.status === "working").map((j) => j.employeeId));
+    let emp = empId ? stEmp(empId) : null;
+    if (!emp || busy.has(emp.id)) {
+      const pool = st.cast.filter((e) => !busy.has(e.id) && e.id !== ST_CHIEF);
+      if (!pool.length) {
+        showToast("시연: 대기 중인 대원이 없습니다.");
+        return;
+      }
+      emp = pool[Math.floor(Math.random() * pool.length)];
+    }
+    const pid = projectId || Object.keys(st.owner).find((k) => st.owner[k] === emp.id) || (st.projects[0] && st.projects[0].id) || "";
+    const proj = st.projects.find((p) => p.id === pid) || { id: pid, name: "시연 프로젝트" };
+    st.demoJobs.push({
+      id: `demo-${Date.now()}-${st.demoJobs.length}`,
+      demo: true,
+      projectId: proj.id,
+      projectName: proj.name,
+      title: `[시연] ${title || ST_DEMO_TITLES[st.demoJobs.length % ST_DEMO_TITLES.length]}`,
+      description: "화면 시연용 가상 작업입니다.",
+      employeeId: emp.id,
+      runId: "",
+      runState: "",
+      createdAt: String(Date.now() * 1000),
+      status: "working",
+      stuck: false,
+      progress: 2,
+      step: 2,
+      stageLabel: "출격 준비",
+      rate: 100 / stRand(20, 34),
+    });
+    st.followId = emp.id;
+    stRefresh();
+  }
+
+  function stDemoTick(dt) {
+    let finished = false;
+    let moved = false;
+    st.demoJobs.forEach((j) => {
+      if (j.status !== "working") return;
+      const actor = st.actors.get(j.employeeId);
+      if (!actor || actor.loc !== "battle") return;
+      const before = Math.floor(j.progress);
+      j.progress = Math.min(100, j.progress + j.rate * dt);
+      j.stageLabel = j.progress < 70 ? "거인 대응 중" : "검수 중";
+      j.step = j.progress < 70 ? 2 : 3;
+      if (j.progress >= 100) {
+        j.status = "done";
+        j.step = 4;
+        j.stageLabel = "완료 (시연)";
+        finished = true;
+      } else if (Math.floor(j.progress) !== before) {
+        moved = true;
+      }
+    });
+    if (finished) stRefresh();
+    else if (moved) {
+      st.actors.forEach((a) => stPaintActor(a));
+      st.titans.forEach((t) => {
+        if (!t.dying) stPaintTitan(t);
+      });
+      stPatchProgress();
+      stRenderToday();
+    }
+  }
+
+  // ---------- 루프 · 마운트 ----------
+  function stRefresh() {
+    st.jobs = st.realJobs.concat(st.demoJobs);
+    stSync(false);
+    stRenderHud();
+    stRenderPanel(false);
+  }
+
+  function stStep(dt) {
+    st.clock += dt;
+    if (st.demo) stDemoTick(dt);
+    stTickChief(dt);
+    st.titans.forEach((t) => {
+      if (!t.dying) stTickTitan(t, dt);
+    });
+    st.actors.forEach((a) => {
+      if (a.sayT > 0) {
+        a.sayT -= dt;
+        if (a.sayT <= 0) stHush(a);
+      }
+      if (a.loc === "village") stTickVillage(a, dt);
+      else if (a.loc === "battle") stTickBattle(a, dt);
+      else if (a.loc === "returning") stTickReturn(a, dt);
+    });
+  }
+
+  function stTick(ts) {
+    if (!st.mounted) return;
+    // 프레임이 느려져도(백그라운드 탭 등) 실제 흐른 시간만큼 진행한다.
+    let remain = Math.min(2, Math.max(0, (ts - (st.last || ts)) / 1000));
+    st.last = ts;
+    while (remain > 0.0005) {
+      const dt = Math.min(0.05, remain);
+      remain -= dt;
+      stStep(dt);
+    }
+    st.titans.forEach((t) => {
+      if (!t.dying) stApplyTitan(t);
+    });
+    st.actors.forEach((a) => stApply(a));
+    st.raf = requestAnimationFrame(stTick);
+  }
+
+  function stUnmount() {
+    if (!st.mounted) return;
+    st.mounted = false;
+    cancelAnimationFrame(st.raf);
+    clearInterval(st.timer);
+    if (st.ro) st.ro.disconnect();
+    st.ro = null;
+    document.body.style.removeProperty("--st-right");
+    document.body.classList.remove("st-one-row");
+    st.actors.clear();
+    st.titans.clear();
+    st.briefQ = [];
+    st.errand = null;
+    st.listSig = "";
+  }
+
+  // 무대 배치. 넓은 화면: 마을 그림이 화면 전체를 채우고(16:9 를 유지한 채 넘치는 쪽을 잘라 낸다)
+  // 머리줄·탭·상태창이 그 위에 뜬다. 좁은 화면: 16:9 무대 아래에 상태창을 둔다.
+  // ---------- 마을 장식: 간판 · 깃발 · 문장 ----------
+  // 배경 그림(bg-village.webp)에는 글자와 문장이 없어서, 원래 시안에 있던 것들을 그림 위에 얹는다.
+  // 좌표는 배경 그림 기준 %. 오른쪽 건물 간판은 상태창에 가리지 않게 건물 왼쪽에 붙였다.
+  // 건물 이름표는 뺐다 (대표 요청 2026-12-02: 사람만 보이면 된다). 게이트 간판만 남긴다.
+  const ST_SIGNS = [{ x: 48.3, y: 22, icon: "gate", label: "원정 출정 게이트", scene: "battle" }];
+  const ST_ICONS = {
+    gate: '<path d="M2.5 14V6.5a5.5 5.5 0 0 1 11 0V14M5.5 14V7a2.5 2.5 0 0 1 5 0v7"/>',
+    plan: '<path d="M4 14.5V2M4 3h8l-2 2.5L12 8H4"/>',
+    search: '<circle cx="7" cy="7" r="4"/><path d="M10 10l4 4"/>',
+    doc: '<path d="M4 2h6l3 3v9H4zM6.5 7.5h4M6.5 10.5h4"/>',
+    box: '<path d="M2.5 5.5L8 3l5.5 2.5v6L8 14l-5.5-2.5zM2.5 5.5L8 8l5.5-2.5M8 8v6"/>',
+    star: '<path d="M8 2l1.8 3.8 4.2.5-3.1 2.9.8 4.1L8 11.3l-3.7 2 .8-4.1L2 6.3l4.2-.5z"/>',
+    code: '<path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5"/>',
+    flask: '<path d="M6 2h4M6.5 2v4L3 12.5A1 1 0 0 0 4 14h8a1 1 0 0 0 1-1.5L9.5 6V2M5 10h6"/>',
+    memory: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
+  };
+  const ST_FLAG = { x: 48.2, y: 63 }; // 광장 한가운데 깃대
+  const ST_EMBLEMS = [{ x: 37.5, y: 28.6 }, { x: 59, y: 28.6 }]; // 게이트 양쪽 초록 깃발 위 문장
+
+  function stDecorHtml() {
+    const icon = (k) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ST_ICONS[k]}</svg>`;
+    const signs = ST_SIGNS.map((g) => {
+      const inner = `${icon(g.icon)}<span>${esc(g.label)}${g.sub ? `<small>${esc(g.sub)}</small>` : ""}</span>`;
+      const pos = `style="left:${g.x}%;top:${g.y}%"`;
+      return g.scene
+        ? `<button type="button" class="st-sign" data-st="scene" data-scene="${g.scene}" title="눌러서 전장 보기" ${pos}>${inner}</button>`
+        : `<span class="st-sign" ${pos}>${inner}</span>`;
+    }).join("");
+    const flag = `<span class="st-flag" aria-hidden="true" style="left:${ST_FLAG.x}%;top:${ST_FLAG.y}%;z-index:${Math.round(ST_FLAG.y * 10)}"><i class="st-flag-cloth"><img src="/crest.svg" alt=""></i></span>`;
+    const emblems = ST_EMBLEMS.map((e) => `<img class="st-emblem" src="/crest.svg" alt="" aria-hidden="true" style="left:${e.x}%;top:${e.y}%">`).join("");
+    return emblems + flag + signs;
+  }
+
+  const ST_FULL_MQ = window.matchMedia ? window.matchMedia("(min-width: 1081px)") : null;
+  function stLayout() {
+    if (!st.dom.stage || !st.dom.world) return;
+    const vw = st.dom.stage.clientWidth;
+    const vh = st.dom.stage.clientHeight;
+    const full = !!(ST_FULL_MQ && ST_FULL_MQ.matches);
+    st.root.classList.toggle("panel-hidden", full && st.panelHidden);
+    st.dom.panelTab.hidden = !(full && st.panelHidden);
+    const open = full && !st.panelHidden;
+    const pw = open ? st.dom.panel.offsetWidth + 24 : 0; // 상태창 폭 + 양쪽 여백
+    const oneRow = full && vw - pw >= 1700; // 가로가 넉넉하면 제목·탭·버튼을 한 줄에, 아니면 두 줄에 놓는다
+    let ww = vw;
+    let wh = (vw * 9) / 16;
+    let left = 0;
+    let top = 0;
+    if (full) {
+      // 대원이 서는 범위(ST_FOCUS)가 "머리줄 아래 · 상태창 왼쪽" 영역에 꽉 차게 그림을 확대한다.
+      // 그림 가장자리(하늘, 양옆 텐트 끝)는 잘려도 된다. 상태창을 접어도 확대 정도는 거의 같고 가운데만 옮겨진다.
+      const top0 = oneRow ? 50 : 92;
+      const availW = Math.max(320, vw - pw);
+      const availH = Math.max(200, vh - top0);
+      const fw = (ST_FOCUS.x1 - ST_FOCUS.x0) / 100;
+      const fh = (ST_FOCUS.y1 - ST_FOCUS.y0) / 100;
+      ww = Math.min(availW / fw, ((availH / fh) * 16) / 9);
+      ww = Math.max(ww, availW, (vh * 16) / 9); // 보이는 영역은 항상 그림으로 덮는다
+      wh = (ww * 9) / 16;
+      left = availW / 2 - (ww * (ST_FOCUS.x0 + ST_FOCUS.x1)) / 200;
+      left = Math.min(0, Math.max(left, availW - ww));
+      top = top0 + availH / 2 - (wh * (ST_FOCUS.y0 + ST_FOCUS.y1)) / 200;
+      top = Math.min(0, Math.max(top, vh - wh));
+    }
+    const world = st.dom.world.style;
+    world.width = `${ww.toFixed(1)}px`;
+    world.height = `${wh.toFixed(1)}px`;
+    world.left = `${left.toFixed(1)}px`;
+    world.top = `${top.toFixed(1)}px`;
+    st.W = ww;
+    st.H = wh;
+    // 머리줄·탭·무대 위 버튼이 상태창 밑으로 들어가지 않게 오른쪽을 비운다.
+    document.body.style.setProperty("--st-right", `${pw}px`);
+    document.body.classList.toggle("st-one-row", oneRow);
+  }
+
+  function stShowPanel() {
+    if (!st.panelHidden) return;
+    st.panelHidden = false;
+    try {
+      localStorage.setItem("v2_stage_panel_hidden", "0");
+    } catch (_) {}
+    stLayout();
+  }
+
+  function stMount() {
+    stUnmount();
+    els.viewHost.innerHTML = `
+      <div class="st-wrap" id="stRoot" aria-live="off">
+        <div class="st-stage" id="stStage">
+          <div class="st-world" id="stWorld">
+            <div class="st-scene st-village is-on" id="stVillage"><div class="st-layer" id="stVillageLayer"></div></div>
+            <div class="st-scene st-battle" id="stBattle"><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
+          </div>
+          <div class="st-side" id="stSide">
+            <div class="st-plaque" id="stPlaque"></div>
+            <div class="st-date" id="stDate"></div>
+            <section class="st-today" id="stToday" aria-label="오늘의 주요 업무"></section>
+          </div>
+          <div class="st-switch" id="stSwitch" role="tablist" aria-label="무대 전환"></div>
+          <div class="st-hud" id="stHud"></div>
+          <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
+        </div>
+        <aside class="st-panel" id="stPanel" aria-label="작전 상태창"></aside>
+      </div>`;
+    st.root = document.getElementById("stRoot");
+    st.dom = {
+      stage: document.getElementById("stStage"),
+      world: document.getElementById("stWorld"),
+      panelTab: document.getElementById("stPanelTab"),
+      village: document.getElementById("stVillage"),
+      battle: document.getElementById("stBattle"),
+      villageLayer: document.getElementById("stVillageLayer"),
+      battleLayer: document.getElementById("stBattleLayer"),
+      battleEmpty: document.getElementById("stBattleEmpty"),
+      plaque: document.getElementById("stPlaque"),
+      date: document.getElementById("stDate"),
+      today: document.getElementById("stToday"),
+      sw: document.getElementById("stSwitch"),
+      hud: document.getElementById("stHud"),
+      panel: document.getElementById("stPanel"),
+    };
+    st.dom.villageLayer.insertAdjacentHTML("beforeend", stDecorHtml());
+    st.dateSig = "";
+    st.todaySig = "";
+    // 무대 크기는 바뀔 때만 잰다(매 프레임 재면 배치 계산이 강제돼 끊긴다).
+    stLayout();
+    if (window.ResizeObserver) {
+      st.ro = new ResizeObserver(stLayout);
+      st.ro.observe(st.dom.stage);
+    }
+    st.scene = "village";
+    st.mounted = true;
+    st.last = 0;
+  }
+
+  async function renderVillage() {
+    const alive = st.mounted && st.root && els.viewHost.contains(st.root);
+    if (!alive) {
+      stMount();
+      await stLoad();
+      st.jobs = st.realJobs.concat(st.demoJobs);
+      stSync(true);
+      stRenderHud();
+      stRenderPanel(true);
+      st.raf = requestAnimationFrame(stTick);
+      st.timer = setInterval(async () => {
+        if (!st.mounted || st.loading || document.hidden) return;
+        st.loading = true;
+        try {
+          await stLoad();
+          stRefresh();
+        } catch (_) {
+        } finally {
+          st.loading = false;
+        }
+      }, ST_POLL_MS);
+    } else {
+      await stLoad();
+      stRefresh();
+    }
+  }
+
+  els.viewHost.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-st]");
+    if (!t || !st.mounted) return;
+    const act = t.dataset.st;
+    if (act === "scene") {
+      stSetScene(t.dataset.scene);
+    } else if (act === "panel-toggle") {
+      st.panelHidden = !st.panelHidden;
+      try {
+        localStorage.setItem("v2_stage_panel_hidden", st.panelHidden ? "1" : "0");
+      } catch (_) {}
+      stLayout();
+    } else if (act === "tab") {
+      stShowPanel();
+      st.tab = t.dataset.tab;
+      st.tabTouched = true;
+      st.openJobId = "";
+      st.openEmpId = "";
+      stRenderPanel(true);
+    } else if (act === "open") {
+      stOpenJob(t.dataset.job);
+    } else if (act === "back") {
+      st.openJobId = "";
+      st.openEmpId = "";
+      stRenderPanel(true);
+    } else if (act === "ack") {
+      const id = t.dataset.job;
+      if (st.acked.has(id)) st.acked.delete(id);
+      else st.acked.add(id);
+      stSaveAcked();
+      st.openJobId = "";
+      stRefresh();
+      stRenderPanel(true);
+    } else if (act === "goto-run") {
+      state.projectId = t.dataset.project;
+      state.selectedRunId = t.dataset.run;
+      switchView("runs");
+    } else if (act === "actor") {
+      const a = st.actors.get(t.dataset.emp);
+      if (!a) return;
+      const job = a.flagJob || a.job || a.stuckJob;
+      if (job) {
+        stOpenJob(job.id);
+      } else {
+        stShowPanel();
+        st.openJobId = "";
+        st.openEmpId = a.id;
+        stRenderDetail();
+      }
+    } else if (act === "demo") {
+      stDemoDispatch();
+    }
+  });
+
+  els.viewHost.addEventListener("submit", async (e) => {
+    const form = e.target;
+    if (form.id !== "stReorderForm") return;
+    e.preventDefault();
+    const fd = new FormData(form);
+    const text = String(fd.get("text") || "").trim();
+    const projectId = String(fd.get("project_id") || "");
+    if (!text || !projectId) return;
+    const title = text.split("\n")[0].slice(0, 80);
+    const fromJob = st.jobs.find((x) => x.id === st.openJobId);
+    try {
+      if (st.demo) {
+        stDemoDispatch(st.openEmpId || (fromJob && fromJob.employeeId) || "", projectId, title);
+        showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
+        st.tab = "working";
+      } else {
+        await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
+          method: "POST",
+          body: JSON.stringify({ title, description: text, origin: "pwa" }),
+        });
+        showToast("지시를 등록했습니다. 대기중 목록에 추가됐습니다.");
+        st.tab = "waiting";
+        await stLoad();
+      }
+      if (fromJob && fromJob.status === "done") {
+        st.acked.add(fromJob.id);
+        stSaveAcked();
+      }
+      st.tabTouched = true;
+      st.openJobId = "";
+      st.openEmpId = "";
+      stRefresh();
+      stRenderPanel(true);
     } catch (err) {
       showToast(err.message, true);
     }

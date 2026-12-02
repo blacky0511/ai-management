@@ -61,6 +61,10 @@ const BG_SCOUT_YARD: &[u8] = include_bytes!("../assets/sprites/scout-yard.webp")
 const BG_CADET_FIELD: &[u8] = include_bytes!("../assets/sprites/cadet-field.webp");
 const BG_PLAZA_EMPTY: &[u8] = include_bytes!("../assets/sprites/plaza-empty.webp");
 const BG_FOREST_OUTPOST: &[u8] = include_bytes!("../assets/sprites/forest-outpost.webp");
+const BG_STAGE_VILLAGE: &[u8] = include_bytes!("../assets/sprites/bg-village.webp");
+const BG_STAGE_BATTLE: &[u8] = include_bytes!("../assets/sprites/bg-battle.webp");
+const CAST_ATLAS: &[u8] = include_bytes!("../assets/sprites/cast.webp");
+const TITAN_ATLAS: &[u8] = include_bytes!("../assets/sprites/titans.webp");
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -580,6 +584,16 @@ pub fn route_request_with_auth(
         }
         ("GET", "/sprites/forest-outpost.webp") => {
             return HttpResponse::ok_bytes("image/webp", BG_FOREST_OUTPOST);
+        }
+        ("GET", "/sprites/bg-village.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_STAGE_VILLAGE);
+        }
+        ("GET", "/sprites/bg-battle.webp") => {
+            return HttpResponse::ok_bytes("image/webp", BG_STAGE_BATTLE);
+        }
+        ("GET", "/sprites/cast.webp") => return HttpResponse::ok_bytes("image/webp", CAST_ATLAS),
+        ("GET", "/sprites/titans.webp") => {
+            return HttpResponse::ok_bytes("image/webp", TITAN_ATLAS);
         }
         ("GET", "/health") => {
             return HttpResponse::json(200, &json!({ "status": "ok", "service": "v2-core" }));
