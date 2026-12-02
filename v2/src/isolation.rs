@@ -194,9 +194,15 @@ pub struct MergeQueueItem {
     /// While `true` only a person can approve this item: a review ended in `fail` or
     /// `needs_human`, or the latest one gave no verdict.
     pub automatic_approval_blocked: bool,
+    /// Commit that reverted this merge on the base branch, if reverted (D-037).
+    pub revert_commit: Option<String>,
+    /// Person who requested the revert (D-037).
+    pub reverted_by: Option<String>,
+    /// When the revert commit was recorded (D-037).
+    pub reverted_at: Option<String>,
 }
 
-/// Columns of a merge queue item with what the D-031 and D-036 tables say about its Run.
+/// Columns of a merge queue item with what the D-031, D-036 and D-037 tables say about its Run.
 const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, \
     (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), \
     (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), \
@@ -206,7 +212,10 @@ const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifa
     (SELECT NULLIF(r.summary_ko, '') FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
     (SELECT r.weakening_summary_ko FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), \
     (EXISTS (SELECT 1 FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id AND r.status IN ('fail', 'needs_human')) \
-        OR COALESCE((SELECT r.status <> 'pass' OR r.artifact_id IS NOT merge_queue.artifact_id FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), 0)) \
+        OR COALESCE((SELECT r.status <> 'pass' OR r.artifact_id IS NOT merge_queue.artifact_id FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), 0)), \
+    (SELECT rv.revert_commit FROM merge_reverts rv WHERE rv.queue_id = merge_queue.id), \
+    (SELECT rv.actor FROM merge_reverts rv WHERE rv.queue_id = merge_queue.id), \
+    (SELECT rv.created_at FROM merge_reverts rv WHERE rv.queue_id = merge_queue.id) \
     FROM merge_queue";
 
 #[derive(Debug, Clone, Serialize)]
@@ -1051,6 +1060,88 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))
     }
 
+    /// Records a `git revert` commit that undid a merged queue item on the base branch (D-037).
+    /// Transitions queue item, Run and Task to `reverted` and appends `merge_reverted_by_core`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_merge_revert(
+        &mut self,
+        queue_id: &str,
+        reverted_merge_commit: &str,
+        revert_commit: &str,
+        actor: &str,
+        reason: Option<&str>,
+        reverted_in: &str,
+    ) -> CoreResult<MergeQueueItem> {
+        let item = self
+            .get_merge_queue_item(queue_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))?;
+        if item.status != "merged" {
+            return Err(CoreError::InvalidState(format!(
+                "merge queue item {} cannot be reverted from state {}",
+                item.id, item.status
+            )));
+        }
+        if revert_commit.trim().len() < 7 {
+            return Err(CoreError::InvalidState(
+                "revert_commit receipt must be a valid commit hash (>= 7 chars)".to_string(),
+            ));
+        }
+        let revert_id = new_id();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO merge_reverts (id, queue_id, project_id, task_id, run_id, base_branch, reverted_merge_commit, revert_commit, actor, reason, reverted_in, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                revert_id,
+                item.id,
+                item.project_id,
+                item.task_id,
+                item.run_id,
+                item.base_branch,
+                reverted_merge_commit.trim(),
+                revert_commit.trim(),
+                actor.trim(),
+                reason,
+                reverted_in,
+                timestamp
+            ],
+        )?;
+        tx.execute(
+            "UPDATE merge_queue SET status = 'reverted', updated_at = ? WHERE id = ?",
+            params![timestamp, item.id],
+        )?;
+        tx.execute(
+            "UPDATE runs SET state = 'reverted', updated_at = ? WHERE id = ?",
+            params![timestamp, item.run_id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET state = 'reverted', updated_at = ? WHERE id = ?",
+            params![timestamp, item.task_id],
+        )?;
+        append_event(
+            &tx,
+            "merge_queue",
+            &item.id,
+            Some(&item.task_id),
+            Some(&item.run_id),
+            "merge_reverted_by_core",
+            actor.trim(),
+            json!({
+                "revert_id": revert_id,
+                "queue_id": item.id,
+                "run_id": item.run_id,
+                "base_branch": item.base_branch,
+                "reverted_merge_commit": reverted_merge_commit.trim(),
+                "revert_commit": revert_commit.trim(),
+                "reverted_in": reverted_in,
+                "reason": reason
+            }),
+        )?;
+        tx.commit()?;
+        self.get_merge_queue_item(queue_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))
+    }
+
     pub fn get_merge_queue_item(&self, id: &str) -> CoreResult<Option<MergeQueueItem>> {
         Ok(self
             .conn()
@@ -1257,6 +1348,9 @@ fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueI
         independent_review_summary_ko: row.get(23)?,
         independent_review_weakening_summary_ko: row.get(24)?,
         automatic_approval_blocked: row.get(25)?,
+        revert_commit: row.get(26)?,
+        reverted_by: row.get(27)?,
+        reverted_at: row.get(28)?,
     })
 }
 

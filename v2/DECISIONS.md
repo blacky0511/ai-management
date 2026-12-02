@@ -577,3 +577,58 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
     - 운영 배포(D-030·D-031·D-036 한 번에). 승인 사항이다.
     - 검수가 불합격인 작업을 사람이 승인할 때 사유를 꼭 적게 할지(지금은 이름만으로 승인되고 기록에 표시만 남는다. 권장: 적게 한다. D-031의 확인과 같은 방식).
     - Gemini 검수자의 웹 검색(격리 구멍)은 워커 쪽과 같은 미정 사항이다.
+
+## D-037 3줄 한글 영수증과 원클릭 병합 보완·되돌리기 (2026-12-03, 작업 방식 층 남은 일 4번, 대표 지시 "진행해")
+
+상태: **구현·검증·8799 연습 화면 확인 완료 (미배포·미푸시, 대표 승인 대기)**. `WORKCRAFT_LAYER.md` 4절 4번 "3줄 영수증 + 원클릭 병합·되돌리기"의 구현과 검증 기록이다. 기존 테이블은 고치지 않고 추가만 했으며, 새 외부 라이브러리는 넣지 않았다.
+
+배경: 워커 Run이 끝나면 검증 결과(D-028), 테스트·검사 약화 발견(D-031), 다른 AI의 독립 검수(D-036), 합병 결과(D-033·D-034)가 여러 칸과 이벤트에 흩어져 있다. 비개발자인 대표가 일 창과 텔레그램에서 5초 안에 "무엇이 바뀌었고, 어떻게 확인됐고, 무슨 위험이 남았는지" 읽을 수 있는 3줄 영수증이 필요하다. 또한 자동 합병이나 사람 합병 뒤에 문제가 보이면, `git reset`이나 강제 덮어쓰기 없이 버튼 하나로 안전하게 되돌리는 장치가 필요하다.
+
+1. **3줄 한글 영수증 (새 모듈 `src/receipt.rs`)**:
+   - **원칙**: 워커가 스스로 "됐다"고 적은 요약은 쓰지 않고, 코어가 가진 증거(산출물의 `changed_files`·`verification_checks`, D-031 `check_weakenings`, D-036 `independent_review`, `merge_queue` 및 `merge_reverts`, 실패·차단 사유)만으로 결정론적으로 3줄을 조립한다. 모든 문자열은 저장·출력 전에 비밀값 가림(`redact_secrets_in_text`)을 거친다.
+   - **세 줄 구성**:
+     - ① **무엇을 바꿨나**: 다른 AI 독립 검수가 남긴 `summary_ko`(코어가 검증해 저장한 요약)가 있으면 그 핵심과 코어가 git에서 확인한 바뀐 파일 수·대표 파일(최대 3개)을 함께 적는다. 독립 검수가 없으면 바뀐 파일 수와 대표 파일 목록을 적고, 변경 파일이 없거나 실패·차단이면 그 사실을 적는다. 합병 완료·되돌림 완료 상태면 맨 앞에 상태를 함께 표시한다.
+     - ② **어떻게 확인했나**: 코어가 돌린 검증 명령 결과(예: "검증 명령 4개 중 4개 통과", 실패 시 실패한 명령과 종료 코드, 미실행 시 "검증 명령을 돌리지 않음")와 다른 AI 독립 검수 결과(통과·검수자 / 불합격·막는 지적 건수 / 사람 확인 필요 / 검수 못 함 / 미완료 / 미실행)를 함께 적는다.
+     - ③ **남은 위험**: 아래 위험을 우선순위로 묶어 적는다: ⓐ D-031 약화 발견(미확인 건수와 종류 한글, 확인됐으면 "사람이 확인함", 미스캔이면 "약화 검사 미실행") ⓑ D-036 불합격·사람 확인·검수 못 함·미완료·증거 잘림 ⓒ Run 실패·차단 사유 또는 합병 보류·충돌 ⓓ 이미 되돌려진 작업. 위 위험이 모두 없고 검증 통과·약화 0건(스캔 완료)·독립 검수 통과면 "자동 검사와 다른 AI 검수에서 남은 위험이 발견되지 않았습니다 (실제 동작·화면 확인은 별도)"로 확인 범위를 솔직히 적는다.
+   - **조회와 기록**: API(`GET /api/v1/runs/{run_id}`의 `receipt` 칸, `GET /api/v1/runs/{run_id}/receipt`)와 CLI(`run receipt --run-id <id>`)는 항상 원장의 최신 증거에서 3줄 영수증을 조립하므로, 약화 확인·합병·되돌림 뒤에도 영수증이 최신 상태를 반영한다. 또한 워커 Run이 끝나고 자동 진행이 마무리될 때(`autopilot_finished` 및 워커 완료 경로) `run_receipt_generated` 이벤트로 3줄 영수증 스냅샷을 남긴다.
+
+2. **텔레그램 보고 연결 (`src/channels.rs`, `src/autopilot.rs`)**:
+   - **조회 명령**: `/receipt <run_id>` 명령을 추가한다. 기존 `/summary <project_id>`와 `/runs <project_id>` 응답, 그리고 자연어 대화(`answer_natural_telegram_chat`)의 장부 컨텍스트에도 해당 프로젝트의 최근 끝난 Run 3줄 영수증을 포함한다.
+   - **작업 완료 보고**: 자동 진행이 Run을 마친 뒤(`autopilot_finished`), `V2_TELEGRAM_ALLOWED_CHAT_IDS`가 설정돼 있고 `V2_TELEGRAM_RUN_RECEIPT`가 꺼짐(`0`/`false`/`off`/`no`)이 아니면 허용된 채팅마다 3줄 영수증을 `telegram_outbox`에 1건씩 적재한다(고유 키 `run-receipt:<run_id>`로 중복 방지, `reply_to_message_id`는 빈 값으로 새 메시지로 전송).
+   - **발송 게이트 유지 (D-026 3항)**: 적재 시 상태는 항상 `pending_approval`이다. `telegram daemon`에 `--auto-approve-actor`가 명시된 경우에만 `sync_telegram_once`가 `run_receipt` 항목을 자동 승인해 발송하고, 그렇지 않으면 승인 대기 상태로 남는다.
+
+3. **원클릭 병합 점검 및 보완 (`src/merge.rs`, `v2/assets/app.js`)**:
+   - 기존 D-033(`POST /api/v1/merge-queue/{id}/merge` + 일 창의 `[합병하기]` 버튼)을 점검해 발견한 틈 3가지를 고친다:
+     - ⓐ **합병 뒤 화면 상태 고착 수정**: 자동 진행이 `needs_ceo`로 멈춘 작업을 대표가 `[합병하기]`로 합병하면 `runs.state`는 `merged`가 되지만, `events`의 마지막 `autopilot_*` 이벤트는 여전히 옛 `autopilot_finished(needs_ceo)`다. `stApplyAutopilot`이 `j.runState`가 `merged`·`reverted`인 작업에는 옛 `needs_ceo`를 덮어쓰지 않도록 고친다.
+     - ⓑ **비자동진행 Run 버튼 누락 수정**: 자동 진행을 거치지 않고 `ready_for_human_merge`가 된 작업(예: CLI 실행, `V2_AUTOPILOT=0`)도 일 창에서 `[합병하기]` 버튼과 D-031 약화 사유 입력칸이 보이게 한다.
+     - ⓒ **재시도 시 행위자 검증 보강**: `merge.rs`의 `approve_and_merge`가 `approved_for_human_merge` 상태에서 재시도할 때도 빈 값·`worker`·`auto`뿐 아니라 D-031의 사람 행위자 검증(`is_person_actor`, 자동 합병 호출 경로 제외)을 일관되게 적용한다.
+
+4. **원클릭 되돌리기 (`src/merge.rs`, `src/core.rs`, `src/isolation.rs`, `src/server.rs`, `src/cli.rs`, `v2/assets/app.js`)**:
+   - **동작**: 이미 합병된 작업 1건(`merge_queue.status == "merged"`)을 프로젝트 기준 브랜치(`base_branch`)에 **`git revert --no-edit`로 되돌리는 새 커밋**을 만들어 취소한다.
+     - `--no-ff` 합병 커밋(부모 2개 이상)은 `git revert --no-edit -m 1 <merge_commit>`, 단일 부모 커밋은 `git revert --no-edit <merge_commit>`을 쓴다.
+     - 저장소 훅은 실행하지 않으며(`core.hooksPath`), 저장소에 작성자 설정이 없으면 `v2-core`로 적는다(D-027·D-033과 동일).
+     - 기준 브랜치가 체크아웃된 폴더가 있으면 거기서 실행하고(관련 없는 미커밋 변경 보존), 없으면 임시 worktree에서 실행한 뒤 정리한다.
+   - **절대 금지**: `git reset`, `--force` 옵션, `git push`는 어떤 경로에서도 실행하지 않는다(임시 worktree 제거도 `--force` 없이 수행).
+   - **사람 전용 게이트**: D-031의 `Ledger::is_person_actor(actor)`를 그대로 적용한다. 빈 값, 시스템·모델·상시 승인(`ceo-standing-approval`, `auto`, `worker`, `claude`, `gemini`, `gpt` 등), 원장에 등록된 직원(AI 워커)은 모두 HTTP 403(`PolicyBlocked`)으로 거부한다. HTTP 요청 본문에 `actor` 기본값을 두지 않는다.
+   - **사전 검사·충돌 시 멈춤**:
+     - `merge_queue`가 `merged`가 아니거나(이미 `reverted` 포함), `merge_commit`이 없거나, `merge_commit`이 기준 브랜치의 조상이 아니면 git을 건드리지 않고 거부한다.
+     - 뒤이은 다른 합병이 같은 부분을 고쳐 충돌하거나 작업 폴더의 미커밋 변경과 겹치면, `REVERT_HEAD`가 남아 있을 때만 `git revert --abort`로 작업 폴더와 기준 브랜치를 원상 복구한 뒤 멈춘다. 이때 `merge_revert_blocked` 이벤트(종류 `conflict`·`uncommitted_changes`·`other`, 사유, 행위자)를 남기고 대표에게 묻는 오류를 돌려준다.
+   - **저장·기록 (기존 테이블 미변경)**:
+     - 새 추가 전용 테이블 `merge_reverts`(`id`, `queue_id UNIQUE`, `project_id`, `task_id`, `run_id`, `base_branch`, `reverted_merge_commit`, `revert_commit`, `actor`, `reason`, `reverted_in`, `created_at`)를 추가하고 수정·삭제·덮어쓰기·빈 행위자 차단 트리거를 건다.
+     - 되돌림 커밋이 성공하면 한 트랜잭션에서 `merge_reverts` 삽입, `merge_queue.status = 'reverted'`, `runs.state = 'reverted'`, `tasks.state = 'reverted'`, 이벤트 `merge_reverted_by_core`를 기록한다.
+     - `MergeQueueItem` 조회(`MERGE_QUEUE_SELECT`)에 `revert_commit`·`reverted_by`·`reverted_at` 칸을 붙인다.
+   - **API·CLI·화면**:
+     - `POST /api/v1/merge-queue/{queue_id}/revert` 본문 `{"actor": "...", "reason": "..."}` (`reason` 선택, 비밀값 가림, 최대 1,000자).
+     - CLI `merge revert --queue-id <id> --actor <사람> [--reason <사유>]`.
+     - 화면 일 창: 합병이 완료된 작업(`merged`, 아직 `reverted` 아님)의 하단에 `[되돌리기]` 버튼을 두고, 누르면 확인 문구를 한 번 거친 뒤 `actor: "ceo"`로 호출한다. 충돌이 나면 쉬운 한국어로 "뒤에 합쳐진 다른 작업과 겹쳐 멈췄다"고 창 안에 알리고, 성공하면 `"되돌림 완료"`와 되돌림 커밋 앞 7자리를 보여 준다.
+
+5. **검증 결과**:
+   - `node --check v2/assets/app.js`: 통과.
+   - `cargo test --locked`: **310 passed; 0 failed**(기존 297개 + 신규 13개: 영수증 증거 기반 조립·워커 주장 무시·약화/독립검수 실패/확인 후 반영·실패 Run 비밀값 가림·이벤트/최근 영수증 조회, 임시 git 저장소 체크아웃 되돌리기·임시 worktree 되돌리기·뒤이은 합병 충돌 시 abort/이벤트 기록·미커밋 충돌 중단·비사람 행위자 거부·비합병 거부·재시도 행위자 거부·추가 전용 트리거, 텔레그램 `/receipt`·`/summary`·outbox 승인 게이트, HTTP API 끝에서 끝까지).
+   - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: 통과.
+   - **연습 서버(포트 8799, 스크래치 원장 + 임시 git 저장소, `V2_AUTOPILOT=0`) 화면 확인**: 일 창에서 3줄 영수증(①·②·③, 워커 주장 미노출) → `[합병하기]` → 완료 탭 이동 및 `[합병 완료]` 갱신 → `[되돌리기]` 확인 팝업 → 새 `git revert` 커밋(`366c789`) 생성·`"되돌림 완료"`·되돌림 커밋 표시·버튼 제거·콘솔 오류 0건 확인 후 8799 연습 서버 종료.
+
+6. **작업 폴더 상태 및 배포 대기**:
+   - 작업 시작 전부터 있던 배경 세트 A 미커밋 변경 5개(`v2/ASSET_LICENSES.md`, `v2/assets/sprites/bg-battle.webp`, `v2/assets/sprites/bg-village.webp`, `v2/assets/sw.js`, `v2/assets/app.js`의 좌표 수정)와 `meeting-notes/chatgpt-coding-skills-conversation-20261202*.md`는 건드리지 않고 커밋에서 분리했다. `v2/src/server.rs`의 `sw.js` 캐시 이름 검사는 `v2-scout-hq-` 접두사 확인으로 넓혀 두 판본 모두 통과하게 했다.
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았다. 운영 exe 교체·재시작과 `git push`는 대표 승인 뒤에 한다.
+

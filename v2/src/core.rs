@@ -1176,6 +1176,51 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'independent reviews are append-only');
             END;
 
+            -- Human-initiated git reverts of merged queue items (D-037). One revert per merged
+            -- item, append-only.
+            CREATE TABLE IF NOT EXISTS merge_reverts (
+                id TEXT PRIMARY KEY,
+                queue_id TEXT NOT NULL UNIQUE REFERENCES merge_queue(id),
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                base_branch TEXT NOT NULL,
+                reverted_merge_commit TEXT NOT NULL,
+                revert_commit TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                reason TEXT,
+                reverted_in TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_merge_reverts_run
+                ON merge_reverts(run_id);
+
+            CREATE TRIGGER IF NOT EXISTS merge_reverts_no_update
+            BEFORE UPDATE ON merge_reverts
+            BEGIN
+                SELECT RAISE(ABORT, 'merge reverts are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS merge_reverts_no_delete
+            BEFORE DELETE ON merge_reverts
+            BEGIN
+                SELECT RAISE(ABORT, 'merge reverts are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS merge_reverts_no_replace
+            BEFORE INSERT ON merge_reverts
+            WHEN EXISTS (SELECT 1 FROM merge_reverts WHERE id = NEW.id OR queue_id = NEW.queue_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'merge reverts are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS merge_reverts_need_actor
+            BEFORE INSERT ON merge_reverts
+            WHEN trim(NEW.actor) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'a merge revert needs the name of a person');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

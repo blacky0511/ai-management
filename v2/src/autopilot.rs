@@ -458,6 +458,18 @@ pub fn run_job(
                     "merge": merge
                 }),
             )?;
+            if let Some(ref linked_run_id) = run_link {
+                let _ = ledger.record_run_receipt_event(linked_run_id, ACTOR);
+                if !cfg!(test) && crate::channels::telegram_run_receipt_enabled_from_env() {
+                    let tg_cfg = crate::channels::TelegramBotConfig::from_env();
+                    if !tg_cfg.allowed_chat_ids.is_empty() {
+                        let _ = ledger.enqueue_run_receipt_notifications(
+                            linked_run_id,
+                            &tg_cfg.allowed_chat_ids,
+                        );
+                    }
+                }
+            }
             Ok(EVENT_FINISHED)
         }
         Err(err) => stop(ledger, task_id, project_id, "work", err.to_string()),

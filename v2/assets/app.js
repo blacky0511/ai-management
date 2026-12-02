@@ -1029,7 +1029,7 @@
   // =====================================================================
   const ST_POLL_MS = 6000;
   const ST_RUN_WORKING = ["queued", "running"];
-  const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed"];
+  const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed", "reverted"];
   const ST_ACK_KEY = "v2_stage_acked_jobs";
   // 마을 길 지도 (배경 bg-village.webp 기준, 단위 %). 0번이 원정 출정 게이트.
   const ST_NODES = [
@@ -1364,7 +1364,12 @@
       job.status = "done";
       job.step = 4;
       job.progress = 100;
-      job.stageLabel = run.state === "ready_for_human_merge" ? "완료 · 병합 승인 대기" : "완료";
+      job.stageLabel =
+        run.state === "ready_for_human_merge"
+          ? "완료 · 병합 승인 대기"
+          : run.state === "reverted"
+            ? "되돌림 완료"
+            : "완료";
     } else if (run) {
       job.stuck = true;
       job.step = 2;
@@ -1463,12 +1468,22 @@
         j.autoStop = d;
         j.stageLabel = "막힘";
       } else if (l.event_type === "autopilot_finished" && d.merge) {
-        j.merge = d.merge;
-        if (d.merge.status === "needs_ceo") {
-          j.stuck = true;
-          j.stageLabel = "합병 확인 필요";
-        } else if (d.merge.status === "merged") {
-          j.stageLabel = "완료 · 자동 합병됨";
+        if (j.runState === "reverted") {
+          j.stuck = false;
+          j.merge = { status: "reverted" };
+          j.stageLabel = "되돌림 완료";
+        } else if (j.runState === "merged") {
+          j.stuck = false;
+          j.merge = d.merge.status === "merged" ? d.merge : { status: "merged" };
+          j.stageLabel = d.merge.status === "merged" ? "완료 · 자동 합병됨" : "완료 · 합병됨";
+        } else {
+          j.merge = d.merge;
+          if (d.merge.status === "needs_ceo") {
+            j.stuck = true;
+            j.stageLabel = "합병 확인 필요";
+          } else if (d.merge.status === "merged") {
+            j.stageLabel = "완료 · 자동 합병됨";
+          }
         }
       }
     });
@@ -2526,8 +2541,8 @@
   const ST_DONE_LIMIT = 30; // 완료 목록은 최근 30건만 보여 준다
   function stBucket(j) {
     if (j.status === "working") return "working";
-    // 검증을 통과해 자동으로 합쳐진 일은 대표님이 따로 볼 필요가 없다 (D-034: 겹칠 때만 묻는다).
-    if (j.merge && j.merge.status === "merged") return "done";
+    // 검증을 통과해 합쳐졌거나 되돌린 일은 완료 탭에 둔다 (D-034·D-037).
+    if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.runState === "reverted") return "done";
     if (j.status === "done" || j.stuck) return st.acked.has(j.id) ? "done" : "approval";
     return "given";
   }
@@ -2622,7 +2637,8 @@
   function stStateText(j) {
     if (j.status === "working") return j.autoStage && j.autoStage !== "work" ? j.stageLabel : "진행 중";
     const acked = st.acked.has(j.id);
-    if (j.merge && j.merge.status === "merged") return "완료 · 자동 합병됨";
+    if (j.runState === "reverted") return "되돌림 완료";
+    if (j.merge && j.merge.status === "merged") return j.stageLabel === "완료 · 합병됨" ? "완료 · 합병됨" : "완료 · 자동 합병됨";
     if (j.merge && j.merge.status === "needs_ceo") return acked ? "확인함 · 합병 안 됨" : "합병 확인 필요";
     if (j.autoStage === "queued") return "차례 기다리는 중";
     if (j.status === "done") {
@@ -2630,6 +2646,7 @@
       return j.runState === "ready_for_human_merge" ? "병합 승인 필요" : "결과 확인 필요";
     }
     if (j.stuck) return acked ? "중단 · 확인함" : "막힘 · 결정 필요";
+      if (j.runState === "merged") return "완료 · 합병됨";
     return "시작 전";
   }
 
@@ -2752,6 +2769,7 @@
   };
   const ST_LEVEL_KO = { critical: "매우 높음", high: "높음", medium: "보통", low: "낮음" };
   const ST_KEY_KO = {
+    reverted: "되돌리기(git revert)로 새 되돌림 커밋을 만들어 취소됐습니다.",
     summary: "요약",
     changed_files: "바뀐 파일",
     verification_checks: "확인 테스트",
@@ -2894,7 +2912,8 @@
     if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
     if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
     if (j.autoStage === "merge") return `${whoGa} 작업을 끝냈고 검증을 통과했습니다. 지금 프로젝트에 합치는 중입니다.`;
-    if (j.merge && j.merge.status === "merged") return `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 자동으로 합쳤습니다.${revSay}`;
+    if (j.runState === "reverted") return `${whoGa} 작업을 합쳤다가 대표님 요청으로 되돌렸습니다 (새 되돌림 커밋 생성).`;
+    if (j.merge && j.merge.status === "merged") return `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 합쳤습니다.${revSay}`;
     if (j.merge && j.merge.status === "needs_ceo") return `${whoGa} 작업을 끝냈고 검증도 통과했지만, ${ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other}`;
     if (j.autoStop) return stAutoStopKo(j.autoStop);
     if (j.status === "working") {
@@ -3107,19 +3126,22 @@
     }
   }
 
-  // 자동 진행이 멈추거나 합병이 안 된 일에만 나오는 단추. 겹침이 있을 때만 대표님께 묻는다 (D-034).
+  // 자동 진행이 멈추거나 합병 대기·합병 완료인 일에 나오는 단추 (D-033·D-034·D-037).
   function stAutoActions(j) {
     if (j.demo) return "";
     const chief = esc(stName(ST_CHIEF));
     const out = [];
     const m = j.merge && j.merge.status === "needs_ceo" ? j.merge : null;
-    if (m && !["conflict", "branch_moved"].includes(m.kind)) {
+    if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
     }
     if (m || (j.autoStop && j.runId)) {
       out.push(`<button type="button" class="btn ${m && ["conflict", "branch_moved"].includes(m.kind) ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
     } else if (j.autoStop) {
       out.push(`<button type="button" class="btn btn-brass" data-st="resend" data-job="${esc(j.id)}">${chief}에게 다시 보내기</button>`);
+    if (j.runId && j.runState === "merged") {
+      out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
+    }
     }
     return out.join("");
   }
@@ -3177,7 +3199,7 @@
       parts.push(stFold("자동 검사가 남긴 원문 (영어)", `<ul class="st-list">${weak.map((w) => `<li><code>${esc(w.kind)}</code> ${esc(w.path || "")} — ${esc(w.detail || "")}${(w.evidence || []).length ? `<br><code>${esc((w.evidence || []).join(", ").slice(0, 400))}</code>` : ""}</li>`).join("")}</ul>`));
       if (cw.acknowledgement) {
         parts.push(`<p class="st-fine">확인함: ${esc(cw.acknowledgement.actor)} — ${esc(cw.acknowledgement.note || "")}</p>`);
-      } else if (cw.approval_blocked && j.merge && j.merge.status === "needs_ceo") {
+      } else if (cw.approval_blocked && (j.runState === "ready_for_human_merge" || (j.merge && j.merge.status === "needs_ceo"))) {
         const saved = (st.ackNotes && st.ackNotes[j.id]) || "";
         parts.push(`<div class="st-form"><label for="stAckNote">괜찮다고 본 이유 <small>(합병하려면 꼭 적어 주세요. 기록에 남습니다)</small></label>
           <textarea id="stAckNote" data-job="${esc(j.id)}" placeholder="예: 지운 테스트는 새로 만든 테스트가 같은 내용을 확인합니다.">${esc(saved)}</textarea></div>`);
@@ -3190,6 +3212,13 @@
     const m = st.dom.modal;
     if (!m) return;
     stClearFiles();
+  // D-037 3줄 한글 영수증 (워커의 말이 아니라 코어가 가진 증거로만 만든 3줄)
+  function stReceiptHtml(detail) {
+    const rcpt = detail && detail.receipt;
+    if (!rcpt || !Array.isArray(rcpt.lines) || !rcpt.lines.length) return "";
+    return `<div class="st-receipt"><h4>3줄 영수증 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${rcpt.lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
+  }
+
     const closeBtn = `<button type="button" class="st-modal-x" data-st="back" aria-label="닫기" title="닫기 (Esc)">×</button>`;
     const sec = (n, title, note, body) =>
       `<section class="st-box"><h3><b>${n}</b>${title}${note ? `<small>${note}</small>` : ""}</h3>${body}</section>`;
@@ -3264,7 +3293,7 @@
       <div id="stModalExtra">${j.demo ? "" : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     m.innerHTML = `
       <header class="st-modal-head">
-        <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
+        <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
           <p>${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일</p></div>
         ${closeBtn}
       </header>
@@ -3316,7 +3345,13 @@
         payload = art ? stParse(art.fixture_payload_json) : null;
         workspace = stParse(run.workspace_metadata_json);
         raw["실행 기록"] = Object.assign({}, detail, { run: Object.assign({}, run, { workspace_metadata_json: workspace }), artifacts: arts.map((a) => Object.assign({}, a, { fixture_payload_json: stParse(a.fixture_payload_json) })) });
-        if (payload && payload.summary) html += `<p class="st-say">${stRich(payload.summary)}</p>`;
+        html += stReceiptHtml(detail);
+        if (st.revertError && st.revertError[j.id]) {
+          html += `<div class="st-gate"><h4>되돌리기 멈춤</h4><p>${esc(st.revertError[j.id])}</p></div>`;
+        }
+        if (payload && payload.summary) {
+          more.push(`<h4>직원이 적은 말 (참고용)</h4><p class="st-say">${stRich(payload.summary)}</p>`);
+        }
         const facts = [];
         const files = (payload && payload.changed_files) || [];
         if (files.length) facts.push(`<b>바뀐 파일 ${files.length}개</b> — ${files.slice(0, 4).map((f) => `<code>${esc(f)}</code>`).join(", ")}${files.length > 4 ? ` 외 ${files.length - 4}개` : ""}`);
@@ -3338,7 +3373,12 @@
         }
         const ir = detail.independent_review;
         if (ir && ir.latest) facts.push(`<b>다른 AI 검수</b> — ${esc(ST_IR_SAY[ir.latest.status] || `상태: ${ir.latest.status}`)}`);
-        if (mq) facts.push(`<b>실제 반영(병합)</b> — ${esc(ST_MERGE_SAY[mq.status] || `상태: ${mq.status}`)}`);
+        if (mq) {
+          facts.push(`<b>실제 반영(병합)</b> — ${esc(ST_MERGE_SAY[mq.status] || `상태: ${mq.status}`)}`);
+          if (mq.status === "reverted" && mq.revert_commit) {
+            facts.push(`<b>되돌림 커밋</b> — <code>${esc(String(mq.revert_commit).slice(0, 7))}</code>${mq.reverted_by ? ` (${esc(mq.reverted_by)})` : ""}`);
+          }
+        }
         html += `<ul class="st-facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>`;
         html += stGateHtml(j, detail);
         const ai = stAiName(run.resolved_provider, run.resolved_model_id);
@@ -3887,7 +3927,7 @@
       stRenderAttach();
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "redo" || act === "resend") {
+    } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert") {
       stAutoAction(act, t);
     }
   });
@@ -3918,6 +3958,36 @@
         await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
         showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
       } else {
+      } else if (act === "revert") {
+        const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
+        const q = d.merge_queue_item;
+        if (!q) throw new Error("합병 기록에서 이 작업을 찾지 못했습니다.");
+        if (!window.confirm("이 작업의 변경을 되돌리는 새 커밋(git revert)을 만듭니다.\n되돌리기를 진행할까요?")) {
+          btn.disabled = false;
+          return;
+        }
+        try {
+          const out = await api(`/api/v1/merge-queue/${stEnc(q.id)}/revert`, {
+            method: "POST",
+            body: JSON.stringify({ actor: "ceo" }),
+          });
+          if (st.revertError) delete st.revertError[j.id];
+          showToast(`되돌렸습니다 (새 커밋 ${String(out.revert_commit || "").slice(0, 7)}).`);
+        } catch (err) {
+          st.revertError = st.revertError || {};
+          const msg = String(err.message || "");
+          if (/conflict/i.test(msg)) {
+            st.revertError[j.id] = "뒤에 합쳐진 다른 작업과 같은 부분을 건드려 충돌이 났습니다. 저장소는 안전하게 원래대로 멈춰 두었습니다. 어느 순서로 되돌릴지 결정해 주세요.";
+          } else if (/uncommitted_changes|would be overwritten|local changes/i.test(msg)) {
+            st.revertError[j.id] = "프로젝트 폴더에 아직 저장(커밋)하지 않은 변경이 같은 파일에 있어 멈췄습니다. 그 변경을 정리한 뒤 다시 눌러 주세요.";
+          } else {
+            st.revertError[j.id] = `되돌리지 못했습니다: ${msg}`;
+          }
+          showToast(st.revertError[j.id], true);
+          btn.disabled = false;
+          await stLoadModalExtra(j);
+          return;
+        }
         // 같은 일은 한 번만 작업할 수 있어서, 같은 내용으로 새 일을 만들어 맡긴다.
         await api(`/api/v1/projects/${stEnc(j.projectId)}/tasks`, {
           method: "POST",

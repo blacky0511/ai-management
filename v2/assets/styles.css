@@ -705,8 +705,8 @@ main.stage-mode {
   visibility: visible;
   transition: opacity 0.6s ease;
 }
-.st-village { background-image: url("/sprites/bg-village.webp"); }
-.st-battle { background-image: url("/sprites/bg-battle.webp"); }
+.st-village { background-image: url("/sprites/bg-village.webp?v=seta-1"); }
+.st-battle { background-image: url("/sprites/bg-battle.webp?v=seta-1"); }
 /* isolation: 말풍선·카드의 높은 z-index 가 무대 위 표지판·현황 막대를 덮지 않게 한다 */
 .st-layer { position: absolute; inset: 0; isolation: isolate; }
 
@@ -1766,3 +1766,12 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-gate p { margin: 0.35rem 0; }
 .st-gate .st-form { margin-top: 0.6rem; }
 .st-gate .st-form label { display: block; margin-bottom: 0.3rem; font-weight: 600; }
+
+/* 3줄 한글 영수증 (D-037 코어 증거 기반) */
+.st-receipt { margin: 0.75rem 0 0.3rem; padding: 0.75rem 0.95rem; border: 1px solid rgba(35, 74, 54, 0.38); border-left: 4px solid var(--scout-green); border-radius: 8px; background: #f8fbf6; }
+.st-receipt h4 { display: flex; align-items: center; gap: 0.45em; margin: 0 0 0.45rem; color: var(--scout-green); font-size: 0.96rem; }
+.st-receipt h4 small { font-size: 0.78rem; font-weight: 500; color: var(--ink-muted); }
+.st-receipt-lines { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.35rem; }
+.st-receipt-lines li { margin: 0; line-height: 1.55; color: var(--ink); }
+.btn-danger { color: var(--crimson); background: #fff5f2; border-color: var(--crimson); }
+.btn-danger:hover { color: #fff; background: var(--crimson); }

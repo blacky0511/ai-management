@@ -1400,6 +1400,8 @@ fn execute_run_with_gate_and_review(
     let final_run = ledger
         .get_run(&run.id)?
         .ok_or_else(|| CoreError::NotFound(format!("run {} after review", run.id)))?;
+    // Audit snapshot of the 3-line Korean receipt built from core evidence (D-037).
+    let _ = ledger.record_run_receipt_event(&final_run.id, "v2-core");
 
     Ok(WorkerRunReport {
         project_id: project.id,

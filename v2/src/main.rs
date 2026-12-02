@@ -12,6 +12,7 @@ mod merge;
 mod probe;
 mod project_admin;
 mod providers;
+mod receipt;
 mod recovery;
 mod review;
 mod server;

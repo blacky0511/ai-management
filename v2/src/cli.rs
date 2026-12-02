@@ -312,6 +312,14 @@ pub struct CouncilDryRunArgs {
 #[derive(Debug, Subcommand)]
 pub enum RunCommand {
     Create(RunCreateArgs),
+    /// Show the 3-line plain-Korean receipt built from core evidence for a Run (D-037).
+    Receipt(RunIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunIdArgs {
+    #[arg(long)]
+    pub run_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -498,6 +506,21 @@ pub enum MergeCommand {
     /// Compare two commits of a repository for weakened tests or checks without recording
     /// anything: the same scan a Worker Run gets (D-031).
     ScanWeakening(MergeScanWeakeningArgs),
+    /// Revert one merged queue item by creating a new `git revert` commit on the base branch
+    /// (D-037). Requires a person actor; never resets, forces or pushes.
+    Revert(MergeRevertArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MergeRevertArgs {
+    #[arg(long)]
+    pub queue_id: String,
+    /// The person requesting the revert.
+    #[arg(long)]
+    pub actor: String,
+    /// Optional short reason (at most 1,000 characters).
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1025,6 +1048,9 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                 })?;
                 print_json(&record)?;
             }
+            RunCommand::Receipt(args) => {
+                print_json(&ledger.build_run_receipt(&args.run_id)?)?;
+            }
         },
         Commands::Employee { command } => match command {
             EmployeeCommand::Seed(args) => {
@@ -1222,6 +1248,15 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     "finding_count": findings.len(),
                     "findings": findings
                 }))?;
+            }
+            MergeCommand::Revert(args) => {
+                let outcome = crate::merge::revert_merge(
+                    &mut ledger,
+                    &args.queue_id,
+                    &args.actor,
+                    args.reason.as_deref(),
+                )?;
+                print_json(&outcome)?;
             }
         },
         Commands::Telegram { command } => match command {

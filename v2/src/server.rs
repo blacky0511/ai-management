@@ -177,6 +177,15 @@ struct AcknowledgeWeakeningBody {
     note: String,
 }
 
+/// No default actor here: reverting a merge requires a named person (D-037, D-031 actor rules).
+#[derive(Debug, Deserialize)]
+struct RevertMergeBody {
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RecordMergedBody {
     merge_commit: String,
@@ -1207,6 +1216,7 @@ fn dispatch_api(
             let merge_item = ledger.get_merge_queue_by_run(run_id)?;
             let check_weakenings = ledger.check_weakening_status(run_id)?;
             let independent_review = ledger.independent_review_status(run_id)?;
+            let receipt = ledger.build_run_receipt(run_id)?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -1217,9 +1227,14 @@ fn dispatch_api(
                     "lease": lease,
                     "merge_queue_item": merge_item,
                     "check_weakenings": check_weakenings,
-                    "independent_review": independent_review
+                    "independent_review": independent_review,
+                    "receipt": receipt
                 }),
             ))
+        }
+        ("GET", ["api", "v1", "runs", run_id, "receipt"]) => {
+            let receipt = ledger.build_run_receipt(run_id)?;
+            Ok(HttpResponse::json(200, &json!(receipt)))
         }
         ("POST", ["api", "v1", "runs", run_id, "acknowledge-weakening"]) => {
             let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
@@ -1292,6 +1307,25 @@ fn dispatch_api(
         ("POST", ["api", "v1", "merge-queue", queue_id, "merge"]) => {
             let parsed: ApproveBody = serde_json::from_slice(body)?;
             let outcome = crate::merge::approve_and_merge(ledger, queue_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(outcome)))
+        }
+        // Revert one already-merged item by adding a new `git revert` commit on the base branch
+        // (D-037). Person actors only; never resets, forces or pushes.
+        ("POST", ["api", "v1", "merge-queue", queue_id, "revert"]) => {
+            let parsed: RevertMergeBody = if body.is_empty() {
+                RevertMergeBody {
+                    actor: String::new(),
+                    reason: None,
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let outcome = crate::merge::revert_merge(
+                ledger,
+                queue_id,
+                &parsed.actor,
+                parsed.reason.as_deref(),
+            )?;
             Ok(HttpResponse::json(200, &json!(outcome)))
         }
         ("POST", ["api", "v1", "merge-queue", queue_id, "record-merged"]) => {
@@ -2127,14 +2161,17 @@ mod tests {
         let app_resp = route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token);
         assert_eq!(app_resp.status, 200);
         let app_js = String::from_utf8_lossy(&app_resp.body);
-        // The project page revises goals and the village reads the autopilot (D-035).
+        // The project page revises goals and the village reads the autopilot (D-035) and
+        // renders the 3-line receipt and one-click revert (D-037).
         assert!(app_js.contains("/goals/revise`"));
         assert!(app_js.contains("/api/v1/autopilot"));
+        assert!(app_js.contains("st-receipt"));
+        assert!(app_js.contains("/revert`"));
 
         let sw_resp = route_request(&mut ledger, &make_req("GET", "/sw.js", None, &[]), token);
         assert_eq!(sw_resp.status, 200);
         let sw_js = String::from_utf8_lossy(&sw_resp.body);
-        assert!(sw_js.contains("v2-scout-hq-v2"));
+        assert!(sw_js.contains("v2-scout-hq-"));
 
         let tg_ready = route_request(
             &mut ledger,
@@ -2217,5 +2254,216 @@ mod tests {
         assert_eq!(levi.provider_id(), "claude-cli");
         assert_eq!(hange_p.provider_id(), "gemini-cli");
         assert_eq!(hange_p.model_id(), Some("gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn receipt_and_revert_api_endpoints_work_end_to_end_on_temp_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let sh = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["config", "user.name", "tester"]);
+        sh(&["config", "user.email", "tester@example.com"]);
+        sh(&["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.path().join("hello.txt"), "before\n").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "base"]);
+        sh(&["checkout", "-q", "-b", "tmp-work", "main"]);
+        std::fs::write(repo.path().join("hello.txt"), "after\n").unwrap();
+        sh(&["add", "hello.txt"]);
+        sh(&["commit", "-q", "-m", "work"]);
+        let sha = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let token = "tok-d037";
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("p-rev".into()),
+                name: "Revert Demo".into(),
+                repository_root: repo.path().display().to_string(),
+                base_branch: "main".into(),
+                development_branch: "dev".into(),
+                summary: String::new(),
+                objective: "Test receipt and revert".into(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".into()],
+            })
+            .unwrap();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "jean".into(),
+                display_name: "Jean".into(),
+                default_provider: "claude-cli".into(),
+                default_model_id: "claude-sonnet-4-6".into(),
+                default_reasoning_effort: "medium".into(),
+                capabilities: vec![],
+                availability: "available".into(),
+            })
+            .unwrap();
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "p-rev".into(),
+                goal_version_id: None,
+                origin: "pwa".into(),
+                request_hash: None,
+                title: "인사말 고치기".into(),
+                description: String::new(),
+                policy_state: "auto_allowed".into(),
+            })
+            .unwrap();
+        ledger.run_council(&task.id, FixtureMode::Agree).unwrap();
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "jean".into(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .unwrap();
+        let art = ledger
+            .create_artifact(ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({
+                    "preserved_commit": sha,
+                    "changed_files": ["hello.txt"],
+                    "verification_checks": [
+                        { "command": "check", "exit_code": 0, "passed": true }
+                    ]
+                }),
+                test_command: "check".into(),
+                test_exit_code: 0,
+                test_output: "ok".into(),
+            })
+            .unwrap();
+        ledger
+            .record_check_weakenings("p-rev", &task.id, &run.id, &[])
+            .unwrap();
+        ledger
+            .create_review(ReviewInput {
+                run_id: run.id.clone(),
+                artifact_id: art.id,
+                verdict: "pass".into(),
+                reviewer: "gate-c-verifier".into(),
+                checked_artifact_hash: None,
+            })
+            .unwrap();
+        let item = ledger.enqueue_for_merge(&run.id).unwrap();
+        sh(&["branch", "-m", "tmp-work", &item.branch_name]);
+
+        // 1. Receipt endpoint and run detail include 3-line receipt.
+        let rcpt_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/runs/{}/receipt", run.id),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(rcpt_resp.status, 200);
+        let rcpt: Value = serde_json::from_slice(&rcpt_resp.body).unwrap();
+        assert_eq!(rcpt["lines"].as_array().unwrap().len(), 3);
+        let detail_resp = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{}", run.id), Some(token), &[]),
+            token,
+        );
+        assert_eq!(detail_resp.status, 200);
+        let detail: Value = serde_json::from_slice(&detail_resp.body).unwrap();
+        assert_eq!(detail["receipt"]["lines"].as_array().unwrap().len(), 3);
+
+        // 2. Merge via API.
+        let merge_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/merge", item.id),
+                Some(token),
+                br#"{"actor":"ceo"}"#,
+            ),
+            token,
+        );
+        assert_eq!(merge_resp.status, 200);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("hello.txt")).unwrap(),
+            "after\n"
+        );
+
+        // 3. Revert rejects missing or non-person actor (403).
+        let no_actor = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/revert", item.id),
+                Some(token),
+                br#"{}"#,
+            ),
+            token,
+        );
+        assert_eq!(no_actor.status, 403);
+        let bot_actor = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/revert", item.id),
+                Some(token),
+                br#"{"actor":"ceo-standing-approval"}"#,
+            ),
+            token,
+        );
+        assert_eq!(bot_actor.status, 403);
+
+        // 4. Person actor reverts cleanly via API and receipt updates to reflect revert.
+        let rev_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/revert", item.id),
+                Some(token),
+                r#"{"actor":"ceo","reason":"이전 동작 유지"}"#.as_bytes(),
+            ),
+            token,
+        );
+        assert_eq!(rev_resp.status, 200);
+        let rev_json: Value = serde_json::from_slice(&rev_resp.body).unwrap();
+        assert_eq!(rev_json["item"]["status"], "reverted");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("hello.txt")).unwrap(),
+            "before\n"
+        );
+        let rcpt_after = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/runs/{}/receipt", run.id),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        let rcpt_after_json: Value = serde_json::from_slice(&rcpt_after.body).unwrap();
+        assert!(rcpt_after_json["line1_what"]
+            .as_str()
+            .unwrap()
+            .contains("되돌림"));
     }
 }

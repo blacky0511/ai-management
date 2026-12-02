@@ -10,8 +10,9 @@ use crate::core::{append_event, hash_text, new_id, now, Ledger};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
-    codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text, resolve_provider,
-    ExecutionMode, ModelProvider, ModelRequest, ModelResponseStatus,
+    codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text,
+    redact_secrets_in_text, resolve_provider, ExecutionMode, ModelProvider, ModelRequest,
+    ModelResponseStatus,
 };
 use reqwest::blocking::Client;
 use rusqlite::{params, OptionalExtension};
@@ -86,6 +87,9 @@ pub enum TelegramCommand {
     Runs {
         project_id: String,
     },
+    Receipt {
+        run_id: String,
+    },
     Logs {
         project_id: String,
     },
@@ -126,6 +130,9 @@ impl TelegramCommand {
             "/runs" if tokens.len() >= 2 => Self::Runs {
                 project_id: tokens[1].to_string(),
             },
+            "/receipt" if tokens.len() >= 2 => Self::Receipt {
+                run_id: tokens[1].to_string(),
+            },
             "/logs" if tokens.len() >= 2 => Self::Logs {
                 project_id: tokens[1].to_string(),
             },
@@ -150,6 +157,7 @@ impl TelegramCommand {
             Self::Summary { .. } => "/summary",
             Self::Goal { .. } => "/goal",
             Self::Runs { .. } => "/runs",
+            Self::Receipt { .. } => "/receipt",
             Self::Logs { .. } => "/logs",
             Self::Assign { .. } => "/assign",
             Self::Handover { .. } => "/handover",
@@ -267,7 +275,7 @@ impl Ledger {
                         .iter()
                         .filter(|r| r.state == "ready_for_human_merge")
                         .count();
-                    let body = format!(
+                    let mut body = format!(
                         "[{}] {}\nGoal v{}: {}\nTasks: {} | Runs: {} (blocked={}, ready_for_human_merge={})",
                         project.id,
                         project.name,
@@ -280,6 +288,10 @@ impl Ledger {
                         blocked,
                         ready_merge
                     );
+                    if let Ok(Some(rcpt)) = self.latest_finished_run_receipt_for_project(&project.id)
+                    {
+                        body.push_str(&format!("\n[최근 작업 3줄 영수증]\n{}", rcpt.text));
+                    }
                     (Some(project.id), body, "processed")
                 }
                 None => (
@@ -339,16 +351,35 @@ impl Ledger {
                                 )
                             })
                             .collect();
-                        (
-                            Some(project.id),
-                            format!("Runs ({}):\n{}", runs.len(), lines.join("\n")),
-                            "processed",
-                        )
+                        let mut body = format!("Runs ({}):\n{}", runs.len(), lines.join("\n"));
+                        if let Ok(Some(rcpt)) =
+                            self.latest_finished_run_receipt_for_project(&project.id)
+                        {
+                            body.push_str(&format!("\n[최근 작업 3줄 영수증]\n{}", rcpt.text));
+                        }
+                        (Some(project.id), body, "processed")
                     }
                 }
                 None => (
                     None,
                     format!("프로젝트 `{project_id}`를 찾을 수 없습니다."),
+                    "ask_user",
+                ),
+            },
+            TelegramCommand::Receipt { run_id } => match self.build_run_receipt(run_id) {
+                Ok(rcpt) => {
+                    let title = self
+                        .get_task(&rcpt.task_id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.title)
+                        .unwrap_or_else(|| rcpt.run_id.clone());
+                    let body = format!("[3줄 영수증 · {}]\n{}", title, rcpt.text);
+                    (Some(rcpt.project_id), body, "processed")
+                }
+                Err(_) => (
+                    None,
+                    format!("작업(Run) `{run_id}`를 찾을 수 없습니다."),
                     "ask_user",
                 ),
             },
@@ -465,13 +496,12 @@ impl Ledger {
                 parsed
                     .project_id()
                     .and_then(|pid| self.get_project(pid).ok().flatten().map(|p| p.id)),
-                "지원 명령: /start, /projects, /summary <project_id>, /goal <project_id>, /runs <project_id>, /logs <project_id>, /assign <project_id> <employee_id>, /handover <run_id> <employee_id>, /probe\n일반 대화는 슬래시(/) 없이 편하게 자연어로 말씀해 주세요.".to_string(),
+                "지원 명령: /start, /projects, /summary <project_id>, /goal <project_id>, /runs <project_id>, /receipt <run_id>, /logs <project_id>, /assign <project_id> <employee_id>, /handover <run_id> <employee_id>, /probe\n일반 대화는 슬래시(/) 없이 편하게 자연어로 말씀해 주세요.".to_string(),
                 "ask_user",
             ),
         };
 
-        let safe_reply =
-            redact_diagnostic_text(&reply_body).unwrap_or_else(|| "처리 완료".to_string());
+        let safe_reply = redact_multiline_reply(&reply_body, 3800);
         let body_hash = hash_text(&safe_reply);
         let msg_id = new_id();
         let outbox_id = new_id();
@@ -720,7 +750,13 @@ impl Ledger {
                     .ok()
                     .map(|g| g.objective)
                     .unwrap_or_else(|| "-".to_string());
-                format!("- {} ({}): {}", p.name, p.id, goal)
+                let recent = self
+                    .latest_finished_run_receipt_for_project(&p.id)
+                    .ok()
+                    .flatten()
+                    .map(|r| format!("\n  최근 영수증:\n  {}", r.lines.join("\n  ")))
+                    .unwrap_or_default();
+                format!("- {} ({}): {}{}", p.name, p.id, goal, recent)
             })
             .collect();
 
@@ -876,6 +912,107 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    fn list_pending_run_receipt_outbox_ids(&self, limit: usize) -> CoreResult<Vec<String>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.conn().prepare(
+            "SELECT o.id FROM telegram_outbox o
+             INNER JOIN telegram_messages m ON m.id = o.inbound_message_id
+             WHERE o.status = 'pending_approval' AND m.command_name = 'run_receipt'
+             ORDER BY o.created_at ASC, o.id ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Enqueues one `pending_approval` Telegram outbox report per chat for a finished Run's
+    /// 3-line Korean receipt (D-037). Deduplicated per `(chat_id, run_id)`.
+    pub fn enqueue_run_receipt_notifications(
+        &mut self,
+        run_id: &str,
+        chat_ids: &[String],
+    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let receipt = self.build_run_receipt(run_id)?;
+        let project_name = self
+            .get_project(&receipt.project_id)?
+            .map(|p| p.name)
+            .unwrap_or_else(|| receipt.project_id.clone());
+        let task_title = self
+            .get_task(&receipt.task_id)?
+            .map(|t| t.title)
+            .unwrap_or_else(|| receipt.task_id.clone());
+        let header = format!("[작업 영수증 · {project_name}] {task_title}");
+        let safe_body = redact_multiline_reply(&format!("{header}\n{}", receipt.text), 3800);
+        let body_hash = hash_text(&safe_body);
+        let origin_message_id = format!("run-receipt:{}", receipt.run_id);
+
+        let mut created = Vec::new();
+        for raw_chat in chat_ids {
+            let chat_id = raw_chat.trim();
+            if chat_id.is_empty() {
+                continue;
+            }
+            let request_hash = hash_text(&format!("telegram-receipt|{chat_id}|{}", receipt.run_id));
+            if self
+                .find_telegram_message(chat_id, &origin_message_id, &request_hash)?
+                .is_some()
+            {
+                continue;
+            }
+            let msg_id = new_id();
+            let outbox_id = new_id();
+            let timestamp = now();
+            let summary = redact_diagnostic_text(&header).unwrap_or_else(|| "run_receipt".into());
+            let tx = self.immediate_transaction()?;
+            tx.execute(
+                "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, NULL, 'v2-core', ?, 'run_receipt', ?, ?, ?, ?, 'processed', ?)",
+                params![
+                    msg_id,
+                    chat_id,
+                    origin_message_id,
+                    receipt.project_id,
+                    body_hash,
+                    summary,
+                    request_hash,
+                    receipt.task_id,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+                params![
+                    outbox_id,
+                    msg_id,
+                    chat_id,
+                    receipt.project_id,
+                    safe_body,
+                    body_hash,
+                    timestamp,
+                    timestamp
+                ],
+            )?;
+            append_event(
+                &tx,
+                "telegram_outbox",
+                &outbox_id,
+                Some(&receipt.task_id),
+                Some(&receipt.run_id),
+                "telegram_run_receipt_enqueued",
+                "v2-core",
+                json!({
+                    "chat_id": chat_id,
+                    "run_id": receipt.run_id,
+                    "outbox_id": outbox_id,
+                    "policy_state": "approval_pending"
+                }),
+            )?;
+            tx.commit()?;
+            if let Some(rec) = self.get_telegram_outbox(&outbox_id)? {
+                created.push(rec);
+            }
+        }
+        Ok(created)
+    }
+
     pub fn sync_telegram_once<T: TelegramTransport>(
         &mut self,
         config: &TelegramBotConfig,
@@ -993,6 +1130,18 @@ impl Ledger {
             }
         }
 
+        if let Some(approver) = config
+            .auto_approve_actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            for outbox_id in self.list_pending_run_receipt_outbox_ids(max_dispatch.max(1))? {
+                self.approve_telegram_outbox(&outbox_id, approver)?;
+                auto_approved += 1;
+            }
+        }
+
         let approved_items = self.list_approved_telegram_outbox(max_dispatch.max(1))?;
         let mut dispatched_sent = 0usize;
         let mut dispatch_errors = Vec::new();
@@ -1035,6 +1184,37 @@ impl Ledger {
 }
 
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+
+/// On unless `V2_TELEGRAM_RUN_RECEIPT` is 0/false/off/no.
+pub fn telegram_run_receipt_enabled_from_env() -> bool {
+    std::env::var("V2_TELEGRAM_RUN_RECEIPT")
+        .map(|raw| {
+            !matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
+}
+
+fn redact_multiline_reply(raw: &str, max_chars: usize) -> String {
+    let lines: Vec<String> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                redact_secrets_in_text(trimmed)
+            }
+        })
+        .collect();
+    let joined = lines.join("\n");
+    if joined.is_empty() {
+        return "처리 완료".to_string();
+    }
+    joined.chars().take(max_chars).collect()
+}
 
 #[derive(Clone)]
 pub struct TelegramBotConfig {
@@ -1821,5 +2001,117 @@ mod tests {
             .expect("chat");
         assert_eq!(chat_rep.message.command_name, "chat");
         assert_eq!(chat_rep.message.status, "processed");
+    }
+
+    #[test]
+    fn telegram_receipt_command_summary_and_outbox_notification_respect_approval_gate() {
+        let mut ledger = seeded_ledger();
+        let task = ledger
+            .create_task(crate::core::TaskInput {
+                project_id: "scout-alpha".into(),
+                goal_version_id: None,
+                origin: "pwa".into(),
+                request_hash: None,
+                title: "경보 문구 정리".into(),
+                description: String::new(),
+                policy_state: "auto_allowed".into(),
+            })
+            .unwrap();
+        ledger
+            .run_council(&task.id, crate::core::FixtureMode::Agree)
+            .unwrap();
+        let run = ledger
+            .create_run(crate::core::RunInput {
+                task_id: task.id.clone(),
+                employee_id: "levi-dev".into(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .unwrap();
+        let art = ledger
+            .create_artifact(crate::core::ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({
+                    "changed_files": ["v2/src/lib.rs"],
+                    "verification_checks": [
+                        { "command": "cargo test --locked", "exit_code": 0, "passed": true }
+                    ]
+                }),
+                test_command: "cargo test --locked".into(),
+                test_exit_code: 0,
+                test_output: "ok".into(),
+            })
+            .unwrap();
+        ledger
+            .record_check_weakenings("scout-alpha", &task.id, &run.id, &[])
+            .unwrap();
+        ledger
+            .create_review(crate::core::ReviewInput {
+                run_id: run.id.clone(),
+                artifact_id: art.id,
+                verdict: "pass".into(),
+                reviewer: "gate-c-verifier".into(),
+                checked_artifact_hash: None,
+            })
+            .unwrap();
+
+        // /receipt <run_id> returns the 3-line Korean receipt.
+        assert_eq!(
+            TelegramCommand::parse(&format!("/receipt {}", run.id)),
+            TelegramCommand::Receipt {
+                run_id: run.id.clone()
+            }
+        );
+        let rcpt = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".into(),
+                origin_message_id: "801".into(),
+                actor: "@commander".into(),
+                text: format!("/receipt {}", run.id),
+            })
+            .unwrap();
+        assert!(rcpt.outbox.body_text.contains("① "));
+        assert!(rcpt.outbox.body_text.contains("② "));
+        assert!(rcpt.outbox.body_text.contains("③ "));
+
+        // /summary and /runs also include the latest finished Run's 3-line receipt.
+        let sum = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".into(),
+                origin_message_id: "802".into(),
+                actor: "@commander".into(),
+                text: "/summary scout-alpha".into(),
+            })
+            .unwrap();
+        assert!(sum.outbox.body_text.contains("① "));
+        assert!(sum.outbox.body_text.contains("③ "));
+
+        // Proactive run receipt notification starts pending_approval and deduplicates.
+        let queued = ledger
+            .enqueue_run_receipt_notifications(&run.id, &["777001".into()])
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status, "pending_approval");
+        assert!(queued[0].body_text.contains("① "));
+        let dup = ledger
+            .enqueue_run_receipt_notifications(&run.id, &["777001".into()])
+            .unwrap();
+        assert!(dup.is_empty());
+
+        // Without auto_approve_actor, sync_telegram_once does NOT send it.
+        let transport = MockTelegramTransport::new(vec![]);
+        let no_auto = test_bot_config(None);
+        let rep1 = ledger.sync_telegram_once(&no_auto, &transport, 10).unwrap();
+        assert_eq!(rep1.dispatched_sent, 0);
+
+        // With explicit auto_approve_actor, sync_telegram_once approves and dispatches it.
+        let with_auto = test_bot_config(Some("elvin_gateway"));
+        let rep2 = ledger
+            .sync_telegram_once(&with_auto, &transport, 10)
+            .unwrap();
+        assert!(rep2.auto_approved >= 1);
+        assert!(rep2.dispatched_sent >= 1);
     }
 }

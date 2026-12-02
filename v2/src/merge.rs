@@ -38,6 +38,250 @@ pub struct MergeOutcome {
     pub branch_deleted: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RevertOutcome {
+    pub item: MergeQueueItem,
+    pub reverted_merge_commit: String,
+    pub revert_commit: String,
+    /// `checkout` (reverted in the folder where the base branch is checked out) or
+    /// `temporary_worktree`.
+    pub reverted_in: String,
+    pub reverted_path: String,
+    pub actor: String,
+    pub reason: Option<String>,
+}
+
+/// Reverts one merged queue item by adding a new `git revert` commit on the base branch (D-037).
+/// Never runs `git reset`, `--force` or `git push`. Requires a person actor (D-031 rules).
+pub fn revert_merge(
+    ledger: &mut Ledger,
+    queue_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> CoreResult<RevertOutcome> {
+    if !ledger.is_person_actor(actor)? {
+        return Err(CoreError::PolicyBlocked(
+            "reverting a merge requires an explicit human actor: a person's name, not the system, a model or a registered employee"
+                .to_string(),
+        ));
+    }
+    let clean_reason = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if raw.chars().count() > crate::weakening::WEAKENING_NOTE_MAX_CHARS {
+                return Err(CoreError::InvalidState(format!(
+                    "the revert reason is longer than {} characters",
+                    crate::weakening::WEAKENING_NOTE_MAX_CHARS
+                )));
+            }
+            crate::providers::redact_secrets_in_text(raw)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    let item = ledger
+        .get_merge_queue_item(queue_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))?;
+    if item.status != "merged" {
+        return Err(refuse(format!(
+            "merge queue item {} cannot be reverted from state {}",
+            item.id, item.status
+        )));
+    }
+    if item.revert_commit.is_some() {
+        return Err(refuse(format!(
+            "merge queue item {} was already reverted",
+            item.id
+        )));
+    }
+    let merge_commit = item
+        .merge_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= 7)
+        .ok_or_else(|| {
+            refuse(format!(
+                "merge queue item {} has no recorded merge commit to revert",
+                item.id
+            ))
+        })?
+        .to_string();
+
+    let project = ledger
+        .get_project(&item.project_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("project {}", item.project_id)))?;
+    let repo = PathBuf::from(&project.repository_root);
+    let base = item.base_branch.trim().to_string();
+
+    git(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{base}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| refuse(format!("base branch {base} is not in {}", repo.display())))?;
+    let resolved_commit = git(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{merge_commit}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| {
+        refuse(format!(
+            "merge commit {merge_commit} is not in {}",
+            repo.display()
+        ))
+    })?;
+    git(
+        &repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &resolved_commit,
+            &format!("refs/heads/{base}"),
+        ],
+    )
+    .map_err(|_| {
+        refuse(format!(
+            "merge commit {resolved_commit} is not on base branch {base}"
+        ))
+    })?;
+
+    let parents_line = git(
+        &repo,
+        &["rev-list", "--parents", "-n", "1", &resolved_commit],
+    )
+    .map_err(refuse)?;
+    let parent_count = parents_line.split_whitespace().count().saturating_sub(1);
+    if parent_count == 0 {
+        return Err(refuse(format!(
+            "merge commit {resolved_commit} has no parent commit to revert against"
+        )));
+    }
+    let is_merge_commit = parent_count >= 2;
+
+    let (dir, reverted_in, temporary) = match checkout_of(&repo, &base).map_err(refuse)? {
+        Some(path) => (path, "checkout", false),
+        None => {
+            let tmp = std::env::temp_dir().join(format!(
+                "v2-revert-{}",
+                &Uuid::new_v4().simple().to_string()[..12]
+            ));
+            let tmp_s = tmp.to_string_lossy().to_string();
+            git(&repo, &["worktree", "add", &tmp_s, &base]).map_err(refuse)?;
+            (tmp, "temporary_worktree", true)
+        }
+    };
+
+    let result = revert_in(&dir, &resolved_commit, is_merge_commit);
+    if temporary {
+        // Never use `--force`; after a clean revert or `revert --abort`, normal removal succeeds.
+        let dir_s = dir.to_string_lossy().to_string();
+        let _ = git(&repo, &["worktree", "remove", &dir_s]);
+    }
+
+    let revert_commit = match result {
+        Ok(sha) => sha,
+        Err((kind, detail)) => {
+            let safe_detail =
+                crate::providers::redact_diagnostic_text(&detail).unwrap_or_else(|| detail.clone());
+            let tx = ledger.immediate_transaction()?;
+            append_event(
+                &tx,
+                "merge_queue",
+                &item.id,
+                Some(&item.task_id),
+                Some(&item.run_id),
+                "merge_revert_blocked",
+                actor.trim(),
+                json!({
+                    "queue_id": item.id,
+                    "base_branch": base,
+                    "merge_commit": resolved_commit,
+                    "kind": kind,
+                    "reason": safe_detail
+                }),
+            )?;
+            tx.commit()?;
+            return Err(refuse(detail));
+        }
+    };
+
+    let updated = ledger.record_merge_revert(
+        queue_id,
+        &resolved_commit,
+        &revert_commit,
+        actor.trim(),
+        clean_reason.as_deref(),
+        reverted_in,
+    )?;
+
+    Ok(RevertOutcome {
+        item: updated,
+        reverted_merge_commit: resolved_commit,
+        revert_commit,
+        reverted_in: reverted_in.to_string(),
+        reverted_path: dir.display().to_string(),
+        actor: actor.trim().to_string(),
+        reason: clean_reason,
+    })
+}
+
+/// Runs `git revert --no-edit` (with `-m 1` for merge commits) on the checked-out base branch.
+/// On conflict or error, aborts only if `REVERT_HEAD` is present, never calling `reset`/`--force`.
+fn revert_in(
+    dir: &Path,
+    merge_commit: &str,
+    is_merge_commit: bool,
+) -> Result<String, (&'static str, String)> {
+    let no_hooks = format!(
+        "core.hooksPath={}",
+        std::env::temp_dir()
+            .join("v2-no-hooks-dir")
+            .to_string_lossy()
+    );
+    let mut args: Vec<String> = vec!["-c".into(), no_hooks];
+    if git(dir, &["config", "user.name"]).is_err() {
+        args.extend(["-c".into(), "user.name=v2-core".into()]);
+    }
+    if git(dir, &["config", "user.email"]).is_err() {
+        args.extend(["-c".into(), "user.email=v2-core@localhost".into()]);
+    }
+    args.extend(["revert".into(), "--no-edit".into()]);
+    if is_merge_commit {
+        args.extend(["-m".into(), "1".into()]);
+    }
+    args.push(merge_commit.to_string());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(err) = git(dir, &refs) {
+        if git(dir, &["rev-parse", "--verify", "REVERT_HEAD"]).is_ok() {
+            let _ = git(dir, &["revert", "--abort"]);
+        }
+        let (kind, hint) = if err.contains("CONFLICT")
+            || err.contains("conflict")
+            || err.contains("could not revert")
+        {
+            (
+                "conflict",
+                "the revert conflicts with later changes on the base branch; stopped to ask the CEO",
+            )
+        } else if err.contains("would be overwritten") || err.contains("local changes") {
+            (
+                "uncommitted_changes",
+                "uncommitted changes in the project folder touch the same files",
+            )
+        } else {
+            ("other", "git refused the revert")
+        };
+        return Err((kind, format!("revert not done ({kind}): {hint}. {err}")));
+    }
+    git(dir, &["rev-parse", "HEAD"]).map_err(|err| ("other", err))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
@@ -114,10 +358,16 @@ pub fn approve_and_merge(
     match item.status.as_str() {
         "queued" => item = ledger.approve_merge_queue_item(queue_id, actor)?,
         "approved_for_human_merge" => {
-            if actor.trim().is_empty() || actor == "worker" || actor == "auto" {
+            let is_standing = actor.trim() == crate::autopilot::AUTO_MERGE_ACTOR;
+            if !is_standing && !ledger.is_person_actor(actor)? {
                 return Err(CoreError::PolicyBlocked(
-                    "merge approval requires an explicit human actor".to_string(),
+                    "merge approval requires an explicit human actor: a person's name, not the system, a model or a registered employee"
+                        .to_string(),
                 ));
+            }
+            if is_standing {
+                ledger.require_check_weakenings_acknowledged(&item.run_id)?;
+                ledger.require_person_when_review_did_not_pass(&item.run_id, actor)?;
             }
         }
         other => {
@@ -502,5 +752,198 @@ mod tests {
         assert!(approve_and_merge(&mut ledger, &qid, " ").is_err());
         let item = ledger.get_merge_queue_item(&qid).unwrap().unwrap();
         assert_eq!(item.status, "queued");
+    }
+
+    #[test]
+    fn retry_merge_from_approved_state_rejects_non_person_actor() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        ledger.approve_merge_queue_item(&qid, "ceo").unwrap();
+        let before = sh(repo.path(), &["rev-parse", "main"]);
+        assert!(matches!(
+            approve_and_merge(&mut ledger, &qid, "claude"),
+            Err(CoreError::PolicyBlocked(_))
+        ));
+        assert!(matches!(
+            approve_and_merge(&mut ledger, &qid, "jean"),
+            Err(CoreError::PolicyBlocked(_))
+        ));
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), before);
+    }
+
+    #[test]
+    fn revert_creates_new_revert_commit_on_checked_out_base_and_records_event() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let merged = approve_and_merge(&mut ledger, &qid, "ceo").expect("merge");
+        // Unrelated uncommitted edit in the project folder must survive the revert.
+        fs::write(repo.path().join("b.txt"), "mine\n").unwrap();
+
+        let rev =
+            revert_merge(&mut ledger, &qid, "ceo", Some("화면에 오타가 보임")).expect("revert");
+        assert_eq!(rev.reverted_in, "checkout");
+        assert_eq!(rev.reverted_merge_commit, merged.merge_commit);
+        assert_eq!(rev.item.status, "reverted");
+        assert_eq!(rev.item.reverted_by.as_deref(), Some("ceo"));
+        assert_eq!(
+            rev.item.revert_commit.as_deref(),
+            Some(rev.revert_commit.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("b.txt")).unwrap(),
+            "mine\n"
+        );
+        // History grew forward with a new commit whose parent is the merge commit (never reset).
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), rev.revert_commit);
+        assert_eq!(
+            sh(repo.path(), &["rev-parse", "main^1"]),
+            merged.merge_commit
+        );
+        assert_eq!(
+            ledger.get_run(&rev.item.run_id).unwrap().unwrap().state,
+            "reverted"
+        );
+        assert_eq!(
+            ledger.get_task(&rev.item.task_id).unwrap().unwrap().state,
+            "reverted"
+        );
+        let events = ledger.list_events(Some(&qid), 50).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.event_type == "merge_reverted_by_core"));
+
+        // Reverting a second time is refused and leaves HEAD unchanged.
+        assert!(revert_merge(&mut ledger, &qid, "ceo", None).is_err());
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), rev.revert_commit);
+
+        // The merge_reverts audit table is append-only (triggers block UPDATE/DELETE).
+        assert!(ledger
+            .conn()
+            .execute("UPDATE merge_reverts SET actor = 'tamper'", [])
+            .is_err());
+        assert!(ledger
+            .conn()
+            .execute("DELETE FROM merge_reverts", [])
+            .is_err());
+    }
+
+    #[test]
+    fn revert_in_temporary_worktree_when_base_is_not_checked_out() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        sh(repo.path(), &["checkout", "-q", "-b", "elsewhere", "main"]);
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let merged = approve_and_merge(&mut ledger, &qid, "ceo").expect("merge");
+
+        let rev = revert_merge(&mut ledger, &qid, "ceo", None).expect("revert");
+        assert_eq!(rev.reverted_in, "temporary_worktree");
+        assert!(!Path::new(&rev.reverted_path).exists());
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), rev.revert_commit);
+        assert_eq!(
+            sh(repo.path(), &["rev-parse", "main^1"]),
+            merged.merge_commit
+        );
+        assert_eq!(sh(repo.path(), &["show", "main:a.txt"]), "one");
+        assert_eq!(sh(repo.path(), &["branch", "--show-current"]), "elsewhere");
+    }
+
+    #[test]
+    fn revert_conflict_with_later_merge_aborts_cleanly_and_records_blocked_event() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let merged = approve_and_merge(&mut ledger, &qid, "ceo").expect("merge");
+
+        // A subsequent merge overwrote the same line of a.txt.
+        fs::write(repo.path().join("a.txt"), "three\n").unwrap();
+        sh(repo.path(), &["commit", "-q", "-am", "later merge"]);
+        let before = sh(repo.path(), &["rev-parse", "main"]);
+
+        let err = revert_merge(&mut ledger, &qid, "ceo", None).expect_err("conflict");
+        assert!(err.to_string().contains("conflict"), "{err}");
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), before);
+        assert_eq!(sh(repo.path(), &["status", "--porcelain"]), "");
+        assert!(git(repo.path(), &["rev-parse", "--verify", "REVERT_HEAD"]).is_err());
+        let item = ledger.get_merge_queue_item(&qid).unwrap().unwrap();
+        assert_eq!(item.status, "merged");
+        assert_eq!(
+            item.merge_commit.as_deref(),
+            Some(merged.merge_commit.as_str())
+        );
+        let events = ledger.list_events(Some(&qid), 50).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.event_type == "merge_revert_blocked"));
+    }
+
+    #[test]
+    fn revert_refuses_non_person_actors_per_d031_rules() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let merged = approve_and_merge(&mut ledger, &qid, "ceo").expect("merge");
+
+        for bad in [
+            "",
+            "   ",
+            "auto",
+            "worker",
+            "ceo-standing-approval",
+            "claude",
+            "Claude Code",
+            "jean",
+        ] {
+            let err = revert_merge(&mut ledger, &qid, bad, None).expect_err(bad);
+            assert!(matches!(err, CoreError::PolicyBlocked(_)), "{bad}: {err}");
+        }
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), merged.merge_commit);
+        assert_eq!(
+            ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
+            "merged"
+        );
+    }
+
+    #[test]
+    fn revert_refuses_unmerged_item() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let err = revert_merge(&mut ledger, &qid, "ceo", None).expect_err("not merged");
+        assert!(matches!(err, CoreError::InvalidState(_)), "{err}");
+    }
+
+    #[test]
+    fn revert_stops_when_uncommitted_changes_touch_same_file() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        let sha = work_commit(repo.path(), "tmp-work", "a.txt", "two\n");
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "tmp-work");
+        let merged = approve_and_merge(&mut ledger, &qid, "ceo").expect("merge");
+        // Dirty edit on the exact file that revert would modify.
+        fs::write(repo.path().join("a.txt"), "dirty-local\n").unwrap();
+
+        let err = revert_merge(&mut ledger, &qid, "ceo", None).expect_err("dirty");
+        assert!(err.to_string().contains("uncommitted_changes"), "{err}");
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), merged.merge_commit);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+            "dirty-local\n"
+        );
+        assert_eq!(
+            ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
+            "merged"
+        );
     }
 }
