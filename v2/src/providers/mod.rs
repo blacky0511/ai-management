@@ -322,7 +322,19 @@ pub fn command_basename(command: &str) -> String {
         .unwrap_or_else(|| command.to_string())
 }
 
+/// Secret-redacted, single-line form of a diagnostic, clipped to 200 characters for logs and
+/// error fields. Do not use it for content that must reach a model whole: see
+/// `redact_secrets_in_text`.
 pub fn redact_diagnostic_text(raw: &str) -> Option<String> {
+    redact_secrets_in_text(raw).map(|text| text.chars().take(200).collect())
+}
+
+/// Same redaction as `redact_diagnostic_text` (reasoning lines dropped, credentials and
+/// secret key/values masked, lines joined with " | ", whitespace collapsed) without the
+/// 200-character clip. Callers bound the length themselves and can report that they did.
+/// The Council used the clipped form for task text, so every description reached the
+/// models cut at 200 characters with no truncation flag (D-027 step 3 fix).
+pub fn redact_secrets_in_text(raw: &str) -> Option<String> {
     let mut filtered_lines = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -365,7 +377,7 @@ pub fn redact_diagnostic_text(raw: &str) -> Option<String> {
     if collapsed.is_empty() {
         None
     } else {
-        Some(collapsed.chars().take(200).collect())
+        Some(collapsed)
     }
 }
 

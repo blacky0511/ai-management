@@ -10,9 +10,9 @@ use crate::core::{
 };
 use crate::errors::{CoreError, CoreResult};
 use crate::providers::{
-    redact_diagnostic_text, ExecutionMode, ModelIdentityStatus, ModelProvider, ModelRequest,
-    ModelResponse, ModelResponseStatus, ProviderError, ReadinessStatus, TimeoutOverrides,
-    TimeoutPolicy, Usage,
+    redact_diagnostic_text, redact_secrets_in_text, ExecutionMode, ModelIdentityStatus,
+    ModelProvider, ModelRequest, ModelResponse, ModelResponseStatus, ProviderError,
+    ReadinessStatus, TimeoutOverrides, TimeoutPolicy, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1101,7 +1101,7 @@ fn bound_text(
     field_name: &str,
     truncated_fields: &mut Vec<String>,
 ) -> String {
-    let cleaned = sanitize_scalar(raw);
+    let cleaned = sanitize_input_text(raw);
     let char_count = cleaned.chars().count();
     if char_count <= max_chars {
         return cleaned;
@@ -1122,7 +1122,7 @@ fn bound_list(
         truncated_fields.push(field_name.to_string());
     }
     for item in items.iter().take(max_items) {
-        let cleaned = sanitize_scalar(item);
+        let cleaned = sanitize_input_text(item);
         if cleaned.is_empty() {
             continue;
         }
@@ -1695,6 +1695,12 @@ fn sanitize_scalar(input: &str) -> String {
     redact_diagnostic_text(input).unwrap_or_default()
 }
 
+/// Redacts secrets in project/goal/task text sent to the Council without clipping it: the
+/// context packet bounds each field itself and records what it cut in `truncated_fields`.
+fn sanitize_input_text(input: &str) -> String {
+    redact_secrets_in_text(input).unwrap_or_default()
+}
+
 pub fn packets_materially_agree(elvin: &LiveCouncilPacket, levi: &LiveCouncilPacket) -> bool {
     compare_council_packets(elvin, levi).agreed
 }
@@ -1906,6 +1912,85 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn council_context_keeps_multiline_task_text_beyond_200_chars_and_flags_real_truncation() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let project = ledger
+            .init_project(ProjectInput {
+                project_id: Some("ctx-project".to_string()),
+                name: "Ctx".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "summary".to_string(),
+                objective: "objective".to_string(),
+                scope: vec!["tests".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("project");
+        let goal = ledger.get_active_goal(&project.id).expect("goal");
+        // Shape of the D-027 step 2 description: the important part starts after 200 chars
+        // and after a line break.
+        let head = "Add exactly ONE new pytest test function to tests/signup/join2/test_redact.py (append it to the end of the file; do not modify existing tests) that pins three behaviors of signup/join2/redact.py which";
+        let description = format!(
+            "{head} are not tested yet:
+1. dict under a sensitive key is masked as <dict>.
+2. None stays None.
+3. tuple becomes a list."
+        );
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: None,
+                title: "t".to_string(),
+                description: description.clone(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let (packet, _json, diagnostics) = build_bounded_context_packet(
+            &project,
+            &goal,
+            &task,
+            None,
+            "system",
+            &CouncilContextLimits::default(),
+        )
+        .expect("packet");
+        assert!(packet.task_description.contains("3. tuple becomes a list."));
+        assert!(packet.task_description.contains("None stays None"));
+        assert!(!diagnostics.truncated, "{diagnostics:?}");
+
+        // Text over the description limit is cut by the packet and said to be cut.
+        let long = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: None,
+                title: "t2".to_string(),
+                description: "x ".repeat(DEFAULT_MAX_DESCRIPTION_CHARS),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let (_packet, _json, diagnostics) = build_bounded_context_packet(
+            &project,
+            &goal,
+            &long,
+            None,
+            "system",
+            &CouncilContextLimits::default(),
+        )
+        .expect("packet");
+        assert!(diagnostics.truncated);
+        assert!(diagnostics
+            .truncated_fields
+            .contains(&"task_description".to_string()));
+    }
 
     struct RecordingProvider {
         provider_id: &'static str,

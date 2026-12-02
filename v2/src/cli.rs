@@ -122,6 +122,18 @@ pub enum ProjectCommand {
     SetWorker(ProjectSetWorkerArgs),
     /// Show the project's Worker settings (or the v2/cargo default when none are set).
     ShowWorker(ProjectIdArgs),
+    /// Correct the branch Worker Runs start from and humans merge into.
+    SetBaseBranch(ProjectSetBaseBranchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetBaseBranchArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub base_branch: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -816,6 +828,14 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     &args.actor,
                 )?;
                 print_json(&settings)?;
+            }
+            ProjectCommand::SetBaseBranch(args) => {
+                let record = ledger.set_project_base_branch(
+                    &args.project_id,
+                    &args.base_branch,
+                    &args.actor,
+                )?;
+                print_json(&record)?;
             }
             ProjectCommand::ShowWorker(args) => {
                 let settings = ledger.get_project_worker_settings(&args.project_id)?;

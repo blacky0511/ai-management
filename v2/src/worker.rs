@@ -1669,12 +1669,30 @@ fn run_git(dir: &Path, args: &[&str]) -> CoreResult<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Commit of the project's base branch, which must exist as a local branch.
+///
+/// This used to fall back to HEAD when the branch was missing, so a project registered with
+/// `main` in a repository that only has `master` ran on whatever was checked out, and the
+/// merge queue named a branch that did not exist (D-027 step 2). Now the Run is refused
+/// before it is created.
 fn resolve_base_commit(repo_root: &Path, base_branch: &str) -> CoreResult<String> {
-    if let Ok(commit) = run_git(repo_root, &["rev-parse", "--verify", base_branch]) {
-        return Ok(commit.trim().to_string());
+    let spec = format!("refs/heads/{}^{{commit}}", base_branch.trim());
+    match run_git(repo_root, &["rev-parse", "--verify", "--quiet", &spec]) {
+        Ok(commit) if !commit.trim().is_empty() => Ok(commit.trim().to_string()),
+        _ => {
+            let existing = run_git(
+                repo_root,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            )
+            .map(|out| out.split_whitespace().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+            Err(CoreError::InvalidState(format!(
+                "base branch `{base_branch}` does not exist in {} (local branches: {existing}); \
+                 fix the project's base branch (`project set-base-branch`) instead of running on HEAD",
+                repo_root.display()
+            )))
+        }
     }
-    let head = run_git(repo_root, &["rev-parse", "--verify", "HEAD"])?;
-    Ok(head.trim().to_string())
 }
 
 fn git_status_porcelain(repo_root: &Path) -> CoreResult<String> {
@@ -2272,6 +2290,62 @@ mod tests {
         assert_eq!(report.verification_checks[1].exit_code, 127);
         assert!(report.preserved_commit.is_none());
         assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
+    }
+
+    #[test]
+    fn missing_base_branch_refuses_the_run_instead_of_using_head() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        // The repository's only branch is `main`; register the project with `master`.
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_base_branch(&project_id, "master", "test")
+            .expect("set");
+        let worker = PathWriterWorker {
+            files: vec![(
+                "v2/x.rs", "// x
+",
+            )],
+        };
+        let err =
+            execute_single_worker_run(&mut ledger, &WorkerRunRequest::for_task(&task_id), &worker)
+                .expect_err("must refuse");
+        let text = err.to_string();
+        assert!(
+            text.contains("base branch `master` does not exist"),
+            "{text}"
+        );
+        assert!(text.contains("main"), "{text}");
+        assert!(ledger
+            .list_runs_for_task(&task_id)
+            .expect("runs")
+            .is_empty());
+        assert!(
+            run_git(&repo, &["worktree", "list"])
+                .expect("list")
+                .lines()
+                .count()
+                == 1
+        );
+
+        // Correcting the base branch lets the same task run.
+        ledger
+            .set_project_base_branch(&project_id, "main", "test")
+            .expect("set");
+        assert!(ledger
+            .set_project_base_branch(&project_id, "a b", "test")
+            .is_err());
+        assert!(ledger
+            .set_project_base_branch(&project_id, "", "test")
+            .is_err());
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &worker,
+            &PassingTestGate,
+        )
+        .expect("run");
+        assert_eq!(report.final_state, "ready_for_human_merge", "{report:?}");
     }
 
     #[test]

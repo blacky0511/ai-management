@@ -266,3 +266,9 @@ D-027 3항이 "2단계에서 `v2/**` 고정 범위와 cargo 고정 검증을 프
 4. **자동 기록**: 워커 Run이 실패·차단으로 끝나면 코어가 사유를 고정 키로 분류해(`worker.timeout`, `worker.out_of_scope_change`, `worker.git_history_change`, `worker.no_changes`, `worker.verification_failed`, `worker.shell_command_refused`, `worker.empty_answer`, `assignment.text_only_worker` 등) `interventions`에 행위자 `v2-core`로 남긴다. 기록 실패는 Run 결과를 바꾸지 않는다. 이후 반복 횟수는 사람이 적지 않아도 쌓인다.
 5. **1회만 나온 항목은 규칙대로 기계 검사를 넣지 않았다**: `council.truncated_spec`, `ledger.base_branch_missing`, `merge_queue.review_link_gate_only`, `project.repository_path_stale`, `project.verification_scope_manual`, `review.independent_review_manual`, `worker.cli_binary_not_deployed`, `assignment.text_only_worker`, Codex 2건, 기타. 이 중 앞의 둘은 실수가 아니라 매번 재현되는 결함이라 반복을 기다리지 않고 고칠지 대표가 정한다.
 6. 검증: `cargo test --locked` 163 passed, fmt·clippy PASS. 운영 서버에는 D-028·3단계가 아직 없다(CLI만 새 빌드).
+
+### D-027 3단계 후속 (2026-12-02, 대표 지시 "둘 다 해")
+- **원탁회의 과제 설명 잘림 수정** (`council.rs`, `providers/mod.rs`): 원인은 원탁회의 입력 정리에 진단 로그용 `redact_diagnostic_text`를 써서 모든 입력 문구가 **200자에서 잘린 것**이다. 원탁회의 자체 한도(설명 1,200자)는 쓰이지 않았고 `truncated`도 꺼진 채였다. 비밀값 가리기를 `redact_secrets_in_text`(길이 제한 없음)로 분리하고, 원탁회의 입력 묶음은 이것을 쓴 뒤 자체 한도로 자르며 자른 항목을 `truncated_fields`에 남긴다. 모델 응답 항목 정리(200자)는 그대로다. 회귀 테스트: 200자 뒤·줄바꿈 뒤 내용이 남는지, 한도를 넘으면 잘림 표시가 켜지는지.
+- **없는 기준 브랜치 실행 거부** (`worker.rs`): `resolve_base_commit`가 `refs/heads/<branch>`만 인정하고, 없으면 HEAD로 대신하지 않고 Run을 만들기 전에 거부한다(오류에 실제 로컬 브랜치 목록 표시). `project set-base-branch` 추가(이벤트 기록).
+- **원장 전수 점검**: 14개 중 5개가 `main`으로 잘못 등록돼 있었다(저장소에는 `master`만). 해비실·국비실·햄브라우저·플레이스 트래픽·리워드 오퍼월을 `master`로 고쳤다. `naver-shopping` 폴더는 git 저장소가 아니다(워커 실행 시 거부됨). `ledger.base_branch_missing` 2회 → 위 실행 거부가 그 기계 검사다.
+- 검증: `cargo test --locked` 165 passed, fmt·clippy PASS.

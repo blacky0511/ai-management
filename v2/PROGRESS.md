@@ -20,6 +20,7 @@
 - **D-027 1단계 운영 배포 (2026-12-02 19:31, 대표 승인 "교체해")**: 커밋 `6d0eda7` debug 빌드(`64e95cf3…`)로 `bin/v2-core.exe` 교체, `V2-ScoutHQ-Server`·`V2-ScoutHQ-Telegram` 재시작. 확인함: `GET /` 200, 텔레그램 데몬 가동·Telegram HTTPS 연결 수립. 백업: `bin/v2-core.exe.bak-20261202-pre-d027-s1`, DB `bin/db-backup-20261202-pre-d027-s1/`. DB 스키마 변경 없음. Claude 워커 전용 폴더 `%USERPROFILE%\.v2-worker\claude-home`은 대표가 별도 로그인(Max)했고 응답 확인함. 운영 프로세스에는 아직 `CLAUDE_CONFIG_DIR`·`V2_GEMINI_HOME`을 넣지 않았다(2단계에서 워커 실행 환경으로 정한다).
 - **D-027 2단계 완주 (2026-12-02, D-028)**: 프로젝트별 워커 설정(허용 경로·검증 명령, 새 테이블 `project_worker_settings`) 추가(`937bf38`, 테스트 160개 통과). 국비실 실제 작업본에서 배정(`jean`, Claude) → 실제 3인 원탁회의(`proceed`, 91초) → 워커(30초, pytest 2개 통과, 보존 커밋 `50dc6bf`) → 엘빈(Gemini) 독립 검수 `pass` + 일부러 망가뜨리기 시험 3/3 검출 → 병합 대기열 `approval_pending`. 대표 작업본 불변. 사람 병합 대기. 3단계로 넘길 발견 5개. 상세: `DECISIONS.md` D-028, D-027 2단계 결과.
 - **D-027 3단계 (2026-12-02)**: 반려·사람 개입·결함 기록장(`interventions`, 추가 전용) + 반려 시 사유 필수 + 실패·차단 Run 자동 분류 기록. 1·2단계 실제 기록 18건 입력. 2회 이상 반복 2개(`worker.instruction_files_leak` 3회 — 1단계 차단으로 처리됨, `worker.shell_command_refused` 2회 — agy 거부 동작을 정확한 사유로 기록하는 기계 검사 추가). `cargo test --locked` **163 passed**. 상세: D-027 3단계 결과.
+- **D-027 3단계 후속 (2026-12-02)**: 원탁회의가 모든 입력 문구를 200자에서 몰래 자르던 결함 수정, 없는 기준 브랜치는 HEAD 대신 실행 거부, 원장 기준 브랜치 5개 `main`→`master` 정정. `cargo test --locked` **165 passed**.
 
 ---
 

@@ -2231,6 +2231,47 @@ impl Ledger {
         ))
     }
 
+    /// Corrects the branch Worker Runs start from and humans merge into.
+    pub fn set_project_base_branch(
+        &mut self,
+        project_id: &str,
+        base_branch: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectRecord> {
+        let previous = self
+            .get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+        let branch = base_branch.trim();
+        let valid = !branch.is_empty()
+            && !branch.starts_with('-')
+            && !branch.contains("..")
+            && !branch.contains(char::is_whitespace)
+            && !branch.ends_with('/');
+        if !valid {
+            return Err(CoreError::InvalidState(format!(
+                "`{base_branch}` is not a usable branch name"
+            )));
+        }
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE projects SET base_branch = ? WHERE id = ?",
+            params![branch, project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_base_branch_changed",
+            actor,
+            json!({ "from": previous.base_branch, "to": branch }),
+        )?;
+        tx.commit()?;
+        self.get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))
+    }
+
     pub fn get_project(&self, id: &str) -> CoreResult<Option<ProjectRecord>> {
         Ok(self
             .conn
