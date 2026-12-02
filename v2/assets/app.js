@@ -3,7 +3,6 @@
     view: "village",
     projectId: "",
     selectedRunId: "",
-    probeResults: null,
     token: localStorage.getItem("v2_api_token") || sessionStorage.getItem("v2_api_token") || "",
     dashboard: null,
   };
@@ -566,18 +565,47 @@
     `;
   }
 
+  // ---------- 설정 (모델 관리) ----------
+  const SET_PROVIDER_KO = {
+    "openai-codex": "코덱스 (ChatGPT 구독)",
+    "claude-cli": "클로드 (Claude 구독)",
+    "gemini-cli": "제미나이 (Google 구독)",
+    inferhub: "딥시크·키미 (InferHub)",
+  };
+  const SET_LEADS = [
+    { id: "elvin", role: "회의를 이끌고 최종 결정을 내립니다" },
+    { id: "levi", role: "엘빈과 따로 의견을 냅니다 (서로의 의견은 모릅니다)" },
+    { id: "hange", role: "두 의견이 다를 때만 불려 와 중재합니다" },
+  ];
+  const SET_EFFORT = [
+    ["xhigh", "아주 깊게"],
+    ["high", "깊게"],
+    ["medium", "보통"],
+    ["low", "가볍게"],
+    ["standard", "기본"],
+  ];
+
+  function setReasonKo(msg) {
+    const m = String(msg || "");
+    if (!m || /ready|준비/.test(m)) return "";
+    if (/base URL is not configured|api key|API key|not configured/i.test(m)) return "연결 설정(주소·키)이 이 서버에 없습니다.";
+    if (/not found|not installed|cannot find/i.test(m)) return "이 PC에서 프로그램을 찾지 못했습니다.";
+    if (/auth|login|401/i.test(m)) return "로그인이 필요합니다.";
+    return m;
+  }
+
   async function renderSettings() {
-    const [settings, memories, outbox] = await Promise.all([
+    const [settings, emps, outbox] = await Promise.all([
       api("/api/v1/settings"),
-      api("/api/v1/memory"),
+      api("/api/v1/employees").catch(() => []),
       api("/api/v1/telegram/outbox").catch(() => []),
     ]);
     // 엘빈이 텔레그램으로 보낼 답장 중 대표님 승인이 필요한 것. 있을 때만 보인다 (외부 발송은 승인 게이트).
     const tgWaiting = (outbox || []).filter((o) => o.status === "pending_approval" || o.status === "approved");
     const tgHtml = tgWaiting.length
-      ? `<article class="card" style="margin-bottom:1rem;">
+      ? `<article class="card set-card">
           <h2>텔레그램 답장 승인 <small>${tgWaiting.length}건</small></h2>
-          <p class="card-meta">엘빈이 텔레그램으로 보내려는 답장입니다. 승인하면 다음 동기화 때 발송됩니다.</p>
+          <p class="card-meta">엘빈이 텔레그램으로 대표님께 보내려는 답장입니다. 승인하면 다음 동기화 때 발송됩니다.</p>
           <div class="list">${tgWaiting.map((o) => `<div class="row-item">
             <pre class="code-box">${esc(o.body_text)}</pre>
             <div class="btn-row" style="margin-top:0.4rem;">
@@ -586,59 +614,49 @@
           </div>`).join("")}</div>
         </article>`
       : "";
+
+    const status = (settings.provider_catalog || []).map((c) => {
+      const ok = (c.readiness && c.readiness.status) === "ready";
+      const why = ok ? "" : setReasonKo(c.readiness && c.readiness.message);
+      return `<li class="set-ai ${ok ? "is-ok" : "is-off"}">
+        <span class="set-ai-name">${esc(SET_PROVIDER_KO[c.provider_id] || c.label)}</span>
+        <b>${ok ? "연결됨" : "연결 안 됨"}</b>
+        ${why ? `<small>${esc(why)}</small>` : ""}
+      </li>`;
+    }).join("");
+
+    const byId = {};
+    (emps || []).forEach((e) => (byId[e.id] = e));
+    const leads = SET_LEADS.map((l) => {
+      const e = byId[l.id];
+      if (!e) return `<div class="set-lead"><p class="card-meta">${esc(stName(l.id))}이(가) 병단 명부에 없습니다.</p></div>`;
+      return `<form class="set-lead lead-model-form" data-emp-id="${esc(e.id)}">
+        <div class="set-lead-who">${stAvatar(e.id, 56, 42, "st-row-av")}<div><strong>${esc(stShortName(e))}</strong><small>${esc(l.role)}</small></div></div>
+        <div class="form-field"><label>AI</label>
+          <select name="default_provider" class="js-provider-select">${providerOptionsHtml(e.default_provider)}</select></div>
+        <div class="form-field"><label>모델</label>
+          <select name="default_model_id" class="js-model-select">${modelOptionsHtml(e.default_provider, e.default_model_id)}</select>
+          <input name="custom_model_id" class="custom-model-input" placeholder="모델 ID 직접 입력" style="display:none;"></div>
+        <div class="form-field"><label>생각 깊이</label>
+          <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${e.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+        <div class="set-lead-save"><button class="btn btn-brass" type="submit">저장</button></div>
+      </form>`;
+    }).join("");
+
     els.viewHost.innerHTML = `
-      ${tgHtml}
-      <div class="grid">
-        <article class="card">
-          <h2>4대 AI 두뇌 상태 (Codex · Claude · Gemini · DeepSeek)</h2>
-          <p class="card-meta">기준 거점: <strong>시안 2 (${esc(settings.default_concept || "shiganshina")})</strong> · 팀장·직원별 모델을 병단 명부에서 자유롭게 교체 가능 · 실패 시 fail-closed</p>
-          <div class="list">${(settings.provider_catalog || []).map((c) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(c.label)} (${esc(c.provider_id)})</strong>${badge(c.readiness?.status || "blocked")}</div>
-            <p class="card-meta">${esc(c.readiness?.message || "준비 완료")}</p>
-            <p class="mono">추천 모델: ${esc((c.recommended_models || []).join(", "))}</p>
-          </div>`).join("")}</div>
-
-          ${(settings.council_leads || []).length ? `<hr style="border:0;border-top:1px solid rgba(90,62,40,0.25);margin:0.8rem 0;">
-          <h3>현재 원탁 팀장 배정 모델</h3>
-          <div class="list">${settings.council_leads.map((l) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(l.display_name)} (${esc(l.id)})</strong><span class="mono">${esc(l.default_provider)} / ${esc(l.default_model_id)}</span></div>
-          </div>`).join("")}</div>` : ""}
-
-          <div class="btn-row" style="margin-top:0.75rem;">
-            <button class="btn btn-brass" type="button" data-run-probe="all">전체 Probe 실행</button>
-            <button class="btn btn-sm" type="button" data-run-probe="codex">Codex Probe</button>
-            <button class="btn btn-sm" type="button" data-run-probe="deepseek">DeepSeek Probe</button>
-            <button class="btn btn-sm" type="button" data-run-probe="kimi">Kimi Probe</button>
-          </div>
-          ${state.probeResults ? `<pre class="code-box" style="margin-top:0.65rem;">${esc(JSON.stringify(state.probeResults, null, 2))}</pre>` : ""}
+      <div class="set-page">
+        ${tgHtml}
+        <article class="card set-card">
+          <h2>원탁 회의 모델</h2>
+          <p class="card-meta">엘빈에게 일을 맡기면 이 세 명이 회의합니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
+          <div class="set-leads">${leads}</div>
         </article>
-
-        <article class="card">
-          <h2>Source-Linked Memory (${memories.length})</h2>
-          <form id="memForm" class="form-field">
-            <label for="memInput">명시적 기억 등록 (API 키·토큰·비밀번호 자동 차단)</label>
-            <div class="form-row">
-              <input id="memInput" type="text" placeholder="기억할 확정 규칙 입력" required>
-              <select id="memScope" style="max-width:130px;"><option value="global">global</option><option value="project">project</option></select>
-            </div>
-            <button class="btn btn-brass" type="submit">기억 저장</button>
-          </form>
-          <div class="list">${memories.map((m) => `<div class="row-item">
-            <div class="row-header"><strong>${esc(m.kind)} (${esc(m.scope)})</strong>${badge(m.verification_status)}</div>
-            <p>${esc(m.content)}</p>
-            ${m.supersedes_memory_id ? `<p class="mono">supersedes=${esc(m.supersedes_memory_id.slice(0, 12))}</p>` : ""}
-            ${m.warning ? `<p class="card-meta">⚠ ${esc(m.warning)}</p>` : ""}
-            <details>
-              <summary>불변 개정 (새 memory_id 발행)</summary>
-              <form class="mem-revise-form form-row" data-mem-id="${esc(m.memory_id)}" style="margin-top:0.4rem;">
-                <input name="new_content" required value="${esc(m.content)}">
-                <button class="btn btn-sm" type="submit">개정 저장</button>
-              </form>
-            </details>
-          </div>`).join("")}</div>
+        <article class="card set-card">
+          <h2>AI 연결 상태</h2>
+          <p class="card-meta">이 서버에서 각 AI를 부를 수 있는지입니다. 연결 안 된 AI를 쓰는 대원은 일을 받으면 멈춥니다.</p>
+          <ul class="set-ais">${status}</ul>
         </article>
-      </div>
-    `;
+      </div>`;
   }
 
   async function render() {
@@ -857,16 +875,6 @@
         await renderSettings();
         return;
       }
-      if (btn.dataset.runProbe) {
-        showToast(`Provider Probe(${btn.dataset.runProbe}) 실행 중...`);
-        state.probeResults = await api("/api/v1/probe", {
-          method: "POST",
-          body: JSON.stringify({ only: btn.dataset.runProbe }),
-        });
-        showToast("Provider Probe 완료!");
-        await renderSettings();
-        return;
-      }
     } catch (err) {
       showToast(err.message, true);
     }
@@ -968,36 +976,25 @@
         await renderRoster();
         return;
       }
-      if (form.id === "memForm") {
-        const res = await api("/api/v1/memory/remember", {
-          method: "POST",
-          body: JSON.stringify({
-            content: document.getElementById("memInput").value.trim(),
-            scope: document.getElementById("memScope").value,
-            project_id: document.getElementById("memScope").value === "project" ? state.projectId : null,
-            actor: "operator",
-          }),
-        });
-        if (!res.saved && res.warning) {
-          showToast(`비밀값 차단: ${res.warning}`, true);
-        } else {
-          showToast("Source-Linked Memory 저장 완료!");
-        }
-        await renderSettings();
-        return;
-      }
-      if (form.classList.contains("mem-revise-form")) {
-        const memId = form.dataset.memId;
+      if (form.classList.contains("lead-model-form")) {
+        const empId = form.dataset.empId;
         const fd = new FormData(form);
-        await api(`/api/v1/memory/${encodeURIComponent(memId)}/revise`, {
+        const selModel = String(fd.get("default_model_id") || "").trim();
+        const finalModel = selModel === "__custom__" ? String(fd.get("custom_model_id") || "").trim() : selModel;
+        if (!finalModel) {
+          showToast("모델을 골라 주세요.", true);
+          return;
+        }
+        await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
           method: "POST",
           body: JSON.stringify({
-            new_content: fd.get("new_content"),
-            actor: "operator",
-            verification_status: "confirmed",
+            default_provider: fd.get("default_provider"),
+            default_model_id: finalModel,
+            default_reasoning_effort: fd.get("default_reasoning_effort"),
+            actor: "ceo",
           }),
         });
-        showToast("기억 불변 개정 완료!");
+        showToast(`${stName(empId)}의 모델을 바꿨습니다. 다음 회의부터 적용됩니다.`);
         await renderSettings();
         return;
       }
