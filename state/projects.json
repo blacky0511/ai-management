@@ -118,6 +118,8 @@
       "start": "python -m ops.manual_naver --port 18080 (팜 API 18081)",
       "status": "DOWN",
       "path": "C:\\work\\adspower_packet",
+      "dev_repo": "C:\\Users\\앤기브마케팅\\workspace\\adspower_packet",
+      "dev_repo_note": "path는 운영·데이터(portal.db) 위치이고 코드는 2026-11-19 bd9cb01에 멈춰 있다. 개발 저장소는 dev_repo(master 50dc6bf, origin과 일치)이며 운영 사본보다 11커밋 앞선다. 기동 전에 운영 사본 코드 갱신 여부를 먼저 정한다. 확인 2026-12-02 CTO.",
       "health": "http://127.0.0.1:18080/",
       "name": "국비실(폰팜)"
     },
