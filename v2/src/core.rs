@@ -105,6 +105,82 @@ pub fn path_is_allowed(path: &str, allowed_paths: &[String]) -> bool {
     })
 }
 
+/// What kind of event an intervention row records (D-027 step 3).
+pub const INTERVENTION_KINDS: [&str; 3] = [
+    // A reviewer rejected the Worker's result.
+    "rejection",
+    // A person (or the operating agent) had to step in outside the automated flow.
+    "human_intervention",
+    // A defect of the system or the environment that stopped or bent a run.
+    "defect",
+];
+
+/// Lower-cases and checks an intervention issue key: 1-80 chars of a-z, 0-9, `.`, `_`, `-`.
+pub fn normalize_issue_key(raw: &str) -> CoreResult<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    let ok = !key.is_empty()
+        && key.len() <= 80
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(key)
+    } else {
+        Err(CoreError::InvalidState(
+            "issue key must be 1-80 chars of a-z, 0-9, '.', '_' or '-' (e.g. worker.shell_command_refused)"
+                .to_string(),
+        ))
+    }
+}
+
+/// Number of occurrences of one issue key after which it becomes a machine-check candidate.
+pub const MACHINE_CHECK_REPEAT_THRESHOLD: i64 = 2;
+
+#[derive(Debug, Clone)]
+pub struct InterventionInput {
+    pub project_id: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub kind: String,
+    /// Stable dotted key such as `worker.shell_command_refused`; repeats are counted per key.
+    pub issue_key: String,
+    pub reason: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionRecord {
+    pub id: String,
+    pub project_id: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub issue_key: String,
+    pub reason: String,
+    pub actor: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionSummaryRow {
+    pub issue_key: String,
+    pub count: i64,
+    pub kinds: Vec<String>,
+    pub projects: Vec<String>,
+    pub first_at: String,
+    pub last_at: String,
+    /// True once the key repeated `MACHINE_CHECK_REPEAT_THRESHOLD` times: only then does
+    /// D-027 step 3 allow adding a machine check for it.
+    pub machine_check_candidate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterventionSummary {
+    pub total: i64,
+    pub by_kind: Vec<(String, i64)>,
+    pub issues: Vec<InterventionSummaryRow>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GoalRecord {
     pub id: String,
@@ -825,6 +901,32 @@ impl Ledger {
                 verification_commands_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS interventions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT,
+                run_id TEXT,
+                kind TEXT NOT NULL,
+                issue_key TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_interventions_issue
+                ON interventions(issue_key, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS interventions_no_update
+            BEFORE UPDATE ON interventions
+            BEGIN
+                SELECT RAISE(ABORT, 'interventions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS interventions_no_delete
+            BEFORE DELETE ON interventions
+            BEGIN
+                SELECT RAISE(ABORT, 'interventions are append-only');
+            END;
 
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
@@ -2215,6 +2317,162 @@ impl Ledger {
         })
     }
 
+    /// Records a rejection reason, a human intervention or a defect (D-027 step 3).
+    /// Rows are append-only; a correction is a new row.
+    pub fn record_intervention(
+        &mut self,
+        input: InterventionInput,
+    ) -> CoreResult<InterventionRecord> {
+        if self.get_project(&input.project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {}", input.project_id)));
+        }
+        let kind = input.kind.trim().to_ascii_lowercase();
+        if !INTERVENTION_KINDS.contains(&kind.as_str()) {
+            return Err(CoreError::InvalidState(format!(
+                "intervention kind must be one of {}",
+                INTERVENTION_KINDS.join(", ")
+            )));
+        }
+        let issue_key = normalize_issue_key(&input.issue_key)?;
+        let reason = input.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(CoreError::InvalidState(
+                "an intervention needs a reason".to_string(),
+            ));
+        }
+        let actor = input.actor.trim().to_string();
+        if actor.is_empty() {
+            return Err(CoreError::InvalidState(
+                "an intervention needs an actor".to_string(),
+            ));
+        }
+        let task_id = input.task_id.filter(|v| !v.trim().is_empty());
+        let run_id = input.run_id.filter(|v| !v.trim().is_empty());
+        if let Some(task_id) = task_id.as_deref() {
+            let task = self
+                .get_task(task_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+            if task.project_id != input.project_id {
+                return Err(CoreError::InvalidState(
+                    "task belongs to a different project".to_string(),
+                ));
+            }
+        }
+        if let Some(run_id) = run_id.as_deref() {
+            let run = self
+                .get_run(run_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+            if task_id.as_deref().is_some_and(|t| t != run.task_id) {
+                return Err(CoreError::InvalidState(
+                    "run belongs to a different task".to_string(),
+                ));
+            }
+        }
+        let id = new_id();
+        let created_at = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO interventions (id, project_id, task_id, run_id, kind, issue_key, reason, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, input.project_id, task_id, run_id, kind, issue_key, reason, actor, created_at],
+        )?;
+        append_event(
+            &tx,
+            "intervention",
+            &id,
+            task_id.as_deref(),
+            run_id.as_deref(),
+            "intervention_recorded",
+            &actor,
+            json!({ "project_id": input.project_id, "kind": kind, "issue_key": issue_key }),
+        )?;
+        tx.commit()?;
+        Ok(InterventionRecord {
+            id,
+            project_id: input.project_id,
+            task_id,
+            run_id,
+            kind,
+            issue_key,
+            reason,
+            actor,
+            created_at,
+        })
+    }
+
+    pub fn list_interventions(
+        &self,
+        project_id: Option<&str>,
+    ) -> CoreResult<Vec<InterventionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, task_id, run_id, kind, issue_key, reason, actor, created_at FROM interventions \
+             WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([project_id], |row| {
+            Ok(InterventionRecord {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                task_id: row.get(2)?,
+                run_id: row.get(3)?,
+                kind: row.get(4)?,
+                issue_key: row.get(5)?,
+                reason: row.get(6)?,
+                actor: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Counts interventions per issue key and flags the keys that repeated often enough to
+    /// justify a machine check (D-027 step 3: only mistakes seen twice get one).
+    pub fn summarize_interventions(
+        &self,
+        project_id: Option<&str>,
+    ) -> CoreResult<InterventionSummary> {
+        let records = self.list_interventions(project_id)?;
+        let mut by_kind: Vec<(String, i64)> = Vec::new();
+        let mut issues: Vec<InterventionSummaryRow> = Vec::new();
+        for record in &records {
+            match by_kind.iter_mut().find(|(kind, _)| kind == &record.kind) {
+                Some((_, count)) => *count += 1,
+                None => by_kind.push((record.kind.clone(), 1)),
+            }
+            match issues
+                .iter_mut()
+                .find(|row| row.issue_key == record.issue_key)
+            {
+                Some(row) => {
+                    row.count += 1;
+                    if !row.kinds.contains(&record.kind) {
+                        row.kinds.push(record.kind.clone());
+                    }
+                    if !row.projects.contains(&record.project_id) {
+                        row.projects.push(record.project_id.clone());
+                    }
+                    row.last_at = record.created_at.clone();
+                }
+                None => issues.push(InterventionSummaryRow {
+                    issue_key: record.issue_key.clone(),
+                    count: 1,
+                    kinds: vec![record.kind.clone()],
+                    projects: vec![record.project_id.clone()],
+                    first_at: record.created_at.clone(),
+                    last_at: record.created_at.clone(),
+                    machine_check_candidate: false,
+                }),
+            }
+        }
+        for row in &mut issues {
+            row.machine_check_candidate = row.count >= MACHINE_CHECK_REPEAT_THRESHOLD;
+        }
+        issues.sort_by(|a, b| b.count.cmp(&a.count).then(a.issue_key.cmp(&b.issue_key)));
+        Ok(InterventionSummary {
+            total: records.len() as i64,
+            by_kind,
+            issues,
+        })
+    }
+
     pub fn get_project_worker_settings(
         &self,
         project_id: &str,
@@ -2917,6 +3175,84 @@ mod tests {
                 policy_state: "auto_allowed".to_string(),
             })
             .expect("task")
+    }
+
+    fn intervention(project_id: &str, kind: &str, key: &str) -> InterventionInput {
+        InterventionInput {
+            project_id: project_id.to_string(),
+            task_id: None,
+            run_id: None,
+            kind: kind.to_string(),
+            issue_key: key.to_string(),
+            reason: format!("{kind} {key}"),
+            actor: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn interventions_are_validated_counted_per_issue_and_append_only() {
+        let (_directory, mut ledger) = test_ledger();
+        let project = project(&mut ledger);
+
+        assert!(ledger
+            .record_intervention(intervention(&project.id, "complaint", "a.b"))
+            .is_err());
+        assert!(ledger
+            .record_intervention(intervention(&project.id, "defect", "Bad Key!"))
+            .is_err());
+        let mut no_reason = intervention(&project.id, "defect", "a.b");
+        no_reason.reason = "  ".to_string();
+        assert!(ledger.record_intervention(no_reason).is_err());
+        assert!(ledger
+            .record_intervention(intervention("missing-project", "defect", "a.b"))
+            .is_err());
+
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "defect",
+                "Worker.Shell_Command_Refused",
+            ))
+            .expect("first");
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "rejection",
+                "worker.shell_command_refused",
+            ))
+            .expect("second");
+        ledger
+            .record_intervention(intervention(
+                &project.id,
+                "human_intervention",
+                "council.truncated_spec",
+            ))
+            .expect("third");
+
+        let summary = ledger.summarize_interventions(None).expect("summary");
+        assert_eq!(summary.total, 3);
+        let repeated = &summary.issues[0];
+        assert_eq!(repeated.issue_key, "worker.shell_command_refused");
+        assert_eq!(repeated.count, 2);
+        assert!(repeated.machine_check_candidate);
+        assert_eq!(repeated.kinds, vec!["defect", "rejection"]);
+        let once = &summary.issues[1];
+        assert_eq!(once.count, 1);
+        assert!(!once.machine_check_candidate);
+        assert!(ledger
+            .summarize_interventions(Some("other-project"))
+            .expect("filtered")
+            .issues
+            .is_empty());
+
+        assert!(ledger
+            .conn
+            .execute("UPDATE interventions SET reason = 'edited'", [])
+            .is_err());
+        assert!(ledger
+            .conn
+            .execute("DELETE FROM interventions", [])
+            .is_err());
     }
 
     #[test]

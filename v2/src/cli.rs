@@ -2,8 +2,8 @@ use crate::channels::{
     run_telegram_daemon, ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput,
 };
 use crate::core::{
-    ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind, GoalRevisionInput, Ledger,
-    ProjectInput, ReviewInput, RunInput, TaskInput,
+    normalize_issue_key, ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind,
+    GoalRevisionInput, InterventionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
 };
 use crate::council::run_live_council_dry_run;
 use crate::errors::{CoreError, CoreResult};
@@ -99,6 +99,11 @@ pub enum Commands {
     Events {
         #[command(subcommand)]
         command: EventsCommand,
+    },
+    /// Rejection reasons, human interventions and defects, counted per issue key (D-027 step 3).
+    Intervention {
+        #[command(subcommand)]
+        command: InterventionCommand,
     },
     Provider {
         #[command(subcommand)]
@@ -666,6 +671,40 @@ pub struct ReviewCreateArgs {
     pub reviewer: String,
     #[arg(long)]
     pub checked_artifact_hash: Option<String>,
+    /// Why the result was rejected. Required with `--verdict reject`; recorded as a
+    /// `rejection` intervention so repeated rejection reasons can be counted.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Issue key for the rejection (e.g. `worker.out_of_scope_change`). Required with reject.
+    #[arg(long)]
+    pub issue_key: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InterventionCommand {
+    Record(InterventionRecordArgs),
+    List(OptionalProjectIdArgs),
+    Summary(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InterventionRecordArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub task_id: Option<String>,
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// rejection, human_intervention or defect.
+    #[arg(long)]
+    pub kind: String,
+    /// Stable dotted key such as `worker.shell_command_refused`.
+    #[arg(long)]
+    pub issue_key: String,
+    #[arg(long)]
+    pub reason: String,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1158,6 +1197,37 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
         },
         Commands::Review { command } => match command {
             ReviewCommand::Create(args) => {
+                let rejecting = args.verdict.trim().eq_ignore_ascii_case("reject");
+                let rejection = if rejecting {
+                    let reason = args
+                        .reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .ok_or_else(|| {
+                            CoreError::InvalidState(
+                                "--verdict reject needs --reason (D-027 step 3)".to_string(),
+                            )
+                        })?;
+                    let issue_key = args
+                        .issue_key
+                        .clone()
+                        .filter(|k| !k.trim().is_empty())
+                        .ok_or_else(|| {
+                            CoreError::InvalidState(
+                                "--verdict reject needs --issue-key (D-027 step 3)".to_string(),
+                            )
+                        })?;
+                    // Checked before the review is written so a rejection never lands
+                    // without its reason.
+                    let issue_key = normalize_issue_key(&issue_key)?;
+                    Some((reason, issue_key))
+                } else {
+                    None
+                };
+                let run = ledger
+                    .get_run(&args.run_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("run {}", args.run_id)))?;
+                let reviewer = args.reviewer.clone();
                 let record = ledger.create_review(ReviewInput {
                     run_id: args.run_id,
                     artifact_id: args.artifact_id,
@@ -1165,12 +1235,49 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     reviewer: args.reviewer,
                     checked_artifact_hash: args.checked_artifact_hash,
                 })?;
-                print_json(&record)?;
+                let intervention = match rejection {
+                    Some((reason, issue_key)) => {
+                        let task = ledger
+                            .get_task(&run.task_id)?
+                            .ok_or_else(|| CoreError::NotFound(format!("task {}", run.task_id)))?;
+                        Some(ledger.record_intervention(InterventionInput {
+                            project_id: task.project_id,
+                            task_id: Some(run.task_id.clone()),
+                            run_id: Some(run.id.clone()),
+                            kind: "rejection".to_string(),
+                            issue_key,
+                            reason,
+                            actor: reviewer,
+                        })?)
+                    }
+                    None => None,
+                };
+                print_json(&json!({ "review": record, "intervention": intervention }))?;
             }
         },
         Commands::Events { command } => match command {
             EventsCommand::List(args) => {
                 print_json(&ledger.list_events(args.aggregate_id.as_deref(), args.limit)?)?;
+            }
+        },
+        Commands::Intervention { command } => match command {
+            InterventionCommand::Record(args) => {
+                let record = ledger.record_intervention(InterventionInput {
+                    project_id: args.project_id,
+                    task_id: args.task_id,
+                    run_id: args.run_id,
+                    kind: args.kind,
+                    issue_key: args.issue_key,
+                    reason: args.reason,
+                    actor: args.actor,
+                })?;
+                print_json(&record)?;
+            }
+            InterventionCommand::List(args) => {
+                print_json(&ledger.list_interventions(args.project_id.as_deref())?)?;
+            }
+            InterventionCommand::Summary(args) => {
+                print_json(&ledger.summarize_interventions(args.project_id.as_deref())?)?;
             }
         },
         Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),
