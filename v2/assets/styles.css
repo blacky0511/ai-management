@@ -1,21 +1,27 @@
-/* 글꼴: 마루 부리 (네이버 · SIL Open Font License). 화면 전체에 쓴다. */
+/* 글꼴: 페이퍼로지 (The PAPERLOGY Authors · SIL Open Font License 1.1, assets/fonts/Paperlogy-OFL.txt). 화면 전체에 쓴다. */
 @font-face {
-  font-family: "MaruBuri";
+  font-family: "Paperlogy";
   font-weight: 400;
   font-style: normal;
   font-display: swap;
-  src: url("/fonts/MaruBuri-Regular.woff2") format("woff2");
+  src: url("/fonts/Paperlogy-4Regular.ttf") format("truetype");
 }
 @font-face {
-  font-family: "MaruBuri";
-  font-weight: 700;
+  font-family: "Paperlogy";
+  font-weight: 500 600;
   font-style: normal;
   font-display: swap;
-  src: url("/fonts/MaruBuri-Bold.woff2") format("woff2");
+  src: url("/fonts/Paperlogy-6SemiBold.ttf") format("truetype");
 }
-
+@font-face {
+  font-family: "Paperlogy";
+  font-weight: 700 900;
+  font-style: normal;
+  font-display: swap;
+  src: url("/fonts/Paperlogy-7Bold.ttf") format("truetype");
+}
 :root {
-  --font-ui: "MaruBuri", "Noto Serif KR", "Nanum Myeongjo", "Batang", serif;
+  --font-ui: "Paperlogy", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   --topbar-h: 60px;
   --wall-stone: #1b201e;
   --scout-green: #1d3b2c;
@@ -346,7 +352,7 @@ main {
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-ui);
   font-size: 0.82rem;
   word-break: break-all;
 }
@@ -588,7 +594,7 @@ summary.emp-summary:hover {
 
 .emp-summary-sub {
   margin-top: 0.18rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-ui);
   font-size: 0.78rem;
   color: var(--ink-muted);
   word-break: break-all;
@@ -1269,7 +1275,7 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
 .st-fine { font-size: 0.84rem; color: var(--ink-muted); }
 .st-list { margin: 0.2rem 0; padding-left: 1.25rem; }
 .st-list li { margin: 0.2rem 0; }
-.st-files li, .st-sec code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em; word-break: break-all; }
+.st-files li, .st-sec code { font-family: var(--font-ui); font-size: 0.86em; word-break: break-all; }
 .st-sec code { padding: 0.05em 0.35em; background: rgba(90, 62, 40, 0.1); border-radius: 4px; }
 .st-sev { display: inline-block; margin-right: 0.2em; padding: 0 0.5em; font-style: normal; font-size: 0.76rem; font-weight: 700; color: #4b5550; background: #ece6d6; border-radius: 4px; }
 .st-sev-critical, .st-sev-high { color: #fff; background: var(--crimson); }
@@ -1286,7 +1292,7 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
 .st-fold[open] > summary { border-bottom: 1px solid rgba(90, 62, 40, 0.2); }
 .st-fold-body { padding: 0.5rem 0.9rem 0.7rem; font-size: 0.95rem; }
 .st-fold-body h4:first-child { margin-top: 0.2rem; }
-.st-raw { max-height: 24rem; margin: 0; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
+.st-raw { max-height: 24rem; margin: 0; overflow: auto; font-family: var(--font-ui); font-size: 0.78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 
 /* 글 속 그림: 창 폭에 맞춰 보여 주고, 누르면 새 창에서 크게 본다 */
 .st-fig { display: block; margin: 0.5rem 0; }
@@ -1340,7 +1346,7 @@ a.st-fig { cursor: zoom-in; }
 .st-box h4 { margin: 0.85rem 0 0.25rem; font-size: 0.95rem; color: var(--leather); }
 .st-box p { margin: 0.35rem 0; }
 .st-box p.st-lead { margin: 0; }
-.st-box code { padding: 0.05em 0.35em; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em; word-break: break-all; background: rgba(90, 62, 40, 0.1); border-radius: 4px; }
+.st-box code { padding: 0.05em 0.35em; font-family: var(--font-ui); font-size: 0.86em; word-break: break-all; background: rgba(90, 62, 40, 0.1); border-radius: 4px; }
 .st-box .st-rows-inline { margin: 0; padding: 0; }
 .st-facts { margin: 0.7rem 0 0.2rem; padding: 0; list-style: none; }
 .st-facts li { position: relative; margin: 0.3rem 0; padding-left: 1.1em; }
@@ -1748,3 +1754,7 @@ button.st-sign:hover { background: linear-gradient(#63442a, #3a2716); border-col
 .topbar-clock[hidden] { display: none; }
 @media (max-width: 1280px) { .topbar-clock i { display: none; } }
 @media (max-width: 1080px) { .topbar-clock { display: none; } }
+
+/* 단추·입력칸도 같은 글꼴 (브라우저 기본 글꼴로 돌아가지 않게) */
+button, input, select, textarea, dialog { font-family: inherit; }
+

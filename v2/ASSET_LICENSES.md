@@ -5,7 +5,7 @@
 | 자산 경로 | 종류 | 출처 | 라이선스 | 비고 |
 |---|---|---|---|---|
 | `v2/assets/crest.svg` | 조사병단 문장 SVG (방패 테두리 + 겹친 두 날개: 뒤 파랑 · 앞 흰색). 깃발·표지판·머리줄 공용 | `v2/ops/build-crest.py` 로 직접 그린 벡터 (2026-12-03, 대표가 준 시안의 깃발 문장 모양을 따라 다시 그림) | 저장소 내부 전용 · 진격의 거인 조사병단 문장(자유의 날개)을 본뜬 2차 창작물(제3자 IP 포함), 외부 배포 전 권리 확인 필요 | 외부 이미지 파일 미사용. 모양을 고치려면 스크립트의 숫자만 바꿔 다시 실행 |
-| `v2/assets/fonts/MaruBuri-Regular.woff2`, `MaruBuri-Bold.woff2` | 화면 전체 글꼴 (마루 부리 400 · 700) | 네이버 글꼴 공식 배포 주소 `hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/` 에서 받음 (2026-12-03) | SIL Open Font License 1.1 (네이버 · 재배포·내장 허용, 글꼴 단독 판매 금지) | 파일을 그대로 실행 파일에 내장 (`/fonts/*.woff2`). 외부 서버 호출 없음 |
+| `v2/assets/fonts/Paperlogy-4Regular.ttf`, `Paperlogy-6SemiBold.ttf`, `Paperlogy-7Bold.ttf` | 화면 전체 글꼴 (페이퍼로지 400 · 600 · 700, 대표 지시 2026-12-03) | 이 PC에 설치된 글꼴 파일을 그대로 복사 (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`) | SIL Open Font License 1.1 (Copyright 2024 The PAPERLOGY Authors, https://freesentation.blog/paperlogy · 전문 `v2/assets/fonts/Paperlogy-OFL.txt` · 재배포·내장 허용, 글꼴 단독 판매 금지) | 실행 파일에 내장 (`/fonts/*.ttf`). 외부 서버 호출 없음. 이전 글꼴(마루 부리)은 삭제 |
 | `v2/assets/styles.css` | 조사병단 색채 팔레트·반응형·접근성 스타일시트 | 본 저장소 V2 직접 작성 | 저장소 내부 전용 | `prefers-reduced-motion`, `:focus-visible`, 360px 반응형 준수 |
 | `v2/assets/sprites/bg-village.webp` | 병단 마을(대기) 배경 1672x941 | 대표 제공 (2026-12-02), 이미지 생성 AI 산출물 · 생성 도구 미확인 | 저장소 내부 전용 · 진격의 거인 세계관 기반 2차 창작물(제3자 IP 포함), 외부 배포 전 권리 확인 필요 | 원본 PNG를 WebP(q90)로 변환만 함 |
 | `v2/assets/sprites/bg-battle.webp` | 거인 토벌 전장(작업 중) 배경 1672x941 | 위와 같음 | 위와 같음 | 원본 PNG를 WebP(q90)로 변환만 함 |

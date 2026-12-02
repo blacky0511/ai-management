@@ -7,6 +7,25 @@
     dashboard: null,
   };
 
+  // 화면 이어 보기용 저장소 (uiSnap 참고). 이 브라우저에만 남고 서버로는 가지 않는다.
+  const UI_KEY = "v2_ui_state";
+  const UI_VIEWS = ["village", "projects", "roster", "settings"];
+  const ui = (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(UI_KEY) || "{}");
+      return v && typeof v === "object" ? v : {};
+    } catch (_) {
+      return {};
+    }
+  })();
+  if (!ui.drafts || typeof ui.drafts !== "object") ui.drafts = {};
+  function uiSave() {
+    try {
+      localStorage.setItem(UI_KEY, JSON.stringify(ui));
+    } catch (_) {}
+  }
+  if (UI_VIEWS.includes(ui.view)) state.view = ui.view;
+
   const els = {
     projectSelect: document.getElementById("projectSelect"),
     refreshBtn: document.getElementById("refreshBtn"),
@@ -208,8 +227,13 @@
   }
 
   function switchView(nextView) {
-    if (nextView !== "village") stUnmount();
+    if (nextView !== "village") {
+      uiSnap();
+      stUnmount();
+    }
     state.view = nextView;
+    ui.view = nextView;
+    uiSave();
     els.tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.view === nextView)));
     render();
   }
@@ -222,7 +246,7 @@
     { key: "remember", title: "기억해야 할 것", hint: "예: 운영 서버는 매일 새벽 3시에 재시작된다" },
     { key: "avoid", title: "하지 말아야 할 것", hint: "예: 결제 관련 파일은 건드리지 않는다" },
   ];
-  const pj = { open: "", cache: {} };
+  const pj = { open: ui.pjOpen || "", cache: {} };
 
   function pjLines(text) {
     return String(text || "")
@@ -324,6 +348,8 @@
     if (!body) return;
     if (!keep && pj.open === projectId) {
       pj.open = "";
+      ui.pjOpen = "";
+      uiSave();
       body.hidden = true;
       body.closest(".pj-item").classList.remove("is-open");
       return;
@@ -336,6 +362,8 @@
       }
     });
     pj.open = projectId;
+    ui.pjOpen = projectId;
+    uiSave();
     body.hidden = false;
     body.closest(".pj-item").classList.add("is-open");
     body.innerHTML = `<p class="card-meta">불러오는 중...</p>`;
@@ -775,6 +803,15 @@
   });
 
   els.viewHost.addEventListener("input", (e) => {
+    if (e.target.id === "stReorderText") {
+      const key = stDraftKey();
+      if (key) {
+        if (e.target.value.trim()) ui.drafts[key] = e.target.value;
+        else delete ui.drafts[key];
+        uiSave();
+      }
+      return;
+    }
     const pjForm = e.target.closest && e.target.closest("form[data-pj-form]");
     if (pjForm) {
       const fd = new FormData(pjForm);
@@ -3048,6 +3085,7 @@
             submit: `${name}에게 요청하기`,
           }))}
         </div>`;
+      stRestoreDraft();
       if (!m.open) m.showModal();
       return;
     }
@@ -3092,6 +3130,7 @@
         ${ackBtn ? `<button type="button" class="btn ${acked ? "" : "btn-brass"}" data-st="ack" data-job="${esc(j.id)}">${ackBtn}</button>` : ""}
         <button type="button" class="btn btn-quiet" data-st="back">닫기</button>
       </footer>`;
+    stRestoreDraft();
     if (!m.open) m.showModal();
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
@@ -3508,6 +3547,85 @@
     st.last = 0;
   }
 
+  // ---------- 화면 이어 보기 ----------
+  // 페이지가 다시 읽혀도(브라우저가 쉬는 탭을 내렸다 다시 읽음, 새로고침, 서버 재시작) 보던 화면을 그대로 잇는다.
+  // 보던 탭, 마을/전장, 상태창 탭, 열려 있던 창, 쓰던 글, 대원 위치, 펼친 프로젝트를 이 브라우저에 저장한다.
+  function uiSnap() {
+    if (!st.mounted) {
+      uiSave();
+      return;
+    }
+    ui.scene = st.scene;
+    ui.tab = st.tab;
+    ui.tabTouched = st.tabTouched;
+    ui.openJobId = st.openJobId;
+    ui.openEmpId = st.openEmpId;
+    ui.followId = st.followId || "";
+    const pos = {};
+    st.actors.forEach((a, id) => {
+      if (a.loc === "village" && Number.isFinite(a.x) && Number.isFinite(a.y)) pos[id] = [Math.round(a.x * 100) / 100, Math.round(a.y * 100) / 100];
+    });
+    ui.pos = pos;
+    ui.at = Date.now();
+    uiSave();
+  }
+
+  function stNearestNode(x, y) {
+    let best = 0;
+    let bestD = Infinity;
+    ST_NODES.forEach((n, i) => {
+      const d = (n.x - x) ** 2 + (n.y - y) ** 2;
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    });
+    return best;
+  }
+
+  // 마을을 새로 띄운 직후 한 번: 저장해 둔 상태를 되살린다.
+  function stRestoreUi() {
+    if (ui.tab) {
+      st.tab = ui.tab;
+      st.tabTouched = !!ui.tabTouched;
+    }
+    if (ui.followId) st.followId = ui.followId;
+    const pos = ui.pos || {};
+    st.actors.forEach((a, id) => {
+      const p = pos[id];
+      if (!p || a.loc !== "village") return;
+      a.x = p[0];
+      a.y = p[1];
+      a.at = stNearestNode(p[0], p[1]);
+      stApply(a);
+    });
+    if (ui.scene === "battle") stSetScene("battle", true);
+  }
+
+  function stRestoreModal() {
+    if (ui.openJobId && st.jobs.some((j) => j.id === ui.openJobId)) stOpenJob(ui.openJobId);
+    else if (ui.openEmpId && stEmp(ui.openEmpId)) stOpenEmp(ui.openEmpId);
+  }
+
+  function stDraftKey() {
+    return st.openJobId ? `job:${st.openJobId}` : st.openEmpId ? `emp:${st.openEmpId}` : "";
+  }
+
+  // 창을 다시 그릴 때 쓰던 글을 되살린다.
+  function stRestoreDraft() {
+    const box = document.getElementById("stReorderText");
+    const key = stDraftKey();
+    if (box && key && ui.drafts && ui.drafts[key] && !box.value) box.value = ui.drafts[key];
+  }
+
+  window.addEventListener("pagehide", uiSnap);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) uiSnap();
+  });
+  setInterval(() => {
+    if (st.mounted) uiSnap();
+  }, 3000);
+
   async function renderVillage() {
     const alive = st.mounted && st.root && els.viewHost.contains(st.root);
     if (!alive) {
@@ -3515,8 +3633,10 @@
       await stLoad();
       st.jobs = st.realJobs.concat(st.demoJobs);
       stSync(true);
+      stRestoreUi();
       stRenderHud();
       stRenderPanel(true);
+      stRestoreModal();
       st.raf = requestAnimationFrame(stTick);
       st.timer = setInterval(async () => {
         if (!st.mounted || st.loading || document.hidden) return;
@@ -3701,6 +3821,11 @@
         st.acked.add(fromJob.id);
         stSaveAcked();
       }
+      const sentKey = stDraftKey();
+      if (sentKey && ui.drafts[sentKey]) {
+        delete ui.drafts[sentKey];
+        uiSave();
+      }
       st.tab = "given";
       st.tabTouched = true;
       st.sending = false;
@@ -3718,5 +3843,6 @@
     }
   });
 
+  els.tabs.forEach((tab) => tab.setAttribute("aria-selected", String(tab.dataset.view === state.view)));
   render();
 })();

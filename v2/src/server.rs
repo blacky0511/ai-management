@@ -68,8 +68,9 @@ const BG_STAGE_VILLAGE: &[u8] = include_bytes!("../assets/sprites/bg-village.web
 const BG_STAGE_BATTLE: &[u8] = include_bytes!("../assets/sprites/bg-battle.webp");
 const CAST_ATLAS: &[u8] = include_bytes!("../assets/sprites/cast.webp");
 const TITAN_ATLAS: &[u8] = include_bytes!("../assets/sprites/titans.webp");
-const FONT_MARUBURI_REGULAR: &[u8] = include_bytes!("../assets/fonts/MaruBuri-Regular.woff2");
-const FONT_MARUBURI_BOLD: &[u8] = include_bytes!("../assets/fonts/MaruBuri-Bold.woff2");
+const FONT_PAPERLOGY_REGULAR: &[u8] = include_bytes!("../assets/fonts/Paperlogy-4Regular.ttf");
+const FONT_PAPERLOGY_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Paperlogy-6SemiBold.ttf");
+const FONT_PAPERLOGY_BOLD: &[u8] = include_bytes!("../assets/fonts/Paperlogy-7Bold.ttf");
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -681,11 +682,14 @@ pub fn route_request_with_auth(
         ("GET", "/sprites/titans.webp") => {
             return HttpResponse::ok_bytes("image/webp", TITAN_ATLAS);
         }
-        ("GET", "/fonts/MaruBuri-Regular.woff2") => {
-            return HttpResponse::ok_bytes("font/woff2", FONT_MARUBURI_REGULAR);
+        ("GET", "/fonts/Paperlogy-4Regular.ttf") => {
+            return HttpResponse::ok_bytes("font/ttf", FONT_PAPERLOGY_REGULAR);
         }
-        ("GET", "/fonts/MaruBuri-Bold.woff2") => {
-            return HttpResponse::ok_bytes("font/woff2", FONT_MARUBURI_BOLD);
+        ("GET", "/fonts/Paperlogy-6SemiBold.ttf") => {
+            return HttpResponse::ok_bytes("font/ttf", FONT_PAPERLOGY_SEMIBOLD);
+        }
+        ("GET", "/fonts/Paperlogy-7Bold.ttf") => {
+            return HttpResponse::ok_bytes("font/ttf", FONT_PAPERLOGY_BOLD);
         }
         ("GET", "/health") => {
             return HttpResponse::json(200, &json!({ "status": "ok", "service": "v2-core" }));
