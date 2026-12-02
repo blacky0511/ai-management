@@ -1869,6 +1869,11 @@ mod tests {
         );
         assert_eq!(blocked.status, 403);
         assert!(String::from_utf8_lossy(&blocked.body).contains("acknowledge"));
+        // The automatic merge names this refusal for the screen by its words.
+        assert_eq!(
+            crate::autopilot::merge_problem_kind(&String::from_utf8_lossy(&blocked.body)),
+            "weakening"
+        );
 
         let ack_path = format!("/api/v1/runs/{run_id}/acknowledge-weakening");
         let no_actor = route_request(
@@ -1953,6 +1958,10 @@ mod tests {
         assert_eq!(automatic.status, 403);
         assert!(
             String::from_utf8_lossy(&automatic.body).contains("independent review did not pass")
+        );
+        assert_eq!(
+            crate::autopilot::merge_problem_kind(&String::from_utf8_lossy(&automatic.body)),
+            "review_failed"
         );
 
         let mq_app = route_request(

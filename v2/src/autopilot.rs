@@ -121,7 +121,7 @@ pub fn auto_merge_from_env() -> bool {
 }
 
 /// What kind of problem stopped an automatic merge, for the screen.
-fn merge_problem_kind(reason: &str) -> &'static str {
+pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
     if reason.contains("conflicts with") {
         "conflict"
     } else if reason.contains("uncommitted changes") {
@@ -130,6 +130,12 @@ fn merge_problem_kind(reason: &str) -> &'static str {
         "branch_moved"
     } else if reason.contains("auto merge is off") {
         "auto_merge_off"
+    } else if reason.contains("changed existing tests or checks") {
+        // D-031: findings wait for a person's acknowledgement before any approval.
+        "weakening"
+    } else if reason.contains("independent review did not pass") {
+        // D-036: only a person can approve after a review that did not pass.
+        "review_failed"
     } else {
         "other"
     }

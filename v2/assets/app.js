@@ -1408,6 +1408,8 @@
     uncommitted_changes: "프로젝트 폴더에 아직 저장(커밋)하지 않은 변경이 같은 파일에 있어서 합치지 않았습니다. 그 변경을 정리한 뒤 '다시 합병'을 눌러 주세요.",
     branch_moved: "검증이 끝난 뒤 작업 내용이 바뀌어서 합치지 않았습니다. 다시 작업시켜 주세요.",
     auto_merge_off: "자동 합병이 꺼져 있어 대표님 승인을 기다립니다.",
+    weakening: "원래 있던 테스트나 검사를 바꾼 부분이 있어서 자동으로 합치지 않았습니다. 아래 '합병 전에 확인할 것'을 보고, 괜찮으면 이유를 적고 합병해 주세요.",
+    review_failed: "다른 AI가 검수했는데 통과하지 못해서 자동으로 합치지 않았습니다. 아래 검수 의견을 보고 합병하거나 새로 맡겨 주세요.",
     other: "합병하지 못했습니다.",
   };
 
@@ -3122,6 +3124,68 @@
     return out.join("");
   }
 
+  // D-036 다른 AI 검수 결과
+  const ST_IR_SAY = {
+    pass: "통과했습니다",
+    fail: "통과하지 못했습니다",
+    needs_human: "사람이 직접 봐야 한다고 했습니다",
+    unavailable: "검수를 하지 못했습니다 (AI 호출 실패 등). 사람이 직접 봐야 합니다",
+    started: "검수가 끝나지 않았습니다",
+  };
+  // D-031 원래 있던 테스트·검사를 바꾼 종류
+  const ST_WEAK_KO = {
+    test_file_deleted: "테스트 파일을 지웠습니다",
+    test_cases_removed: "테스트 항목 일부를 지웠습니다",
+    test_file_renamed: "테스트 파일 이름이나 위치를 바꿨습니다 (테스트가 안 돌 수 있음)",
+    test_skip_marker_added: "원래 있던 테스트를 건너뛰게 표시했습니다",
+    assertions_changed: "테스트의 기대값(확인하는 내용)을 바꾸거나 지웠습니다",
+    test_data_changed: "테스트용 자료 파일을 바꿨습니다",
+    check_suppression_added: "원래 있던 코드를 검사에서 빼도록 표시했습니다",
+    check_config_changed: "테스트·검사 설정 파일을 바꿨습니다",
+    verification_target_changed: "검증할 때 돌리는 파일을 바꿨습니다",
+    scan_incomplete: "자동 검사가 일부를 읽지 못했습니다. 사람이 직접 봐야 합니다",
+  };
+  const ST_WEAK_JUDGE_KO = { acceptable: "괜찮아 보인다", not_acceptable: "괜찮지 않다", unclear: "판단하기 어렵다" };
+
+  // 합병 전에 확인할 것: 다른 AI의 검수 의견과 원래 있던 테스트·검사를 바꾼 부분.
+  // 약화 확인(acknowledge)은 사람만 할 수 있어서, 이유를 적는 칸을 여기 둔다.
+  function stGateHtml(j, detail) {
+    const cw = detail.check_weakenings || {};
+    const ir = detail.independent_review || {};
+    const weak = cw.findings || [];
+    const rev = ir.latest || null;
+    const showRev = rev && rev.status !== "pass";
+    if (!weak.length && !showRev && !(rev && rev.weakening_summary_ko)) return "";
+    const parts = [];
+    if (rev && (showRev || rev.weakening_summary_ko)) {
+      const who = [stName(rev.reviewer) || rev.reviewer, stAiName(rev.reviewer_provider, rev.reviewer_model)].filter(Boolean).join(" · ");
+      parts.push(`<p><b>다른 AI 검수</b> — ${esc(ST_IR_SAY[rev.status] || rev.status)}${who ? ` <i>(${esc(who)})</i>` : ""}</p>`);
+      if (rev.summary_ko) parts.push(`<p class="st-say">${esc(rev.summary_ko)}</p>`);
+      const fs = rev.findings || [];
+      if (fs.length) {
+        parts.push(`<ul class="st-list">${fs.map((f) => `<li>${f.severity === "blocking" ? "<b>꼭 고칠 것</b>" : "참고"} — ${esc(f.problem_ko || "")}${f.path ? ` <code>${esc(f.path)}</code>` : ""}</li>`).join("")}</ul>`);
+      }
+      if (rev.weakening_summary_ko) {
+        const judge = ST_WEAK_JUDGE_KO[rev.weakening_judgement];
+        parts.push(`<p><b>테스트를 바꾼 부분에 대한 검수 AI의 설명</b>${judge ? ` — ${esc(judge)}` : ""}</p><p class="st-say">${esc(rev.weakening_summary_ko)}</p>`);
+      }
+      if (rev.failure_reason) parts.push(`<p class="st-fine">검수가 멈춘 이유(원문): ${esc(String(rev.failure_reason).slice(0, 300))}</p>`);
+    }
+    if (weak.length) {
+      parts.push(`<p><b>원래 있던 테스트·검사를 바꾼 부분 ${weak.length}곳</b></p>`);
+      parts.push(`<ul class="st-list">${weak.map((w) => `<li>${esc(ST_WEAK_KO[w.kind] || w.kind)}${w.path ? ` — <code>${esc(w.path)}</code>` : ""}</li>`).join("")}</ul>`);
+      parts.push(stFold("자동 검사가 남긴 원문 (영어)", `<ul class="st-list">${weak.map((w) => `<li><code>${esc(w.kind)}</code> ${esc(w.path || "")} — ${esc(w.detail || "")}${(w.evidence || []).length ? `<br><code>${esc((w.evidence || []).join(", ").slice(0, 400))}</code>` : ""}</li>`).join("")}</ul>`));
+      if (cw.acknowledgement) {
+        parts.push(`<p class="st-fine">확인함: ${esc(cw.acknowledgement.actor)} — ${esc(cw.acknowledgement.note || "")}</p>`);
+      } else if (cw.approval_blocked && j.merge && j.merge.status === "needs_ceo") {
+        const saved = (st.ackNotes && st.ackNotes[j.id]) || "";
+        parts.push(`<div class="st-form"><label for="stAckNote">괜찮다고 본 이유 <small>(합병하려면 꼭 적어 주세요. 기록에 남습니다)</small></label>
+          <textarea id="stAckNote" data-job="${esc(j.id)}" placeholder="예: 지운 테스트는 새로 만든 테스트가 같은 내용을 확인합니다.">${esc(saved)}</textarea></div>`);
+      }
+    }
+    return `<div class="st-gate"><h4>합병 전에 확인할 것</h4>${parts.join("")}</div>`;
+  }
+
   function stRenderModal() {
     const m = st.dom.modal;
     if (!m) return;
@@ -3272,8 +3336,11 @@
             ? `<b>검수</b> — ${esc(stJosa(stReviewer(rev.reviewer), "이", "가"))} 확인하고 ${esc(ST_VERDICT_SAY[rev.verdict] || `"${rev.verdict}"로 판정했습니다`)}`
             : `<b>검수</b> — 아직 검수 전입니다`);
         }
+        const ir = detail.independent_review;
+        if (ir && ir.latest) facts.push(`<b>다른 AI 검수</b> — ${esc(ST_IR_SAY[ir.latest.status] || `상태: ${ir.latest.status}`)}`);
         if (mq) facts.push(`<b>실제 반영(병합)</b> — ${esc(ST_MERGE_SAY[mq.status] || `상태: ${mq.status}`)}`);
         html += `<ul class="st-facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>`;
+        html += stGateHtml(j, detail);
         const ai = stAiName(run.resolved_provider, run.resolved_model_id);
         if (ai) more.push(`<p class="st-fine">이 일을 한 AI: ${esc(ai)}${workspace.intended_branch ? ` · 작업 브랜치: ${esc(workspace.intended_branch)}` : ""}</p>`);
       }
@@ -3834,6 +3901,17 @@
         const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
         const q = d.merge_queue_item;
         if (!q) throw new Error("합병 대기열에서 이 작업을 찾지 못했습니다.");
+        const cw = d.check_weakenings || {};
+        if (cw.approval_blocked) {
+          const box = document.getElementById("stAckNote");
+          const note = box ? box.value.trim() : "";
+          if (!note) {
+            if (box) box.focus();
+            throw new Error("원래 있던 테스트·검사를 바꾼 부분이 있습니다. '괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
+          }
+          await api(`/api/v1/runs/${stEnc(j.runId)}/acknowledge-weakening`, { method: "POST", body: JSON.stringify({ actor: "ceo", note }) });
+          if (st.ackNotes) delete st.ackNotes[j.id];
+        }
         await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
         showToast("프로젝트에 합쳤습니다.");
       } else if (act === "resend") {
@@ -3862,6 +3940,12 @@
       btn.disabled = false;
     }
   }
+
+  els.viewHost.addEventListener("input", (e) => {
+    if (e.target.id !== "stAckNote") return;
+    st.ackNotes = st.ackNotes || {};
+    st.ackNotes[e.target.dataset.job] = e.target.value;
+  });
 
   // 첨부 고르기 · 캡쳐 붙여 넣기(Ctrl+V)
   els.viewHost.addEventListener("change", (e) => {

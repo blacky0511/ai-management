@@ -1760,3 +1760,9 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-ai-note { grid-column: 1 / -1; margin: 0; font-size: 0.74rem; color: var(--ink-muted); }
 .st-ai-note b { color: var(--crimson); font-weight: 600; }
 @media (max-width: 900px) { .st-emp { flex-wrap: wrap; } .st-ai { flex: 1 1 100%; grid-template-columns: 1fr 1.6fr 1fr; } }
+/* 합병 전에 확인할 것 (D-031 테스트 약화 · D-036 다른 AI 검수) */
+.st-gate { margin: 0.8rem 0 0.2rem; padding: 0.7rem 0.85rem; border: 1px solid var(--crimson); border-left-width: 4px; border-radius: 8px; background: #fff4ec; }
+.st-gate h4 { margin: 0 0 0.4rem; color: var(--crimson); }
+.st-gate p { margin: 0.35rem 0; }
+.st-gate .st-form { margin-top: 0.6rem; }
+.st-gate .st-form label { display: block; margin-bottom: 0.3rem; font-weight: 600; }
