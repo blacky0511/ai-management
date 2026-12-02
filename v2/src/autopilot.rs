@@ -9,8 +9,12 @@
 //! branch stays a human approval (`merge_queue`). Autopilot only removes the manual button
 //! presses between those steps.
 //!
-//! Jobs run one at a time on a single background thread, so two tasks never spend the
-//! subscription limits at once and never race on the same repository. Each stage is written to
+//! Up to five tasks move at the same time and each employee works on up to three at once (both
+//! set by environment variables). Elvin and Levi never see each other's opinion: the council
+//! gives both the same frozen packet and compares the answers afterwards. Every council call
+//! and every worker is its own CLI process that does one thing, and every worker gets its own
+//! git worktree, which is removed when the Run ends (the verified commit stays on its work
+//! branch for the human merge). Each stage is written to
 //! the task's event stream (`autopilot_*`) so the UI and people can see where a task is and why
 //! it stopped. A job left unfinished when the server stopped is marked `autopilot_stopped` at
 //! the next start instead of being run again on its own.
@@ -24,9 +28,9 @@ use crate::worker::{execute_single_worker_run, ProviderWorkerExecutor, WorkerRun
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const ACTOR: &str = "v2-autopilot";
 
@@ -49,14 +53,18 @@ pub struct AutopilotJob {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AutopilotStatus {
     pub enabled: bool,
-    pub current: Option<CurrentJob>,
+    /// Tasks run at the same time.
+    pub parallel: usize,
+    /// Tasks one employee works on at the same time.
+    pub per_employee: usize,
+    pub running: Vec<CurrentJob>,
     pub queued: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CurrentJob {
     pub task_id: String,
-    /// `council` or `work`.
+    /// `council`, `waiting` (for a free slot of the employee) or `work`.
     pub stage: String,
     pub employee_id: Option<String>,
 }
@@ -255,6 +263,7 @@ pub fn run_job(
     ledger: &mut Ledger,
     job: &AutopilotJob,
     steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
     on_stage: &dyn Fn(&str, Option<&str>),
 ) -> CoreResult<&'static str> {
     let task = ledger
@@ -352,9 +361,13 @@ pub fn run_job(
         }),
     )?;
 
-    // 3. The employee works.
+    // 3. The employee works, once one of their parallel slots is free.
+    on_stage("waiting", Some(&employee.id));
+    let slot = SlotGuard::take(slots, &employee.id);
     on_stage("work", Some(&employee.id));
-    match steps.work(ledger, task_id, &employee, route_assignment) {
+    let outcome = steps.work(ledger, task_id, &employee, route_assignment);
+    drop(slot);
+    match outcome {
         Ok(work) => {
             // Link the Run column only to a Run the ledger holds (the column is a foreign key).
             let run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
@@ -409,13 +422,107 @@ pub fn unfinished_tasks(ledger: &Ledger) -> CoreResult<Vec<(String, String)>> {
         .collect())
 }
 
+// ---- parallel slots per employee ------------------------------------------------------
+
+/// Limits how many tasks one employee works on at the same time.
+pub trait EmployeeSlots {
+    /// Blocks until the employee has a free slot, then takes it.
+    fn acquire(&self, employee_id: &str);
+    fn release(&self, employee_id: &str);
+}
+
+/// Releases the slot even when the worker step panics.
+struct SlotGuard<'a> {
+    slots: &'a dyn EmployeeSlots,
+    employee_id: String,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn take(slots: &'a dyn EmployeeSlots, employee_id: &str) -> Self {
+        slots.acquire(employee_id);
+        Self {
+            slots,
+            employee_id: employee_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slots.release(&self.employee_id);
+    }
+}
+
+/// At most `per_employee` tasks per employee at once; the rest wait their turn.
+pub struct EmployeeLimiter {
+    per_employee: usize,
+    load: Mutex<HashMap<String, usize>>,
+    freed: Condvar,
+}
+
+impl EmployeeLimiter {
+    pub fn new(per_employee: usize) -> Self {
+        Self {
+            per_employee: per_employee.max(1),
+            load: Mutex::new(HashMap::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn load_of(&self, employee_id: &str) -> usize {
+        self.load
+            .lock()
+            .map(|l| l.get(employee_id).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+}
+
+impl EmployeeSlots for EmployeeLimiter {
+    fn acquire(&self, employee_id: &str) {
+        let Ok(mut load) = self.load.lock() else {
+            return;
+        };
+        while load.get(employee_id).copied().unwrap_or(0) >= self.per_employee {
+            load = match self.freed.wait(load) {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+        }
+        *load.entry(employee_id.to_string()).or_insert(0) += 1;
+    }
+
+    fn release(&self, employee_id: &str) {
+        if let Ok(mut load) = self.load.lock() {
+            if let Some(n) = load.get_mut(employee_id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    load.remove(employee_id);
+                }
+            }
+        }
+        self.freed.notify_all();
+    }
+}
+
 // ---- background runner ---------------------------------------------------------------
 
-type RunnerStatus = (Option<CurrentJob>, VecDeque<String>);
+/// Tasks Elvin runs at the same time (council or work).
+pub const DEFAULT_PARALLEL: usize = 5;
+/// Tasks one employee works on at the same time.
+pub const DEFAULT_PER_EMPLOYEE: usize = 3;
+
+#[derive(Default)]
+struct Board {
+    queue: VecDeque<AutopilotJob>,
+    running: Vec<CurrentJob>,
+}
 
 struct Runner {
-    sender: Mutex<mpsc::Sender<AutopilotJob>>,
-    status: Mutex<RunnerStatus>,
+    board: Mutex<Board>,
+    wake: Condvar,
+    limiter: EmployeeLimiter,
+    parallel: usize,
 }
 
 static RUNNER: OnceLock<Runner> = OnceLock::new();
@@ -427,6 +534,12 @@ fn switch_is_on(raw: &str) -> bool {
     )
 }
 
+fn count_from(raw: Option<String>, default: usize, max: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=max).contains(n))
+        .unwrap_or(default)
+}
+
 /// Whether `serve` should start the runner: on unless `V2_AUTOPILOT` is 0/false/off/no.
 pub fn enabled_from_env() -> bool {
     std::env::var("V2_AUTOPILOT")
@@ -434,8 +547,11 @@ pub fn enabled_from_env() -> bool {
         .unwrap_or(true)
 }
 
-/// Starts the single background runner for this process. Unfinished jobs from a previous run
-/// are marked stopped (not run again). Calling it twice keeps the first runner.
+/// Starts the runner for this process: `V2_AUTOPILOT_PARALLEL` threads (default 5) take jobs
+/// from one queue, and each employee works on at most `V2_AUTOPILOT_PER_EMPLOYEE` (default 3)
+/// at once. Every council call and every worker is its own CLI process, so each process does
+/// one thing. Unfinished jobs from a previous run are marked stopped (not run again).
+/// Calling it twice keeps the first runner.
 pub fn start(db_path: PathBuf) -> CoreResult<()> {
     if RUNNER.get().is_some() {
         return Ok(());
@@ -453,43 +569,86 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
     }
     drop(ledger);
 
-    let (sender, receiver) = mpsc::channel::<AutopilotJob>();
+    let parallel = count_from(
+        std::env::var("V2_AUTOPILOT_PARALLEL").ok(),
+        DEFAULT_PARALLEL,
+        16,
+    );
+    let per_employee = count_from(
+        std::env::var("V2_AUTOPILOT_PER_EMPLOYEE").ok(),
+        DEFAULT_PER_EMPLOYEE,
+        8,
+    );
     let runner = Runner {
-        sender: Mutex::new(sender),
-        status: Mutex::new((None, VecDeque::new())),
+        board: Mutex::new(Board::default()),
+        wake: Condvar::new(),
+        limiter: EmployeeLimiter::new(per_employee),
+        parallel,
     };
     if RUNNER.set(runner).is_err() {
         return Ok(());
     }
-    std::thread::Builder::new()
-        .name("v2-autopilot".to_string())
-        .spawn(move || {
-            for job in receiver {
-                set_current(&job.task_id, "council", None);
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut ledger = Ledger::open(&db_path)?;
-                    let result = run_job(&mut ledger, &job, &LiveSteps, &|stage, emp| {
-                        set_current(&job.task_id, stage, emp)
-                    });
-                    if let Err(err) = &result {
-                        stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
-                    }
-                    result
-                }));
-                if outcome.is_err() {
-                    if let Ok(mut ledger) = Ledger::open(&db_path) {
-                        stop_by_task(
-                            &mut ledger,
-                            &job.task_id,
-                            "crash",
-                            "autopilot stopped unexpectedly on this task".to_string(),
-                        );
-                    }
-                }
-                clear_current();
-            }
-        })?;
+    for n in 0..parallel {
+        let db_path = db_path.clone();
+        std::thread::Builder::new()
+            .name(format!("v2-autopilot-{n}"))
+            .spawn(move || runner_loop(&db_path))?;
+    }
     Ok(())
+}
+
+fn runner_loop(db_path: &std::path::Path) {
+    let Some(runner) = RUNNER.get() else {
+        return;
+    };
+    loop {
+        let job = {
+            let Ok(mut board) = runner.board.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = board.queue.pop_front() {
+                    board.running.push(CurrentJob {
+                        task_id: job.task_id.clone(),
+                        stage: "council".to_string(),
+                        employee_id: None,
+                    });
+                    break job;
+                }
+                board = match runner.wake.wait(board) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+            }
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ledger = Ledger::open(db_path)?;
+            let result = run_job(
+                &mut ledger,
+                &job,
+                &LiveSteps,
+                &runner.limiter,
+                &|stage, emp| set_stage(&job.task_id, stage, emp),
+            );
+            if let Err(err) = &result {
+                stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
+            }
+            result
+        }));
+        if outcome.is_err() {
+            if let Ok(mut ledger) = Ledger::open(db_path) {
+                stop_by_task(
+                    &mut ledger,
+                    &job.task_id,
+                    "crash",
+                    "autopilot stopped unexpectedly on this task".to_string(),
+                );
+            }
+        }
+        if let Ok(mut board) = runner.board.lock() {
+            board.running.retain(|r| r.task_id != job.task_id);
+        }
+    }
 }
 
 /// Best-effort stop record when only the task id is at hand.
@@ -501,6 +660,7 @@ fn stop_by_task(ledger: &mut Ledger, task_id: &str, stage: &str, reason: String)
 
 /// Queues a job when the runner is running. Records `autopilot_queued` first so a restart
 /// can tell the job was accepted. Returns false (and records nothing) when autopilot is off.
+/// A task already waiting or moving is refused, so one task never runs twice at once.
 pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
     let Some(runner) = RUNNER.get() else {
         return Ok(false);
@@ -508,6 +668,18 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
     let task = ledger
         .get_task(&job.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
+    let mut board = runner
+        .board
+        .lock()
+        .map_err(|_| CoreError::InvalidState("autopilot queue is unavailable".to_string()))?;
+    if board.queue.iter().any(|j| j.task_id == task.id)
+        || board.running.iter().any(|r| r.task_id == task.id)
+    {
+        return Err(CoreError::InvalidState(format!(
+            "task {} is already with the autopilot",
+            task.id
+        )));
+    }
     record(
         ledger,
         &task.id,
@@ -516,68 +688,50 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
         EVENT_QUEUED,
         json!({ "assign_to": job.assign_to }),
     )?;
-    if let Ok(mut status) = runner.status.lock() {
-        status.1.push_back(job.task_id.clone());
-    }
-    let sent = runner
-        .sender
-        .lock()
-        .map(|s| s.send(job.clone()).is_ok())
-        .unwrap_or(false);
-    if !sent {
-        if let Ok(mut status) = runner.status.lock() {
-            status.1.retain(|t| *t != job.task_id);
-        }
-        stop(
-            ledger,
-            &task.id,
-            &task.project_id,
-            "queue",
-            "the autopilot runner is not accepting work".to_string(),
-        )?;
-    }
-    Ok(sent)
+    board.queue.push_back(job);
+    drop(board);
+    runner.wake.notify_one();
+    Ok(true)
 }
 
 pub fn status() -> AutopilotStatus {
     match RUNNER.get() {
         None => AutopilotStatus {
             enabled: false,
-            current: None,
+            parallel: 0,
+            per_employee: 0,
+            running: Vec::new(),
             queued: Vec::new(),
         },
         Some(runner) => {
-            let (current, queued) = runner
-                .status
+            let (running, queued) = runner
+                .board
                 .lock()
-                .map(|s| (s.0.clone(), s.1.iter().cloned().collect()))
+                .map(|b| {
+                    (
+                        b.running.clone(),
+                        b.queue.iter().map(|j| j.task_id.clone()).collect(),
+                    )
+                })
                 .unwrap_or_default();
             AutopilotStatus {
                 enabled: true,
-                current,
+                parallel: runner.parallel,
+                per_employee: runner.limiter.per_employee,
+                running,
                 queued,
             }
         }
     }
 }
 
-fn set_current(task_id: &str, stage: &str, employee_id: Option<&str>) {
+fn set_stage(task_id: &str, stage: &str, employee_id: Option<&str>) {
     if let Some(runner) = RUNNER.get() {
-        if let Ok(mut status) = runner.status.lock() {
-            status.1.retain(|t| t != task_id);
-            status.0 = Some(CurrentJob {
-                task_id: task_id.to_string(),
-                stage: stage.to_string(),
-                employee_id: employee_id.map(str::to_string),
-            });
-        }
-    }
-}
-
-fn clear_current() {
-    if let Some(runner) = RUNNER.get() {
-        if let Ok(mut status) = runner.status.lock() {
-            status.0 = None;
+        if let Ok(mut board) = runner.board.lock() {
+            if let Some(entry) = board.running.iter_mut().find(|r| r.task_id == task_id) {
+                entry.stage = stage.to_string();
+                entry.employee_id = employee_id.map(str::to_string);
+            }
         }
     }
 }
@@ -589,6 +743,63 @@ mod tests {
     use crate::isolation::ProjectAssignmentInput;
     use std::cell::RefCell;
     use tempfile::tempdir;
+
+    /// No per-employee limit.
+    struct Unlimited;
+
+    impl EmployeeSlots for Unlimited {
+        fn acquire(&self, _: &str) {}
+        fn release(&self, _: &str) {}
+    }
+
+    #[test]
+    fn an_employee_works_on_at_most_their_limit_and_the_next_waits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let limiter = Arc::new(EmployeeLimiter::new(3));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..7 {
+            let (limiter, peak) = (Arc::clone(&limiter), Arc::clone(&peak));
+            handles.push(std::thread::spawn(move || {
+                let _slot = SlotGuard::take(limiter.as_ref(), "jean");
+                peak.fetch_max(limiter.load_of("jean"), Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+            }));
+        }
+        // Another employee is not held up by jean's queue.
+        {
+            let _other = SlotGuard::take(limiter.as_ref(), "sasha");
+            assert_eq!(limiter.load_of("sasha"), 1);
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert_eq!(limiter.load_of("jean"), 0);
+    }
+
+    #[test]
+    fn a_panicking_worker_still_gives_its_slot_back() {
+        let limiter = EmployeeLimiter::new(1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = SlotGuard::take(&limiter, "jean");
+            panic!("worker blew up");
+        }));
+        assert!(result.is_err());
+        assert_eq!(limiter.load_of("jean"), 0);
+    }
+
+    #[test]
+    fn parallel_counts_come_from_the_environment_within_bounds() {
+        assert_eq!(count_from(None, 5, 16), 5);
+        assert_eq!(count_from(Some("8".to_string()), 5, 16), 8);
+        assert_eq!(count_from(Some("0".to_string()), 5, 16), 5);
+        assert_eq!(count_from(Some("99".to_string()), 3, 8), 3);
+        assert_eq!(count_from(Some("x".to_string()), 3, 8), 3);
+    }
 
     /// Fixture council (no models) and a worker that only reports who it was given.
     struct FakeSteps {
@@ -740,11 +951,17 @@ mod tests {
         assign(&mut ledger, "jean", None);
         let steps = FakeSteps::new(FixtureMode::Agree);
         let stages = RefCell::new(Vec::new());
-        let last = run_job(&mut ledger, &job(&task_id, None), &steps, &|s, e| {
-            stages
-                .borrow_mut()
-                .push((s.to_string(), e.map(str::to_string)))
-        })
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+        )
         .expect("job");
         assert_eq!(last, EVENT_FINISHED);
         assert_eq!(
@@ -755,6 +972,7 @@ mod tests {
             *stages.borrow(),
             vec![
                 ("council".to_string(), None),
+                ("waiting".to_string(), Some("jean".to_string())),
                 ("work".to_string(), Some("jean".to_string()))
             ]
         );
@@ -778,7 +996,14 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps = FakeSteps::new(FixtureMode::Disagree);
-        let last = run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job");
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
         assert_eq!(last, EVENT_FINISHED);
         assert_eq!(steps.worked.borrow().len(), 1);
     }
@@ -788,7 +1013,14 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps = FakeSteps::new(FixtureMode::Unresolved);
-        let last = run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job");
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
         assert_eq!(last, EVENT_STOPPED);
         assert!(steps.worked.borrow().is_empty());
         assert_eq!(last_detail(&ledger, &task_id)["stage"], "council");
@@ -798,7 +1030,14 @@ mod tests {
     fn no_assigned_employee_stops_with_a_reason() {
         let (_dir, mut ledger, task_id) = setup();
         let steps = FakeSteps::new(FixtureMode::Agree);
-        let last = run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job");
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
         assert_eq!(last, EVENT_STOPPED);
         assert!(steps.worked.borrow().is_empty());
         let stopped = last_detail(&ledger, &task_id);
@@ -814,7 +1053,14 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", Some("gemini-cli"));
         let steps = FakeSteps::new(FixtureMode::Agree);
-        run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job");
+        run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
         assert_eq!(
             *steps.worked.borrow(),
             vec![("jean".to_string(), "gemini-cli".to_string())]
@@ -830,6 +1076,7 @@ mod tests {
             &mut ledger,
             &job(&task_id, Some("sasha")),
             &steps,
+            &Unlimited,
             &|_, _| {},
         )
         .expect("job");
@@ -853,7 +1100,14 @@ mod tests {
         let mut steps = FakeSteps::new(FixtureMode::Agree);
         steps.work_error = Some("text-only".to_string());
         assert_eq!(
-            run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job"),
+            run_job(
+                &mut ledger,
+                &job(&task_id, None),
+                &steps,
+                &Unlimited,
+                &|_, _| {}
+            )
+            .expect("job"),
             EVENT_STOPPED
         );
         assert_eq!(last_detail(&ledger, &task_id)["stage"], "work");
@@ -865,6 +1119,7 @@ mod tests {
                 &mut ledger,
                 &job(&task_id, Some("nobody")),
                 &steps,
+                &Unlimited,
                 &|_, _| {}
             )
             .expect("job"),
@@ -887,7 +1142,14 @@ mod tests {
         let task_id = new_task(&mut ledger, "Needs approval", "approval_pending");
         let steps = FakeSteps::new(FixtureMode::Agree);
         assert_eq!(
-            run_job(&mut ledger, &job(&task_id, None), &steps, &|_, _| {}).expect("job"),
+            run_job(
+                &mut ledger,
+                &job(&task_id, None),
+                &steps,
+                &Unlimited,
+                &|_, _| {}
+            )
+            .expect("job"),
             EVENT_STOPPED
         );
         assert!(steps.worked.borrow().is_empty());
