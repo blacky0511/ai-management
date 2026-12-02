@@ -832,7 +832,8 @@
         const allowEmpty = modelSel.dataset.allowEmpty === "1";
         const provider = e.target.value;
         const firstModel = !allowEmpty && PROVIDER_MODELS[provider]?.[0]?.id ? PROVIDER_MODELS[provider][0].id : "";
-        modelSel.innerHTML = modelOptionsHtml(provider, firstModel, allowEmpty);
+        const html = modelOptionsHtml(provider, firstModel, allowEmpty);
+        modelSel.innerHTML = modelSel.dataset.short === "1" ? stShortModelOptions(html) : html;
       }
       if (customInput) {
         customInput.style.display = "none";
@@ -3044,13 +3045,30 @@
   }
 
   // 대원 창의 AI 고르기: AI 종류 · 모델 · 생각 깊이. 바꾸는 즉시 저장되고 다음 일부터 적용된다.
+  // AI 이름은 짧게: 회사 이름만 (대표 지시 2026-12-03 "CLAUDE, GPT, GEMINI, DEEPSEEK 이런 식으로").
+  const ST_AI_KINDS = [
+    ["claude-cli", "CLAUDE"],
+    ["openai-codex", "GPT"],
+    ["gemini-cli", "GEMINI"],
+    ["inferhub", "DEEPSEEK"],
+  ];
+  function stAiKindOptions(selected) {
+    const list = ST_AI_KINDS.slice();
+    if (selected && !list.some(([v]) => v === selected)) list.push([selected, selected]);
+    return list.map(([v, k]) => `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(k)}</option>`).join("");
+  }
+  // 모델 이름의 괄호 설명("(최신 플래그십 · …)")을 떼어 짧게 보인다.
+  function stShortModelOptions(html) {
+    return html.replace(/(<option[^>]*>)([^<]*?)\s*\([^<]*\)(<\/option>)/g, (m, a, label, c) => (label.trim() ? `${a}${label.trim()}${c}` : m));
+  }
+
   function stAiForm(emp) {
     const textOnly = emp.default_provider === "inferhub" && !["elvin", "levi", "hange"].includes(emp.id);
     return `<form class="st-ai emp-ai-form" data-emp-id="${esc(emp.id)}" onsubmit="return false">
       <label class="st-ai-field"><span>AI</span>
-        <select name="default_provider" class="js-provider-select">${providerOptionsHtml(emp.default_provider)}</select></label>
+        <select name="default_provider" class="js-provider-select">${stAiKindOptions(emp.default_provider)}</select></label>
       <label class="st-ai-field st-ai-model"><span>모델</span>
-        <select name="default_model_id" class="js-model-select">${modelOptionsHtml(emp.default_provider, emp.default_model_id)}</select>
+        <select name="default_model_id" class="js-model-select" data-short="1">${stShortModelOptions(modelOptionsHtml(emp.default_provider, emp.default_model_id))}</select>
         <input name="custom_model_id" class="custom-model-input" placeholder="모델 이름을 적고 Enter" style="display:none;"></label>
       <label class="st-ai-field"><span>생각 깊이</span>
         <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${emp.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></label>
@@ -3145,8 +3163,7 @@
           ${closeBtn}
         </header>
         <div class="st-modal-body">
-          <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p></div>
-          ${stAiForm(emp)}
+          <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p>${stAiForm(emp)}</div>
           ${order}
           ${sec(isChief ? 2 : 1, "맡은 일", `${mine.length}건`, jobsHtml)}
           ${isChief ? "" : sec(2, `${esc(name)}에게 일 요청하기`, `보고는 ${esc(stName(ST_CHIEF))}이 합니다`, stOpinionForm({
