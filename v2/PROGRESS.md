@@ -16,6 +16,7 @@
 - **D-027 1단계 (2026-12-02, 실행함·`blocked`·결정 대기)**: 저장소 복제본 + 로그인만 둔 전용 `CODEX_HOME`으로 실제 Codex 워커 1회 실행 → 900초 시간 초과, 변경 0건, 원본 불변. Windows 샌드박스가 꺼진 상태에서 셸 명령이 전부 거부되고 모델이 멈췄다. 격리 구멍 3개(저장소 `AGENTS.md` 유입, 계정 앱 도구 60개, 개인 skill)를 확인했고 앞의 둘은 V2 전용 설정으로 막힌다. 셸 샌드박스는 관리자 1회 설정(`elevated`)이 필요해 대표 결정 대기. 상세: `DECISIONS.md` D-027 7항.
 - **D-027 1단계 Claude CLI 워커 통과 (2026-12-02)**: 작업 폴더가 8.3 짧은 이름 경로라 Claude가 편집을 못 하던 문제를 고친 뒤(`worktree_base_dir`), 전용 `CLAUDE_CONFIG_DIR`로 실제 Claude 워커 1회 실행 → 82초, cargo 4단계 통과, 보존 커밋 1건, `ready_for_human_merge`. `worker execute --executor provider` 추가. `cargo test --locked` **153 passed; 0 failed**, fmt·clippy PASS. 실제 모델이 워커로 코드를 고쳐 검증까지 통과한 첫 사례다(연습 저장소). 미배포. 상세: D-027 8항.
 - **D-027 1단계 Codex 재시도 (2026-12-02, `blocked`)**: 전용 폴더 `%USERPROFILE%\.v2-worker\codex-home`(별도 로그인)에서 샌드박스는 관리자 승인 없이 켜졌다(안 쓰기 허용·밖 쓰기 차단). 그러나 이 PC의 `codex-cli 0.171.0-alpha.13.2`는 `codex exec`에서 셸 도구가 샌드박스·설정과 무관하게 응답 없이 멈춘다(4가지 조건 재현). 코딩 워커 기본값은 Claude CLI로 하고, Codex 워커는 다른 CLI 빌드 검증 후 재개한다. 상세: D-027 9항.
+- **D-027 1단계 마무리 (2026-12-02, PASS: Claude·Gemini)**: 코어가 워커 실행 동안 저장소 지시·에이전트 설정 파일(`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/` 등)을 치우고 기록 전에 되돌린다(세 CLI 공통). Gemini 워커 인자 수정(`accept-edits`가 실제 적용되게) + `V2_GEMINI_HOME` 전용 홈. 워커 지시문에 "셸 명령 금지, 검증은 코어". 연습 저장소에서 Claude·Gemini 워커 각 1회 통과(헌장 미유입 확인, cargo 4단계 통과, 보존 커밋 1건씩). `cargo test --locked` **156 passed; 0 failed**. 남은 것: Claude 전용 폴더 별도 로그인, 운영 바이너리 교체. 상세: D-027 10항.
 
 ---
 

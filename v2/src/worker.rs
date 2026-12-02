@@ -264,6 +264,9 @@ pub fn build_worker_prompts(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY files under v2/**. Never commit, push, or merge main: leave your edits \
          uncommitted in the working tree and the core will verify and record them. \
+         Use only your file read, search and edit tools. Do not run shell commands (no build, \
+         test, format or git commands): they are refused in this mode, and the core runs \
+         formatting, build, tests and lints itself after you finish. \
          Return a brief summary of edits.",
         context.employee_id, context.worktree_id
     );
@@ -636,7 +639,25 @@ fn execute_single_worker_run_with_gate(
         council_decision_json,
     };
 
-    let exec_output = match executor.execute(&worktree_path, &exec_context) {
+    // Repository instruction and agent-config files (AGENTS.md, CLAUDE.md, .claude/, ...) are
+    // written for people or other agents working in that repository, not for this Worker. The
+    // coding CLIs load them automatically, so they are removed for the duration of the Worker
+    // and restored from the base commit before anything is recorded (D-027 step 1).
+    let (execute_result, restore_result) = match hide_agent_instruction_files(&worktree_path) {
+        Ok(hidden) => {
+            let result = executor.execute(&worktree_path, &exec_context);
+            let restored = restore_agent_instruction_files(&worktree_path, &base_commit, &hidden);
+            (result, restored)
+        }
+        Err(err) => (
+            Err(WorkerFailure::Blocked(format!(
+                "could not hide repository agent instruction files before the worker ran: {err}"
+            ))),
+            Ok(()),
+        ),
+    };
+
+    let exec_output = match execute_result {
         Ok(output) => output,
         Err(failure) => {
             let (terminal_state, raw_reason) = match failure {
@@ -713,6 +734,16 @@ fn execute_single_worker_run_with_gate(
                 reason,
             ));
         }};
+    }
+
+    if let Err(err) = restore_result {
+        stop_run!(
+            "blocked",
+            format!("could not restore repository agent instruction files after the worker: {err}"),
+            Vec::new(),
+            None,
+            Vec::new()
+        );
     }
 
     // The Worker must leave its edits uncommitted on the Run branch. Only the core records the
@@ -1359,6 +1390,81 @@ fn preserve_run_commit(
     Ok(commit)
 }
 
+/// File names the coding CLIs (Codex, Claude Code, Gemini/agy, Cursor) read as instructions or
+/// project configuration. Matched on the file name, case-insensitively, at any depth.
+const AGENT_INSTRUCTION_FILE_NAMES: &[&str] = &[
+    "AGENTS.md",
+    "AGENT.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".mcp.json",
+];
+
+/// Directories whose tracked files configure those CLIs (settings, permissions, hooks, skills,
+/// rules). Every tracked file below such a directory, at any depth, is hidden.
+const AGENT_CONFIG_DIR_NAMES: &[&str] = &[".claude", ".codex", ".gemini", ".agents", ".cursor"];
+
+fn is_agent_instruction_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return false;
+    };
+    AGENT_INSTRUCTION_FILE_NAMES
+        .iter()
+        .any(|name| file_name.eq_ignore_ascii_case(name))
+        || dirs.iter().any(|dir| {
+            AGENT_CONFIG_DIR_NAMES
+                .iter()
+                .any(|name| dir.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Removes the tracked agent instruction/config files from the worktree and returns their
+/// repository paths. They come back with `restore_agent_instruction_files`.
+fn hide_agent_instruction_files(worktree_path: &Path) -> CoreResult<Vec<String>> {
+    let listing = run_git(worktree_path, &["ls-files", "-z"])?;
+    let hidden: Vec<String> = listing
+        .split('\0')
+        .filter(|path| !path.is_empty() && is_agent_instruction_path(path))
+        .map(str::to_string)
+        .collect();
+    for path in &hidden {
+        let full = worktree_path.join(path);
+        if full.is_file() {
+            fs::remove_file(&full)?;
+        }
+        // Drop directories that became empty so a bare `.claude/` is not left behind.
+        let mut parent = full.parent();
+        while let Some(dir) = parent {
+            if dir == worktree_path || fs::remove_dir(dir).is_err() {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+    Ok(hidden)
+}
+
+/// Puts the hidden files back exactly as they are in the base commit, in both the index and
+/// the working tree, so they never show up as a Worker change.
+fn restore_agent_instruction_files(
+    worktree_path: &Path,
+    base_commit: &str,
+    hidden: &[String],
+) -> CoreResult<()> {
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    let source = format!("--source={base_commit}");
+    let mut args: Vec<&str> = vec!["restore", source.as_str(), "--staged", "--worktree", "--"];
+    args.extend(hidden.iter().map(String::as_str));
+    run_git(worktree_path, &args)?;
+    Ok(())
+}
+
 /// Directory that holds Worker worktrees: the system temp directory, written in its full
 /// long form. On Windows `%TEMP%` is often an 8.3 short name (`C:\Users\ABCDEF~1\...`);
 /// Claude Code treats such paths as suspicious and refuses to read or write inside them, so a
@@ -1798,6 +1904,111 @@ mod tests {
         let mut req = WorkerRunRequest::for_task(task_id);
         req.run_cargo_checks = false;
         req
+    }
+
+    #[test]
+    fn agent_instruction_paths_are_recognised_at_any_depth() {
+        for path in [
+            "AGENTS.md",
+            "v2/CLAUDE.md",
+            "sub/claude.local.md",
+            "GEMINI.md",
+            ".mcp.json",
+            ".claude/settings.json",
+            "apps/web/.codex/config.toml",
+            ".gemini/rules/x.md",
+            ".agents/skills/a/SKILL.md",
+        ] {
+            assert!(is_agent_instruction_path(path), "{path} should be hidden");
+        }
+        for path in [
+            "v2/src/worker.rs",
+            "README.md",
+            "docs/agents.md.bak",
+            "claude/notes.md",
+            "src/codex.rs",
+        ] {
+            assert!(!is_agent_instruction_path(path), "{path} should stay");
+        }
+    }
+
+    /// Records whether the repository instruction files were visible while it ran, then edits
+    /// the in-scope file like a normal Worker.
+    struct InstructionProbeWorker {
+        saw_instruction_files: std::sync::Mutex<Vec<String>>,
+    }
+    impl WorkerExecutor for InstructionProbeWorker {
+        fn execute(
+            &self,
+            worktree_dir: &Path,
+            context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            let mut seen = self.saw_instruction_files.lock().expect("lock");
+            for path in [
+                "AGENTS.md",
+                "CLAUDE.md",
+                "v2/GEMINI.md",
+                ".claude/settings.json",
+                ".claude",
+            ] {
+                if worktree_dir.join(path).exists() {
+                    seen.push(path.to_string());
+                }
+            }
+            drop(seen);
+            ProviderContractTestWorker.execute(worktree_dir, context)
+        }
+    }
+
+    #[test]
+    fn repository_agent_instruction_files_are_hidden_from_the_worker_and_never_recorded() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(
+            repo.join("AGENTS.md"),
+            "# HQ charter\nread STATUS.md first\n",
+        )
+        .expect("w");
+        fs::write(repo.join("CLAUDE.md"), "# claude rules\n").expect("w");
+        fs::write(repo.join("v2/GEMINI.md"), "# gemini rules\n").expect("w");
+        fs::create_dir_all(repo.join(".claude")).expect("dir");
+        fs::write(
+            repo.join(".claude/settings.json"),
+            "{\"permissions\":{\"allow\":[\"Bash\"]}}",
+        )
+        .expect("w");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "add agent instruction files"]).expect("commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        let worker = InstructionProbeWorker {
+            saw_instruction_files: std::sync::Mutex::new(Vec::new()),
+        };
+        let report = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&task_id),
+            &worker,
+            &PassingTestGate,
+        )
+        .expect("run");
+
+        assert!(
+            worker
+                .saw_instruction_files
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "worker saw {:?}",
+            worker.saw_instruction_files.lock().expect("lock")
+        );
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert_eq!(report.changed_files, vec!["v2/src/providers/mod.rs"]);
+        let range = format!("{}^..{}", report.branch_name, report.branch_name);
+        let touched = run_git(&repo, &["diff", "--name-only", &range]).expect("diff");
+        assert_eq!(touched.trim(), "v2/src/providers/mod.rs");
+        // The repository itself still has every file.
+        assert!(repo.join("AGENTS.md").is_file());
+        assert!(repo.join(".claude/settings.json").is_file());
     }
 
     #[test]
@@ -2412,6 +2623,8 @@ mod tests {
         let (system_prompt, user_prompt) = build_worker_prompts(&context, "");
 
         assert!(system_prompt.contains("Never commit"));
+        // Headless CLIs refuse shell commands; agy then ends the turn with an empty answer.
+        assert!(system_prompt.contains("Do not run shell commands"));
         assert!(user_prompt.contains("Task title: 로그인 버튼 추가"));
         assert!(user_prompt.contains("Goal objective: 사용자가 로그인할 수 있다"));
         assert!(user_prompt.contains("- 버튼을 누르면 로그인 화면이 보인다"));

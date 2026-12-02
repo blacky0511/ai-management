@@ -360,21 +360,35 @@ pub fn build_cli_args_for_command(
             let base = command_basename(command).to_ascii_lowercase();
             if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
                 let resolved_model = compose_agy_model_id(model_id, reasoning_effort);
-                let mode = match execution_mode {
-                    ExecutionMode::WorkerExecution => "accept-edits",
-                    ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => "plan",
-                };
-                return vec![
+                // agy ignores `--mode` while `--disable-slash-commands` is set (it warns
+                // "--mode plan has no effect while slash command expansion is disabled").
+                // Measured 2026-12-02 (agy 1.5.21, D-027 step 1):
+                // - Council: `--disable-slash-commands` stays. The mode is ignored, but headless
+                //   print mode auto-denies write_file and command, so the review stays read-only.
+                // - Worker: `--mode accept-edits` must take effect, otherwise every edit is
+                //   auto-denied and the Worker cannot change anything. Shell commands are still
+                //   auto-denied in headless mode; the core runs verification itself.
+                let mut args = vec![
                     "-p".to_string(),
                     prompt.to_string(),
                     "--output-format".to_string(),
                     "json".to_string(),
                     "--model".to_string(),
                     resolved_model,
-                    "--mode".to_string(),
-                    mode.to_string(),
-                    "--disable-slash-commands".to_string(),
                 ];
+                match execution_mode {
+                    ExecutionMode::WorkerExecution => {
+                        args.extend(["--mode".to_string(), "accept-edits".to_string()]);
+                    }
+                    ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => {
+                        args.extend([
+                            "--mode".to_string(),
+                            "plan".to_string(),
+                            "--disable-slash-commands".to_string(),
+                        ]);
+                    }
+                }
+                return args;
             }
             let mut args = vec![
                 "-p".to_string(),
@@ -546,7 +560,23 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
                 }
             }
         }
+        if self.config.kind == SubscriptionCliKind::Gemini {
+            apply_gemini_home_override(&mut env, first_env(&[GEMINI_HOME_ENV]).as_deref());
+        }
         env
+    }
+}
+
+/// agy (and the Gemini CLI) read their settings, GEMINI.md, MCP servers and plugins from
+/// `%USERPROFILE%\.gemini` and offer no config-dir variable. When `V2_GEMINI_HOME` is set the
+/// child sees that directory as its profile instead. Sign-in still works: agy keeps it outside
+/// the profile (measured 2026-12-02, agy 1.5.21, D-027 step 1).
+pub const GEMINI_HOME_ENV: &str = "V2_GEMINI_HOME";
+
+fn apply_gemini_home_override(env: &mut HashMap<String, String>, home: Option<&str>) {
+    if let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) {
+        env.insert("USERPROFILE".to_string(), home.to_string());
+        env.insert("HOME".to_string(), home.to_string());
     }
 }
 
@@ -1048,10 +1078,33 @@ mod tests {
             Some("xhigh"),
         );
         assert!(agy_worker.contains(&"accept-edits".to_string()));
+        // With slash commands disabled agy ignores --mode and denies every edit.
+        assert!(!agy_worker.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy_council.contains(&"--disable-slash-commands".to_string()));
         assert!(agy_worker.contains(&"gemini-4-carbon-high".to_string()));
         assert_eq!(
             compose_agy_model_id("gemini-4-neon-medium", Some("high")),
             "gemini-4-neon-medium"
         );
+    }
+
+    #[test]
+    fn gemini_home_override_replaces_the_profile_only_when_set() {
+        let mut env = HashMap::from([
+            ("USERPROFILE".to_string(), r"C:\Users\me".to_string()),
+            ("HOME".to_string(), r"C:\Users\me".to_string()),
+            (
+                "LOCALAPPDATA".to_string(),
+                r"C:\Users\me\AppData\Local".to_string(),
+            ),
+        ]);
+        apply_gemini_home_override(&mut env, Some("  "));
+        assert_eq!(env["USERPROFILE"], r"C:\Users\me");
+        apply_gemini_home_override(&mut env, None);
+        assert_eq!(env["HOME"], r"C:\Users\me");
+        apply_gemini_home_override(&mut env, Some(r"C:\v2\gemini-home"));
+        assert_eq!(env["USERPROFILE"], r"C:\v2\gemini-home");
+        assert_eq!(env["HOME"], r"C:\v2\gemini-home");
+        assert_eq!(env["LOCALAPPDATA"], r"C:\Users\me\AppData\Local");
     }
 }

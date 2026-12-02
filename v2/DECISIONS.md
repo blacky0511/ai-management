@@ -215,6 +215,14 @@ Gate B-2.1 live regression 및 Gate C 최소 단일 Worker Run 구현 과정에�
    - 원인 분리(확인함): 같은 명령을 `codex sandbox`로 직접 돌리면 즉시 끝난다. 그러나 `codex exec`에서 모델이 셸 도구를 쓰면 ① V2 전용 폴더 + elevated ② `unified_exec`·`code_mode_host` 끔 ③ `danger-full-access`(샌드박스 없음) ④ 개인 기본 폴더 모두 120~150초 안에 응답 없이 멈춘다. 셸을 쓰지 않는 질문(`pong`)은 정상이다. 즉 이 PC의 `codex-cli 0.171.0-alpha.13.2`(앱 내장판)에서 비대화형 부모 프로세스로 `codex exec`를 띄우면 셸 도구가 돌아오지 않는다. 설정·샌드박스 문제가 아니다.
    - 결정: 당분간 코딩 워커 기본값은 Claude CLI다. Codex 워커는 다른 Codex CLI 빌드(npm `0.172.0` 등)를 별도로 검증한 뒤 다시 붙인다. Codex는 원탁회의(셸 없음) 역할을 그대로 유지한다.
    - 남은 구멍(공통): 워커 샌드박스가 개인 자격 증명 파일을 읽을 수 있다(Codex 실측). Claude는 작업 폴더 밖 읽기를 거부했다(8항 첫 실행 기록).
+10. **1단계 마무리 (2026-12-02): 저장소 지시 파일 차단 + Gemini 워커 통과**
+   - 저장소 지시 파일 차단(코어, 세 CLI 공통, `src/worker.rs`): 워커 실행 직전에 추적 중인 `AGENTS.md`·`AGENT.md`·`CLAUDE.md`·`CLAUDE.local.md`·`GEMINI.md`·`.cursorrules`·`.windsurfrules`·`.mcp.json`과 `.claude/`·`.codex/`·`.gemini/`·`.agents/`·`.cursor/` 아래 파일을 작업 폴더에서 지운다(깊이 무관, 대소문자 무시). 워커가 끝나면 기록 전에 기준 커밋에서 그대로 되돌린다(`git restore --source=<base> --staged --worktree`). 되돌리기에 실패하면 `blocked`다. 이 파일들은 그 저장소에서 일하는 사람·다른 에이전트용이고, 워커 지시는 코어가 과제·Goal·원탁회의 결정으로 직접 준다. 프로젝트 규칙이 워커에게 필요하면 2단계에서 Goal 제약으로 넘기는 방식을 정한다.
+   - CLI별 대안을 먼저 시험했다(표식 단어 시험): Claude는 `--settings '{"claudeMdExcludes":[...]}'`로 막히고(`CLAUDE.md`가 없으면 `AGENTS.md`를 읽는다), `--bare`는 구독 로그인을 못 쓴다. agy는 지시 파일을 끄는 설정이 없고 모르는 설정 키를 거부한다. 그래서 코어 방식으로 통일했다.
+   - Gemini 인자 수정(`src/providers/cli_agents.rs`): agy는 `--disable-slash-commands`가 있으면 `--mode`를 무시한다. 실측: 원탁회의 인자(`plan` + 비활성화)는 화면 없는 실행의 기본 거부 덕에 쓰기가 막혀 그대로 둔다. 워커 인자에서는 비활성화를 빼서 `accept-edits`가 적용되게 했다(전에는 모든 편집이 자동 거부돼 Gemini 워커가 아무것도 못 고쳤다). 명령 실행은 여전히 자동 거부된다.
+   - `V2_GEMINI_HOME`: 설정되면 agy 자식 프로세스의 `USERPROFILE`/`HOME`을 그 폴더로 바꿔 개인 `~/.gemini`(GEMINI.md, MCP, 플러그인)를 읽지 않게 한다. 로그인은 프로필 밖에 있어 그대로 된다(실측). 전용 폴더: `%USERPROFILE%\.v2-worker\gemini-home`.
+   - 워커 지시문: "파일 읽기·검색·편집 도구만 쓰고 셸 명령(빌드·테스트·포맷·git)은 실행하지 말라, 검증은 코어가 한다"를 추가했다. agy는 명령이 거부되면 대화를 오류로 끝내 빈 응답을 돌려줬다(Run `ad27de74`: 편집은 했지만 `failed`).
+   - 결과(연습 저장소, 루트에 총괄 헌장 `AGENTS.md` 있음): Claude Run(`d4c1282` 보존) — 워커가 "작업 폴더에 지시 파일 없음"이라고 보고, cargo 4단계 통과. Gemini Run(`fc78488` 보존, 51초) — 대화 기록에 헌장 내용 0건, cargo 4단계 통과. 두 커밋 모두 `v2/src/worker.rs` 테스트 추가만 담고 기준 브랜치 불변. `cargo test --locked` 156 passed.
+   - 남은 것: ① Claude 워커 전용 폴더는 아직 로그인 사본으로만 시험했다. 상시 운영 전에 전용 폴더에 별도 로그인이 필요하다(사본은 토큰 갱신 때 원본 로그인과 충돌할 수 있다). ② agy는 응답에 모델 이름을 주지 않아 모델 식별이 `unobserved`다. ③ Codex 워커는 9항대로 보류. ④ 운영 바이너리 교체는 하지 않았다.
    - 추가 관찰: PowerShell처럼 stdin을 열어 둔 채 `codex exec`를 부르면 "Reading additional input from stdin"에서 멈춘다. 코어는 `Stdio::null()`이라 해당 없다.
 
 
