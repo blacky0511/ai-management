@@ -1645,18 +1645,16 @@
     if (want === "battle") {
       if (a.loc === "village" && !a.leaving) {
         if (stNeedsBrief(a)) {
-          // 총괄이 와서 지시할 때까지 그 자리에서 기다린다.
-          if (!a.task) {
-            a.task = { kind: "await-brief", t: 0 };
-            a.trip = null;
-            a.path = [];
-            a.mode = "idle";
-            a.vel = 0;
-            a.rest = false;
-            a.hold = 99;
-            st.briefQ.push(a.id);
+          // 총괄은 걸어가지 않고 제자리에서 말풍선으로 지시한다. 일이 여러 개여도 대원들이 기다리지 않고 바로 출발한다
+          // (예전에는 총괄이 한 명씩 찾아가 지시해서, 일이 많으면 마지막 대원이 한참 뒤에 전장에 나왔다).
+          st.briefed.add(a.job.id);
+          const c = stChiefHome();
+          if (c) stSay(c, stShortName(a.emp), stPlainTitle(a.job), 2.4);
+          stSay(a, "", "출정합니다!", 1.8);
+          if (a.task && a.task.kind === "await-brief") {
+            a.task = null;
+            a.hold = 0;
           }
-          return;
         }
         if (a.task) return; // 보고를 마친 뒤에 출발한다
         a.trip = null;
@@ -2486,6 +2484,7 @@
       }
       const want = a.job ? "battle" : "village";
       if (initial || ST_REDUCED || !a.loc) stPlace(a, want);
+      else if (want === "battle" && a.loc === "village" && st.scene === "battle" && !a.task) stDeployNow(a);
       else stRoute(a, want);
       stPaintActor(a);
       stApply(a);
@@ -2570,8 +2569,22 @@
     }
   }
 
+  // 전장을 보고 있을 때 출정하는 대원은 마을 길을 걷지 않고 바로 전장에 나타난다 (거인만 서 있는 시간이 없게).
+  function stDeployNow(a) {
+    if (a.job) st.briefed.add(a.job.id);
+    a.trip = null;
+    a.leaving = false;
+    stPlace(a, "battle");
+    stApply(a);
+  }
+
   function stSetScene(scene, keepFollow) {
     st.scene = scene;
+    if (scene === "battle") {
+      st.actors.forEach((a) => {
+        if (a.job && a.job.status === "working" && a.loc === "village" && !a.task) stDeployNow(a);
+      });
+    }
     if (!keepFollow) st.followId = "";
     st.dom.village.classList.toggle("is-on", scene === "village");
     st.dom.battle.classList.toggle("is-on", scene === "battle");
