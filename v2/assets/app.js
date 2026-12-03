@@ -1031,95 +1031,191 @@
   const ST_RUN_WORKING = ["queued", "running"];
   const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed", "reverted"];
   const ST_ACK_KEY = "v2_stage_acked_jobs";
-  // 마을 길 지도 (배경 bg-village.webp 기준, 단위 %). 0번이 원정 출정 게이트.
+  // 마을 길 지도 (배경 bg-village.webp 트로스트구 성벽 내부 시가지 기준, 단위 %). 0번이 성벽 밖 원정 출정 길.
   const ST_NODES = [
-    { x: 48.3, y: 30.5 }, // 0 게이트
-    { x: 48.3, y: 44 }, // 1 게이트 앞길
-    { x: 48.3, y: 53 }, // 2 광장 북
-    { x: 48.2, y: 63.5, plaza: true }, // 3 광장
-    { x: 33.5, y: 64 }, // 4 광장 서
-    { x: 63, y: 64 }, // 5 광장 동
-    { x: 48.3, y: 72.5 }, // 6 광장 남
-    { x: 26.5, y: 46 }, // 7 원정 계획 텐트 앞
-    { x: 73.5, y: 46.5 }, // 8 지휘 본부 앞
-    { x: 28, y: 72 }, // 9 문서 정리 텐트 앞
-    { x: 29.5, y: 88 }, // 10 보급 텐트 앞
-    { x: 69.5, y: 71.5 }, // 11 실험실 앞
-    { x: 66.5, y: 88.5 }, // 12 기억 저장 앞
-    { x: 72.5, y: 58 }, // 13 코드 개발 텐트 앞
-    { x: 26.5, y: 58 }, // 14 리서치 텐트 앞
+    { x: 49.8, y: 23.5 }, // 0 성벽 밖 출정 숲길 (성문 아치 통과 지점)
+    { x: 49.8, y: 35.8 }, // 1 성문 입구 돌길
+    { x: 49.8, y: 48.2 }, // 2 광장 북쪽 중심 돌길 (보초와 원탁 한가운데 여유 통로)
+    { x: 49.8, y: 59.5, plaza: true }, // 3 중앙 원탁 중심
+    { x: 33.8, y: 57.5 }, // 4 광장 서쪽 돌길
+    { x: 66.0, y: 57.5 }, // 5 광장 동쪽 돌길
+    { x: 49.8, y: 75.6 }, // 6 광장 남쪽 돌길
+    { x: 38.2, y: 49.0 }, // 7 북서쪽 돌길
+    { x: 69.2, y: 51.8 }, // 8 북동쪽 본부 앞 돌길
+    { x: 41.2, y: 76.0 }, // 9 남서쪽 광장 돌길
+    { x: 32.8, y: 75.2 }, // 10 남서쪽 보급 마당 입구
+    { x: 58.6, y: 76.0 }, // 11 남동쪽 광장 돌길
+    { x: 70.8, y: 74.8 }, // 12 남동쪽 공방·서고 앞 돌길
+    { x: 71.5, y: 58.0 }, // 13 동쪽 공방 위 돌길
+    { x: 33.8, y: 52.2 }, // 14 서북쪽 마차 옆 돌길
+    { x: 41.8, y: 49.0 }, // 15 광장 북서 둘레 돌길
+    { x: 58.0, y: 49.0 }, // 16 광장 북동 둘레 돌길
+    { x: 33.8, y: 68.2 }, // 17 광장 남서 둘레 돌길
+    { x: 66.0, y: 68.2 }, // 18 광장 남동 둘레 돌길
   ];
-  // 광장 한가운데(3번, 꽃밭)는 지나가지 않고 둘레로 돈다.
-  const ST_LINKS = [[0, 1], [1, 2], [2, 4], [2, 5], [4, 6], [5, 6], [4, 7], [5, 8], [4, 14], [14, 7], [4, 9], [9, 10], [5, 13], [13, 8], [5, 11], [11, 12]];
+  // 가구·벤치·책상·마차·서 있는 대원 자리를 피해서 순수 돌바닥 길로만 이어지는 연결망
+  const ST_LINKS = [[0, 1], [1, 2], [2, 15], [15, 14], [14, 4], [4, 17], [17, 9], [9, 6], [2, 16], [16, 5], [5, 18], [18, 11], [11, 6], [15, 7], [17, 10], [10, 9], [16, 8], [8, 13], [13, 5], [18, 12], [12, 11]];
   // 대원마다 정해진 자기 자리. 평소에는 여기 머물고, 가끔 산책만 다녀온다. n = 가까운 길 지점.
   // 움직임 규칙(자기 자리·한두 걸음 옮기기·산책·마주치면 인사)은 agent-village 의 주민 움직임을 옮긴 것이다.
   //   https://github.com/kangCCCC/agent-village (MIT License, Copyright (c) 2026 강C)
   // 위아래 줄이 겹쳐 이름표를 가리지 않게 좌우로 엇갈려 놓았다.
-  // 대원별 자리. 마을 전체에 넓게 흩어 놓고, 몇 명씩은 모여 있게 했다 (대표 요청 2026-12-02).
+  // 대원별 자리. 중앙 원탁에는 지휘부 3인(한지·엘빈·리바이)이 앉고, 나머지 대원은 벤치·성문·공방·계단에 개성 있게 배치 (2026-12-03).
+  const ST_TABLE_CHAIRS = new Set(["elvin", "levi", "hange"]);
+  const ST_NO_SLEEP = new Set(["elvin", "levi", "hange", "mikasa", "miche", "annie", "petra", "eld", "moblit"]);
+  const ST_SLEEPY = new Set(["sasha", "connie", "jean", "reiner"]);
+  const ST_CHAT_LINES = {
+    levi: ["홍차 식기 전에 끝내라.", "먼지 한 톨도 남기지 마라."],
+    hange: ["새 거인 실험 기록 봤어?!", "오늘 실험 재료 상태가 아주 좋아!"],
+    elvin: ["출정 준비 이상 없나.", "전원 위치에서 대기하라."],
+    mikasa: ["머플러가 따뜻해… 장비 점검 완료.", "언제든 출격할 준비는 돼 있어."],
+    eren: ["오늘 원정도 반드시 해낸다!", "성벽 너머로 나아가자!"],
+    armin: ["벽외 지도를 다시 대조해 봤어.", "이 경로가 훨씬 안전할 거야."],
+    sasha: ["장교님 창고에서 빌려온 고기예요… 헤헤!", "고기다!! 이 뼈다귀 고기 최고예요!"],
+    connie: ["이 구역 순찰은 코니 님께 맡겨!", "내 입체기동 장치 손질 끝!"],
+    jean: ["출정 명부 점검 이상 무!", "내 지휘 실력을 보여 주지!"],
+    petra: ["따뜻한 홍차 한잔 드세요.", "리바이반 출격 준비 완료입니다."],
+    oluo: ["흥, 병장님처럼 홍차를— 컥!(혀 깨묾)", "신병 녀석들, 나를 본받으라고!"],
+    eld: ["작전 구역 지형 확인해 뒀어.", "바람 방향이 아주 괜찮군."],
+    moblit: ["연구 일지 정리가 끝이 없군…", "스케치북 여분을 더 챙겨야겠어!"],
+    miche: ["…킁. 이상 냄새 없음. 평온하군.", "성문 바깥 동향 이상 무."],
+    ymir: ["오늘 날씨는 꽤 쓸만하네.", "방해하는 녀석은 안 봐준다."],
+    historia: ["다들 무사히 돌아오면 좋겠어.", "꽃이 예쁘게 피었네!"],
+    annie: ["…내 구역 점검은 끝났어.", "소란스러운 건 질색이야."],
+    reiner: ["무거운 보급품은 나한테 맡겨!", "든든하게 쉬어 두자고."],
+    bertholdt: ["보급 상자 수량 다 맞췄어…", "오늘 바람이 꽤 시원하네."],
+  };
+  const ST_DEPLOY_LINES = {
+    sasha: "고기 먹고 힘내서 출정합니다!!",
+    mikasa: "내가 처리하겠어. 출정합니다!",
+    eren: "한 마리도 남기지 않겠어! 출정!!",
+    armin: "작전 경로대로 움직이겠습니다!",
+    levi: "지체 없이 정리하고 오지.",
+    hange: "거인 연구… 아니 토벌하러 다녀올게!",
+    jean: "내 지휘를 똑똑히 봐 두라고! 출정!",
+    connie: "천재 코니 님 출격합니다!!",
+    reiner: "돌파구는 내가 연다! 출정!",
+    bertholdt: "최선을 다하고 오겠습니다!",
+    annie: "…빠르게 끝내고 올게.",
+    miche: "냄새를 추적한다. 출정!",
+    petra: "리바이반, 다녀오겠습니다!",
+    oluo: "내 활약을 기대하라고! 출정!",
+    eld: "작전대로 신속히 복귀하겠다.",
+    moblit: "기록 도구 챙겨서 출정합니다!",
+    ymir: "금방 해치우고 돌아오지!",
+    historia: "모두를 위해 다녀오겠습니다!",
+  };
+  const ST_PATROL = new Set(["miche", "jean", "eren", "connie", "armin"]); // 순찰 당번만 가끔 1명씩 천천히 산책한다
+  const ST_BENCH_SITTERS = new Set(["mikasa", "sasha"]);
+  // 평소에는 기본 자세(a초)를 차분히 유지하고, 가끔 짧게(b초) 포인트 동작만 보여 주어 소품이 깜빡거리지 않게 한다.
+  const ST_HABIT_SPEC = {
+    sasha: { a: 5.4, b: 1.7, anim: "munch", icon: "🍖" },
+    levi: { a: 8.5, b: 1.8, anim: "calm", icon: "♨" },
+    hange: { a: 6.8, b: 1.6, anim: "calm", icon: "💡" },
+    elvin: { a: 8.8, b: 2.3, anim: "calm", icon: "📜" },
+    mikasa: { a: 8.2, b: 2.0, anim: "calm", icon: "🧣" },
+    armin: { a: 7.6, b: 1.9, anim: "calm", icon: "📘" },
+    eren: { a: 8.8, b: 2.0, anim: "calm", icon: "🔥" },
+    jean: { a: 8.0, b: 1.8, anim: "calm", icon: "📋" },
+    petra: { a: 8.2, b: 2.0, anim: "calm", icon: "♨" },
+    oluo: { a: 9.0, b: 1.4, anim: "wince", icon: "💥" },
+    eld: { a: 8.4, b: 2.3, anim: "calm", icon: "🗺" },
+    moblit: { a: 6.2, b: 1.8, anim: "scribble", icon: "💦" },
+    miche: { a: 8.6, b: 2.0, anim: "calm", icon: "👃" },
+    ymir: { a: 8.2, b: 1.8, anim: "calm", icon: "✨" },
+    historia: { a: 7.6, b: 2.1, anim: "calm", icon: "✿" },
+    annie: { a: 9.5, b: 1.7, anim: "calm", icon: "🥊" },
+    reiner: { a: 8.2, b: 1.8, anim: "calm", icon: "🍺" },
+    bertholdt: { a: 8.6, b: 1.8, anim: "calm", icon: "📦" },
+    connie: { a: 7.2, b: 2.1, anim: "calm", icon: "🔭" },
+  };
+  const ST_QUIRK_ICONS = {
+    sasha: "🍖",
+    levi: "♨",
+    hange: "💡",
+    elvin: "📜",
+    moblit: "💦",
+    miche: "👃",
+    historia: "✿",
+    mikasa: "🧣",
+    armin: "📘",
+    eren: "🔥",
+    jean: "📋",
+    petra: "♨",
+    oluo: "💥",
+    eld: "🗺",
+    ymir: "✨",
+    annie: "🥊",
+    reiner: "🍺",
+    bertholdt: "📦",
+    connie: "🔭",
+  };
+  const ST_WAR_FRONT = { x: 50.0, y: 69.2, n: 6 }; // 중앙 전략 원탁 정면 브리핑·보고 위치
+  // 산책 길목을 막거나 책상·화롯불·말뚝에 겹치지 않는 실제 건물 앞·벤치·계단 생활 위치
   const ST_HOME_BY_ID = {
-    levi: { x: 37.5, y: 58.5, n: 4 }, // 광장 북서
-    jean: { x: 42.5, y: 53, n: 2 }, // 게시판 앞
-    eld: { x: 34, y: 49.5, n: 7 }, // 왼쪽 위 텐트 앞
-    petra: { x: 27.5, y: 62, n: 14 }, // 망원경 옆
-    oluo: { x: 33.5, y: 65.5, n: 4 }, // 광장 서쪽
-    miche: { x: 60.5, y: 43.5, n: 1 }, // 게이트 오른쪽 풀밭 (울타리를 피해서)
-    eren: { x: 64, y: 52.5, n: 5 }, // 에렌·미카사·아르민: 본부 앞 풀밭에 모여 있다
-    mikasa: { x: 68, y: 54, n: 13 },
-    armin: { x: 72, y: 52.5, n: 13 },
-    ymir: { x: 75.5, y: 44, n: 8 }, // 유미르·히스토리아: 본부 계단 앞
-    historia: { x: 79.5, y: 44.5, n: 8 },
-    hange: { x: 67.5, y: 70.5, n: 11 }, // 한지·모블릿: 오른쪽 아래 텐트 앞
-    moblit: { x: 63.5, y: 72.5, n: 5 },
-    sasha: { x: 65.5, y: 88.5, n: 12 }, // 사샤·코니: 연못 오른쪽
-    connie: { x: 69.5, y: 90, n: 12 },
-    annie: { x: 23.5, y: 88, n: 10 }, // 애니·라이너·베르톨트: 왼쪽 아래 길목
-    reiner: { x: 27, y: 90, n: 10 },
-    bertholdt: { x: 30.5, y: 87.5, n: 10 },
+    hange: { x: 41.7, y: 60.5, n: 15 }, // 중앙 전략 원탁 왼쪽 의자
+    levi: { x: 58.3, y: 60.5, n: 16 }, // 중앙 전략 원탁 오른쪽 의자
+    eld: { x: 36.2, y: 47.6, n: 7 }, // 작전 지도 처마 앞 돌바닥
+    jean: { x: 43.8, y: 43.2, n: 2 }, // 성문 왼쪽 보초 (화롯불 앞 돌바닥)
+    miche: { x: 56.0, y: 43.2, n: 2 }, // 성문 오른쪽 보초
+    moblit: { x: 65.8, y: 46.8, n: 8 }, // 북동쪽 망원경·문서 아치 앞
+    ymir: { x: 75.8, y: 47.8, n: 8 }, // 본부 돌계단 아래참
+    historia: { x: 82.8, y: 45.2, n: 8 }, // 본부 돌계단 위참
+    oluo: { x: 28.8, y: 53.0, n: 14 }, // 서북쪽 마차 옆 돌바닥
+    petra: { x: 27.8, y: 61.8, n: 4 }, // 서쪽 건물 앞 돌바닥 (도로 바깥)
+    annie: { x: 23.5, y: 68.8, n: 17 }, // 서남쪽 창고 아치 기둥 옆
+    reiner: { x: 29.2, y: 79.2, n: 10 }, // 남서쪽 보급 마당 (말뚝 오른쪽)
+    bertholdt: { x: 35.8, y: 79.4, n: 10 }, // 라이너 옆 보급 상자 정리
+    mikasa: { x: 38.6, y: 73.6, n: 17 }, // 왼쪽 나무 벤치 (빨간 책 독서)
+    eren: { x: 53.8, y: 79.4, n: 6 }, // 남쪽 수문 돌다리 앞 광장
+    sasha: { x: 61.4, y: 73.6, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
+    connie: { x: 66.8, y: 78.6, n: 12 }, // 남동쪽 광장 (사샤 단짝 거리)
+    armin: { x: 74.8, y: 64.2, n: 13 }, // 동쪽 연구 공방 책상 앞
   };
   // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
   const ST_HOMES = [
-    { x: 48.3, y: 46, n: 1 }, // 게이트 길
-    { x: 39, y: 70.5, n: 4 }, // 광장 남서
-    { x: 57.5, y: 70.5, n: 5 }, // 광장 남동
-    { x: 48.3, y: 75, n: 6 }, // 광장 남쪽 계단 아래
-    { x: 30, y: 76, n: 9 },
-    { x: 61, y: 45, n: 1 },
-    { x: 73, y: 61, n: 13 },
-    { x: 70, y: 79, n: 11 },
+    { x: 49.8, y: 42.5, n: 1 },
+    { x: 78.5, y: 63.5, n: 11 },
+    { x: 77.0, y: 76.5, n: 12 },
+    { x: 18.5, y: 58.0, n: 14 },
+    { x: 43.0, y: 78.5, n: 6 },
+    { x: 56.5, y: 78.5, n: 6 },
+    { x: 64.5, y: 54.0, n: 16 },
+    { x: 36.5, y: 52.0, n: 15 },
   ];
   const ST_GATE = ST_NODES[0];
   const ST_CHIEF = "elvin"; // 지시를 전하고 보고를 받는 총괄
   // 마을에 세우지 않는 직원: 시험용 미배정 직원 (대표 지시 2026-12-02). 원장과 상태창의 작업 기록에는 그대로 남는다.
   const ST_HIDDEN = new Set(["unassigned-dev"]);
-  const ST_POST = { x: 57.5, y: 57.5, n: 2 }; // 총괄의 자리: 광장 북동쪽 포장길
-  // 화면에 꼭 보여야 하는 범위(배경 그림 기준 %): 대원이 서는 곳과 게이트. 이 범위가 화면에 꽉 차게 확대한다.
-  const ST_FOCUS = { x0: 15, x1: 85, y0: 20, y1: 97 };
+  const ST_POST = { x: 50.0, y: 56.2, n: 2 }; // 총괄(엘빈)의 자리: 중앙 전략 원탁 상석 의자
+  // 화면에 꼭 보여야 하는 범위(배경 그림 기준 %): 마을은 상단 성벽·성벽 밖 출정 게이트 간판(y=0~91%)까지 전부 보이게 하고, 전장은 거대수의 숲 구도를 유지한다.
+  const ST_FOCUS = { x0: 0, x1: 100, y0: 0, y1: 91 };
+  const ST_FOCUS_BATTLE = { x0: 15, x1: 85, y0: 20, y1: 97 };
   const ST_CELL = { w: 320, h: 240 };
   // 캐릭터 아틀라스 가로 칸 순서 (ops/build-cast-atlas.py 의 POSES 와 같아야 한다)
-  const ST_POSES = ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"];
+  const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"];
   // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
   // CAST-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
   const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "hange", "historia", "jean", "levi", "miche", "mikasa", "moblit", "oluo", "petra", "reiner", "sasha", "ymir"];
   const ST_CAST_POSES = {
-    "annie": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "armin": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "bertholdt": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "connie": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "eld": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "elvin": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "eren": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "hange": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "historia": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "jean": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "levi": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "miche": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "mikasa": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "moblit": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "oluo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "petra": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "reiner": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "sasha": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "ymir": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "annie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "armin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "bertholdt": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "connie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "eld": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
   };
   // CAST-ATLAS:END
   // 거인 그림 수(titans.webp 가로 칸 수). 0이면 임시 실루엣을 쓴다.
@@ -1231,23 +1327,74 @@
     return out;
   }
 
-  // 산책 갈 곳: 광장 둘레(가운데 꽃밭은 피한다) 또는 게이트 앞길.
-  function stStrollPoint() {
-    if (Math.random() < 0.65) {
+  const ST_STROLL_SPOTS = [
+    { x: 49.8, y: 36.2, n: 1 }, // 성문 안쪽 돌길 마당
+    { x: 49.8, y: 45.2, n: 2 }, // 광장 북쪽 중심
+    { x: 41.2, y: 48.2, n: 15 }, // 광장 북서 돌길
+    { x: 58.8, y: 48.2, n: 16 }, // 광장 북동 돌길
+    { x: 33.8, y: 57.5, n: 4 }, // 광장 서쪽 돌길
+    { x: 66.2, y: 57.5, n: 5 }, // 광장 동쪽 돌길
+    { x: 33.8, y: 68.2, n: 17 }, // 광장 남서 돌길
+    { x: 66.0, y: 68.2, n: 18 }, // 광장 남동 돌길
+    { x: 49.8, y: 75.6, n: 6 }, // 광장 남쪽 돌길
+    { x: 70.8, y: 74.8, n: 12 }, // 남동쪽 서고 앞 돌길
+  ];
+
+  // 다른 대원이나 가구·벤치·원탁과 겹치지 않는 깨끗한 돌바닥인지 확인한다.
+  function stIsSpotFree(x, y, self) {
+    if (x < 30.0 || x > 74.5 || y < 34.5 || y > 78.5) return false;
+    if (y < 43.5 && (x < 45.8 || x > 53.8)) return false; // 성문 통로 밖 북쪽 화롯불·건물 차단
+    if (Math.hypot((x - 50.0) / 9.2, (y - 61.5) / 6.4) < 1) return false; // 중앙 원탁 차단
+    if (Math.abs(x - 38.6) < 5.2 && Math.abs(y - 72.6) < 3.6) return false; // 왼쪽 벤치 차단
+    if (Math.abs(x - 61.4) < 5.2 && Math.abs(y - 72.6) < 3.6) return false; // 오른쪽 벤치 차단
+    for (const o of st.actors.values()) {
+      if (o === self || o.loc !== "village") continue;
+      if (Math.hypot((o.x - x) / 5.8, (o.y - y) / 9.2) < 1) return false;
+      const last = o.path && o.path.length ? o.path[o.path.length - 1] : null;
+      if (last && Math.hypot((last.x - x) / 5.8, (last.y - y) / 9.2) < 1) return false;
+    }
+    return true;
+  }
+
+  function stActiveStrollers() {
+    let n = 0;
+    st.actors.forEach((o) => {
+      if (o.loc === "village" && o.trip) n += 1;
+    });
+    return n;
+  }
+
+  function stVillageWalkers() {
+    let n = 0;
+    st.actors.forEach((o) => {
+      if (o.loc === "village" && o.mode === "walk") n += 1;
+    });
+    return n;
+  }
+
+  function stPickFreeStroll(self) {
+    const order = ST_STROLL_SPOTS.slice().sort(() => Math.random() - 0.5);
+    for (const base of order) {
+      const cand = { x: base.x + stRand(-1.1, 1.1), y: base.y + stRand(-0.8, 0.8), n: base.n };
+      if (Math.hypot((cand.x - self.x) * 16, (cand.y - self.y) * 9) < 95) continue;
+      if (stIsSpotFree(cand.x, cand.y, self)) return cand;
+    }
+    for (let attempt = 0; attempt < 16; attempt += 1) {
       const ang = stRand(0, 6.283);
-      const r = stRand(0.8, 0.94);
-      const p = { x: 48.1 + Math.cos(ang) * 15 * r, y: 63.8 + Math.sin(ang) * 9.6 * r, n: 2 };
+      const r = stRand(0.92, 1.15);
+      const cand = { x: 49.8 + Math.cos(ang) * 20.5 * r, y: 60.5 + Math.sin(ang) * 15.5 * r, n: 2 };
+      if (Math.hypot((cand.x - self.x) * 16, (cand.y - self.y) * 9) < 85) continue;
       let best = 1e9;
-      [2, 4, 5, 6].forEach((k) => {
-        const d = Math.hypot((ST_NODES[k].x - p.x) * 16, (ST_NODES[k].y - p.y) * 9);
+      [1, 2, 4, 5, 6, 9, 11, 12, 13, 14, 15, 16, 17, 18].forEach((k) => {
+        const d = Math.hypot((ST_NODES[k].x - cand.x) * 16, (ST_NODES[k].y - cand.y) * 9);
         if (d < best) {
           best = d;
-          p.n = k;
+          cand.n = k;
         }
       });
-      return p;
+      if (stIsSpotFree(cand.x, cand.y, self)) return cand;
     }
-    return { x: 48.3 + stRand(-1.4, 1.4), y: stRand(43.5, 50), n: 1 };
+    return null;
   }
 
   function stAssignHome(a) {
@@ -1274,21 +1421,28 @@
   // 마주치면 인사: 쉬는 대원 둘이 가까워지면 서로 마주 보고 손을 든다 (같은 짝은 1분에 한 번).
   function stCanGreet(a) {
     // 지시·보고하러 가는 중(hurry)이거나 보고를 기다리는 중(expectT)에는 인사하느라 멈추지 않는다.
-    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0;
+    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.stuckJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0;
   }
 
   function stTryGreet(a) {
-    if (a.trip && a.trip.phase === "go") return; // 산책 나가는 길에는 그냥 지나간다
+    // 길 한복판에서 멈춰 서면 뒤따라오는 대원들이 겹쳐 쌓이므로, 걷는 도중에는 멈추지 않고 적당한 거리(62~88)에서 말풍선만 띄운다.
+    if (a.trip && a.trip.phase === "go") return;
     for (const o of st.actors.values()) {
       if (o === a || !stCanGreet(o)) continue;
-      if (Math.hypot((o.x - a.x) * 16, (o.y - a.y) * 9) > 50) continue;
+      const dist = Math.hypot((o.x - a.x) * 16, (o.y - a.y) * 9);
+      if (dist < 62 || dist > 88) continue;
       const key = a.id < o.id ? `${a.id}|${o.id}` : `${o.id}|${a.id}`;
-      if (st.clock - (st.greeted.get(key) || -1e9) < 60) continue;
+      if (st.clock - (st.greeted.get(key) || -1e9) < 75) continue;
       st.greeted.set(key, st.clock);
-      a.greetT = 1.9;
-      o.greetT = 1.9;
-      a.face = o.x < a.x ? -1 : 1;
-      o.face = a.x < o.x ? -1 : 1;
+      if (a.mode !== "walk") a.face = o.x < a.x ? -1 : 1;
+      if (o.mode !== "walk") o.face = a.x < o.x ? -1 : 1;
+      if (Math.random() < 0.35) {
+        const speaker = Math.random() < 0.5 ? a : o;
+        const lines = ST_CHAT_LINES[speaker.id];
+        if (lines && lines.length && speaker.sayT <= 0) {
+          stSay(speaker, "", lines[Math.floor(Math.random() * lines.length)], 2.2);
+        }
+      }
       return;
     }
   }
@@ -1301,6 +1455,11 @@
     const pts = nodes.slice(1, -1).map((n) => stNodePoint(n, false));
     if (nodes.length > 1 || !first || exact) pts.push(dest);
     a.path = first ? [first].concat(pts) : pts;
+    a.walkSegT = 0;
+    a.stallT = 0;
+    a.stallX = a.x;
+    a.stallY = a.y;
+    a.parked = false;
     a.mode = "walk";
   }
 
@@ -1565,6 +1724,7 @@
     const walkArt = castRow >= 0 ? ST_CAST_POSES[ST_CAST[castRow]] || [] : [];
     if (walkArt.includes("walkA") && walkArt.includes("walkB")) el.classList.add("has-walk");
     if (walkArt.includes("sleep")) el.classList.add("has-sleep"); // 조는 그림은 키가 작아 Zz 위치를 낮춘다
+    el.style.setProperty("--phase", stRand(0, 6.2).toFixed(2)); // 대원마다 제자리 애니메이션 박자를 서로 어긋나게 시작한다
     const wire = document.createElement("i");
     wire.className = "wire";
     wire.hidden = true;
@@ -1579,6 +1739,12 @@
       castRow,
       poses: (castRow >= 0 && ST_CAST_POSES[ST_CAST[castRow]]) || [],
       pose: "",
+      act: ST_TABLE_CHAIRS.has(emp.id) ? "specialty" : "calm",
+      phaseOff: stRand(0, 12),
+      blinkAt: stRand(1.2, 5.2),
+      blinkEnd: 0,
+      dblBlinkAt: 0,
+      habit: ST_TABLE_CHAIRS.has(emp.id) || Math.random() < 0.65,
       cheerT: 0,
       bubbleEl: el.querySelector(".bubble"),
       sayT: 0, // 말풍선 남은 시간
@@ -1624,29 +1790,104 @@
   function stPaintActor(a) {
     const name = stShortName(a.emp);
     const inBattle = a.loc === "battle" || a.loc === "returning";
-    const sig = [a.loc, a.job && a.job.id, a.job && Math.floor(a.job.progress), a.flagJob && a.flagJob.id, a.stuckJob && a.stuckJob.id].join("|");
+    const isWorking = !!a.job || inBattle || a.leaving;
+    const isApproval = !isWorking && !!(a.flagJob || a.stuckJob);
+    const dotCls = isWorking ? "dot-work" : isApproval ? "dot-wait" : "dot-idle";
+    const sig = [a.loc, dotCls, a.job && a.job.id, a.job && Math.floor(a.job.progress), a.flagJob && a.flagJob.id, a.stuckJob && a.stuckJob.id].join("|");
     if (sig === a.sig) return;
     a.sig = sig;
+    const dotHtml = `<i class="actor-dot ${dotCls}" aria-hidden="true"></i>`;
     if (inBattle && a.job) {
       const pct = Math.floor(a.job.progress);
-      a.tagEl.innerHTML = `<b>${esc(name)}</b><i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
+      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b><i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
     } else {
-      a.tagEl.innerHTML = `<b>${esc(name)}</b>`;
+      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>`;
     }
     let mark = `<span class="mk mk-zz">Zz</span>`;
     // 이 표시를 누르면 상태창에 그 일의 내용이 열린다.
     if (!inBattle && a.flagJob) mark = `<span class="mk mk-done" title="눌러서 결과 보기">✓ 완료</span>`;
     else if (!inBattle && a.stuckJob) mark = `<span class="mk mk-stuck" title="눌러서 막힌 이유 보기">! 막힘</span>`;
     a.markEl.innerHTML = mark;
-    a.el.classList.toggle("flagged", !inBattle && !!a.flagJob);
+    a.el.classList.toggle("flagged", !inBattle && isApproval);
     a.el.classList.toggle("in-battle", inBattle);
     const label = inBattle && a.job
       ? `${name} 출격 중 ${Math.floor(a.job.progress)}%: ${a.job.title}`
-      : a.flagJob
-        ? `${name} 완료 보고 대기: ${a.flagJob.title}`
+      : isApproval
+        ? `${name} 확인 대기: ${(a.flagJob || a.stuckJob).title}`
         : `${name} 대기 중`;
     a.el.setAttribute("aria-label", label);
     a.el.title = label;
+  }
+
+  function stChooseInPlaceAct(a, initial) {
+    if (ST_TABLE_CHAIRS.has(a.id)) {
+      a.rest = false;
+      const r = Math.random();
+      if (r < 0.58) {
+        a.act = "specialty";
+        a.habit = true;
+        a.wait = stRand(8, 15);
+        if (!initial && ST_QUIRK_ICONS[a.id] && Math.random() < 0.45) stVillagePop(a, ST_QUIRK_ICONS[a.id]);
+      } else if (r < 0.82) {
+        a.act = "relax";
+        a.habit = false;
+        a.wait = stRand(5.5, 10);
+        if (!initial && Math.random() < 0.3) stVillagePop(a, "💭");
+      } else {
+        a.act = "nod";
+        a.habit = true;
+        a.wait = stRand(5, 9);
+      }
+      return;
+    }
+    const sleepProb = ST_NO_SLEEP.has(a.id) ? 0 : ST_SLEEPY.has(a.id) ? 0.16 : 0.05;
+    if (!a.rest && sleepProb > 0 && Math.random() < (initial ? sleepProb * 0.4 : sleepProb)) {
+      a.rest = true;
+      a.habit = false;
+      a.act = "sleep";
+      a.wait = stRand(12, 20);
+      return;
+    }
+    a.rest = false;
+    const pool = [
+      ["specialty", a.id === "sasha" ? 56 : 42],
+      ["calm", 16],
+      ["relax", 12],
+      ["scan", ST_PATROL.has(a.id) || a.id === "eld" || a.id === "annie" || a.id === "ymir" ? 16 : 8],
+      ["hum", a.id === "sasha" || a.id === "historia" || a.id === "petra" || a.id === "connie" ? 13 : 6],
+      ["nod", 10],
+      ["stretch", !initial && !ST_BENCH_SITTERS.has(a.id) ? 8 : 0],
+    ].filter((c) => c[1] > 0 && (c[0] === "specialty" || c[0] !== a.act));
+    const total = pool.reduce((s, c) => s + c[1], 0);
+    let pick = Math.random() * total;
+    let chosen = "specialty";
+    for (const [name, w] of pool) {
+      pick -= w;
+      if (pick <= 0) {
+        chosen = name;
+        break;
+      }
+    }
+    a.act = chosen;
+    a.habit = chosen === "specialty" || chosen === "hum" || chosen === "nod";
+    if (chosen === "stretch") {
+      a.wait = stRand(2.1, 2.7);
+      if (!initial && Math.random() < 0.65) stVillagePop(a, "✨");
+    } else if (chosen === "specialty") {
+      a.wait = stRand(8, 15);
+      if (!initial && ST_QUIRK_ICONS[a.id] && Math.random() < 0.5) stVillagePop(a, ST_QUIRK_ICONS[a.id]);
+    } else if (chosen === "hum") {
+      a.wait = stRand(5.5, 9.5);
+      if (!initial && Math.random() < 0.65) stVillagePop(a, "♪");
+    } else if (chosen === "relax") {
+      a.wait = stRand(5, 9);
+    } else if (chosen === "scan") {
+      a.wait = stRand(5, 8.5);
+    } else if (chosen === "nod") {
+      a.wait = stRand(4.5, 8);
+    } else {
+      a.wait = stRand(5.5, 10);
+    }
   }
 
   function stPlace(a, want) {
@@ -1666,32 +1907,60 @@
       a.y = a.home.y;
       a.at = a.home.n;
       a.trip = null;
-      a.wait = stRand(2, 12);
-      a.nextStroll = st.clock + stRand(15, 80);
+      stChooseInPlaceAct(a, true);
+      a.wait = stRand(4, 14);
+      // 화면을 열면 2초 뒤부터 1~2명만 차분하게 돌길을 거닐도록 출발 시각을 넉넉히 펼친다.
+      a.nextStroll = st.clock + 1.8 + ((Math.max(0, a.castRow) * 7) % 16) * 2.1 + stRand(0, 1.2);
       a.wire.hidden = true;
       st.dom.villageLayer.appendChild(a.el);
     }
+  }
+
+  function stVillagePop(a, text, force) {
+    if (ST_REDUCED || st.catchup || !st.dom.villageLayer || a.loc !== "village") return;
+    if (!force) {
+      if (st.clock < (st.nextPopAt || 4)) return;
+      st.nextPopAt = st.clock + stRand(12, 20);
+    }
+    const fx = document.createElement("i");
+    fx.className = "v-pop";
+    fx.style.left = `${a.x.toFixed(2)}%`;
+    fx.style.top = `${(a.y - 11.8).toFixed(2)}%`;
+    fx.textContent = text;
+    st.dom.villageLayer.appendChild(fx);
+    setTimeout(() => fx.remove(), 1850);
+  }
+
+  function stGateGuard() {
+    for (const gid of ["miche", "jean", "eld"]) {
+      const g = st.actors.get(gid);
+      if (g && g.loc === "village" && !g.leaving && !g.job && !g.task && g.sayT <= 0 && g.y < 54) return g;
+    }
+    return null;
   }
 
   function stRoute(a, want) {
     if (want === "battle") {
       if (a.loc === "village" && !a.leaving) {
         if (stNeedsBrief(a)) {
-          // 총괄은 걸어가지 않고 제자리에서 말풍선으로 지시한다. 일이 여러 개여도 대원들이 기다리지 않고 바로 출발한다
-          // (예전에는 총괄이 한 명씩 찾아가 지시해서, 일이 많으면 마지막 대원이 한참 뒤에 전장에 나왔다).
-          st.briefed.add(a.job.id);
-          const c = stChiefHome();
-          if (c) stSay(c, stShortName(a.emp), stPlainTitle(a.job), 2.4);
-          stSay(a, "", "출정합니다!", 1.8);
-          if (a.task && a.task.kind === "await-brief") {
-            a.task = null;
-            a.hold = 0;
+          // 패키지 3 (②단계): 담당 대원이 중앙 전략 원탁 앞으로 달려와 엘빈 단장의 출정 명령을 받고 출발한다.
+          if (!a.task || a.task.kind !== "summon-brief") {
+            a.trip = null;
+            a.rest = false;
+            a.habit = false;
+            a.hurry = true;
+            a.sentOff = false;
+            a.task = { kind: "summon-brief", jobId: a.job.id, phase: "go", t: 0 };
+            stWalkTo(a, { x: ST_WAR_FRONT.x + stRand(-2.2, 2.2), y: ST_WAR_FRONT.y, n: ST_WAR_FRONT.n }, true);
           }
+          return;
         }
-        if (a.task) return; // 보고를 마친 뒤에 출발한다
+        if (a.task) return; // 브리핑·보고를 마친 뒤에 출발한다
         a.trip = null;
         a.leaving = true;
+        a.sentOff = false;
         a.rest = false;
+        a.habit = false;
         a.hurry = false;
         stWalkTo(a, { x: ST_GATE.x, y: ST_GATE.y, n: 0 });
       }
@@ -1729,14 +1998,21 @@
     a.at = 0;
     a.path = [];
     a.rest = false;
+    a.sentOff = false;
+    // 패키지 3 (③단계): 성문을 통과해 복귀할 때 성문 보초가 맞이하고, 원탁 정면으로 걸어가 완료 보고한다.
+    const guard = stGateGuard();
+    if (guard && guard !== a) {
+      guard.face = a.x < guard.x ? -1 : 1;
+      stSay(guard, stShortName(a.emp), "무사 귀환 확인! 수고했다!", 2.2);
+    }
     const mission = st.jobs.find((j) => j.id === a.missionId);
     const finished = mission && mission.status === "done" && !st.acked.has(mission.id) && !st.reported.has(mission.id);
     const chief = stChiefHome();
     if (finished && chief && chief !== a && !ST_REDUCED) {
-      // 총괄에게 걸어가 보고한다.
       a.task = { kind: "report", jobId: mission.id, phase: "go", t: 0 };
       a.justBack = false;
-      stWalkNear(a, chief);
+      a.hurry = true;
+      stWalkTo(a, { x: ST_WAR_FRONT.x + stRand(-1.8, 1.8), y: ST_WAR_FRONT.y, n: ST_WAR_FRONT.n }, true);
     } else {
       if (finished) st.reported.add(mission.id);
       a.justBack = true;
@@ -1758,6 +2034,15 @@
     }
     if (stCanGreet(a)) stTryGreet(a);
     if (a.task) stTickTask(a, dt);
+    // 패키지 3 (③단계): 출격 대원이 성문 앞을 지날 때 보초가 배웅한다.
+    if (a.leaving && !a.sentOff && a.y < 46.5) {
+      a.sentOff = true;
+      const guard = stGateGuard();
+      if (guard && guard !== a) {
+        guard.face = a.x < guard.x ? -1 : 1;
+        stSay(guard, stShortName(a.emp), guard.id === "miche" ? "성문 이상 무! 무사히 다녀와라!" : "성문 개방! 등 뒤를 조심해라!", 2.3);
+      }
+    }
     if (a.mode === "walk") {
       const p = a.path[0];
       if (!p) {
@@ -1772,18 +2057,41 @@
       // 출정 85 · 지시/보고 58 · 산책이나 먼 길 36 · 자기 자리에서 한두 걸음 26
       const base = (a.leaving ? 85 : a.hurry ? 58 : a.trip || a.path.length > 1 || d > 80 ? 36 : 26) * a.pace;
       const lastStop = a.path.length === 1 && !a.leaving;
-      const target = lastStop && d < 45 ? base * Math.max(0.3, d / 45) : base;
+      const target = lastStop && d < 32 ? base * Math.max(0.35, d / 32) : base;
       a.vel += (target - a.vel) * Math.min(1, dt * 6);
-      const step = Math.max(a.vel, 8) * dt;
-      if (a.path.length > 1 && d < 12) {
-        // 중간 지점은 정확히 밟지 않고 둥글게 돌아간다.
+      const step = Math.max(a.vel, 9) * dt;
+      a.walkSegT = (a.walkSegT || 0) + dt;
+      // 실제 이동량 감시: 정말로 걸음이 막혀 0.6초 동안 이동이 거의 없을 때만 제자리에서 그대로 멈춘다 (좌표 순간이동 없음).
+      a.stallT = (a.stallT || 0) + dt;
+      let stalled = false;
+      if (a.stallT >= 0.6) {
+        const moved = Math.hypot(a.x - (a.stallX ?? a.x), a.y - (a.stallY ?? a.y));
+        if (a.walkSegT > 0.65 && moved < 0.25) stalled = true;
+        a.stallT = 0;
+        a.stallX = a.x;
+        a.stallY = a.y;
+      }
+      const stopOnStall = !a.leaving && a.path.length === 1 && stalled;
+      if (a.path.length > 1 && (d < 18 || stalled)) {
         a.at = p.n;
+        a.walkSegT = 0;
+        a.stallT = 0;
+        a.stallX = a.x;
+        a.stallY = a.y;
         a.path.shift();
-      } else if (d <= step) {
-        a.x = p.x;
-        a.y = p.y;
+      } else if (d <= step || stopOnStall) {
+        if (d <= step) {
+          a.x = p.x;
+          a.y = p.y;
+          a.parked = false;
+        } else {
+          // 막혀서 멈출 때도 p 좌표로 확 튀지 않고 지금 발이 닿아 있는 자리에서 자연스럽게 멈춘다.
+          a.parked = true;
+        }
         a.at = p.n;
         a.vel = 0;
+        a.walkSegT = 0;
+        a.stallT = 0;
         a.path.shift();
         if (!a.path.length) {
           if (a.leaving) {
@@ -1796,13 +2104,15 @@
           a.justBack = false;
           a.rest = false;
           if (a.trip && a.trip.phase === "go") {
-            a.trip.phase = "stay"; // 산책 간 곳에서 잠깐 머문다
-            a.trip.t = stRand(5, 8);
+            a.trip.phase = "stay"; // 산책 간 곳에서 잠깐 머물며 제자리 행동을 한다
+            a.trip.t = stRand(4.5, 7.5);
+            stChooseInPlaceAct(a, true);
           } else if (a.trip) {
             a.trip = null; // 산책에서 돌아왔다
-            a.wait = stRand(4, 8);
+            a.nextStroll = st.clock + stRand(22, 42);
+            stChooseInPlaceAct(a, false);
           } else {
-            a.wait = stRand(6, 12);
+            stChooseInPlaceAct(a, false);
           }
         }
       } else {
@@ -1813,6 +2123,15 @@
     } else {
       if (a.cheerT > 0) a.cheerT -= dt;
       if (a.expectT > 0) a.expectT -= dt;
+      // 제자리에 서 있거나 앉아 있는 대원의 자연스러운 눈 깜빡임 (단발·2연속 깜빡임)
+      if (a.dblBlinkAt > 0 && st.clock >= a.dblBlinkAt) {
+        a.dblBlinkAt = 0;
+        a.blinkEnd = st.clock + 0.15;
+      } else if (st.clock >= a.blinkAt) {
+        a.blinkEnd = st.clock + 0.17;
+        a.dblBlinkAt = Math.random() < 0.28 ? st.clock + 0.28 : 0;
+        a.blinkAt = st.clock + stRand(2.8, 6.4);
+      }
       if (a.hold > 0) {
         // 지시를 듣거나 보고하는 중: 그 자리에 서 있는다.
         a.hold -= dt;
@@ -1821,14 +2140,14 @@
       }
       if (a.task || a.expectT > 0) return;
       // 자기 자리에서 멀리 있으면 먼저 자리로 돌아간다 (지시·보고·출정에서 돌아온 뒤).
-      if (!a.trip && Math.hypot((a.home.x - a.x) * 16, (a.home.y - a.y) * 9) > 45) {
+      if (!a.trip && !a.parked && Math.hypot((a.home.x - a.x) * 16, (a.home.y - a.y) * 9) > 45) {
         a.rest = false;
         stWalkTo(a, a.home, true);
         return;
       }
-      if (a.flagJob) return; // 확인을 기다리는 동안은 제자리에 서 있는다
+      if (a.flagJob || a.stuckJob) return; // 확인을 기다리는 동안은 제자리에 서 있는다
       if (a.trip) {
-        // 산책 간 곳에서 잠깐 머물다가 자기 자리로 돌아간다.
+        // 순찰 간 곳에서 잠깐 머물다가 자기 자리로 돌아간다.
         if (a.trip.phase !== "stay") {
           a.trip = null;
         } else {
@@ -1840,26 +2159,32 @@
         }
         return;
       }
-      if (a.id !== ST_CHIEF && !a.rest && st.clock >= a.nextStroll) {
-        // 40~100초마다 한 번씩, 3번에 1번꼴로 광장이나 게이트 앞까지 산책을 다녀온다.
-        a.nextStroll = st.clock + stRand(40, 100);
-        if (Math.random() < 0.35) {
-          a.trip = { phase: "go", t: 0 };
-          stWalkTo(a, stStrollPoint(), true);
-          return;
+      const onChair = ST_TABLE_CHAIRS.has(a.id);
+      if (!onChair && !a.rest && st.clock >= a.nextStroll) {
+        // 전용 돌길 둘레로 1~2명만 한가롭게 산책하고, 벤치 대원(미카사·사샤)은 자기 벤치를 지킨다.
+        const walkers = stVillageWalkers();
+        const trips = stActiveStrollers();
+        const chance = ST_BENCH_SITTERS.has(a.id) ? 0.08 : walkers < 1 ? 0.9 : 0.55;
+        if (walkers < 2 && trips < 2 && Math.random() < chance) {
+          const dest = stPickFreeStroll(a);
+          if (dest) {
+            a.habit = false;
+            a.act = "calm";
+            a.trip = { phase: "go", t: 0 };
+            a.nextStroll = st.clock + stRand(32, 58);
+            stWalkTo(a, dest, true);
+            return;
+          }
         }
+        a.nextStroll = st.clock + stRand(8, 18);
       }
       a.wait -= dt;
       if (a.wait > 0) return;
-      if (a.rest) {
-        a.rest = false; // 낮잠에서 깬다
-        a.wait = stRand(5, 10);
-      } else if (a.id !== ST_CHIEF && Math.random() < 0.12) {
-        a.rest = true; // 자기 자리에서 잠깐 존다
-        a.wait = stRand(14, 28);
-      } else {
-        // 자기 자리 근처에서 한두 걸음만 옮긴다.
-        stWalkTo(a, { x: a.home.x + stRand(-1.1, 1.1), y: a.home.y + stRand(-0.7, 0.7), n: a.home.n }, true);
+      // 제자리에서 옆으로 걸어 나가는 미세 이동(walk)을 없애고, 다양한 제자리 애니메이션(특기 2프레임·기지개·휴식·두리번·콧노래·졸기 등)으로 전환한다.
+      stChooseInPlaceAct(a, false);
+      if (onChair && a.sayT <= 0 && Math.random() < 0.12) {
+        const lines = ST_CHAT_LINES[a.id];
+        if (lines && lines.length) stSay(a, "", lines[Math.floor(Math.random() * lines.length)], 2.5);
       }
     }
   }
@@ -1883,7 +2208,9 @@
   }
 
   function stSay(a, to, text, secs) {
-    a.bubbleEl.innerHTML = `${to ? `<small>→ ${esc(to)}</small>` : ""}<span>${esc(text)}</span>`;
+    const me = stShortName(a.emp);
+    const head = to && to !== me ? `${esc(me)} ▸ ${esc(to)}` : esc(me);
+    a.bubbleEl.innerHTML = `<small>${head}</small><span>${esc(text)}</span>`;
     a.bubbleEl.hidden = false;
     a.sayT = secs;
     a.el.classList.add("speaking");
@@ -1916,12 +2243,46 @@
     const k = a.task;
     k.t += dt;
     const c = stChiefHome();
+    if (k.kind === "summon-brief") {
+      if (!a.job) {
+        a.task = null;
+        a.hold = 0;
+        a.hurry = false;
+        return;
+      }
+      if (!c || (k.phase === "go" && k.t > 9)) {
+        st.briefed.add(a.job.id);
+        a.task = null;
+        a.hold = 0;
+        a.hurry = false;
+        stRoute(a, "battle");
+        return;
+      }
+      if (k.phase === "go") {
+        if (a.mode === "walk" && Math.hypot((ST_WAR_FRONT.x - a.x) * 16, (ST_WAR_FRONT.y - a.y) * 9) > 26) return;
+        a.path = [];
+        a.mode = "idle";
+        a.vel = 0;
+        a.hurry = false;
+        k.phase = "talk";
+        k.t = 0;
+        c.hold = Math.max(c.hold, 2.1);
+        stSay(c, stShortName(a.emp), `「${stPlainTitle(a.job)}」 출정을 명한다!`, 2.1);
+        stSay(a, "", ST_DEPLOY_LINES[a.id] || "심장을 바쳐! 출정합니다!", 2.0);
+        a.hold = 2.0;
+      } else if (k.t >= 2.0) {
+        st.briefed.add(a.job.id);
+        a.task = null;
+        a.hold = 0;
+        stRoute(a, "battle");
+      }
+      return;
+    }
     if (k.kind === "await-brief") {
       if (!a.job) {
         a.task = null;
         a.hold = 0;
       } else if (k.t > 18 || !c) {
-        // 총괄이 못 오면 기다리지 않고 바로 출정한다.
         st.briefed.add(a.job.id);
         a.task = null;
         a.hold = 0;
@@ -1930,35 +2291,24 @@
       return;
     }
     const job = st.jobs.find((j) => j.id === k.jobId);
-    if (!job || !c || st.acked.has(k.jobId) || (k.phase === "go" && k.t > 24)) {
+    if (!job || !c || st.acked.has(k.jobId) || (k.phase === "go" && k.t > 22)) {
       stEndReport(a, k);
       return;
     }
     if (k.phase === "go") {
-      if (!st.errand) c.expectT = 0.6; // 총괄은 보고하러 오는 대원을 기다린다
-      if (a.mode === "walk") return;
-      if (Math.hypot((c.x - a.x) * 16, (c.y - a.y) * 9) > 110) {
-        stWalkNear(a, c); // 총괄이 자리를 옮겼으면 다시 따라간다
-        return;
-      }
+      if (!st.errand) c.expectT = 0.6;
+      if (a.mode === "walk" && Math.hypot((ST_WAR_FRONT.x - a.x) * 16, (ST_WAR_FRONT.y - a.y) * 9) > 32) return;
+      a.path = [];
+      a.mode = "idle";
+      a.vel = 0;
       k.phase = "talk";
       k.t = 0;
       a.hurry = false;
-      a.face = c.x < a.x ? -1 : 1;
-      if (!st.errand) {
-        if (c.mode === "walk") {
-          c.path = [];
-          c.mode = "idle";
-          c.vel = 0;
-        }
-        c.face = a.x < c.x ? -1 : 1;
-        c.rest = false;
-        c.hold = Math.max(c.hold, 3);
-      }
-      stSay(a, stShortName(c.emp), `「${stPlainTitle(job)}」 완료했습니다.`, 3);
-      a.cheerT = 3;
-      a.hold = 3;
-    } else if (k.t >= 3) {
+      c.hold = Math.max(c.hold, 2.8);
+      stSay(a, stShortName(c.emp), `단장님, 「${stPlainTitle(job)}」 완수했습니다!`, 2.8);
+      stSay(c, stShortName(a.emp), "수고했다. 자리에서 대표님 확인을 대기하라.", 2.6);
+      a.hold = 2.8;
+    } else if (k.t >= 2.8) {
       stEndReport(a, k);
     }
   }
@@ -2298,16 +2648,47 @@
       if (slashing && has("slash")) return "slash";
       return has("fly") ? "fly" : "idle";
     }
-    if (a.greetT > 0) return has("raise") ? "raise" : "idle";
     if (a.mode === "walk") {
       // 걷기 그림 두 장을 번갈아 보여 준다 (0.26초마다)
       if (has("walkA") && has("walkB")) return Math.floor(st.clock / 0.26) % 2 ? "walkA" : "walkB";
       return "idle";
     }
-    if (a.cheerT > 0 && has("cheer")) return "cheer";
-    // 확인 안 된 완료 건이 있는 대원, 그리고 확인 카드를 든 총괄은 손을 들고 기다린다.
-    if (a.flagJob && has("raise")) return "raise";
-    if (a.rest && has("sleep")) return "sleep";
+    // 손 드는 자세는 오직 확인 대기(flagJob / stuckJob) 상태일 때만 한다 (대표 요청 2026-12-03).
+    if ((a.flagJob || a.stuckJob) && has("raise")) return "raise";
+    if ((a.rest || a.act === "sleep") && has("sleep")) return "sleep";
+    const blinking = st.clock < (a.blinkEnd || 0);
+    const spec = ST_HABIT_SPEC[a.id] || { a: 1.8, b: 1.4, anim: "calm" };
+    const cycle = spec.a + spec.b;
+    const inFrameB = ((st.clock + (a.phaseOff || 0)) % cycle) >= spec.a;
+    const nearSeat = ST_TABLE_CHAIRS.has(a.id) && a.home && Math.hypot((a.home.x - a.x) * 16, (a.home.y - a.y) * 9) < 18;
+    if (nearSeat) {
+      if (a.act === "relax" && has("relax")) return "relax";
+      if (a.act === "specialty" && inFrameB && has("habitB")) return "habitB";
+      if (blinking && has("idleB")) return "idleB";
+      return has("habit") ? "habit" : "idle";
+    }
+    if (a.hold > 0) {
+      return blinking && has("idleB") ? "idleB" : "idle";
+    }
+    if (a.act === "stretch" && has("cheer")) return "cheer";
+    if (a.act === "relax" && has("relax")) return "relax";
+    if (a.act === "specialty" || a.act === "hum") {
+      if (inFrameB && has("habitB")) return "habitB";
+      if (has("habit")) return "habit";
+    }
+    if (a.act === "nod") {
+      const nodSlot = ((st.clock + (a.phaseOff || 0)) % 3.4);
+      if (nodSlot > 2.4 && has("habitB")) return "habitB";
+      if (blinking && has("idleB")) return "idleB";
+      return has("habit") ? "habit" : "idle";
+    }
+    if (a.act === "scan") {
+      const scanSlot = ((st.clock + (a.phaseOff || 0)) % 4.2);
+      if (scanSlot > 2.8 && has("habit")) return "habit";
+      if ((blinking || (scanSlot > 1.3 && scanSlot < 1.65)) && has("idleB")) return "idleB";
+      return "idle";
+    }
+    if (blinking && has("idleB")) return "idleB";
     return "idle";
   }
 
@@ -2337,17 +2718,38 @@
     if (a.castRow >= 0) {
       const pose = stPickPose(a);
       stSetPose(a, pose);
-      // 옆모습 그림(걷기·비행·베기)만 가는 방향으로 뒤집는다. 정면 그림은 그대로 둔다.
-      if (pose === "idle" || pose === "raise" || pose === "sleep" || pose === "cheer") flip = 1;
+      // 옆모습 그림(걷기·비행·베기)만 가는 방향으로 뒤집는다. 정면 그림은 모두 그대로 둔다.
+      if (pose !== "walkA" && pose !== "walkB" && pose !== "fly" && pose !== "slash") flip = 1;
     }
     if (flip !== a.pf) {
       a.pf = flip;
       el.style.setProperty("--f", String(flip));
     }
-    const cheering = inVillage && a.cheerT > 0;
+    const cheering = inVillage && !!(a.flagJob || a.stuckJob) && a.cheerT > 0;
     if (cheering !== a.pc) {
       a.pc = cheering;
       el.classList.toggle("cheering", cheering);
+    }
+    const inPlaceActive = inVillage && a.mode === "idle" && !(a.flagJob || a.stuckJob) && a.greetT <= 0;
+    const spec = ST_HABIT_SPEC[a.id];
+    const actKey = !inPlaceActive
+      ? ""
+      : a.rest || a.act === "sleep"
+        ? "sleep"
+        : a.hold > 0
+          ? "calm"
+          : a.act === "specialty"
+            ? (spec && spec.anim) || "calm"
+            : a.act || "calm";
+    if (actKey !== a.pact) {
+      a.pact = actKey;
+      if (actKey) el.dataset.act = actKey;
+      else delete el.dataset.act;
+    }
+    const inHabit = inPlaceActive && (a.pose === "habit" || a.pose === "habitB");
+    if (inHabit !== a.ph) {
+      a.ph = inHabit;
+      el.classList.toggle("in-habit", inHabit);
     }
     const r = inVillage ? 0 : Math.round(a.tilt);
     if (r !== a.pr) {
@@ -2369,7 +2771,7 @@
       a.pw = walking;
       el.classList.toggle("walking", walking);
     }
-    const resting = inVillage && a.mode === "idle" && a.rest;
+    const resting = inVillage && a.mode === "idle" && (a.rest || a.act === "sleep");
     if (resting !== a.prs) {
       a.prs = resting;
       el.classList.toggle("resting", resting);
@@ -2508,14 +2910,23 @@
       }
       a.emp = emp;
       const list = byEmp[emp.id] || [];
-      a.job = list.find((j) => j.status === "working") || null;
-      a.flagJob = list.find((j) => j.status === "done" && !st.acked.has(j.id)) || null;
-      a.stuckJob = list.find((j) => j.stuck && !st.acked.has(j.id)) || null;
-      if (a.task && a.task.kind === "await-brief" && !a.job) {
+      a.job = list.find((j) => stBucket(j) === "working") || null;
+      a.flagJob = list.find((j) => stBucket(j) === "approval" && !j.stuck) || null;
+      a.stuckJob = list.find((j) => stBucket(j) === "approval" && j.stuck) || null;
+      const inCouncil = !!(a.job && a.job.autoStage === "council");
+      if (a.task && (a.task.kind === "await-brief" || a.task.kind === "summon-brief") && !a.job) {
         a.task = null;
         a.hold = 0;
       }
-      const want = a.job ? "battle" : "village";
+      // 패키지 3 (①단계): 원탁회의 중에는 전장으로 먼저 나가지 않고 원탁 정면에서 회의 결과를 기다린다.
+      if (inCouncil && a.loc === "village" && !ST_TABLE_CHAIRS.has(a.id) && !a.leaving && !a.task) {
+        if (Math.hypot((ST_WAR_FRONT.x - a.x) * 16, (ST_WAR_FRONT.y - a.y) * 9) > 34 && a.mode !== "walk") {
+          a.hurry = true;
+          a.rest = false;
+          stWalkTo(a, { x: ST_WAR_FRONT.x, y: ST_WAR_FRONT.y, n: ST_WAR_FRONT.n }, true);
+        }
+      }
+      const want = a.job && !inCouncil ? "battle" : "village";
       if (initial || ST_REDUCED || !a.loc) stPlace(a, want);
       else if (want === "battle" && a.loc === "village" && st.scene === "battle" && !a.task) stDeployNow(a);
       else stRoute(a, want);
@@ -2621,6 +3032,7 @@
     if (!keepFollow) st.followId = "";
     st.dom.village.classList.toggle("is-on", scene === "village");
     st.dom.battle.classList.toggle("is-on", scene === "battle");
+    stLayout();
     stRenderHud();
   }
 
@@ -2642,11 +3054,11 @@
     if (j.merge && j.merge.status === "needs_ceo") return acked ? "확인함 · 합병 안 됨" : "합병 확인 필요";
     if (j.autoStage === "queued") return "차례 기다리는 중";
     if (j.status === "done") {
+      if (j.runState === "merged") return "완료 · 합병됨";
       if (acked) return "완료";
       return j.runState === "ready_for_human_merge" ? "병합 승인 필요" : "결과 확인 필요";
     }
     if (j.stuck) return acked ? "중단 · 확인함" : "막힘 · 결정 필요";
-      if (j.runState === "merged") return "완료 · 합병됨";
     return "시작 전";
   }
 
@@ -2765,11 +3177,11 @@
     approved: "대표님이 승인했습니다. 실제 반영(병합 기록)만 남았습니다.",
     approved_for_human_merge: "대표님이 승인했습니다. 실제 반영(병합 기록)만 남았습니다.",
     merged: "실제 반영(병합)까지 끝났습니다.",
+    reverted: "되돌리기(git revert)로 새 되돌림 커밋을 만들어 취소됐습니다.",
     rejected: "병합이 반려됐습니다.",
   };
   const ST_LEVEL_KO = { critical: "매우 높음", high: "높음", medium: "보통", low: "낮음" };
   const ST_KEY_KO = {
-    reverted: "되돌리기(git revert)로 새 되돌림 커밋을 만들어 취소됐습니다.",
     summary: "요약",
     changed_files: "바뀐 파일",
     verification_checks: "확인 테스트",
@@ -3135,13 +3547,13 @@
     if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
     }
+    if (j.runId && j.runState === "merged") {
+      out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
+    }
     if (m || (j.autoStop && j.runId)) {
       out.push(`<button type="button" class="btn ${m && ["conflict", "branch_moved"].includes(m.kind) ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
     } else if (j.autoStop) {
       out.push(`<button type="button" class="btn btn-brass" data-st="resend" data-job="${esc(j.id)}">${chief}에게 다시 보내기</button>`);
-    if (j.runId && j.runState === "merged") {
-      out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
-    }
     }
     return out.join("");
   }
@@ -3208,10 +3620,6 @@
     return `<div class="st-gate"><h4>합병 전에 확인할 것</h4>${parts.join("")}</div>`;
   }
 
-  function stRenderModal() {
-    const m = st.dom.modal;
-    if (!m) return;
-    stClearFiles();
   // D-037 3줄 한글 영수증 (워커의 말이 아니라 코어가 가진 증거로만 만든 3줄)
   function stReceiptHtml(detail) {
     const rcpt = detail && detail.receipt;
@@ -3219,6 +3627,10 @@
     return `<div class="st-receipt"><h4>3줄 영수증 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${rcpt.lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
   }
 
+  function stRenderModal() {
+    const m = st.dom.modal;
+    if (!m) return;
+    stClearFiles();
     const closeBtn = `<button type="button" class="st-modal-x" data-st="back" aria-label="닫기" title="닫기 (Esc)">×</button>`;
     const sec = (n, title, note, body) =>
       `<section class="st-box"><h3><b>${n}</b>${title}${note ? `<small>${note}</small>` : ""}</h3>${body}</section>`;
@@ -3491,9 +3903,11 @@
       createdAt: String(Date.now() * 1000),
       status: "working",
       stuck: false,
-      progress: 2,
-      step: 2,
-      stageLabel: "출격 준비",
+      progress: 8,
+      step: 1,
+      autoStage: "council",
+      councilLeft: 5.4,
+      stageLabel: "원탁 회의 중",
       rate: 100 / stRand(20, 34),
     });
     st.followId = emp.id;
@@ -3503,8 +3917,19 @@
   function stDemoTick(dt) {
     let finished = false;
     let moved = false;
+    let councilEnded = false;
     st.demoJobs.forEach((j) => {
       if (j.status !== "working") return;
+      if (j.autoStage === "council") {
+        j.councilLeft = (j.councilLeft || 0) - dt;
+        if (j.councilLeft <= 0) {
+          j.autoStage = "work";
+          j.step = 2;
+          j.stageLabel = "출격 준비";
+          councilEnded = true;
+        }
+        return;
+      }
       const actor = st.actors.get(j.employeeId);
       if (!actor || actor.loc !== "battle") return;
       const before = Math.floor(j.progress);
@@ -3520,7 +3945,7 @@
         moved = true;
       }
     });
-    if (finished) stRefresh();
+    if (finished || councilEnded) stRefresh();
     else if (moved) {
       st.actors.forEach((a) => stPaintActor(a));
       st.titans.forEach((t) => {
@@ -3539,9 +3964,136 @@
     stSyncModal();
   }
 
+  function stTickCouncilAndBanter() {
+    // 패키지 3 (①단계): 원탁회의 중인 작업이 있으면 중앙 원탁 3인(엘빈·리바이·한지)이 실시간 티키타카 회의를 벌인다.
+    const cj = st.jobs.find((j) => j.status === "working" && (j.autoStage === "council" || j.stageLabel === "원탁 회의 중"));
+    if (cj) {
+      if (st.clock >= (st.nextCouncilSay || 0)) {
+        const turn = (st.councilTurn || 0) % 3;
+        st.councilTurn = turn + 1;
+        st.nextCouncilSay = st.clock + 2.5;
+        const order = [
+          ["elvin", `「${stPlainTitle(cj)}」 작전 회의를 개시한다.`, "📜"],
+          ["levi", "실패 지점과 위험 요소부터 철저히 짚어라.", "⚔"],
+          ["hange", "좋은 돌파구가 떠올랐어! 검증 조건 넣고 가자!", "💡"],
+        ];
+        const [cid, line, icon] = order[turn];
+        const actor = st.actors.get(cid);
+        if (actor && actor.loc === "village" && !actor.leaving) {
+          stSay(actor, "", line, 2.3);
+          stVillagePop(actor, icon, true);
+        }
+      }
+      return;
+    }
+    // 평시 원작 단짝 케미 만담 (15~26초 간격, 쉬고 있는 대원끼리 자연스럽게 주고받기)
+    if (st.clock < (st.nextBanter || 8)) return;
+    st.nextBanter = st.clock + stRand(15, 26);
+    const skits = [
+      ["connie", "사샤", "야 사샤! 그 뼈다귀 고기 나도 한 입만!!", "sasha", "코니", "장교님 창고 특식이에요… 절대 안 돼요!", "🍖"],
+      ["oluo", "", "흥, 병장님처럼 우아하게 홍차를— 컥!(혀 깨묾)", "petra", "오르오", "오르오, 제발 병장님 흉내 좀 그만 내!", ""],
+      ["hange", "모블릿", "모블릿! 방금 떠오른 거인 가설 적었어?!", "moblit", "한지", "분대장님, 양피지가 다 떨어졌습니다!!", "💦"],
+      ["mikasa", "에렌", "에렌, 성문 바람 차가워. 무리하지 마.", "eren", "미카사", "괜찮아 미카사, 난 문제없어!", "🧣"],
+      ["bertholdt", "라이너", "라이너, 보급 상자 이쪽에 두면 될까…?", "reiner", "베르톨트", "오, 완벽해! 나머진 내가 옮길게!", ""],
+      ["miche", "", "…킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", "", "", "", "👃"],
+    ];
+    const pick = skits[Math.floor(Math.random() * skits.length)];
+    const a1 = st.actors.get(pick[0]);
+    if (!a1 || !stCanGreet(a1)) return;
+    if (pick[3]) {
+      const a2 = st.actors.get(pick[3]);
+      // 두 캐릭터가 모두 대기 중이고 실제로 옆에 가까이(거리 <= 95) 서 있을 때만 대화를 주고받는다!
+      if (!a2 || !stCanGreet(a2)) return;
+      if (Math.hypot((a2.x - a1.x) * 16, (a2.y - a1.y) * 9) > 95) return;
+      a1.face = a2.x < a1.x ? -1 : 1;
+      a2.face = a1.x < a2.x ? -1 : 1;
+      a1.hold = 1.4;
+      a2.hold = 3.8;
+      stSay(a1, pick[1], pick[2], 2.5);
+      setTimeout(() => {
+        if (st.mounted && a2.loc === "village" && !a2.leaving && a2.sayT <= 0) {
+          stSay(a2, pick[4], pick[5], 2.6);
+          if (pick[6]) stVillagePop(a2, pick[6]);
+        }
+      }, 1250);
+    } else {
+      stSay(a1, "", pick[2], 2.5);
+      if (pick[6]) stVillagePop(a1, pick[6]);
+    }
+  }
+
+  // 걸어 다니는 대원이 책상·화롯불·마차·말뚝·벤치·원탁 위로 올라가지 못하게 하되, 모든 대원의 자기 자리(home)는 100% 열어 둔다.
+  function stClampWalkable(a) {
+    if (a.leaving && a.y < 42.0) {
+      a.x = stClamp(a.x, 46.5, 53.1);
+      return;
+    }
+    if (a.y < 42.0 && (a.x < 45.6 || a.x > 54.0)) a.y = 42.0; // 북쪽 화롯불·건물 벽 차단
+    if (a.x < 35.8 && a.y < 46.4) a.y = 46.4; // 왼쪽 위 작전 책상 위 차단 (엘드 자리 36.2, 47.6 허용)
+    if (a.x < 26.8 && a.y < 59.0) a.x = 26.8; // 서북쪽 포장마차 몸체 차단 (오르오 28.8·페트라 27.8 허용)
+    if (a.x < 27.6 && a.y > 73.2 && a.y < 79.5) a.x = 27.6; // 서남쪽 나무 말뚝 차단 (애니 23.5,68.8 · 라이너 29.2,79.2 허용)
+    if (a.x > 76.5 && a.y > 50.5) a.x = 76.5; // 동쪽 공방 내부 차단 (아르민 74.8,64.2 · 히스토리아 82.8,45.2 허용)
+    a.x = stClamp(a.x, 22.0, 84.0);
+    a.y = stClamp(a.y, 23.0, 80.2);
+  }
+
+  // 마을 안 보행 회피: 발끝 기준 좁은 반경(3.4% x 3.2%)에서만 진행 방향의 옆(접선)으로 살짝 비켜 가게 해 뒷걸음질·제자리 걸음을 원천 방지한다.
+  function stSeparateVillage(dt) {
+    const list = [];
+    st.actors.forEach((a) => {
+      if (a.loc === "village") list.push(a);
+    });
+    const RX = 3.4;
+    const RY = 3.2;
+    list.forEach((a) => {
+      if (a.mode !== "walk") return;
+      const tx = (a.x - 50.0) / 8.8;
+      const ty = (a.y - 61.6) / 6.0;
+      const td = Math.hypot(tx, ty);
+      if (td > 0.001 && td < 1) {
+        const push = (1 - td) * Math.min(1, dt * 12);
+        a.x += (tx / td) * 8.8 * push;
+        a.y += (ty / td) * 6.0 * push;
+      }
+    });
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const a = list[i];
+        const b = list[j];
+        if ((a.leaving && a.y < 36) || (b.leaving && b.y < 36)) continue;
+        let wa = a.mode === "walk" ? 1 : 0;
+        let wb = b.mode === "walk" ? 1 : 0;
+        if (wa + wb <= 0) continue;
+        let dx = (b.x - a.x) / RX;
+        let dy = (b.y - a.y) / RY;
+        let d = Math.hypot(dx, dy);
+        if (d >= 1 || d < 0.001) continue;
+        const ux = dx / d;
+        const uy = dy / d;
+        const sum = wa + wb;
+        wa /= sum;
+        wb /= sum;
+        const overlap = (1 - d) * Math.min(1, dt * 10);
+        // 뒤로 밀어내지 않고 옆(수직 접선 방향) 위주로만 부드럽게 비켜 가게 한다
+        if (wa > 0) {
+          a.x += (-ux * 0.25 + uy * 0.85) * RX * overlap * wa;
+          a.y += (-uy * 0.25 - ux * 0.85) * RY * overlap * wa;
+        }
+        if (wb > 0) {
+          b.x += (ux * 0.25 - uy * 0.85) * RX * overlap * wb;
+          b.y += (uy * 0.25 + ux * 0.85) * RY * overlap * wb;
+        }
+      }
+    }
+    list.forEach((a) => {
+      if (a.mode === "walk") stClampWalkable(a);
+    });
+  }
+
   function stStep(dt) {
     st.clock += dt;
     if (st.demo) stDemoTick(dt);
+    stTickCouncilAndBanter();
     stTickChief(dt);
     st.titans.forEach((t) => {
       if (!t.dying) stTickTitan(t, dt);
@@ -3555,6 +4107,7 @@
       else if (a.loc === "battle") stTickBattle(a, dt);
       else if (a.loc === "returning") stTickReturn(a, dt);
     });
+    stSeparateVillage(dt);
   }
 
   function stTick(ts) {
@@ -3600,7 +4153,8 @@
   // 배경 그림(bg-village.webp)에는 글자와 문장이 없어서, 원래 시안에 있던 것들을 그림 위에 얹는다.
   // 좌표는 배경 그림 기준 %. 오른쪽 건물 간판은 상태창에 가리지 않게 건물 왼쪽에 붙였다.
   // 건물 이름표는 뺐다 (대표 요청 2026-12-02: 사람만 보이면 된다). 게이트 간판만 남긴다.
-  const ST_SIGNS = [{ x: 48.3, y: 22, icon: "gate", label: "원정 출정 게이트", scene: "battle" }];
+  // 성문 아치 위 현판 자리(y: 14.5%)에 「거인 원정 출정」 간판을 걸고, 상태창을 접거나 펴도 고정되도록 맞춘다.
+  const ST_SIGNS = [{ x: 49.8, y: 14.5, icon: "gate", label: "거인 원정 출정", scene: "battle" }];
   const ST_ICONS = {
     gate: '<path d="M2.5 14V6.5a5.5 5.5 0 0 1 11 0V14M5.5 14V7a2.5 2.5 0 0 1 5 0v7"/>',
     plan: '<path d="M4 14.5V2M4 3h8l-2 2.5L12 8H4"/>',
@@ -3612,8 +4166,8 @@
     flask: '<path d="M6 2h4M6.5 2v4L3 12.5A1 1 0 0 0 4 14h8a1 1 0 0 0 1-1.5L9.5 6V2M5 10h6"/>',
     memory: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
   };
-  const ST_FLAG = { x: 48.2, y: 63 }; // 광장 한가운데 깃대
-  const ST_EMBLEMS = [{ x: 37.5, y: 28.6 }, { x: 59, y: 28.6 }]; // 게이트 양쪽 초록 깃발 위 문장
+  const ST_FLAG = null;
+  const ST_EMBLEMS = [];
 
   function stDecorHtml() {
     const icon = (k) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ST_ICONS[k]}</svg>`;
@@ -3624,7 +4178,9 @@
         ? `<button type="button" class="st-sign" data-st="scene" data-scene="${g.scene}" title="눌러서 전장 보기" ${pos}>${inner}</button>`
         : `<span class="st-sign" ${pos}>${inner}</span>`;
     }).join("");
-    const flag = `<span class="st-flag" aria-hidden="true" style="left:${ST_FLAG.x}%;top:${ST_FLAG.y}%;z-index:${Math.round(ST_FLAG.y * 10)}"><i class="st-flag-cloth"><img src="/crest.svg" alt=""></i></span>`;
+    const flag = ST_FLAG
+      ? `<span class="st-flag" aria-hidden="true" style="left:${ST_FLAG.x}%;top:${ST_FLAG.y}%;z-index:${Math.round(ST_FLAG.y * 10)}"><i class="st-flag-cloth"><img src="/crest.svg" alt=""></i></span>`
+      : "";
     const emblems = ST_EMBLEMS.map((e) => `<img class="st-emblem" src="/crest.svg" alt="" aria-hidden="true" style="left:${e.x}%;top:${e.y}%">`).join("");
     return emblems + flag + signs;
   }
@@ -3644,20 +4200,21 @@
     let left = 0;
     let top = 0;
     if (full) {
-      // 대원이 서는 범위(ST_FOCUS)가 "상태창 왼쪽" 영역에 꽉 차게 그림을 확대한다. (무대는 머리줄 바로 아래에서 시작한다)
-      // 그림 가장자리(하늘, 양옆 텐트 끝)는 잘려도 된다. 상태창을 접어도 확대 정도는 거의 같고 가운데만 옮겨진다.
+      // 대원이 서는 범위(focus)가 "상태창 왼쪽" 영역에 꽉 차게 그림을 확대한다. (무대는 머리줄 바로 아래에서 시작한다)
+      const focus = st.scene === "battle" ? ST_FOCUS_BATTLE : ST_FOCUS;
       const top0 = 0;
       const availW = Math.max(320, vw - pw);
       const availH = Math.max(200, vh - top0);
-      const fw = (ST_FOCUS.x1 - ST_FOCUS.x0) / 100;
-      const fh = (ST_FOCUS.y1 - ST_FOCUS.y0) / 100;
+      const fw = (focus.x1 - focus.x0) / 100;
+      const fh = (focus.y1 - focus.y0) / 100;
       ww = Math.min(availW / fw, ((availH / fh) * 16) / 9);
       ww = Math.max(ww, availW, (vh * 16) / 9); // 보이는 영역은 항상 그림으로 덮는다
       wh = (ww * 9) / 16;
-      left = availW / 2 - (ww * (ST_FOCUS.x0 + ST_FOCUS.x1)) / 200;
+      left = availW / 2 - (ww * (focus.x0 + focus.x1)) / 200;
       left = Math.min(0, Math.max(left, availW - ww));
-      top = top0 + availH / 2 - (wh * (ST_FOCUS.y0 + ST_FOCUS.y1)) / 200;
-      top = Math.min(0, Math.max(top, vh - wh));
+      top = st.scene === "battle"
+        ? Math.min(0, Math.max(top0 + availH / 2 - (wh * (focus.y0 + focus.y1)) / 200, vh - wh))
+        : 0;
     }
     const world = st.dom.world.style;
     world.width = `${ww.toFixed(1)}px`;
@@ -3803,13 +4360,8 @@
         a.x = p[0];
         a.y = p[1];
         stApply(a);
-        return;
       }
-      if (a.loc !== "village" || p[2] === "battle") return;
-      a.x = p[0];
-      a.y = p[1];
-      a.at = stNearestNode(p[0], p[1]);
-      stApply(a);
+      // 마을 대원은 예전 위치(ui.pos)로 덮어쓰지 않고 정해진 자기 자리(a.home)에서 차분히 제자리 애니메이션을 시작한다.
     });
     if (ui.scene === "battle") stSetScene("battle", true);
   }
@@ -3954,10 +4506,6 @@
         }
         await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
         showToast("프로젝트에 합쳤습니다.");
-      } else if (act === "resend") {
-        await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
-        showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
-      } else {
       } else if (act === "revert") {
         const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
         const q = d.merge_queue_item;
@@ -3988,6 +4536,10 @@
           await stLoadModalExtra(j);
           return;
         }
+      } else if (act === "resend") {
+        await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
+        showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
+      } else {
         // 같은 일은 한 번만 작업할 수 있어서, 같은 내용으로 새 일을 만들어 맡긴다.
         await api(`/api/v1/projects/${stEnc(j.projectId)}/tasks`, {
           method: "POST",

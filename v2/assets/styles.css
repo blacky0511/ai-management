@@ -705,7 +705,7 @@ main.stage-mode {
   visibility: visible;
   transition: opacity 0.6s ease;
 }
-.st-village { background-image: url("/sprites/bg-village.webp?v=seta-1"); }
+.st-village { background-image: url("/sprites/bg-village.webp?v=wartable-1"); }
 .st-battle { background-image: url("/sprites/bg-battle.webp?v=seta-1"); }
 /* isolation: 말풍선·카드의 높은 z-index 가 무대 위 표지판·현황 막대를 덮지 않게 한다 */
 .st-layer { position: absolute; inset: 0; isolation: isolate; }
@@ -749,6 +749,10 @@ main.stage-mode {
   height: 11.5cqh;
   width: auto;
   image-rendering: pixelated;
+  translate: 0px 0px;
+  rotate: 0deg;
+  scale: 1;
+  transform-origin: 50% 100%;
   transform: scaleX(var(--f, 1)) rotate(var(--r, 0deg));
   filter: drop-shadow(0 0.4cqh 0.3cqh rgba(0, 0, 0, 0.45));
 }
@@ -756,14 +760,14 @@ main.stage-mode {
 .actor-sprite.hd {
   height: 12.4cqh;
   aspect-ratio: 4 / 3;
-  background-image: url("/sprites/cast.webp");
+  background-image: url("/sprites/cast.webp?v=natural-5");
   background-repeat: no-repeat;
   image-rendering: auto;
 }
 .st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd {
   display: inline-block;
   flex: none;
-  background-image: url("/sprites/cast.webp");
+  background-image: url("/sprites/cast.webp?v=natural-5");
   background-repeat: no-repeat;
   image-rendering: auto;
   vertical-align: middle;
@@ -776,6 +780,43 @@ main.stage-mode {
 .actor.cheering .actor-sprite { animation: st-jump 0.8s ease-out infinite; }
 /* 마주쳐서 인사할 때 살짝 들썩인다 */
 .actor.greeting .actor-sprite { animation: st-hop 0.5s ease-in-out infinite; }
+/* 제자리 애니메이션: 과도한 좌우 흔들림(인형 효과)을 걷어내고 잔잔한 실제 호흡 위주로 정돈한다 */
+.actor[data-act] .actor-sprite { animation: st-act-calm 4.4s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="relax"] .actor-sprite { animation: st-act-relax 5.2s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="munch"] .actor-sprite { animation: st-act-munch 2.4s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="scribble"] .actor-sprite { animation: st-act-scribble 1.8s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="wince"] .actor-sprite { animation: st-act-wince 4.8s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="scan"] .actor-sprite { animation: st-act-scan 5.6s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="hum"] .actor-sprite { animation: st-act-hum 3.4s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="nod"] .actor-sprite { animation: st-act-nod 4.2s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+.actor[data-act="stretch"] .actor-sprite { animation: st-act-stretch 2.3s ease-in-out infinite; }
+.actor[data-act="sleep"] .actor-sprite { animation: st-act-sleep 3.6s ease-in-out infinite; animation-delay: calc(-1s * var(--phase, 0)); }
+@keyframes st-act-calm { 0%, 100% { scale: 1 1; } 50% { scale: 1.004 1.014; } }
+@keyframes st-act-relax { 0%, 100% { scale: 1 1; } 50% { scale: 1.006 1.018; } }
+@keyframes st-act-munch { 0%, 70%, 100% { scale: 1 1; translate: 0 0; } 85% { scale: 1.012 1.022; translate: 0 -0.14cqh; } }
+@keyframes st-act-scribble { 0%, 100% { rotate: 0deg; } 50% { rotate: 0.7deg; } }
+@keyframes st-act-wince { 0%, 82%, 100% { translate: 0 0; rotate: 0deg; } 90% { translate: 0 -0.12cqh; rotate: -1.2deg; } }
+@keyframes st-act-scan { 0%, 100% { translate: 0 0; } 35% { translate: -0.08cqw 0; } 70% { translate: 0.08cqw 0; } }
+@keyframes st-act-hum { 0%, 100% { rotate: -0.8deg; } 50% { rotate: 0.8deg; } }
+@keyframes st-act-nod { 0%, 75%, 100% { scale: 1 1; } 88% { scale: 1.006 0.99; } }
+@keyframes st-act-stretch { 0%, 100% { scale: 1 1; translate: 0 0; } 45%, 65% { scale: 0.985 1.04; translate: 0 -0.22cqh; } }
+@keyframes st-act-sleep { 0%, 100% { scale: 1 1; } 55% { scale: 1.015 0.982; } }
+.v-pop {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 5800;
+  font-style: normal;
+  font-size: clamp(13px, 2.2cqh, 22px);
+  pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.65));
+  animation: st-vpop 1.85s ease-out forwards;
+}
+@keyframes st-vpop {
+  0% { opacity: 0; translate: 0 0.5cqh; scale: 0.7; }
+  20% { opacity: 1; translate: 0 0; scale: 1.08; }
+  80% { opacity: 1; translate: 0 -1.4cqh; scale: 1; }
+  100% { opacity: 0; translate: 0 -2.2cqh; scale: 0.92; }
+}
 .actor.in-battle .actor-sprite { filter: drop-shadow(0 0 0.5cqh rgba(255, 255, 255, 0.55)); }
 .actor:hover .actor-tag { background: rgba(60, 44, 20, 0.96); }
 
@@ -799,6 +840,17 @@ main.stage-mode {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
 }
 .actor-tag b { font-weight: 700; }
+.actor-dot {
+  flex: none;
+  width: 0.52em;
+  height: 0.52em;
+  border-radius: 50%;
+  display: inline-block;
+  box-shadow: 0 0 0 1.2px rgba(12, 9, 6, 0.88);
+}
+.actor-dot.dot-idle { background: #f6f3eb; }
+.actor-dot.dot-work { background: #ff3b3b; box-shadow: 0 0 0 1.2px rgba(12, 9, 6, 0.88), 0 0 5px rgba(255, 59, 59, 0.8); }
+.actor-dot.dot-wait { background: #39ff14; box-shadow: 0 0 0 1.2px rgba(12, 9, 6, 0.88), 0 0 6px rgba(57, 255, 20, 0.85); }
 .actor-tag em { font-style: normal; color: var(--brass-bright); font-variant-numeric: tabular-nums; }
 .actor-tag .st-bar { width: 4.6cqw; height: 0.95cqh; }
 
@@ -833,9 +885,9 @@ main.stage-mode {
   bottom: calc(100% + 1.2cqh);
   transform: translateX(-50%);
   width: max-content;
-  max-width: 24cqw;
-  padding: 0.4em 0.8em 0.45em;
-  font-size: max(13px, 2.3cqh);
+  max-width: 19cqw;
+  padding: 0.34em 0.72em 0.38em;
+  font-size: clamp(11px, 1.85cqh, 17px);
   font-weight: 700;
   line-height: 1.35;
   text-align: left;
@@ -1568,15 +1620,15 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
   align-items: center;
   gap: 0.4em;
   margin: 0;
-  padding: 0.3em 0.9em 0.32em 0.7em;
+  padding: 0.35em 1.05em 0.37em 0.85em;
   font: inherit;
-  font-size: clamp(11px, 1.9cqh, 21px);
+  font-size: clamp(12px, 2.1cqh, 22px);
   font-weight: 800;
   line-height: 1.2;
   white-space: nowrap;
   color: #f6e7c1;
   background: linear-gradient(#4d341e, #2c1d11);
-  border: 0.13em solid #b98a3e;
+  border: 0.14em solid #dfa94e;
   border-radius: 0.75em;
   box-shadow: 0 0.14em 0 #170e07, 0 0.3em 0.7em rgba(0, 0, 0, 0.5);
   text-shadow: 0 1px 0 #000;

@@ -31,7 +31,7 @@ from PIL import Image
 from scipy import ndimage
 
 # 아틀라스 가로 칸 순서. app.js 의 ST_POSES 와 반드시 같아야 한다.
-POSES = ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"]
+POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"]
 CELL_W, CELL_H = 320, 240
 IDLE_H = 224
 V2_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
