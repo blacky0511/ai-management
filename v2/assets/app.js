@@ -773,6 +773,24 @@
   if (brandHomeBtn) {
     brandHomeBtn.addEventListener("click", () => switchView("village"));
   }
+  const mobileMenuBtn = document.getElementById("mobileMenuBtn");
+  if (mobileMenuBtn) {
+    const syncMobileMenu = (collapsed) => {
+      document.body.classList.toggle("mobile-nav-collapsed", collapsed);
+      mobileMenuBtn.setAttribute("aria-expanded", String(!collapsed));
+      try {
+        localStorage.setItem("v2_mobile_nav_collapsed", collapsed ? "1" : "0");
+      } catch (_) {}
+    };
+    let initCollapsed = false;
+    try {
+      initCollapsed = localStorage.getItem("v2_mobile_nav_collapsed") === "1";
+    } catch (_) {}
+    syncMobileMenu(initCollapsed);
+    mobileMenuBtn.addEventListener("click", () => {
+      syncMobileMenu(!document.body.classList.contains("mobile-nav-collapsed"));
+    });
+  }
   els.projectSelect.addEventListener("change", () => {
     state.projectId = els.projectSelect.value;
     state.selectedRunId = "";
@@ -3108,7 +3126,57 @@
       els.bellCount.textContent = c.approval > 99 ? "99+" : String(c.approval);
       els.bellCount.hidden = !c.approval;
     }
+    stRenderRosterDock(false);
     renderClock();
+  }
+
+  function stRenderRosterDock(force) {
+    const dock = st.dom && st.dom.rosterDock;
+    if (!dock) return;
+    if (st.rosterCollapsed === undefined) {
+      try {
+        st.rosterCollapsed = localStorage.getItem("v2_roster_dock_collapsed") === "1";
+      } catch (_) {
+        st.rosterCollapsed = false;
+      }
+    }
+    const leadOrder = { elvin: 0, levi: 1, hange: 2 };
+    const leadRole = { elvin: "총괄", levi: "원탁", hange: "원탁" };
+    const workingIds = new Set(st.jobs.filter((j) => j.status === "working" && j.employeeId).map((j) => j.employeeId));
+    const approvalIds = new Set(st.jobs.filter((j) => j.status === "approval" && j.employeeId).map((j) => j.employeeId));
+    const emps = (st.cast || []).slice().sort((a, b) => {
+      const la = a.id in leadOrder ? leadOrder[a.id] : 99;
+      const lb = b.id in leadOrder ? leadOrder[b.id] : 99;
+      if (la !== lb) return la - lb;
+      const sa = workingIds.has(a.id) ? 0 : approvalIds.has(a.id) ? 1 : 2;
+      const sb = workingIds.has(b.id) ? 0 : approvalIds.has(b.id) ? 1 : 2;
+      if (sa !== sb) return sa - sb;
+      return stShortName(a).localeCompare(stShortName(b), "ko");
+    });
+    const outCount = emps.filter((e) => workingIds.has(e.id)).length;
+    const rows = emps.map((e) => {
+      const isWork = workingIds.has(e.id);
+      const isApprove = !isWork && approvalIds.has(e.id);
+      const cls = isWork ? "is-work" : isApprove ? "is-approve" : "is-idle";
+      const label = isWork ? "업무 중" : isApprove ? "승인 필요" : "대기 중";
+      const role = leadRole[e.id] ? `<span class="st-rd-role">${leadRole[e.id]}</span>` : "";
+      return `<li><button type="button" class="st-rd-row ${cls}" data-st="open-emp" data-emp="${esc(e.id)}" title="${esc(stShortName(e))} 정보·일 시키기 열기">
+        ${stAvatar(e.id, 24, 18, "st-rd-av")}
+        <span class="st-rd-name">${esc(stShortName(e))}${role}</span>
+        <span class="st-rd-stat"><i class="st-rd-dot" aria-hidden="true"></i>${label}</span>
+      </button></li>`;
+    });
+    const sig = `${st.rosterCollapsed ? 1 : 0}|${outCount}|${emps.length}|${emps.map((e) => `${e.id}:${workingIds.has(e.id) ? 1 : approvalIds.has(e.id) ? 2 : 0}`).join(",")}`;
+    if (!force && sig === st.rosterDockSig) return;
+    st.rosterDockSig = sig;
+    dock.classList.toggle("is-collapsed", Boolean(st.rosterCollapsed));
+    dock.innerHTML = `
+      <div class="st-rd-head">
+        <span class="st-rd-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7.3" cy="6.6" r="2.9" fill="currentColor"/><path d="M1.8 16.6c0-3.1 2.4-5 5.5-5s5.5 1.9 5.5 5z" fill="currentColor"/><circle cx="14.4" cy="7.4" r="2.2" fill="currentColor"/><path d="M13.9 11.5c2.6-.1 4.6 1.6 4.6 4.3h-4z" fill="currentColor"/></svg>AI 직원</span>
+        <span class="st-rd-count">출격 <b>${outCount}</b>/${emps.length}</span>
+        <button type="button" class="st-rd-toggle" data-st="roster-toggle" aria-expanded="${String(!st.rosterCollapsed)}" title="${st.rosterCollapsed ? "AI 직원 목록 펼치기" : "AI 직원 목록 접기"}">${st.rosterCollapsed ? "▾" : "▴"}</button>
+      </div>
+      <ul class="st-rd-list" ${st.rosterCollapsed ? "hidden" : ""}>${rows.join("")}</ul>`;
   }
 
   // 위쪽 막대의 날짜·시각 (모든 화면 공통). "원정 N일째"는 첫 프로젝트를 등록한 날부터 센 날짜다.
@@ -4570,6 +4638,7 @@
 
   function stMount() {
     stUnmount();
+    st.rosterDockSig = "";
     els.viewHost.innerHTML = `
       <div class="st-wrap" id="stRoot" aria-live="off">
         <div class="st-stage" id="stStage">
@@ -4578,6 +4647,7 @@
             <div class="st-scene st-battle" id="stBattle"><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
           <div class="st-switch" id="stSwitch" role="tablist" aria-label="무대 전환"></div>
+          <aside class="st-roster-dock" id="stRosterDock" aria-label="AI 직원 현황"></aside>
           <div class="st-hud" id="stHud"></div>
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
         </div>
@@ -4595,6 +4665,7 @@
       battleLayer: document.getElementById("stBattleLayer"),
       battleEmpty: document.getElementById("stBattleEmpty"),
       sw: document.getElementById("stSwitch"),
+      rosterDock: document.getElementById("stRosterDock"),
       hud: document.getElementById("stHud"),
       panel: document.getElementById("stPanel"),
       modal: document.getElementById("stModal"),
@@ -4815,6 +4886,14 @@
       const job = a.flagJob || a.job || a.stuckJob;
       if (job) stOpenJob(job.id);
       else stOpenEmp(a.id);
+    } else if (act === "open-emp") {
+      if (t.dataset.emp) stOpenEmp(t.dataset.emp);
+    } else if (act === "roster-toggle") {
+      st.rosterCollapsed = !st.rosterCollapsed;
+      try {
+        localStorage.setItem("v2_roster_dock_collapsed", st.rosterCollapsed ? "1" : "0");
+      } catch (_) {}
+      stRenderRosterDock(true);
     } else if (act === "order") {
       stOpenOrder();
     } else if (act === "attach-pick") {

@@ -1987,3 +1987,298 @@ button, input, select, textarea, dialog { font-family: inherit; }
   font-weight: 400;
   margin-left: 0.2rem;
 }
+
+/* ===== 모바일·태블릿 왼쪽 세로 플로팅 메뉴 (2줄 상단바 제거) ===== */
+.mobile-menu-btn {
+  display: none;
+}
+
+@media (max-width: 1080px) {
+  .mobile-menu-btn {
+    display: inline-flex;
+    flex: none;
+  }
+  .topbar {
+    flex-wrap: nowrap;
+    min-height: 52px;
+    padding: 6px 10px;
+    gap: 8px;
+  }
+  .brand {
+    flex: 1;
+    min-width: 0;
+  }
+  .brand h1 {
+    display: block;
+    font-size: 1rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand img {
+    width: 30px;
+    height: 30px;
+  }
+  /* 기존 2번째 줄로 내려가던 탭을 왼쪽 세로 플로팅 카드로 이동 */
+  .nav-tabs {
+    position: fixed;
+    left: 10px;
+    top: calc(var(--topbar-h, 54px) + 10px);
+    z-index: 5200;
+    flex: none;
+    width: 136px;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 6px;
+    overflow: visible;
+    background: rgba(18, 22, 27, 0.9);
+    border: 1.5px solid rgba(199, 159, 79, 0.55);
+    border-radius: 12px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(8px);
+    transition: transform 0.18s ease, opacity 0.18s ease;
+  }
+  .nav-tab {
+    justify-content: flex-start;
+    width: 100%;
+    padding: 0.46rem 0.65rem;
+    font-size: 0.88rem;
+    border-radius: 8px;
+  }
+  .nav-tab svg {
+    display: inline-block;
+    width: 1.15em;
+    height: 1.15em;
+  }
+  body.mobile-nav-collapsed .nav-tabs {
+    transform: translateX(-160px);
+    opacity: 0;
+    pointer-events: none;
+  }
+  /* 비-마을 탭(프로젝트·명부·설정·사용법)에서는 왼쪽 메뉴와 겹치지 않게 여백 확보 */
+  body:not(.stage-mode):not(.mobile-nav-collapsed) main {
+    padding-left: 158px;
+  }
+}
+
+@media (max-width: 720px) {
+  .brand h1 {
+    display: none;
+  }
+  body:not(.stage-mode):not(.mobile-nav-collapsed) main {
+    padding-left: 1rem;
+  }
+}
+
+/* ===== 왼쪽 AI 직원 플로팅 도크 (PC + 모바일 · 10명 표시 후 스크롤) ===== */
+.st-roster-dock {
+  position: absolute;
+  left: 16px;
+  top: 14px;
+  z-index: 5000;
+  width: 224px;
+  background: rgba(18, 22, 27, 0.86);
+  border: 1.5px solid rgba(199, 159, 79, 0.55);
+  border-radius: 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+  color: #f2ecdc;
+  overflow: hidden;
+  transition: top 0.18s ease;
+}
+
+.st-rd-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: rgba(34, 28, 19, 0.72);
+  border-bottom: 1px solid rgba(199, 159, 79, 0.28);
+}
+
+.st-roster-dock.is-collapsed .st-rd-head {
+  border-bottom: 0;
+}
+
+.st-rd-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #f6e2b3;
+}
+
+.st-rd-title svg {
+  width: 14px;
+  height: 14px;
+  color: #d4a84f;
+}
+
+.st-rd-count {
+  margin-left: auto;
+  font-size: 0.74rem;
+  color: #c9bfa9;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-rd-count b {
+  color: #7ee3a2;
+}
+
+.st-rd-toggle {
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f6e2b3;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.st-rd-toggle:hover {
+  background: rgba(212, 168, 79, 0.25);
+}
+
+/* 10명까지 한 번에 보이고 11명부터는 스크롤 (1행 31px + 간격 2px = 328px) */
+.st-rd-list {
+  --scrollbar-thumb: #c79f4f;
+  --scrollbar-track: #14181e;
+  list-style: none;
+  margin: 0;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(338px, calc(100vh - var(--topbar-h, 60px) - 140px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .st-rd-list {
+    scrollbar-width: auto;
+  }
+  .st-rd-list::-webkit-scrollbar {
+    width: 6px;
+  }
+  .st-rd-list::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  .st-rd-list::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+.st-rd-row {
+  width: 100%;
+  height: 31px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #efe9da;
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.st-rd-row:hover {
+  background: rgba(212, 168, 79, 0.18);
+  border-color: rgba(212, 168, 79, 0.45);
+}
+
+.st-rd-av {
+  flex: none;
+  width: 18px;
+  height: 24px;
+}
+
+.st-rd-name {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-rd-role {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(212, 168, 79, 0.22);
+  color: #f4d68c;
+  flex: none;
+}
+
+.st-rd-stat {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #a9b2bf;
+  white-space: nowrap;
+}
+
+.st-rd-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6c7787;
+  display: inline-block;
+}
+
+.st-rd-row.is-work .st-rd-stat { color: #83eba8; }
+.st-rd-row.is-work .st-rd-dot { background: #3dd67c; box-shadow: 0 0 6px rgba(61, 214, 124, 0.7); }
+.st-rd-row.is-approve .st-rd-stat { color: #ffd070; }
+.st-rd-row.is-approve .st-rd-dot { background: #f2b441; box-shadow: 0 0 6px rgba(242, 180, 65, 0.7); }
+
+/* 모바일·태블릿(<=1080px): 왼쪽 세로 메뉴 바로 아래에 AI 직원 카드 배치 */
+@media (max-width: 1080px) {
+  .st-roster-dock {
+    left: 10px;
+    top: 222px;
+    width: 188px;
+  }
+  body.mobile-nav-collapsed .st-roster-dock {
+    top: 10px;
+  }
+  .st-rd-list {
+    max-height: min(328px, calc(100vh - var(--topbar-h, 54px) - 310px));
+  }
+  body.mobile-nav-collapsed .st-rd-list {
+    max-height: min(328px, calc(100vh - var(--topbar-h, 54px) - 105px));
+  }
+}
+
+@media (max-width: 720px) {
+  .st-roster-dock {
+    width: 172px;
+  }
+  .st-rd-row {
+    height: 29px;
+    font-size: 0.75rem;
+    padding: 2px 5px;
+  }
+}
