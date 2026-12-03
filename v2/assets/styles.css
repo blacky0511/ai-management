@@ -2735,19 +2735,65 @@ button, input, select, textarea, dialog { font-family: inherit; }
   .st-roster-dock {
     left: 10px;
     top: 234px;
-    width: 176px;
+    width: 136px;
   }
   body.mobile-nav-collapsed .st-roster-dock {
     top: 10px;
   }
-  .st-rd-row {
-    height: 28px;
-    font-size: 0.76rem;
-    padding: 2px 6px;
+  .st-rd-head {
+    padding: 5px 6px;
+    gap: 3px;
   }
-  /* 모바일에서는 정확히 5명만 보이고 6명부터 스크롤 (5*28 + 4*2 + 10 = 158px) */
+  .st-rd-title {
+    font-size: 0.7rem;
+    gap: 3px;
+    white-space: nowrap;
+  }
+  .st-rd-title svg {
+    width: 11px;
+    height: 11px;
+  }
+  .st-rd-count {
+    font-size: 0.62rem;
+    white-space: nowrap;
+  }
+  .st-rd-toggle {
+    width: 17px;
+    height: 17px;
+    font-size: 0.66rem;
+    flex: none;
+  }
   .st-rd-list,
   body.mobile-nav-collapsed .st-rd-list {
-    max-height: 158px;
+    padding: 4px;
+    gap: 2px;
+    /* 모바일에서는 정확히 5명만 보이고 6명부터 스크롤 (5*24 + 4*2 + 8 = 136px) */
+    max-height: 138px;
+  }
+  .st-rd-row {
+    height: 24px;
+    gap: 3px;
+    padding: 1px 4px;
+    font-size: 0.67rem;
+  }
+  .st-rd-av {
+    transform: scale(0.76);
+    transform-origin: center;
+    margin: -3px -2px;
+  }
+  .st-rd-name {
+    gap: 2px;
+  }
+  .st-rd-role {
+    font-size: 0.52rem;
+    padding: 0 3px;
+  }
+  .st-rd-stat {
+    font-size: 0.6rem;
+    gap: 2px;
+  }
+  .st-rd-dot {
+    width: 5px;
+    height: 5px;
   }
 }
