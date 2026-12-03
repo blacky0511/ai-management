@@ -1878,6 +1878,7 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-elvin-ok { border-left-color: var(--scout-green); background: #f6fbf7; }
 .st-elvin-info { border-left-color: #4b6b7a; background: #f5f9fb; }
 .st-elvin-head { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; }
+.st-elvin-src { font-size: 0.76rem; font-weight: 600; color: var(--ink-muted); }
 .st-elvin-tag {
   display: inline-block;
   padding: 0.18rem 0.65rem;

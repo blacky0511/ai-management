@@ -61,6 +61,10 @@ const EVIDENCE_OUTPUT_TAIL_MAX_LINES: usize = 40;
 const EVIDENCE_WEAKENINGS_MAX: usize = 40;
 
 const STORED_SUMMARY_MAX_CHARS: usize = 800;
+const STORED_CEO_REQUEST_MAX_CHARS: usize = 500;
+const STORED_SUGGESTED_REPLY_LABEL_MAX_CHARS: usize = 36;
+const STORED_SUGGESTED_REPLY_TEXT_MAX_CHARS: usize = 240;
+const STORED_SUGGESTED_REPLIES_MAX: usize = 3;
 const STORED_WEAKENING_SUMMARY_MAX_CHARS: usize = 1_000;
 const STORED_FINDING_TEXT_MAX_CHARS: usize = 500;
 const STORED_QUOTE_MAX_CHARS: usize = 300;
@@ -621,9 +625,9 @@ Rules:\n\
 3. Check, in this order: (a) Does the diff do what the task and the acceptance conditions ask: all of it, and nothing unrelated or outside the allowed paths? (b) Is the behaviour wrong for an input that can really occur? Name the input. (c) Do new or changed tests check the behaviour with assertions that can fail? Were existing tests or checks made weaker in a way section 5 cannot see: a helper the tests call was changed, an early return, a condition made always true, an assertion wrapped in try/except? (d) Secrets written into code, destructive operations, edits the task did not ask for.\n\
 4. A blocking finding needs three things: the file path, a `quote` copied character for character from one added or removed line of the diff (without the leading + or -), and the concrete failure it causes. A problem you cannot quote is advisory at most. No finding is better than a guess. Style, naming and formatting are not findings.\n\
 5. Verdict: `pass` = the task is done and there is no blocking finding. `fail` = at least one blocking finding. `needs_human` = you cannot judge from this evidence (it says it is incomplete, the task is ambiguous, or the question is a product decision).\n\
-6. The reader of your summaries is the company's CEO, who is not a developer and will answer yes or no. Write `summary_ko` in plain Korean, 2 to 4 short sentences: what the change does, whether it does what was asked, and what worries you if anything. No code, no file paths unless needed, no English jargon.\n\
+6. The reader of your summaries is the company's CEO, who is not a developer and will answer yes or no. Write `summary_ko` in plain Korean, 2 to 4 short sentences: what the change does, whether it does what was asked, and what worries you if anything. No code, no file paths unless needed, no English jargon. Also write `ceo_request_ko` in plain Korean (1 to 2 short sentences): what you specifically ask the CEO to confirm, decide, or check for THIS change. Also write `suggested_replies`: an array of exactly 3 short context-specific Korean follow-up reply options the CEO can click right away for THIS task (each `{\"label\":\"short button text (<=14 Korean chars)\",\"text\":\"concrete Korean instruction ready to send to Elvin\"}`: e.g. 1st = approve/proceed or logical next step for this work, 2nd = tweak/adjust a concrete detail of this work, 3rd = check/handle a concrete edge case or alternative for this work).\n\
 7. If section 5 lists findings, `weakening_summary_ko` is required, in plain Korean, 3 to 5 short sentences: which existing tests or checks were changed (in everyday words), why the worker says it changed them (or that it gave no reason), and whether that looks acceptable and on what basis. Set `weakening_judgement` to `acceptable`, `not_acceptable` or `unclear`. If section 5 lists nothing, set both to null.\n\
-8. Answer with one JSON object and nothing else, in exactly this shape: {\"verdict\":\"pass|fail|needs_human\",\"evidence_end_marker\":\"<the token after END-OF-EVIDENCE on the last line of the evidence>\",\"summary_ko\":\"...\",\"weakening_summary_ko\":null,\"weakening_judgement\":null,\"findings\":[{\"severity\":\"blocking|advisory\",\"path\":\"...\",\"quote\":\"...\",\"problem_ko\":\"...\"}]}. Write `problem_ko` in Korean. No chain-of-thought, no markdown, no text outside the object."
+8. Answer with one JSON object and nothing else, in exactly this shape: {\"verdict\":\"pass|fail|needs_human\",\"evidence_end_marker\":\"<the token after END-OF-EVIDENCE on the last line of the evidence>\",\"summary_ko\":\"...\",\"ceo_request_ko\":\"...\",\"suggested_replies\":[{\"label\":\"...\",\"text\":\"...\"}],\"weakening_summary_ko\":null,\"weakening_judgement\":null,\"findings\":[{\"severity\":\"blocking|advisory\",\"path\":\"...\",\"quote\":\"...\",\"problem_ko\":\"...\"}]}. Write `problem_ko` in Korean. No chain-of-thought, no markdown, no text outside the object."
 }
 
 fn review_user_prompt_for_file() -> String {
@@ -693,11 +697,19 @@ pub struct ReviewFinding {
     pub quote_verified: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestedReply {
+    pub label: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedReview {
     pub verdict: String,
     pub evidence_end_marker: String,
     pub summary_ko: String,
+    pub ceo_request_ko: Option<String>,
+    pub suggested_replies: Vec<SuggestedReply>,
     pub weakening_summary_ko: Option<String>,
     pub weakening_judgement: Option<String>,
     pub findings: Vec<ReviewFinding>,
@@ -762,10 +774,22 @@ pub fn parse_review_answer(response: &ModelResponse) -> Result<ParsedReview, Str
             });
         }
     }
+    let mut suggested_replies = Vec::new();
+    if let Some(items) = value.get("suggested_replies").and_then(Value::as_array) {
+        for item in items.iter().filter(|item| item.is_object()) {
+            let label = text_field(item, "label");
+            let text = text_field(item, "text");
+            if !label.is_empty() && !text.is_empty() {
+                suggested_replies.push(SuggestedReply { label, text });
+            }
+        }
+    }
     Ok(ParsedReview {
         verdict,
         evidence_end_marker: text_field(&value, "evidence_end_marker"),
         summary_ko: text_field(&value, "summary_ko"),
+        ceo_request_ko: optional_text_field(&value, "ceo_request_ko"),
+        suggested_replies,
         weakening_summary_ko: optional_text_field(&value, "weakening_summary_ko"),
         weakening_judgement: optional_text_field(&value, "weakening_judgement")
             .map(|j| j.to_ascii_lowercase())
@@ -779,6 +803,8 @@ pub fn parse_review_answer(response: &ModelResponse) -> Result<ParsedReview, Str
 pub struct AssessedReview {
     pub status: String,
     pub summary_ko: String,
+    pub ceo_request_ko: Option<String>,
+    pub suggested_replies: Vec<SuggestedReply>,
     pub weakening_summary_ko: Option<String>,
     pub weakening_judgement: Option<String>,
     pub findings: Vec<ReviewFinding>,
@@ -920,9 +946,17 @@ pub fn assess_review(
     if summary_ko.is_empty() {
         notes.push("the reviewer gave no summary".to_string());
     }
+    let ceo_request_ko = parsed
+        .ceo_request_ko
+        .as_deref()
+        .map(|text| stored_text(text, STORED_CEO_REQUEST_MAX_CHARS))
+        .filter(|text| !text.is_empty());
+    let suggested_replies = sanitize_suggested_replies(&parsed.suggested_replies);
     Ok(AssessedReview {
         status,
         summary_ko,
+        ceo_request_ko,
+        suggested_replies,
         weakening_judgement: parsed
             .weakening_judgement
             .filter(|_| evidence.weakening_count > 0),
@@ -930,6 +964,21 @@ pub fn assess_review(
         findings,
         notes,
     })
+}
+
+fn sanitize_suggested_replies(raw: &[SuggestedReply]) -> Vec<SuggestedReply> {
+    let mut out = Vec::new();
+    for item in raw {
+        if out.len() >= STORED_SUGGESTED_REPLIES_MAX {
+            break;
+        }
+        let label = stored_text(&item.label, STORED_SUGGESTED_REPLY_LABEL_MAX_CHARS);
+        let text = stored_text(&item.text, STORED_SUGGESTED_REPLY_TEXT_MAX_CHARS);
+        if !label.is_empty() && !text.is_empty() {
+            out.push(SuggestedReply { label, text });
+        }
+    }
+    out
 }
 
 /// An employee that can be asked to review, with the model it would use.
@@ -1061,6 +1110,9 @@ pub struct IndependentReviewRecord {
     pub author_model: String,
     /// Plain Korean for the person who decides.
     pub summary_ko: String,
+    pub ceo_request_ko: Option<String>,
+    #[serde(default)]
+    pub suggested_replies: Vec<SuggestedReply>,
     pub weakening_summary_ko: Option<String>,
     pub weakening_judgement: Option<String>,
     pub findings: Vec<ReviewFinding>,
@@ -1090,6 +1142,8 @@ pub struct IndependentReviewInput {
     pub author_provider: String,
     pub author_model: String,
     pub summary_ko: String,
+    pub ceo_request_ko: Option<String>,
+    pub suggested_replies: Vec<SuggestedReply>,
     pub weakening_summary_ko: Option<String>,
     pub weakening_judgement: Option<String>,
     pub findings: Vec<ReviewFinding>,
@@ -1119,11 +1173,12 @@ pub struct IndependentReviewStatus {
     pub automatic_approval_blocked: bool,
 }
 
-const REVIEW_COLUMNS: &str = "id, run_id, project_id, task_id, artifact_id, checked_artifact_hash, status, reviewer, reviewer_provider, reviewer_model, author_provider, author_model, summary_ko, weakening_summary_ko, weakening_judgement, findings_json, notes_json, failure_reason, evidence_hash, evidence_bytes, evidence_truncated, latency_ms, review_id, created_at";
+const REVIEW_COLUMNS: &str = "id, run_id, project_id, task_id, artifact_id, checked_artifact_hash, status, reviewer, reviewer_provider, reviewer_model, author_provider, author_model, summary_ko, weakening_summary_ko, weakening_judgement, findings_json, notes_json, failure_reason, evidence_hash, evidence_bytes, evidence_truncated, latency_ms, review_id, created_at, ceo_request_ko, suggested_replies_json";
 
 fn review_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndependentReviewRecord> {
     let findings_json: String = row.get(15)?;
     let notes_json: String = row.get(16)?;
+    let suggested_replies_json: String = row.get(25)?;
     Ok(IndependentReviewRecord {
         id: row.get(0)?,
         run_id: row.get(1)?,
@@ -1138,6 +1193,8 @@ fn review_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndependentRevie
         author_provider: row.get(10)?,
         author_model: row.get(11)?,
         summary_ko: row.get(12)?,
+        ceo_request_ko: row.get(24)?,
+        suggested_replies: serde_json::from_str(&suggested_replies_json).unwrap_or_default(),
         weakening_summary_ko: row.get(13)?,
         weakening_judgement: row.get(14)?,
         findings: serde_json::from_str(&findings_json).unwrap_or_default(),
@@ -1203,6 +1260,12 @@ impl Ledger {
             .map(|note| stored_text(note, STORED_FINDING_TEXT_MAX_CHARS))
             .filter(|note| !note.is_empty())
             .collect();
+        input.ceo_request_ko = input
+            .ceo_request_ko
+            .as_deref()
+            .map(|text| stored_text(text, STORED_CEO_REQUEST_MAX_CHARS))
+            .filter(|text| !text.is_empty());
+        input.suggested_replies = sanitize_suggested_replies(&input.suggested_replies);
         let id = new_id();
         let timestamp = now();
         let blocking = input
@@ -1212,7 +1275,7 @@ impl Ledger {
             .count();
         let tx = self.immediate_transaction()?;
         tx.execute(
-            &format!("INSERT INTO run_independent_reviews ({REVIEW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+            &format!("INSERT INTO run_independent_reviews ({REVIEW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
             params![
                 id,
                 input.run_id,
@@ -1237,7 +1300,9 @@ impl Ledger {
                 input.evidence_truncated,
                 input.latency_ms,
                 input.review_id,
-                timestamp
+                timestamp,
+                input.ceo_request_ko,
+                serde_json::to_string(&input.suggested_replies)?
             ],
         )?;
         append_event(
@@ -1734,6 +1799,8 @@ pub fn run_independent_review(
 
     base.status = assessed.status;
     base.summary_ko = assessed.summary_ko;
+    base.ceo_request_ko = assessed.ceo_request_ko;
+    base.suggested_replies = assessed.suggested_replies;
     base.weakening_summary_ko = assessed.weakening_summary_ko;
     base.weakening_judgement = assessed.weakening_judgement;
     base.findings = assessed.findings;
@@ -2043,6 +2110,8 @@ mod tests {
             verdict: verdict.to_string(),
             evidence_end_marker: END.to_string(),
             summary_ko: "요약입니다.".to_string(),
+            ceo_request_ko: None,
+            suggested_replies: Vec::new(),
             weakening_summary_ko: None,
             weakening_judgement: None,
             findings,
@@ -2617,5 +2686,40 @@ mod tests {
         if std::env::var("V2_REVIEW_TIMEOUT_SECONDS").is_err() {
             assert_eq!(review_timeout_from_env(), REVIEW_TIMEOUT_DEFAULT_SECONDS);
         }
+    }
+
+    #[test]
+    fn review_parses_and_bounds_ceo_request_and_three_suggested_replies() {
+        let evidence = build_review_evidence(&sample_input(), NONCE, END);
+        let payload = json!({
+            "verdict": "pass",
+            "evidence_end_marker": END,
+            "summary_ko": "10개 이상 주문 시 10% 할인이 적용되도록 고쳤습니다.",
+            "ceo_request_ko": "10개 경계값 할인이 의도한 정책과 맞는지 확인 후 합병해 주세요.",
+            "suggested_replies": [
+                { "label": "그대로 합병 · 다음 진행", "text": "10개 이상 할인 기준 맞아. 합병하고 다음 화면도 연결해 줘." },
+                { "label": "기준을 20개로 변경", "text": "할인 기준을 10개가 아니라 20개 이상으로 바꿔서 다시 올려 줘." },
+                { "label": "할인율 5%로 조정", "text": "할인율을 10% 대신 5%로 낮추고 테스트도 맞춰 줘." },
+                { "label": "네 번째는 잘려야 함", "text": "최대 3개까지만 저장된다." }
+            ],
+            "weakening_summary_ko": null,
+            "weakening_judgement": null,
+            "findings": []
+        });
+        let resp = answer(&payload.to_string());
+        let parsed = parse_review_answer(&resp).expect("parse");
+        assert_eq!(parsed.suggested_replies.len(), 4);
+        let assessed = assess_review(parsed, &evidence).expect("assess");
+        assert_eq!(assessed.status, REVIEW_PASS);
+        assert_eq!(
+            assessed.ceo_request_ko.as_deref(),
+            Some("10개 경계값 할인이 의도한 정책과 맞는지 확인 후 합병해 주세요.")
+        );
+        assert_eq!(assessed.suggested_replies.len(), 3);
+        assert_eq!(
+            assessed.suggested_replies[0].label,
+            "그대로 합병 · 다음 진행"
+        );
+        assert_eq!(assessed.suggested_replies[2].label, "할인율 5%로 조정");
     }
 }

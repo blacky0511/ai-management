@@ -3886,12 +3886,39 @@
       ];
     }
 
+    let hasAiReplies = false;
+    if (!j.demo && ir) {
+      if (typeof ir.ceo_request_ko === "string" && ir.ceo_request_ko.trim()) {
+        ask = ir.ceo_request_ko.trim();
+        hasAiReplies = true;
+      }
+      if (Array.isArray(ir.suggested_replies) && ir.suggested_replies.length) {
+        const aiChips = ir.suggested_replies
+          .filter((r) => r && typeof r.label === "string" && typeof r.text === "string" && r.label.trim() && r.text.trim())
+          .slice(0, 3)
+          .map((r) => [r.label.trim(), r.text.trim()]);
+        if (aiChips.length) {
+          hasAiReplies = true;
+          const seen = new Set(aiChips.map(([l]) => l));
+          const merged = aiChips.slice();
+          for (const fb of chips) {
+            if (merged.length >= 3) break;
+            if (!seen.has(fb[0])) {
+              merged.push(fb);
+              seen.add(fb[0]);
+            }
+          }
+          chips = merged;
+        }
+      }
+    }
+
     const chipHtml = chips.length
-      ? `<div class="st-quick-row">${chips.map(([label, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(label)}</button>`).join("")}</div>`
+      ? `<div class="st-quick-row">${chips.slice(0, 3).map(([label, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(label)}</button>`).join("")}</div>`
       : "";
 
     return `<div class="st-elvin-brief st-elvin-${tone}">
-      <div class="st-elvin-head"><span class="st-elvin-tag">${esc(tag)}</span></div>
+      <div class="st-elvin-head"><span class="st-elvin-tag">${esc(tag)}</span>${hasAiReplies ? `<span class="st-elvin-src">실제 작업 내용 기반</span>` : ""}</div>
       <p class="st-elvin-ask">${esc(ask)}</p>
       ${revertErr}${gateHtml}
       ${options.length ? `<ul class="st-elvin-opts">${options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}

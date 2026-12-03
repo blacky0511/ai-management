@@ -1152,7 +1152,9 @@ impl Ledger {
                 evidence_truncated INTEGER NOT NULL,
                 latency_ms INTEGER NOT NULL,
                 review_id TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                ceo_request_ko TEXT,
+                suggested_replies_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_run_independent_reviews_run
                 ON run_independent_reviews(run_id);
@@ -1374,6 +1376,29 @@ impl Ledger {
             END;
             "#,
         )?;
+        self.ensure_independent_review_reply_columns()?;
+        Ok(())
+    }
+
+    fn ensure_independent_review_reply_columns(&self) -> CoreResult<()> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(run_independent_reviews)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !existing.iter().any(|c| c == "ceo_request_ko") {
+            self.conn.execute(
+                "ALTER TABLE run_independent_reviews ADD COLUMN ceo_request_ko TEXT",
+                [],
+            )?;
+        }
+        if !existing.iter().any(|c| c == "suggested_replies_json") {
+            self.conn.execute(
+                "ALTER TABLE run_independent_reviews ADD COLUMN suggested_replies_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
