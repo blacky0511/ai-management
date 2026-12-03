@@ -1202,7 +1202,7 @@ button.st-pill:hover { background: rgba(60, 44, 20, 0.96); }
 .st-tab b.is-hot { display: inline-block; min-width: 1.5em; padding: 0 0.4em; color: #fff; background: #c8372d; border-radius: 999px; }
 .st-panel-guide { margin: 0; padding: 0.45rem 0.8rem; font-size: 0.8rem; line-height: 1.45; color: var(--ink-muted); background: rgba(194, 150, 66, 0.1); border-bottom: 1px solid rgba(90, 62, 40, 0.15); }
 
-.st-rows { flex: 1; min-height: 0; margin: 0; padding: 0.3rem; list-style: none; overflow: auto; }
+.st-rows { flex: 1; min-height: 0; margin: 0; padding: 0.3rem; list-style: none; overflow: auto; overscroll-behavior: contain; }
 .st-rows-inline { flex: none; padding: 0; max-height: 15rem; border: 1px solid rgba(90, 62, 40, 0.2); border-radius: 8px; }
 .st-row {
   display: flex;
@@ -1519,7 +1519,7 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
 @keyframes st-fall { to { rotate: 72deg; translate: 6cqw 3cqh; } }
 @keyframes st-slash { from { opacity: 1; scale: 0.3 1; } to { opacity: 0; scale: 1.25 1; } }
 
-@media (max-width: 1080px) {
+@media (max-width: 720px) {
   .st-wrap { grid-template-columns: 1fr; }
   .st-panel { min-height: 0; }
   .st-panel-in { position: static; max-height: 70vh; }
@@ -1550,7 +1550,7 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
 .st-pill { font-size: clamp(12px, 1.55vh, 15px); }
 .st-panel-close, .st-panel-tab { display: none; }
 
-@media (min-width: 1081px) {
+@media (min-width: 721px) {
   body.stage-mode { overflow: hidden; }
   body.stage-mode main.stage-mode { max-width: none; margin: 0; padding: 0; }
   /* 무대는 머리줄 바로 아래부터 화면 끝까지 */
@@ -1570,7 +1570,7 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
     top: 12px;
     right: 12px;
     bottom: 12px;
-    width: 400px;
+    width: clamp(290px, 34vw, 400px);
     min-height: 0;
     z-index: 5200;
     filter: drop-shadow(0 8px 22px rgba(0, 0, 0, 0.55));

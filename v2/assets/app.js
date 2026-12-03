@@ -4290,9 +4290,13 @@
     return emblems + flag + signs;
   }
 
-  const ST_FULL_MQ = window.matchMedia ? window.matchMedia("(min-width: 1081px)") : null;
+  const ST_FULL_MQ = window.matchMedia ? window.matchMedia("(min-width: 721px)") : null;
   function stLayout() {
     if (!st.dom.stage || !st.dom.world) return;
+    const topbar = document.querySelector(".topbar");
+    if (topbar && topbar.offsetHeight) {
+      document.documentElement.style.setProperty("--topbar-h", `${topbar.offsetHeight}px`);
+    }
     const vw = st.dom.stage.clientWidth;
     const vh = st.dom.stage.clientHeight;
     const full = !!(ST_FULL_MQ && ST_FULL_MQ.matches);
@@ -4402,6 +4406,8 @@
     if (window.ResizeObserver) {
       st.ro = new ResizeObserver(stLayout);
       st.ro.observe(st.dom.stage);
+      const topbar = document.querySelector(".topbar");
+      if (topbar) st.ro.observe(topbar);
     }
     st.scene = "village";
     st.mounted = true;
