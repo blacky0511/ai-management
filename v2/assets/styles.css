@@ -2797,3 +2797,115 @@ button, input, select, textarea, dialog { font-family: inherit; }
     height: 5px;
   }
 }
+
+/* ===== 모바일·태블릿 모달 크기(PC 비율 유지) + 다크모드 모달 제목/닫기 버튼 대비 보정 ===== */
+@media (max-width: 1080px) {
+  dialog.st-modal {
+    width: min(620px, 76vw);
+    max-height: 78vh;
+    border-radius: 12px;
+  }
+  .st-modal-head {
+    padding: 0.7rem 0.95rem;
+  }
+  .st-modal-title h2 {
+    font-size: 1.05rem;
+    margin: 0.25rem 0 0.15rem;
+  }
+  .st-modal-title p {
+    font-size: 0.78rem;
+  }
+  .st-modal-body {
+    padding: 0.75rem 0.9rem 0.9rem;
+  }
+  .st-emp {
+    gap: 0.65rem;
+  }
+  .st-emp-av {
+    transform: scale(0.8);
+    transform-origin: center;
+    margin: -8px -6px;
+  }
+  .st-emp .st-lead {
+    padding: 0.45rem 0.65rem;
+    font-size: 0.84rem;
+    min-width: 150px;
+  }
+  .st-ai {
+    padding: 0.42rem 0.55rem;
+    gap: 0.35rem;
+  }
+  .st-ai-field {
+    font-size: 0.7rem;
+  }
+  .st-ai-field select,
+  .st-ai-field input {
+    font-size: 0.8rem;
+    padding: 0.28rem 0.4rem;
+  }
+  .st-box {
+    margin-top: 0.65rem;
+    padding: 0.68rem 0.85rem 0.78rem;
+  }
+  .st-box > h3 {
+    font-size: 0.96rem;
+    margin-bottom: 0.48rem;
+  }
+  .st-form textarea {
+    min-height: 68px;
+    max-height: 110px;
+    font-size: 0.86rem;
+    padding: 0.5rem 0.65rem;
+  }
+  .st-direct-check {
+    margin: 0.35rem 0 0.4rem;
+    padding: 0.36rem 0.6rem;
+    font-size: 0.8rem;
+  }
+  .st-form-row {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .st-form-row .btn {
+    padding: 0.38rem 0.85rem;
+    font-size: 0.82rem;
+  }
+  .st-form .st-hint {
+    font-size: 0.76rem;
+  }
+}
+
+@media (max-width: 640px) {
+  dialog.st-modal {
+    width: 88vw;
+    max-height: 82vh;
+  }
+}
+
+/* 다크모드 모달 안쪽 제목·번호·닫기(×) 버튼 가독성 보정 */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-box > h3 {
+  color: #f4e2b8;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-box > h3 > b {
+  background: #2b5d44;
+  color: #fff;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-modal-x {
+  color: #f4eedf;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-box > h3 {
+    color: #f4e2b8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-box > h3 > b {
+    background: #2b5d44;
+    color: #fff;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-modal-x {
+    color: #f4eedf;
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+}
