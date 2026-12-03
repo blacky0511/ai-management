@@ -182,7 +182,7 @@ impl HttpResponse {
             status: 200,
             content_type,
             body: body.as_bytes().to_vec(),
-            extra_headers: Vec::new(),
+            extra_headers: vec![("Cache-Control".to_string(), "no-cache".to_string())],
         }
     }
 
