@@ -1976,6 +1976,51 @@ impl Ledger {
         })
     }
 
+    /// Records a solo Elvin direct-execution approval without invoking Levi or Hange, moving
+    /// the task cleanly to `ready` so isolated worker execution and audit invariants stay intact.
+    pub fn record_elvin_solo_approval(
+        &mut self,
+        task_id: &str,
+    ) -> CoreResult<CouncilSessionRecord> {
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let packet = json!({
+            "mode": "elvin_solo",
+            "task_id": task.id,
+            "project_id": task.project_id,
+            "goal_version_id": task.goal_version_id,
+            "title": task.title,
+            "origin": task.origin,
+        });
+        let packet_json = packet.to_string();
+        let packet_hash = hash_text(&packet_json);
+        let final_decision_json = json!({
+            "decision": "proceed",
+            "mode": "elvin_solo",
+            "owner": "elvin",
+            "rationale": "CEO requested Elvin solo execution directly without Levi/Hange council.",
+            "title": task.title
+        })
+        .to_string();
+        self.record_external_council_session(ExternalCouncilSessionInput {
+            task_id: task.id,
+            packet_json,
+            packet_hash,
+            mode: "elvin_solo".to_string(),
+            hange_called: false,
+            hange_rounds: 0,
+            material_agreement: true,
+            task_state: "ready".to_string(),
+            policy_state: "auto_allowed".to_string(),
+            event_type: "council_elvin_solo_approved".to_string(),
+            final_decision_json,
+            context_diagnostics_json: None,
+            opinions: Vec::new(),
+            provider_attempts: Vec::new(),
+        })
+    }
+
     pub fn create_run(&mut self, input: RunInput) -> CoreResult<RunRecord> {
         let task = self
             .get_task(&input.task_id)?

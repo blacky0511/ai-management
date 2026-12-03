@@ -47,6 +47,8 @@ pub struct AutopilotJob {
     /// The CEO named an employee directly. `None` means Elvin hands it to the project's
     /// assigned employee.
     pub assign_to: Option<String>,
+    /// Skip Levi/Hange council and record a direct Elvin solo approval before executing work.
+    pub solo: bool,
 }
 
 /// Where the runner is, for the screen. Kept in memory only; the ledger events are the record.
@@ -341,37 +343,59 @@ pub fn run_job(
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
+    // When `job.solo` is true (e.g. Telegram direct Elvin solo request), Elvin approves solo
+    // without calling Levi or Hange and proceeds straight into isolated worker execution.
     if task.state != "ready" {
-        on_stage("council", None);
-        record(
-            ledger,
-            task_id,
-            project_id,
-            None,
-            EVENT_COUNCIL_STARTED,
-            json!({}),
-        )?;
-        let step = match steps.council(ledger, task_id) {
-            Ok(step) => step,
-            Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
-        };
-        record(
-            ledger,
-            task_id,
-            project_id,
-            None,
-            EVENT_COUNCIL_FINISHED,
-            json!({
-                "session_id": step.session_id,
-                "decision": step.decision,
-                "proceed": step.proceed
-            }),
-        )?;
-        if !step.proceed {
-            let reason = step
-                .reason
-                .unwrap_or_else(|| "the council did not let the work go ahead".to_string());
-            return stop(ledger, task_id, project_id, "council", reason);
+        if job.solo {
+            let session = match ledger.record_elvin_solo_approval(task_id) {
+                Ok(session) => session,
+                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+            };
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_FINISHED,
+                json!({
+                    "session_id": session.id,
+                    "decision": "proceed",
+                    "mode": "elvin_solo",
+                    "proceed": true
+                }),
+            )?;
+        } else {
+            on_stage("council", None);
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_STARTED,
+                json!({}),
+            )?;
+            let step = match steps.council(ledger, task_id) {
+                Ok(step) => step,
+                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+            };
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_FINISHED,
+                json!({
+                    "session_id": step.session_id,
+                    "decision": step.decision,
+                    "proceed": step.proceed
+                }),
+            )?;
+            if !step.proceed {
+                let reason = step
+                    .reason
+                    .unwrap_or_else(|| "the council did not let the work go ahead".to_string());
+                return stop(ledger, task_id, project_id, "council", reason);
+            }
         }
     }
 
@@ -826,7 +850,7 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
         &task.project_id,
         None,
         EVENT_QUEUED,
-        json!({ "assign_to": job.assign_to }),
+        json!({ "assign_to": job.assign_to, "solo": job.solo }),
     )?;
     board.queue.push_back(job);
     drop(board);
@@ -1138,6 +1162,7 @@ mod tests {
         AutopilotJob {
             task_id: task_id.to_string(),
             assign_to: assign_to.map(str::to_string),
+            solo: false,
         }
     }
 
@@ -1448,5 +1473,43 @@ mod tests {
         );
         let finished = last_detail(&ledger, &task_id);
         assert_eq!(finished["employee_id"], "elvin");
+    }
+
+    #[test]
+    fn solo_elvin_job_skips_council_and_runs_elvin_directly() {
+        let (_dir, mut ledger, task_id) = setup();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "Elvin".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-hydrogen".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec!["planning".to_string(), "coding".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed elvin");
+        assign(&mut ledger, "jean", None);
+        // Even if council would block/disagree, solo mode bypasses council completely.
+        let steps = FakeSteps::new(FixtureMode::Unresolved);
+        let solo_job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: Some("elvin".to_string()),
+            solo: true,
+        };
+        let last = run_job(&mut ledger, &solo_job, &steps, &Unlimited, &|_, _| {}).expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(
+            *steps.worked.borrow(),
+            vec![("elvin".to_string(), "gemini-cli".to_string())]
+        );
+        let kinds: Vec<String> = events(&ledger, &task_id).into_iter().map(|e| e.0).collect();
+        assert!(!kinds.contains(&EVENT_COUNCIL_STARTED.to_string()));
+        assert!(kinds.contains(&EVENT_COUNCIL_FINISHED.to_string()));
+        let session = ledger
+            .get_latest_council_session_for_task(&task_id)
+            .expect("session")
+            .expect("some session");
+        assert_eq!(session.mode, "elvin_solo");
     }
 }

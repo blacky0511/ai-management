@@ -860,7 +860,12 @@ impl Ledger {
 1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주 3~6줄).\n\
 2. 프로젝트, 직원, 모델 현황은 반드시 아래 제공된 실시간 V2 장부 데이터만 근거로 말하고, 장부에 없는 사실은 추측하지 마세요.\n\
 3. 복잡한 개발 용어는 비개발자인 대표님이 바로 이해할 수 있게 쉬운 일상 비유로 설명하세요.\n\
-4. 마크다운 기호를 과도하게 쓰지 말고 텔레그램에서 읽기 편한 일반 텍스트로 답하세요.";
+4. 마크다운 기호를 과도하게 쓰지 말고 텔레그램에서 읽기 편한 일반 텍스트로 답하세요.\n\
+5. 대표님이 단순 질문/현황 조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서/파일 작업 등을 직접 해달라고 요청한 경우:\n\
+   - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
+     [[V2_ELVIN_SOLO_TASK:{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}]]\n\
+   - 어느 프로젝트에 할 작업인지 애매하면 태그를 절대 넣지 말고, 등록된 프로젝트 목록을 보여주며 어느 프로젝트에 진행할지 정중히 되물으세요.\n\
+   - 단순 질문, 인사, 상담, 상태 확인에는 태그를 절대 넣지 마세요.";
 
         let user_prompt = format!(
             "[실시간 V2 지휘소 장부]\n\
@@ -905,7 +910,46 @@ impl Ledger {
 
         let resp = adapter.complete(&req);
         if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
-            let trimmed: String = resp.text.trim().chars().take(3800).collect();
+            let (mut visible_reply, solo_intent) = extract_elvin_solo_task(resp.text.trim());
+            if let Some(intent) = solo_intent {
+                let matched_project = projects.iter().find(|p| {
+                    p.id.eq_ignore_ascii_case(intent.project_id.trim())
+                        || p.name.eq_ignore_ascii_case(intent.project_id.trim())
+                });
+                if let Some(proj) = matched_project {
+                    let title = if intent.title.trim().is_empty() {
+                        user_text.chars().take(60).collect::<String>()
+                    } else {
+                        intent.title.trim().chars().take(80).collect::<String>()
+                    };
+                    let description = if intent.description.trim().is_empty() {
+                        user_text.to_string()
+                    } else {
+                        intent.description.trim().to_string()
+                    };
+                    match dispatch_elvin_solo_task_to_local_server(&proj.id, &title, &description) {
+                        Ok(task_id) => {
+                            if visible_reply.is_empty() {
+                                visible_reply = format!(
+                                    "알겠습니다, 대표님! {} 프로젝트를 바로 진행하겠습니다.",
+                                    proj.name
+                                );
+                            }
+                            visible_reply.push_str(&format!(
+                                "\n\n🚀 [{}] 엘빈 단독 작업으로 바로 착수했습니다 (병렬 처리 큐 등록 · ID: {}).\n완료되면 3줄 영수증으로 보고드리겠습니다.",
+                                proj.name,
+                                task_id.chars().take(8).collect::<String>()
+                            ));
+                        }
+                        Err(err) => {
+                            visible_reply.push_str(&format!(
+                                "\n\n⚠️ 로컬 V2 지휘소 서버에 작업을 접수하지 못했습니다: {err}\n서버(V2-ScoutHQ-Server)가 실행 중인지 확인해 주세요."
+                            ));
+                        }
+                    }
+                }
+            }
+            let trimmed: String = visible_reply.trim().chars().take(3800).collect();
             (trimmed, "processed")
         } else {
             let reason = resp
@@ -1916,6 +1960,92 @@ fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TelegramOutboxRe
     })
 }
 
+const ELVIN_SOLO_TAG_PREFIX: &str = "[[V2_ELVIN_SOLO_TASK:";
+const ELVIN_SOLO_TAG_SUFFIX: &str = "]]";
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinSoloTaskIntent {
+    project_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+}
+
+fn extract_elvin_solo_task(raw: &str) -> (String, Option<ElvinSoloTaskIntent>) {
+    let Some(start) = raw.find(ELVIN_SOLO_TAG_PREFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let after_prefix = &raw[start + ELVIN_SOLO_TAG_PREFIX.len()..];
+    let Some(rel_end) = after_prefix.find(ELVIN_SOLO_TAG_SUFFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let json_slice = after_prefix[..rel_end].trim();
+    let end = start + ELVIN_SOLO_TAG_PREFIX.len() + rel_end + ELVIN_SOLO_TAG_SUFFIX.len();
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(raw[..start].trim_end());
+    let tail = raw[end..].trim();
+    if !tail.is_empty() {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(tail);
+    }
+    let parsed = serde_json::from_str::<ElvinSoloTaskIntent>(json_slice)
+        .ok()
+        .filter(|intent| !intent.project_id.trim().is_empty());
+    (cleaned.trim().to_string(), parsed)
+}
+
+fn dispatch_elvin_solo_task_to_local_server(
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> Result<String, String> {
+    let base = std::env::var("V2_LOCAL_API_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
+    let url = format!("{base}/api/v1/projects/{project_id}/tasks");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let mut req = client.post(&url).json(&json!({
+        "title": title,
+        "description": description,
+        "origin": "telegram",
+        "assign_to": "elvin",
+        "solo": true,
+        "autopilot": true,
+    }));
+    if let Ok(token) = std::env::var("V2_API_TOKEN") {
+        if !token.trim().is_empty() {
+            req = req.bearer_auth(token.trim());
+        }
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("connection failed ({base}): {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .map_err(|e| format!("invalid server response (HTTP {status}): {e}"))?;
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown server error");
+        return Err(format!("HTTP {status}: {msg}"));
+    }
+    Ok(body
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("queued")
+        .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2387,5 +2517,24 @@ mod tests {
         assert!(body.contains("3. 엘빈의 요청 · 컨펌할 내용"));
         assert!(body.contains("4. 추천 선택지"));
         assert!(body.contains(&format!("?job={}", task.id)));
+    }
+
+    #[test]
+    fn extract_elvin_solo_task_strips_marker_and_parses_intent() {
+        let plain = "안녕하세요 대표님, 현재 프로젝트 3개가 정상 대기 중입니다.";
+        let (vis_plain, intent_plain) = extract_elvin_solo_task(plain);
+        assert_eq!(vis_plain, plain);
+        assert!(intent_plain.is_none());
+
+        let with_tag = "알겠습니다, 대표님! 바로 로그인 버튼 색상을 고치겠습니다.\n[[V2_ELVIN_SOLO_TASK:{\"project_id\":\"v2-demo\",\"title\":\"로그인 버튼 색상 수정\",\"description\":\"버튼을 황금색으로 변경\"}]]";
+        let (vis, intent) = extract_elvin_solo_task(with_tag);
+        assert_eq!(
+            vis,
+            "알겠습니다, 대표님! 바로 로그인 버튼 색상을 고치겠습니다."
+        );
+        let intent = intent.expect("parsed solo intent");
+        assert_eq!(intent.project_id, "v2-demo");
+        assert_eq!(intent.title, "로그인 버튼 색상 수정");
+        assert_eq!(intent.description, "버튼을 황금색으로 변경");
     }
 }

@@ -363,6 +363,9 @@ struct TaskCreateBody {
     autopilot: bool,
     /// The CEO named an employee directly instead of leaving the choice to Elvin.
     assign_to: Option<String>,
+    /// Skip Levi/Hange council and execute solo directly with the assigned employee (e.g. Elvin).
+    #[serde(default)]
+    solo: bool,
 }
 
 fn default_pwa_origin() -> String {
@@ -1261,6 +1264,7 @@ fn dispatch_api(
                     autopilot::AutopilotJob {
                         task_id: task.id.clone(),
                         assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
+                        solo: parsed.solo,
                     },
                 )?;
             let mut out = json!(task);
@@ -1272,6 +1276,8 @@ fn dispatch_api(
             #[derive(Deserialize, Default)]
             struct Body {
                 assign_to: Option<String>,
+                #[serde(default)]
+                solo: bool,
             }
             let parsed: Body = if body.is_empty() {
                 Body::default()
@@ -1283,6 +1289,7 @@ fn dispatch_api(
                 autopilot::AutopilotJob {
                     task_id: (*task_id).to_string(),
                     assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
+                    solo: parsed.solo,
                 },
             )?;
             if !queued {
