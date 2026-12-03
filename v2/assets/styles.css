@@ -2282,3 +2282,63 @@ button, input, select, textarea, dialog { font-family: inherit; }
     padding: 2px 5px;
   }
 }
+
+/* ===== 확인 대기 알림·소리 버튼 & 설정 카드 ===== */
+#notifyBtn.is-on {
+  color: #f6e2b3;
+  border-color: rgba(199, 159, 79, 0.72);
+  background: rgba(199, 159, 79, 0.18);
+}
+
+@keyframes bell-ring {
+  0%, 100% { transform: rotate(0deg); }
+  15%, 45% { transform: rotate(14deg); }
+  30%, 60% { transform: rotate(-14deg); }
+  75% { transform: rotate(6deg); }
+}
+
+#bellBtn.is-ring {
+  animation: bell-ring 0.6s ease-in-out 3;
+  border-color: #f2b441;
+  color: #ffd884;
+}
+
+.set-notify-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+}
+
+.set-notify-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: 10px;
+  border: 1px solid rgba(90, 62, 40, 0.22);
+  background: rgba(255, 250, 240, 0.65);
+  cursor: pointer;
+}
+
+.set-notify-row input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--scout-green);
+  margin: 0;
+  cursor: pointer;
+}
+
+.set-notify-row small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 0.82rem;
+  margin-top: 2px;
+}
+
+.set-notify-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 0.25rem;
+}

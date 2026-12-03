@@ -1,5 +1,5 @@
-const CACHE_NAME = "v2-scout-hq-v2-tglink-13";
-const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/concepts"];
+const CACHE_NAME = "v2-scout-hq-v2-notify-14";
+const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/usage.css", "/usage.js", "/manifest.webmanifest", "/concepts"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -29,5 +29,26 @@ self.addEventListener("fetch", (event) => {
         return res;
       })
       .catch(() => caches.match(event.request))
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ("focus" in client) {
+          if (targetUrl && targetUrl !== "/" && "navigate" in client) {
+            client.navigate(targetUrl).catch(() => {});
+          }
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
   );
 });

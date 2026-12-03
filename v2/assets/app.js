@@ -723,6 +723,24 @@
     els.viewHost.innerHTML = `
       <div class="set-page">
         <article class="card set-card">
+          <h2>확인 대기 알림 · 소리 (PC · 앱 푸시)</h2>
+          <p class="card-meta">진행 중이던 일이 <b>확인 대기</b>로 넘어오면 바로 알림과 딩동 소리로 알려 줍니다.</p>
+          <div class="set-notify-box">
+            <label class="set-notify-row">
+              <input type="checkbox" id="setNotifyPush" ${v2Notify.pushEnabled() ? "checked" : ""}>
+              <span><strong>앱 · PC 푸시 알림</strong> <small id="setNotifyPermNote">${esc(v2Notify.permLabel())}</small></span>
+            </label>
+            <label class="set-notify-row">
+              <input type="checkbox" id="setNotifySound" ${v2Notify.soundEnabled() ? "checked" : ""}>
+              <span><strong>알림 소리 (딩동 차임벨)</strong> <small>확인 대기가 도착할 때 소리로 알려 줍니다</small></span>
+            </label>
+            <div class="set-notify-actions">
+              <button type="button" class="btn btn-brass" id="setNotifyTestBtn">테스트 알림 + 소리 울려보기</button>
+              <button type="button" class="btn btn-quiet" id="setNotifyPermBtn">브라우저 알림 권한 허용하기</button>
+            </div>
+          </div>
+        </article>
+        <article class="card set-card">
           <h2>원탁 회의 모델</h2>
           <p class="card-meta">엘빈에게 일을 맡기면 이 세 명이 회의합니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
           <div class="set-leads">${leads}</div>
@@ -733,6 +751,42 @@
           <ul class="set-ais">${status}</ul>
         </article>
       </div>`;
+    const pushChk = document.getElementById("setNotifyPush");
+    const soundChk = document.getElementById("setNotifySound");
+    const testBtn = document.getElementById("setNotifyTestBtn");
+    const permBtn = document.getElementById("setNotifyPermBtn");
+    const refreshPermNote = () => {
+      const note = document.getElementById("setNotifyPermNote");
+      if (note) note.textContent = v2Notify.permLabel();
+      v2Notify.syncTopbarBtn();
+    };
+    if (pushChk) {
+      pushChk.addEventListener("change", async () => {
+        v2Notify.setPush(pushChk.checked);
+        if (pushChk.checked) await v2Notify.requestPermission();
+        refreshPermNote();
+      });
+    }
+    if (soundChk) {
+      soundChk.addEventListener("change", () => {
+        v2Notify.setSound(soundChk.checked);
+        if (soundChk.checked) v2Notify.playChime();
+        refreshPermNote();
+      });
+    }
+    if (permBtn) {
+      permBtn.addEventListener("click", async () => {
+        const perm = await v2Notify.requestPermission();
+        refreshPermNote();
+        showToast(perm === "granted" ? "알림 권한이 허용되었습니다!" : "브라우저 주소창 자물쇠에서 알림을 '허용'으로 바꿔 주세요.", perm !== "granted");
+      });
+    }
+    if (testBtn) {
+      testBtn.addEventListener("click", async () => {
+        await v2Notify.test();
+        refreshPermNote();
+      });
+    }
   }
 
   async function render() {
@@ -857,6 +911,236 @@
     loadLimits();
     setInterval(loadLimits, LIMIT_REFRESH_MS);
   }
+  // ---------- 확인 대기 알림 · 소리 (PC 데스크톱 + 모바일 PWA 푸시) ----------
+  const v2Notify = (() => {
+    const KEY_PUSH = "v2_approval_notify_push";
+    const KEY_SOUND = "v2_approval_notify_sound";
+    let audioCtx = null;
+    let initialized = false;
+    const prevStatus = new Map();
+    const alertedIds = new Set();
+
+    function readBool(key, defVal) {
+      try {
+        const v = localStorage.getItem(key);
+        if (v === null) return defVal;
+        return v === "1";
+      } catch (_) {
+        return defVal;
+      }
+    }
+    function writeBool(key, val) {
+      try {
+        localStorage.setItem(key, val ? "1" : "0");
+      } catch (_) {}
+    }
+    function pushEnabled() {
+      return readBool(KEY_PUSH, true);
+    }
+    function soundEnabled() {
+      return readBool(KEY_SOUND, true);
+    }
+    function setPush(v) {
+      writeBool(KEY_PUSH, Boolean(v));
+      syncTopbarBtn();
+    }
+    function setSound(v) {
+      writeBool(KEY_SOUND, Boolean(v));
+      syncTopbarBtn();
+    }
+    function permLabel() {
+      if (typeof Notification === "undefined") return "이 브라우저는 시스템 알림을 지원하지 않습니다";
+      if (Notification.permission === "granted") return "권한 허용됨 (PC·앱 푸시 정상 작동)";
+      if (Notification.permission === "denied") return "브라우저에서 차단됨 — 주소창 설정에서 허용해 주세요";
+      return "아직 권한 미허용 — 켜거나 아래 버튼을 눌러 허용해 주세요";
+    }
+    function ensureAudio() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+        return audioCtx;
+      } catch (_) {
+        return null;
+      }
+    }
+    function playChime() {
+      const ctx = ensureAudio();
+      if (!ctx) return;
+      try {
+        const now = ctx.currentTime;
+        const notes = [
+          { freq: 783.99, start: 0, dur: 0.18 },    // G5
+          { freq: 1046.5, start: 0.14, dur: 0.32 }, // C6
+        ];
+        notes.forEach(({ freq, start, dur }) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(freq, now + start);
+          gain.gain.setValueAtTime(0.0001, now + start);
+          gain.gain.exponentialRampToValueAtTime(0.24, now + start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + start);
+          osc.stop(now + start + dur + 0.02);
+        });
+      } catch (_) {}
+    }
+    async function requestPermission() {
+      if (typeof Notification === "undefined") return "unsupported";
+      if (Notification.permission === "granted") return "granted";
+      try {
+        return await Notification.requestPermission();
+      } catch (_) {
+        return Notification.permission;
+      }
+    }
+    async function showOsNotification(title, body, jobId) {
+      if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+      const url = jobId ? `/?job=${encodeURIComponent(jobId)}` : "/";
+      const opts = {
+        body,
+        icon: "/crest.svg",
+        badge: "/crest.svg",
+        tag: jobId ? `v2-approval-${jobId}` : "v2-approval-test",
+        renotify: true,
+        vibrate: [180, 80, 180],
+        data: { url },
+      };
+      try {
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.ready;
+          if (reg && typeof reg.showNotification === "function") {
+            await reg.showNotification(title, opts);
+            return true;
+          }
+        }
+      } catch (_) {}
+      try {
+        const n = new Notification(title, opts);
+        n.onclick = () => {
+          window.focus();
+          if (jobId && typeof stOpenJob === "function") stOpenJob(jobId);
+          n.close();
+        };
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    function ringBell() {
+      if (!els.bellBtn) return;
+      els.bellBtn.classList.remove("is-ring");
+      void els.bellBtn.offsetWidth;
+      els.bellBtn.classList.add("is-ring");
+      setTimeout(() => els.bellBtn && els.bellBtn.classList.remove("is-ring"), 2400);
+    }
+    function syncTopbarBtn() {
+      const btn = document.getElementById("notifyBtn");
+      if (!btn) return;
+      const active = pushEnabled() || soundEnabled();
+      const granted = typeof Notification !== "undefined" && Notification.permission === "granted";
+      btn.classList.toggle("is-on", active);
+      btn.setAttribute("aria-pressed", String(active));
+      btn.title = active
+        ? `확인 대기 알림·소리 켜짐 (${granted ? "푸시 허용됨" : "클릭 시 푸시 권한 요청"})`
+        : "확인 대기 알림·소리 꺼짐 (클릭해서 켜기)";
+    }
+    function checkTransitions(jobs) {
+      const list = jobs || [];
+      if (!initialized) {
+        list.forEach((j) => prevStatus.set(j.id, j.status));
+        initialized = true;
+        return;
+      }
+      const newlyWaiting = [];
+      list.forEach((j) => {
+        const prev = prevStatus.get(j.id);
+        prevStatus.set(j.id, j.status);
+        if (j.status === "approval" && prev !== "approval" && !alertedIds.has(j.id)) {
+          alertedIds.add(j.id);
+          newlyWaiting.push(j);
+        }
+      });
+      if (!newlyWaiting.length) return;
+      ringBell();
+      if (soundEnabled()) playChime();
+      const first = newlyWaiting[0];
+      const who = first.employeeId ? stName(first.employeeId) : "대원";
+      const title = newlyWaiting.length === 1
+        ? `[확인 대기] ${first.projectName || "조사병단"}`
+        : `[확인 대기 ${newlyWaiting.length}건 도착]`;
+      const body = newlyWaiting.length === 1
+        ? `${who} 작업 완료: ${stPlainTitle(first)} — 대표님 확인을 기다립니다.`
+        : `${who} 외 ${newlyWaiting.length}건이 확인 대기로 넘어왔습니다.`;
+      showToast(`${title} · ${body}`);
+      if (pushEnabled()) {
+        showOsNotification(title, body, first.id);
+      }
+    }
+    async function test() {
+      ensureAudio();
+      if (soundEnabled()) playChime();
+      ringBell();
+      if (pushEnabled()) {
+        const perm = await requestPermission();
+        if (perm === "granted") {
+          await showOsNotification("조사병단 V2 테스트 알림", "진행 중이던 일이 확인 대기로 넘어오면 이렇게 알림과 소리가 울립니다!", "");
+          showToast("테스트 알림 + 소리를 보냈습니다!");
+        } else {
+          showToast("소리는 울렸습니다! 푸시 알림은 브라우저 알림 권한을 허용해 주세요.", true);
+        }
+      } else {
+        showToast("테스트 소리를 울렸습니다!");
+      }
+    }
+    window.addEventListener("pointerdown", () => ensureAudio(), { once: true, passive: true });
+    return {
+      pushEnabled,
+      soundEnabled,
+      setPush,
+      setSound,
+      permLabel,
+      playChime,
+      requestPermission,
+      checkTransitions,
+      syncTopbarBtn,
+      test,
+    };
+  })();
+
+  const notifyBtn = document.getElementById("notifyBtn");
+  if (notifyBtn) {
+    v2Notify.syncTopbarBtn();
+    notifyBtn.addEventListener("click", async () => {
+      const next = !(v2Notify.pushEnabled() || v2Notify.soundEnabled());
+      v2Notify.setPush(next);
+      v2Notify.setSound(next);
+      if (next) {
+        v2Notify.playChime();
+        const perm = await v2Notify.requestPermission();
+        v2Notify.syncTopbarBtn();
+        showToast(
+          perm === "granted"
+            ? "확인 대기 알림 + 소리를 켰습니다! (PC·앱 푸시 준비 완료)"
+            : "확인 대기 소리를 켰습니다! 푸시 알림은 브라우저 권한을 허용해 주세요."
+        );
+      } else {
+        showToast("확인 대기 알림·소리를 껐습니다.");
+      }
+    });
+  }
+
+  // 다른 탭(프로젝트·명부·설정·사용법)을 보는 동안에도 12초마다 확인 대기 전환을 감시한다.
+  setInterval(() => {
+    if (state.view !== "village" && !st.demo) {
+      stLoad().catch(() => {});
+    }
+  }, 12000);
+
   // 종: 확인 대기 목록을 연다 (다른 화면에 있으면 마을로 돌아와서 연다).
   if (els.bellBtn) {
     els.bellBtn.addEventListener("click", () => {
@@ -1842,6 +2126,7 @@
     st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id)); // 마을·전장에 실제로 서는 대원
     st.owner = owner;
     st.realJobs = jobs;
+    v2Notify.checkTransitions(jobs);
   }
 
   // ---------- 캐릭터 ----------
