@@ -4050,7 +4050,6 @@
   }
 
   function stAiForm(emp) {
-    const textOnly = emp.default_provider === "inferhub" && !["elvin", "levi", "hange"].includes(emp.id);
     return `<form class="st-ai emp-ai-form" data-emp-id="${esc(emp.id)}" onsubmit="return false">
       <label class="st-ai-field"><span>AI</span>
         <select name="default_provider" class="js-provider-select">${stAiKindOptions(emp.default_provider)}</select></label>
@@ -4059,7 +4058,6 @@
         <input name="custom_model_id" class="custom-model-input" placeholder="모델 이름을 적고 Enter" style="display:none;"></label>
       <label class="st-ai-field"><span>생각 깊이</span>
         <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${emp.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></label>
-      <p class="st-ai-note">${textOnly ? `<b>딥시크·키미는 글만 쓰는 AI라 파일을 고치는 일은 맡을 수 없습니다.</b> ` : ""}바꾸면 바로 저장되고 다음 일부터 적용됩니다.</p>
     </form>`;
   }
 
@@ -4082,11 +4080,6 @@
       const emp = stEmp(empId);
       if (emp && saved) Object.assign(emp, saved);
       showToast(`${stName(empId)}: ${stAiName(fd.get("default_provider"), model) || model} · 생각 깊이 ${(SET_EFFORT.find(([v]) => v === fd.get("default_reasoning_effort")) || [, ""])[1]}로 바꿨습니다.`);
-      const note = form.querySelector(".st-ai-note");
-      if (note) {
-        const textOnly = fd.get("default_provider") === "inferhub" && !["elvin", "levi", "hange"].includes(empId);
-        note.innerHTML = `${textOnly ? "<b>딥시크·키미는 글만 쓰는 AI라 파일을 고치는 일은 맡을 수 없습니다.</b> " : ""}저장했습니다. 다음 일부터 적용됩니다.`;
-      }
     } catch (err) {
       showToast(err.message, true);
     }
@@ -4411,13 +4404,14 @@
           }))
         : "";
       m.innerHTML = `
-        <header class="st-modal-head">
+        <header class="st-modal-head st-modal-head-emp">
           <div class="st-modal-title"><span class="st-chip st-chip-info">${isChief ? "총괄" : "대원 정보"}</span><h2>${esc(emp.display_name)}</h2>
             <p>담당 프로젝트: ${esc(projNames.join(", ") || "없음")}</p></div>
+          ${stAiForm(emp)}
           ${closeBtn}
         </header>
         <div class="st-modal-body">
-          <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p>${stAiForm(emp)}</div>
+          <div class="st-emp">${stAvatar(emp.id, 96, 72, "st-emp-av")}<p class="st-lead">${esc(lead)}</p></div>
           ${order}
           ${sec(isChief ? 2 : 1, "맡은 일", `${mine.length}건`, jobsHtml)}
           ${isChief ? "" : sec(2, `${esc(name)}에게 일 요청하기`, `보고는 ${esc(stName(ST_CHIEF))}이 합니다`, stOpinionForm({
