@@ -85,6 +85,17 @@ pub struct AiToolGuide {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct OmpGuideItem {
+    pub id: String,
+    pub badge: String,
+    pub title_ko: String,
+    pub summary_ko: String,
+    pub bullets_ko: Vec<String>,
+    pub copy_command: Option<String>,
+    pub copy_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LiveEngineStatus {
     pub project_count: usize,
     pub project_guide_count: usize,
@@ -112,6 +123,7 @@ pub struct GuideOverview {
     pub quick_prompts: Vec<QuickPromptItem>,
     pub telegram_commands: Vec<TelegramCommandGuide>,
     pub habit_tips: Vec<HabitTip>,
+    pub omp_guide: Vec<OmpGuideItem>,
 }
 
 struct SkillMetaKo {
@@ -506,6 +518,88 @@ impl Ledger {
                     detail_ko: "같은 실수를 두 번 설명하지 않게 프로젝트 지침(지켜야 할 것·기억·금지)에 적어 두면 V2 직원이 다음 출근 때 자동으로 읽습니다.".to_string(),
                 },
             ],
+            omp_guide: vec![
+                OmpGuideItem {
+                    id: "omp-overview".to_string(),
+                    badge: "자동 연결".to_string(),
+                    title_ko: "OMP가 뭔가요? (V2 연결 구조)".to_string(),
+                    summary_ko: "V2 본사(원탁회의·검수·승인)는 100% 그대로 두고, 아래쪽 실행기(GPT·클로드·딥시크)만 OMP 하나로 통일했습니다.".to_string(),
+                    bullets_ko: vec![
+                        "자동 OMP 연결: openai-codex(GPT), claude-cli(클로드), inferhub(딥시크·키미) — 직원 명부를 안 바꿔도 V2_OMP_ROUTING 스위치가 자동 연결합니다.".to_string(),
+                        "제미나이(gemini-cli)는 구글 계정 보호를 위해 공식 agy 통로를 그대로 유지합니다.".to_string(),
+                        "V2 실행 시 --no-extensions --no-context-files --no-session --no-tools 4중 자물쇠가 걸려 파일 읽기·수정만 허용하고 셸/외부전송은 차단합니다.".to_string(),
+                    ],
+                    copy_command: None,
+                    copy_label: None,
+                },
+                OmpGuideItem {
+                    id: "omp-sandbox-vanilla".to_string(),
+                    badge: "직접 체험".to_string(),
+                    title_ko: "터미널에서 순정 OMP 켜기 (연습장)".to_string(),
+                    summary_ko: "운영 중인 조사병단 V2(~/.v2-worker)와 완전히 분리된 연습장에서 OMP CLI를 바로 켜서 대화·코딩 테스트를 할 수 있습니다.".to_string(),
+                    bullets_ko: vec![
+                        "Windows Terminal 또는 PowerShell을 열고 아래 한 줄을 붙여넣어 실행하세요.".to_string(),
+                        "기본 역할 배정: default=Claude Sonnet 5.5, smol=DeepSeek V4.1 Flash, slow=Claude Opus 5.5, plan=GPT-6.2 Sol.".to_string(),
+                        "로컬 GPU 다국어 기억(Mnemopi)이 프로젝트별로 분리되어 섞이지 않습니다.".to_string(),
+                    ],
+                    copy_command: Some(r#"& "C:\Users\앤기브마케팅\workspace\omp-sandbox\omp-sandbox.ps1""#.to_string()),
+                    copy_label: Some("실행 명령 복사".to_string()),
+                },
+                OmpGuideItem {
+                    id: "omp-sandbox-superkit".to_string(),
+                    badge: "대형 작업".to_string(),
+                    title_ko: "슈퍼킷(Superkit) 풀버전 켜기".to_string(),
+                    summary_ko: "GPT로 큰 설계·대규모 리팩토링을 할 때 계획→검증 흐름을 강화해 주는 Superkit v0.2.1을 명시적으로 얹어 실행합니다.".to_string(),
+                    bullets_ko: vec![
+                        "실측 벤치마크에서 ChatGPT Pro 직결(gpt-6.2-sol) 완성도를 6/10 → 10/10으로 끌어올렸습니다.".to_string(),
+                        "평소 빠른 작업은 순정 OMP가 더 가볍고 토큰을 아낍니다. 어려운 설계·리팩토링 때만 이 명령을 쓰세요.".to_string(),
+                        "주의: GPT + Superkit은 직결(openai-codex)로 쓰세요 (InferHub 프록시 경유 시 암호화 추론 오류 발생).".to_string(),
+                    ],
+                    copy_command: Some(r#"& "C:\Users\앤기브마케팅\workspace\omp-sandbox\omp-superkit.ps1""#.to_string()),
+                    copy_label: Some("슈퍼킷 명령 복사".to_string()),
+                },
+                OmpGuideItem {
+                    id: "omp-models-effort".to_string(),
+                    badge: "베스트 세팅".to_string(),
+                    title_ko: "모델별 베스트 조합 · 생각 깊이 고르기".to_string(),
+                    summary_ko: "직원 명부에서 최신 모델과 생각 깊이(최대 깊게 max ~ 가볍게 low)를 고르면 OMP --thinking 옵션으로 그대로 전달됩니다.".to_string(),
+                    bullets_ko: vec![
+                        "일반 개발·빠른 수정 1등: Claude Sonnet 5.5 (18초 초고속 · 10/10 만점).".to_string(),
+                        "고난도 설계 1등: Claude Opus 5.5 · GPT-6.2 Sol · GPT-6.2 Astra · GPT-6 Astra(아스트라 6.0, gpt-6.0-astra 입력 시 자동 통역).".to_string(),
+                        "테스트 보강 1등: DeepSeek V4.1 Flash (회귀 테스트 다량 작성) · UI/프론트: Gemini 4 (공식 agy).".to_string(),
+                        "생각 깊이 팁: 평소엔 보통(medium)/가볍게(low), 어려운 일에만 깊게(high) 이상 선택. GPT 동시 작업은 2~3명 이하가 가장 쾌적합니다.".to_string(),
+                    ],
+                    copy_command: None,
+                    copy_label: None,
+                },
+                OmpGuideItem {
+                    id: "omp-shortcuts".to_string(),
+                    badge: "조작법".to_string(),
+                    title_ko: "OMP 안에서 자주 쓰는 단축키 · 명령어".to_string(),
+                    summary_ko: "터미널에서 OMP를 켰을 때 이 4가지만 알면 모델 전환·생각 깊이·종료까지 바로 다룰 수 있습니다.".to_string(),
+                    bullets_ko: vec![
+                        "/model 또는 Ctrl + P : 대화 도중 GPT · 클로드 · 딥시크 모델 즉시 교체.".to_string(),
+                        "/thinking : 사고 깊이(low / medium / high / xhigh / max) 실시간 전환.".to_string(),
+                        "/login : 구독 계정 재로그인 (구글 14번 Antigravity CLI는 정지 위험 있어 미사용).".to_string(),
+                        "/exit 또는 Ctrl + C 두 번 : 작업 마치고 깔끔하게 종료.".to_string(),
+                    ],
+                    copy_command: None,
+                    copy_label: None,
+                },
+                OmpGuideItem {
+                    id: "omp-safety-rollback".to_string(),
+                    badge: "안전·복구".to_string(),
+                    title_ko: "보안 자물쇠 · 1초 롤백 · 모델 목록 점검".to_string(),
+                    summary_ko: "공식 GitHub 릴리즈(v19.4.1)를 파일 지문(SHA256)으로 고정했고, 자동 업데이트·텔레메트리·유료 폴백을 모두 꺼뒀습니다.".to_string(),
+                    bullets_ko: vec![
+                        "1초 롤백: 특정 모델만 옛날 통로로 되돌리려면 v2/ops/load-v2-env.ps1의 V2_OMP_ROUTING 목록에서 해당 이름만 빼고 서버를 재시작하면 됩니다.".to_string(),
+                        "보안 수칙: 출처 모르는 짝퉁 OMP npm 패키지나 비공식 플러그인은 설치하지 말고 고정된 공식 omp.exe만 사용하세요.".to_string(),
+                        "아래 명령을 복사해 실행하면 V2 전용 OMP에 등록된 GPT 모델 목록을 즉시 확인할 수 있습니다.".to_string(),
+                    ],
+                    copy_command: Some(r#"$env:PI_CODING_AGENT_DIR="$env:USERPROFILE\.v2-worker\omp-home"; & "$env:USERPROFILE\.v2-worker\omp-bin\omp.exe" models find openai-codex"#.to_string()),
+                    copy_label: Some("점검 명령 복사".to_string()),
+                },
+            ],
         })
     }
 }
@@ -793,6 +887,7 @@ mod tests {
         assert!(!overview.safety_boundary.auto_allowed.is_empty());
         assert!(!overview.safety_boundary.human_only.is_empty());
         assert_eq!(overview.ai_tools.len(), 3);
+        assert_eq!(overview.omp_guide.len(), 6);
         assert_eq!(overview.skills.len(), 2);
         assert_eq!(overview.skills[0].id, "playground");
         assert_eq!(overview.skills[0].category, "core");

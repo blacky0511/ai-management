@@ -138,10 +138,21 @@
   function renderSectionsHtml(data) {
     const f = usageState.filter;
     const showManual = f === "all" || f === "manual";
+    const showOmp = f === "all" || f === "omp";
     const showSkills = f === "all" || f === "skills";
     const showPrompts = f === "all" || f === "prompts";
     const showEngine = f === "all" || f === "engine";
     const showTelegram = f === "all" || f === "telegram";
+
+    const filteredOmp = (data.omp_guide || []).filter((item) =>
+      matchesQuery([
+        item.title_ko,
+        item.badge,
+        item.summary_ko,
+        (item.bullets_ko || []).join(" "),
+        item.copy_command,
+      ])
+    );
 
     const filteredTabs = (data.screen_tabs || []).filter((t) =>
       matchesQuery([t.tab_name, t.one_liner_ko, (t.actions_ko || []).join(" ")])
@@ -207,6 +218,29 @@
         <ul class="usage-list">${(sb.human_only || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
       </div>
     </div>`;
+
+    const ompHtml = filteredOmp.length
+      ? `<div class="usage-cards-grid">${filteredOmp
+          .map((item, idx) => {
+            const cid = `usage-omp-cmd-${idx}`;
+            const cmdBox = item.copy_command
+              ? `<div class="usage-prompt-box">
+                  <pre class="usage-prompt-text" id="${cid}">${esc(item.copy_command)}</pre>
+                  ${renderCopyButton(cid, item.copy_label || "명령 복사")}
+                </div>`
+              : "";
+            return `<article class="usage-card ${idx < 3 ? "core" : ""}">
+              <div class="usage-card-top">
+                <h4 class="usage-card-title">${esc(item.title_ko)}</h4>
+                <span class="usage-badge core">${esc(item.badge)}</span>
+              </div>
+              <p class="usage-card-desc">${esc(item.summary_ko)}</p>
+              <ul class="usage-list">${(item.bullets_ko || []).map((b) => `<li>${esc(b)}</li>`).join("")}</ul>
+              ${cmdBox}
+            </article>`;
+          })
+          .join("")}</div>`
+      : `<div class="usage-empty">검색어와 일치하는 OMP 안내가 없습니다.</div>`;
 
     const aiToolsHtml = filteredTools.length
       ? `<div class="usage-cards-grid">${filteredTools
@@ -344,6 +378,18 @@
       }
 
       ${
+        showOmp
+          ? `<section class="usage-section" aria-labelledby="usageOmpTitle">
+              <div class="usage-section-head">
+                <h3 id="usageOmpTitle">OMP 통합 하네스 사용법 (우리 PC 세팅 기준)</h3>
+                <span class="usage-section-sub">V2 자동 연결 · 연습장 실행 · 슈퍼킷 · 단축키 · 1초 롤백</span>
+              </div>
+              ${ompHtml}
+            </section>`
+          : ""
+      }
+
+      ${
         showSkills
           ? `<section class="usage-section" aria-labelledby="usageSkillsTitle">
               <div class="usage-section-head">
@@ -423,6 +469,7 @@
     const filterBtns = [
       ["all", "전체"],
       ["manual", "화면·상황별 매뉴얼"],
+      ["omp", "OMP 사용법"],
       ["skills", `내 스킬 (${(data.skills || []).length})`],
       ["prompts", "복사 프롬프트"],
       ["engine", "V2 엔진·습관"],
@@ -468,7 +515,7 @@
       </section>
 
       <div class="usage-toolbar">
-        <input type="search" id="usageSearchInput" class="usage-search" placeholder="스킬·상황·명령어 검색 (예: 되돌리기, 플레이그라운드, 한도, 성적표)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
+        <input type="search" id="usageSearchInput" class="usage-search" placeholder="스킬·상황·명령어 검색 (예: OMP, 슈퍼킷, 되돌리기, 플레이그라운드, 한도)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
         <div class="usage-filters" role="group" aria-label="섹션 필터">${filterBtns}</div>
       </div>
 
