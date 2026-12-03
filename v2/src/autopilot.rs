@@ -1416,4 +1416,37 @@ mod tests {
         assert!(!switch_is_on(" 0 "));
         assert!(!switch_is_on("FALSE"));
     }
+
+    #[test]
+    fn explicit_assign_to_elvin_dispatches_to_elvin_over_project_employee() {
+        let (_dir, mut ledger, task_id) = setup();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "Elvin".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-hydrogen".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec!["planning".to_string(), "coding".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed elvin");
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, Some("elvin")),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(
+            *steps.worked.borrow(),
+            vec![("elvin".to_string(), "gemini-cli".to_string())]
+        );
+        let finished = last_detail(&ledger, &task_id);
+        assert_eq!(finished["employee_id"], "elvin");
+    }
 }

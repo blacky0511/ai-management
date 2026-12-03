@@ -1950,3 +1950,40 @@ button, input, select, textarea, dialog { font-family: inherit; }
   cursor: pointer;
 }
 .st-quick-chip:hover { background: var(--scout-green); color: #fff; border-color: var(--scout-green); }
+
+/* 엘빈 직접 하기 체크박스 */
+.st-direct-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0.45rem 0 0.5rem;
+  padding: 0.48rem 0.78rem;
+  border-radius: 8px;
+  border: 1px solid rgba(29, 77, 52, 0.25);
+  background: rgba(29, 77, 52, 0.06);
+  color: var(--ink);
+  font-size: 0.9rem;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.st-direct-check:hover {
+  background: rgba(29, 77, 52, 0.11);
+  border-color: rgba(29, 77, 52, 0.45);
+}
+.st-direct-check:has(input:checked) {
+  background: rgba(184, 137, 46, 0.16);
+  border-color: var(--brass);
+}
+.st-direct-check input[type="checkbox"] {
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--scout-green);
+  cursor: pointer;
+  margin: 0;
+}
+.st-direct-check small {
+  color: var(--ink-muted);
+  font-weight: 400;
+  margin-left: 0.2rem;
+}

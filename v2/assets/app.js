@@ -3564,6 +3564,12 @@
       : `<input type="hidden" name="project_id" value="${esc(opt.projectId)}">`;
     // 대원에게 직접 맡기는 칸이면 그 대원 id 를 같이 보낸다. 회의는 그대로 거치고, 보고는 엘빈이 한다.
     const assign = opt.assignTo ? `<input type="hidden" name="assign_to" value="${esc(opt.assignTo)}">` : "";
+    const directChief = opt.allowDirectChief
+      ? `<label class="st-direct-check" for="stChiefDirectCheck">
+          <input type="checkbox" id="stChiefDirectCheck" name="assign_to" value="${esc(opt.allowDirectChief)}">
+          <span><strong>${esc(stName(opt.allowDirectChief))}이 직접 하기</strong> <small>체크하면 대원에게 넘기지 않고 ${esc(stName(opt.allowDirectChief))}이 직접 작업합니다</small></span>
+        </label>`
+      : "";
     const hint = opt.assignTo
       ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지).`
       : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). 보내면 엘빈에게 새 지시로 전달됩니다.";
@@ -3571,11 +3577,12 @@
       <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
       <textarea id="stReorderText" name="text" rows="4" placeholder="${esc(opt.placeholder)}"></textarea>
       <div class="st-attach" id="stAttachList"></div>
+      ${directChief}
       <div class="st-form-row">
         <button type="button" class="btn btn-quiet" data-st="attach-pick"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.2 9 14.7a3 3 0 0 1-4.2-4.2l6.3-6.3a2 2 0 0 1 2.8 2.8l-6.2 6.2a1 1 0 0 1-1.4-1.4L11.8 6.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>사진·파일 붙이기</button>
         <input type="file" id="stAttachInput" multiple hidden>
         ${project}
-        <button type="submit" class="btn btn-brass">${esc(opt.submit)}</button>
+        <button type="submit" class="btn btn-brass" data-default-submit="${esc(opt.submit)}">${esc(opt.submit)}</button>
       </div>
       <p class="st-hint">${hint}</p>
     </form>`;
@@ -3967,6 +3974,7 @@
         ? sec(1, `${esc(name)}에게 일 시키기`, "", stOpinionForm({
             projectId: state.projectId || (st.projects[0] && st.projects[0].id) || "",
             pickProject: true,
+            allowDirectChief: emp.id,
             label: "시킬 일",
             placeholder: "시킬 일을 적어 주세요. 첫 줄이 제목이 됩니다.",
             submit: `${name}에게 보내기`,
@@ -4945,6 +4953,18 @@
       .catch((err) => showToast(`첨부를 열지 못했습니다: ${err.message}`, true));
   });
 
+  els.viewHost.addEventListener("change", (e) => {
+    const chk = e.target;
+    if (!chk || chk.id !== "stChiefDirectCheck") return;
+    const form = chk.closest("#stReorderForm");
+    if (!form) return;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) {
+      const def = submitBtn.dataset.defaultSubmit || `${stName(ST_CHIEF)}에게 보내기`;
+      submitBtn.textContent = chk.checked ? `${stName(ST_CHIEF)}이 직접 하기` : def;
+    }
+  });
+
   els.viewHost.addEventListener("submit", async (e) => {
     const form = e.target;
     if (form.id !== "stReorderForm") return;
@@ -4992,7 +5012,13 @@
           method: "POST",
           body: JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null }),
         });
-        showToast(assignTo ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.` : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일' 목록에 추가됐습니다.`);
+        showToast(
+          assignTo === ST_CHIEF
+            ? `${stName(ST_CHIEF)}이 직접 작업하도록 맡겼습니다. '맡긴 일' 목록에 추가됐습니다.`
+            : assignTo
+              ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
+              : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일' 목록에 추가됐습니다.`
+        );
         await stLoad();
       }
       if (fromJob && fromJob.status === "done") {
