@@ -2342,3 +2342,372 @@ button, input, select, textarea, dialog { font-family: inherit; }
   gap: 0.55rem;
   margin-top: 0.25rem;
 }
+
+/* ===== 낮 / 밤(다크모드) 시스템 및 수동 전환 ===== */
+:root {
+  color-scheme: light dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+/* 기본(낮): 달 아이콘 표시, 해 아이콘 숨김 */
+.theme-toggle-btn .theme-opt-to-light {
+  display: none;
+}
+.theme-toggle-btn .theme-opt-to-dark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 밤 모드 활성화 조건: 수동 dark 지정 OR (시스템 dark & 수동 light 아님) */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle-btn .theme-opt-to-dark {
+  display: none;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle-btn .theme-opt-to-light {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffd97d;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle-btn {
+  border-color: rgba(240, 204, 122, 0.55);
+  background: rgba(240, 204, 122, 0.14);
+}
+
+/* 밤 모드(다크모드) — 수동 dark */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  --wall-stone: #0d121a;
+  --scout-green: #1b3d2d;
+  --scout-green-light: #2b5d44;
+  --expedition-navy: #e9d9b4;
+  --parchment: #161d27;
+  --parchment-deep: #10161e;
+  --leather: #344154;
+  --brass: #d4a84f;
+  --brass-bright: #f0cc7a;
+  --crimson: #e05a59;
+  --crimson-bg: #3b1717;
+  --ink: #ece6d8;
+  --ink-muted: #9aa7ba;
+}
+
+/* 밤의 마을 & 달빛 거대 숲 배경 레이어 */
+.st-scene {
+  overflow: hidden;
+}
+.st-layer {
+  z-index: 2;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-village::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    /* 성문 횃불 2곳 + 중앙 작전탁 + 오른쪽 공방의 따뜻한 호롱불빛 */
+    radial-gradient(circle at 42% 39%, rgba(255, 178, 72, 0.24) 0%, rgba(255, 150, 48, 0.06) 11%, transparent 24%),
+    radial-gradient(circle at 58% 39%, rgba(255, 178, 72, 0.24) 0%, rgba(255, 150, 48, 0.06) 11%, transparent 24%),
+    radial-gradient(circle at 50% 60%, rgba(255, 206, 120, 0.16) 0%, transparent 26%),
+    radial-gradient(circle at 65% 68%, rgba(255, 184, 84, 0.2) 0%, transparent 18%),
+    /* 상단 밤하늘 별빛 점들 */
+    radial-gradient(1.5px 1.5px at 14% 7%, rgba(255, 250, 224, 0.85) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 26% 11%, rgba(215, 232, 255, 0.8) 50%, transparent 100%),
+    radial-gradient(2px 2px at 39% 6%, rgba(255, 245, 205, 0.9) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 63% 9%, rgba(220, 236, 255, 0.85) 50%, transparent 100%),
+    radial-gradient(2px 2px at 78% 6%, rgba(255, 246, 210, 0.9) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 88% 12%, rgba(215, 232, 255, 0.75) 50%, transparent 100%),
+    /* 깊은 푸른 밤하늘 그라데이션 */
+    linear-gradient(180deg, rgba(6, 14, 38, 0.72) 0%, rgba(11, 21, 46, 0.56) 45%, rgba(9, 16, 32, 0.64) 100%);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-battle::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 52% 10%, rgba(170, 206, 255, 0.2) 0%, transparent 48%),
+    radial-gradient(2px 2px at 28% 58%, rgba(188, 255, 155, 0.75) 50%, transparent 100%),
+    radial-gradient(2px 2px at 67% 66%, rgba(210, 255, 170, 0.7) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 44% 72%, rgba(190, 255, 160, 0.65) 50%, transparent 100%),
+    linear-gradient(180deg, rgba(5, 12, 32, 0.76) 0%, rgba(10, 22, 46, 0.6) 55%, rgba(7, 15, 28, 0.72) 100%);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .actor-sprite {
+  filter: brightness(0.86) contrast(1.06) saturate(0.92);
+}
+
+/* 밤 모드 UI 표면 · 폰트 · 입력칸 · 말풍선 가독성 */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) body {
+  background: linear-gradient(160deg, #0b111c 0%, #0d121a 55%, #0e1916 100%);
+  color: var(--ink);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .card h2,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .card h3 {
+  color: #f4e2b8;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-panel-head {
+  background: #10241b;
+  border-bottom: 1px solid rgba(212, 168, 79, 0.35);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-panel-head h2 {
+  color: #f4e2b8;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-panel-guide {
+  background: rgba(212, 168, 79, 0.08);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tabs {
+  background: #111720;
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tab {
+  color: #aeb8c7;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tab[aria-selected="true"] {
+  color: #f8e3ab;
+  background: rgba(212, 168, 79, 0.16);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-row,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-empty-row,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-box,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-lead,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-ai,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .set-notify-row,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .set-ai,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .set-lead {
+  background: rgba(24, 32, 44, 0.88);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--ink);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-row:hover {
+  background: rgba(212, 168, 79, 0.14);
+  border-color: rgba(212, 168, 79, 0.45);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-direct-check {
+  background: rgba(43, 93, 68, 0.22);
+  border-color: rgba(126, 227, 162, 0.3);
+  color: var(--ink);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-direct-check:has(input:checked) {
+  background: rgba(212, 168, 79, 0.22);
+  border-color: var(--brass);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-gate {
+  background: rgba(110, 30, 30, 0.26);
+  border-color: var(--crimson);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) input,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) select,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) textarea,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-ai-field select,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-ai-field input {
+  background: #0f151e;
+  color: #f0ebe0;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .btn-quiet,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .btn-secondary {
+  background: #232d3b;
+  color: #ece6d8;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .btn-brass {
+  color: #171208;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .bubble {
+  background: rgba(16, 22, 32, 0.94);
+  color: #f4eedf;
+  border-color: #d4a84f;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .bubble::after {
+  background: rgba(16, 22, 32, 0.94);
+  border-color: #d4a84f;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .bubble small {
+  color: #f0cc7a;
+}
+
+/* OS 자체가 다크모드이고 사용자가 수동으로 light 를 고르지 않았을 때도 동일하게 밤 모드 적용 */
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle-btn .theme-opt-to-dark {
+    display: none;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle-btn .theme-opt-to-light {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffd97d;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle-btn {
+    border-color: rgba(240, 204, 122, 0.55);
+    background: rgba(240, 204, 122, 0.14);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    --wall-stone: #0d121a;
+    --scout-green: #1b3d2d;
+    --scout-green-light: #2b5d44;
+    --expedition-navy: #e9d9b4;
+    --parchment: #161d27;
+    --parchment-deep: #10161e;
+    --leather: #344154;
+    --brass: #d4a84f;
+    --brass-bright: #f0cc7a;
+    --crimson: #e05a59;
+    --crimson-bg: #3b1717;
+    --ink: #ece6d8;
+    --ink-muted: #9aa7ba;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-village::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 42% 39%, rgba(255, 178, 72, 0.24) 0%, rgba(255, 150, 48, 0.06) 11%, transparent 24%),
+      radial-gradient(circle at 58% 39%, rgba(255, 178, 72, 0.24) 0%, rgba(255, 150, 48, 0.06) 11%, transparent 24%),
+      radial-gradient(circle at 50% 60%, rgba(255, 206, 120, 0.16) 0%, transparent 26%),
+      radial-gradient(circle at 65% 68%, rgba(255, 184, 84, 0.2) 0%, transparent 18%),
+      radial-gradient(1.5px 1.5px at 14% 7%, rgba(255, 250, 224, 0.85) 50%, transparent 100%),
+      radial-gradient(1.5px 1.5px at 26% 11%, rgba(215, 232, 255, 0.8) 50%, transparent 100%),
+      radial-gradient(2px 2px at 39% 6%, rgba(255, 245, 205, 0.9) 50%, transparent 100%),
+      radial-gradient(1.5px 1.5px at 63% 9%, rgba(220, 236, 255, 0.85) 50%, transparent 100%),
+      radial-gradient(2px 2px at 78% 6%, rgba(255, 246, 210, 0.9) 50%, transparent 100%),
+      radial-gradient(1.5px 1.5px at 88% 12%, rgba(215, 232, 255, 0.75) 50%, transparent 100%),
+      linear-gradient(180deg, rgba(6, 14, 38, 0.72) 0%, rgba(11, 21, 46, 0.56) 45%, rgba(9, 16, 32, 0.64) 100%);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-battle::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse at 52% 10%, rgba(170, 206, 255, 0.2) 0%, transparent 48%),
+      radial-gradient(2px 2px at 28% 58%, rgba(188, 255, 155, 0.75) 50%, transparent 100%),
+      radial-gradient(2px 2px at 67% 66%, rgba(210, 255, 170, 0.7) 50%, transparent 100%),
+      radial-gradient(1.5px 1.5px at 44% 72%, rgba(190, 255, 160, 0.65) 50%, transparent 100%),
+      linear-gradient(180deg, rgba(5, 12, 32, 0.76) 0%, rgba(10, 22, 46, 0.6) 55%, rgba(7, 15, 28, 0.72) 100%);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .actor-sprite {
+    filter: brightness(0.86) contrast(1.06) saturate(0.92);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) body {
+    background: linear-gradient(160deg, #0b111c 0%, #0d121a 55%, #0e1916 100%);
+    color: var(--ink);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .card h2,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .card h3 {
+    color: #f4e2b8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-panel-head {
+    background: #10241b;
+    border-bottom: 1px solid rgba(212, 168, 79, 0.35);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-panel-head h2 {
+    color: #f4e2b8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-panel-guide {
+    background: rgba(212, 168, 79, 0.08);
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tabs {
+    background: #111720;
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tab {
+    color: #aeb8c7;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tab[aria-selected="true"] {
+    color: #f8e3ab;
+    background: rgba(212, 168, 79, 0.16);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-row,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-empty-row,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-box,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-lead,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-ai,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .set-notify-row,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .set-ai,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .set-lead {
+    background: rgba(24, 32, 44, 0.88);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: var(--ink);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-row:hover {
+    background: rgba(212, 168, 79, 0.14);
+    border-color: rgba(212, 168, 79, 0.45);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-direct-check {
+    background: rgba(43, 93, 68, 0.22);
+    border-color: rgba(126, 227, 162, 0.3);
+    color: var(--ink);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-direct-check:has(input:checked) {
+    background: rgba(212, 168, 79, 0.22);
+    border-color: var(--brass);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-gate {
+    background: rgba(110, 30, 30, 0.26);
+    border-color: var(--crimson);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) input,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) select,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) textarea,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-ai-field select,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-ai-field input {
+    background: #0f151e;
+    color: #f0ebe0;
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .btn-quiet,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .btn-secondary {
+    background: #232d3b;
+    color: #ece6d8;
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .btn-brass {
+    color: #171208;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .bubble {
+    background: rgba(16, 22, 32, 0.94);
+    color: #f4eedf;
+    border-color: #d4a84f;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .bubble::after {
+    background: rgba(16, 22, 32, 0.94);
+    border-color: #d4a84f;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .bubble small {
+    color: #f0cc7a;
+  }
+}

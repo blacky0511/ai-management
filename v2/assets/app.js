@@ -911,6 +911,55 @@
     loadLimits();
     setInterval(loadLimits, LIMIT_REFRESH_MS);
   }
+  // ---------- 낮 / 밤(다크모드) 전환 ----------
+  (() => {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    const btn = document.getElementById("themeToggleBtn");
+    const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const systemScheme = () => (mq && mq.matches ? "dark" : "light");
+    const readStored = () => {
+      try {
+        const v = localStorage.getItem("color-scheme");
+        return v === "light" || v === "dark" ? v : null;
+      } catch (_) {
+        return null;
+      }
+    };
+    const applyScheme = (stored) => {
+      if (meta) meta.content = stored || "light dark";
+      const resolved = stored || systemScheme();
+      if (btn) {
+        btn.title = resolved === "dark" ? "낮(라이트모드)으로 전환" : "밤(다크모드)으로 전환";
+      }
+    };
+    applyScheme(readStored());
+    if (btn) {
+      btn.addEventListener("click", () => {
+        const current = readStored() || systemScheme();
+        const target = current === "dark" ? "light" : "dark";
+        const sys = systemScheme();
+        if (target === sys) {
+          try {
+            localStorage.removeItem("color-scheme");
+          } catch (_) {}
+          applyScheme(null);
+        } else {
+          try {
+            localStorage.setItem("color-scheme", target);
+          } catch (_) {}
+          applyScheme(target);
+        }
+        showToast(target === "dark" ? "밤 모드(다크모드)로 바꿨습니다." : "낮 모드(라이트모드)로 바꿨습니다.");
+      });
+    }
+    window.addEventListener("storage", (e) => {
+      if (e.key === "color-scheme") applyScheme(readStored());
+    });
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", () => applyScheme(readStored()));
+    }
+  })();
+
   // ---------- 확인 대기 알림 · 소리 (PC 데스크톱 + 모바일 PWA 푸시) ----------
   const v2Notify = (() => {
     const KEY_PUSH = "v2_approval_notify_push";
