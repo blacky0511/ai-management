@@ -4049,16 +4049,42 @@
     return html.replace(/(<option[^>]*>)([^<]*?)\s*\([^<]*\)(<\/option>)/g, (m, a, label, c) => (label.trim() ? `${a}${label.trim()}${c}` : m));
   }
 
+  function stModelShortLabel(provider, modelId) {
+    const list = PROVIDER_MODELS[provider] || [];
+    const hit = list.find((m) => m.id === modelId);
+    const raw = hit ? hit.label : String(modelId || "");
+    return raw.replace(/\s*\([^)]*\)/g, "").trim() || String(modelId || "");
+  }
+
+  function stEffortLabel(effort) {
+    const hit = SET_EFFORT.find(([v]) => v === effort);
+    return hit ? hit[1] : String(effort || "보통");
+  }
+
   function stAiForm(emp) {
-    return `<form class="st-ai emp-ai-form" data-emp-id="${esc(emp.id)}" onsubmit="return false">
-      <label class="st-ai-field"><span>AI</span>
-        <select name="default_provider" class="js-provider-select">${stAiKindOptions(emp.default_provider)}</select></label>
-      <label class="st-ai-field st-ai-model"><span>모델</span>
-        <select name="default_model_id" class="js-model-select" data-short="1">${stShortModelOptions(modelOptionsHtml(emp.default_provider, emp.default_model_id))}</select>
-        <input name="custom_model_id" class="custom-model-input" placeholder="모델 이름을 적고 Enter" style="display:none;"></label>
-      <label class="st-ai-field"><span>생각 깊이</span>
-        <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${emp.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></label>
-    </form>`;
+    const chipLabel = `${stModelShortLabel(emp.default_provider, emp.default_model_id)} · ${stEffortLabel(emp.default_reasoning_effort)}`;
+    return `<details class="st-ai-pop" id="stAiPop">
+      <summary class="st-ai-chip" title="AI 모델 · 생각 깊이 변경">
+        <span class="st-ai-chip-dot" aria-hidden="true"></span>
+        <span class="st-ai-chip-label">${esc(chipLabel)}</span>
+        <span class="st-ai-chip-caret" aria-hidden="true">▾</span>
+      </summary>
+      <form class="st-ai-pop-panel emp-ai-form" data-emp-id="${esc(emp.id)}" onsubmit="return false">
+        <div class="st-ai-pop-head">
+          <span>AI 모델 설정</span>
+          <button type="button" class="st-ai-pop-done" data-st="ai-pop-close">완료 ✓</button>
+        </div>
+        <div class="st-ai-pop-grid">
+          <label class="st-ai-field"><span>AI</span>
+            <select name="default_provider" class="js-provider-select">${stAiKindOptions(emp.default_provider)}</select></label>
+          <label class="st-ai-field"><span>생각 깊이</span>
+            <select name="default_reasoning_effort">${SET_EFFORT.map(([v, k]) => `<option value="${v}" ${emp.default_reasoning_effort === v ? "selected" : ""}>${k}</option>`).join("")}</select></label>
+        </div>
+        <label class="st-ai-field"><span>모델</span>
+          <select name="default_model_id" class="js-model-select" data-short="1">${stShortModelOptions(modelOptionsHtml(emp.default_provider, emp.default_model_id))}</select>
+          <input name="custom_model_id" class="custom-model-input" placeholder="모델 이름을 적고 Enter" style="display:none;"></label>
+      </form>
+    </details>`;
   }
 
   async function stSaveAi(form) {
@@ -4068,18 +4094,22 @@
     const model = sel === "__custom__" ? String(fd.get("custom_model_id") || "").trim() : sel;
     if (!model) return; // 직접 입력을 고른 뒤 아직 이름을 안 적었으면 기다린다
     try {
+      const prov = String(fd.get("default_provider") || "");
+      const eff = String(fd.get("default_reasoning_effort") || "");
       const saved = await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
         method: "POST",
         body: JSON.stringify({
-          default_provider: fd.get("default_provider"),
+          default_provider: prov,
           default_model_id: model,
-          default_reasoning_effort: fd.get("default_reasoning_effort"),
+          default_reasoning_effort: eff,
           actor: "ceo",
         }),
       });
       const emp = stEmp(empId);
       if (emp && saved) Object.assign(emp, saved);
-      showToast(`${stName(empId)}: ${stAiName(fd.get("default_provider"), model) || model} · 생각 깊이 ${(SET_EFFORT.find(([v]) => v === fd.get("default_reasoning_effort")) || [, ""])[1]}로 바꿨습니다.`);
+      const chipText = form.closest(".st-ai-pop")?.querySelector(".st-ai-chip-label");
+      if (chipText) chipText.textContent = `${stModelShortLabel(prov, model)} · ${stEffortLabel(eff)}`;
+      showToast(`${stName(empId)}: ${stAiName(prov, model) || model} · 생각 깊이 ${stEffortLabel(eff)}로 바꿨습니다.`);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -5027,6 +5057,12 @@
       modal: document.getElementById("stModal"),
     };
     // 가운데 창: Esc·바깥(어두운 부분)을 누르면 닫힌다.
+    st.dom.modal.addEventListener("click", (e) => {
+      const pop = document.getElementById("stAiPop");
+      if (pop && pop.open && !pop.contains(e.target)) {
+        pop.removeAttribute("open");
+      }
+    });
     st.dom.modal.addEventListener("close", () => {
       st.openJobId = "";
       st.openEmpId = "";
@@ -5228,6 +5264,9 @@
       stOpenJob(t.dataset.job);
     } else if (act === "back") {
       stCloseModal();
+    } else if (act === "ai-pop-close") {
+      const pop = document.getElementById("stAiPop");
+      if (pop) pop.removeAttribute("open");
     } else if (act === "ack") {
       const id = t.dataset.job;
       const nextAcked = !st.acked.has(id);
