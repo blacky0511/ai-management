@@ -37,6 +37,8 @@ use uuid::Uuid;
 const ASSET_INDEX_HTML: &str = include_str!("../assets/index.html");
 const ASSET_STYLES_CSS: &str = include_str!("../assets/styles.css");
 const ASSET_APP_JS: &str = include_str!("../assets/app.js");
+const ASSET_USAGE_CSS: &str = include_str!("../assets/usage.css");
+const ASSET_USAGE_JS: &str = include_str!("../assets/usage.js");
 const ASSET_MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
 const ASSET_SW_JS: &str = include_str!("../assets/sw.js");
 const ASSET_CREST_SVG: &str = include_str!("../assets/crest.svg");
@@ -643,6 +645,15 @@ pub fn route_request_with_auth(
         ("GET", "/app.js") => {
             return HttpResponse::ok_static("application/javascript; charset=utf-8", ASSET_APP_JS);
         }
+        ("GET", "/usage.css") => {
+            return HttpResponse::ok_static("text/css; charset=utf-8", ASSET_USAGE_CSS);
+        }
+        ("GET", "/usage.js") => {
+            return HttpResponse::ok_static(
+                "application/javascript; charset=utf-8",
+                ASSET_USAGE_JS,
+            );
+        }
         ("GET", "/manifest.webmanifest") => {
             return HttpResponse::ok_static(
                 "application/manifest+json; charset=utf-8",
@@ -1026,6 +1037,10 @@ fn dispatch_api(
                 &parsed.actor,
             )?;
             Ok(HttpResponse::json(201, &json!(recorded)))
+        }
+        ("GET", ["api", "v1", "guide", "overview"]) => {
+            let overview = ledger.build_guide_overview()?;
+            Ok(HttpResponse::json(200, &json!(overview)))
         }
         ("GET", ["api", "v1", "evolve", "analyze"]) => {
             let project_id = query_param(query, "project_id");
@@ -2696,5 +2711,34 @@ mod tests {
         assert_eq!(evo_list.status, 200);
         let evo_list_json: Value = serde_json::from_slice(&evo_list.body).unwrap();
         assert_eq!(evo_list_json["proposals"].as_array().unwrap().len(), 0);
+
+        // 8. D-041 Usage tab static assets and read-only guide overview API.
+        let usage_css = route_request(
+            &mut ledger,
+            &make_req("GET", "/usage.css", None, &[]),
+            token,
+        );
+        assert_eq!(usage_css.status, 200);
+        let usage_js = route_request(&mut ledger, &make_req("GET", "/usage.js", None, &[]), token);
+        assert_eq!(usage_js.status, 200);
+        let unauth_guide = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/guide/overview", None, &[]),
+            token,
+        );
+        assert_eq!(unauth_guide.status, 401);
+        let guide_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/guide/overview", Some(token), &[]),
+            token,
+        );
+        assert_eq!(guide_resp.status, 200);
+        let guide_json: Value = serde_json::from_slice(&guide_resp.body).unwrap();
+        assert_eq!(guide_json["engine_steps"].as_array().unwrap().len(), 5);
+        assert!(!guide_json["quick_prompts"].as_array().unwrap().is_empty());
+        assert!(!guide_json["telegram_commands"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 }

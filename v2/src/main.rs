@@ -6,6 +6,7 @@ mod core;
 mod council;
 mod errors;
 mod evolve;
+mod guide;
 mod isolation;
 mod limits;
 mod memory;

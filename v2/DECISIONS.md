@@ -666,6 +666,23 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - `cargo fmt --check`: 통과.
      - `cargo clippy --locked --all-targets -- -D warnings`: 통과(경고 0).
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `444942f`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/evolve/analyze`, `/proposals`) 확인을 마쳤다.
+
+## D-041 지휘소 상단 `사용법` 탭과 PC 스킬 자동 스캔 API (2026-12-03, 대표 요청)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. 지휘소 화면 상단(`병단 마을 | 프로젝트 | 병단 명부 | 설정`) 옆에 **`사용법`** 탭을 추가해 V2 엔진 작동 원리·실시간 본부 현황·텔레그램 명령어·바로 복사하는 한국어 프롬프트·PC 3곳의 설치 스킬을 한 화면에서 볼 수 있게 했다. 기존 테이블 변경과 새 외부 라이브러리는 없다.
+
+1. **읽기 전용 API (`src/guide.rs`, `GET /api/v1/guide/overview`)**:
+   - PC 개인 스킬 폴더 3곳(`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`)의 `*/SKILL.md` YAML 머리말을 읽기 전용으로 자동 스캔해 도구별 배지(`Antigravity`·`Claude Code`·`Codex`)를 합치고, 숨김·시스템 폴더 제외 및 비밀값 가림(`redact_secrets_in_text`)을 적용한다. 응답에는 OS 사용자 경로를 노출하지 않는다.
+   - 원장에서 공통 지침·프로젝트 지침 등록 현황, 기억 재주입 대기 건수, 승인 대기 규칙 제안 수, D-039 성적표 3줄 요약을 실시간으로 함께 내려 준다.
+2. **디자인 세션 무충돌 독립 UI (`assets/usage.css`, `assets/usage.js`, `assets/index.html`)**:
+   - 진행 중인 디자인 세션이 수정 중인 `assets/app.js`·`assets/styles.css`·`assets/sw.js`는 한 줄도 건드리지 않고, `index.html`에 탭 버튼 1개와 별도 자산(`/usage.css`, `/usage.js`)만 연결했다.
+   - `modern-web-guidance`의 `copy-button`(Invoker Commands `command="--copy" commandfor="..."` + `'CommandEvent' in window` 폴백, 버튼 밖 `role="status"` 라이브 리전 + `opacity` 전환 + `legacyCopy` 폴백)과 `accordion`(네이티브 `<details>`/`<summary>`, `::before` 회전 마커, `prefers-reduced-motion` 존중) 패턴을 적용했다.
+3. **검증 결과**:
+   - `cargo test --locked`: **325 passed, 0 failed** (신규 `guide.rs` 임시 폴더 스킬 스캔·비밀값 가림 테스트 + 서버 `/usage.css`, `/usage.js`, `/api/v1/guide/overview` 인증·응답 테스트).
+   - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: 경고 0 통과.
+   - 연습 서버(포트 8799, 운영 DB 임시 사본) 브라우저 실측: 상단 5탭 1줄 정렬, 실시간 지표(공통 지침 786자·프로젝트 지침 5/14·재주입 2곳 6건·자동 스캔 스킬 11개), 검색 필터, 원클릭 복사, `<details>` 아코디언, `병단 마을`↔`사용법` 탭 전환 전부 통과(콘솔 오류 0건, HTTP 오류 0건).
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
    - **배포 완료(2026-12-03, 대표 승인)**: `65fbfab`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/projects/{id}/worker-context`, 14개 중 2개 프로젝트 6건) 확인을 마쳤다.
 
 ## D-039 측정: 지침·재주입 전후 비교와 원장 성적표·반려 추이 (2026-12-03, 작업 방식 층 남은 일 6번)
@@ -735,6 +752,23 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - 반려·개입·결함 총 20건(반려 0·개입 6·결함 14), 7일 추세 `insufficient_data`(최근 7일 20건 / 직전 7일 0건), 2회 이상 반복 후보 3건(`worker.instruction_files_leak` 3회, `ledger.base_branch_missing` 2회, `worker.shell_command_refused` 2회).
      - 지침·재주입 코호트: 지침 없음 4건 vs 있음 0건, 재주입 없음 4건 vs 있음 0건 → 표본 부족(그룹당 최소 5건 필요)으로 효과 판단 보류.
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `444942f`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/evolve/analyze`, `/proposals`) 확인을 마쳤다.
+
+## D-041 지휘소 상단 `사용법` 탭과 PC 스킬 자동 스캔 API (2026-12-03, 대표 요청)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. 지휘소 화면 상단(`병단 마을 | 프로젝트 | 병단 명부 | 설정`) 옆에 **`사용법`** 탭을 추가해 V2 엔진 작동 원리·실시간 본부 현황·텔레그램 명령어·바로 복사하는 한국어 프롬프트·PC 3곳의 설치 스킬을 한 화면에서 볼 수 있게 했다. 기존 테이블 변경과 새 외부 라이브러리는 없다.
+
+1. **읽기 전용 API (`src/guide.rs`, `GET /api/v1/guide/overview`)**:
+   - PC 개인 스킬 폴더 3곳(`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`)의 `*/SKILL.md` YAML 머리말을 읽기 전용으로 자동 스캔해 도구별 배지(`Antigravity`·`Claude Code`·`Codex`)를 합치고, 숨김·시스템 폴더 제외 및 비밀값 가림(`redact_secrets_in_text`)을 적용한다. 응답에는 OS 사용자 경로를 노출하지 않는다.
+   - 원장에서 공통 지침·프로젝트 지침 등록 현황, 기억 재주입 대기 건수, 승인 대기 규칙 제안 수, D-039 성적표 3줄 요약을 실시간으로 함께 내려 준다.
+2. **디자인 세션 무충돌 독립 UI (`assets/usage.css`, `assets/usage.js`, `assets/index.html`)**:
+   - 진행 중인 디자인 세션이 수정 중인 `assets/app.js`·`assets/styles.css`·`assets/sw.js`는 한 줄도 건드리지 않고, `index.html`에 탭 버튼 1개와 별도 자산(`/usage.css`, `/usage.js`)만 연결했다.
+   - `modern-web-guidance`의 `copy-button`(Invoker Commands `command="--copy" commandfor="..."` + `'CommandEvent' in window` 폴백, 버튼 밖 `role="status"` 라이브 리전 + `opacity` 전환 + `legacyCopy` 폴백)과 `accordion`(네이티브 `<details>`/`<summary>`, `::before` 회전 마커, `prefers-reduced-motion` 존중) 패턴을 적용했다.
+3. **검증 결과**:
+   - `cargo test --locked`: **325 passed, 0 failed** (신규 `guide.rs` 임시 폴더 스킬 스캔·비밀값 가림 테스트 + 서버 `/usage.css`, `/usage.js`, `/api/v1/guide/overview` 인증·응답 테스트).
+   - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: 경고 0 통과.
+   - 연습 서버(포트 8799, 운영 DB 임시 사본) 브라우저 실측: 상단 5탭 1줄 정렬, 실시간 지표(공통 지침 786자·프로젝트 지침 5/14·재주입 2곳 6건·자동 스캔 스킬 11개), 검색 필터, 원클릭 복사, `<details>` 아코디언, `병단 마을`↔`사용법` 탭 전환 전부 통과(콘솔 오류 0건, HTTP 오류 0건).
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
    - **배포 완료(2026-12-03, 대표 승인)**: `70b9fe1`을 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/metrics/scorecard`, `/comparisons`) 확인을 마쳤다.
 
 ## D-040 가벼운 자기 발전: 반복 실수 장부 분석 → 사람 승인 규칙 제안 (2026-12-03, 작업 방식 층 남은 일 7번)
@@ -798,6 +832,40 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - `cargo clippy --locked --all-targets -- -D warnings`: 통과(경고 0).
    - **운영 원장 임시 사본 기준 실측(2026-12-03, 원본 미접촉)**:
      - `evolve analyze`: 신규 규칙 제안 후보 0건, 이미 기계 검사로 처리된 3개 반복 키(`worker.instruction_files_leak` 3회, `ledger.base_branch_missing` 2회, `worker.shell_command_refused` 2회) 모두 `already_mitigated: true`로 정상 걸러짐.
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `444942f`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/evolve/analyze`, `/proposals`) 확인을 마쳤다.
+
+## D-041 지휘소 상단 `사용법` 탭과 PC 스킬 자동 스캔 API (2026-12-03, 대표 요청)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. 지휘소 화면 상단(`병단 마을 | 프로젝트 | 병단 명부 | 설정`) 옆에 **`사용법`** 탭을 추가해 V2 엔진 작동 원리·실시간 본부 현황·텔레그램 명령어·바로 복사하는 한국어 프롬프트·PC 3곳의 설치 스킬을 한 화면에서 볼 수 있게 했다. 기존 테이블 변경과 새 외부 라이브러리는 없다.
+
+1. **읽기 전용 API (`src/guide.rs`, `GET /api/v1/guide/overview`)**:
+   - PC 개인 스킬 폴더 3곳(`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`)의 `*/SKILL.md` YAML 머리말을 읽기 전용으로 자동 스캔해 도구별 배지(`Antigravity`·`Claude Code`·`Codex`)를 합치고, 숨김·시스템 폴더 제외 및 비밀값 가림(`redact_secrets_in_text`)을 적용한다. 응답에는 OS 사용자 경로를 노출하지 않는다.
+   - 원장에서 공통 지침·프로젝트 지침 등록 현황, 기억 재주입 대기 건수, 승인 대기 규칙 제안 수, D-039 성적표 3줄 요약을 실시간으로 함께 내려 준다.
+2. **디자인 세션 무충돌 독립 UI (`assets/usage.css`, `assets/usage.js`, `assets/index.html`)**:
+   - 진행 중인 디자인 세션이 수정 중인 `assets/app.js`·`assets/styles.css`·`assets/sw.js`는 한 줄도 건드리지 않고, `index.html`에 탭 버튼 1개와 별도 자산(`/usage.css`, `/usage.js`)만 연결했다.
+   - `modern-web-guidance`의 `copy-button`(Invoker Commands `command="--copy" commandfor="..."` + `'CommandEvent' in window` 폴백, 버튼 밖 `role="status"` 라이브 리전 + `opacity` 전환 + `legacyCopy` 폴백)과 `accordion`(네이티브 `<details>`/`<summary>`, `::before` 회전 마커, `prefers-reduced-motion` 존중) 패턴을 적용했다.
+3. **검증 결과**:
+   - `cargo test --locked`: **325 passed, 0 failed** (신규 `guide.rs` 임시 폴더 스킬 스캔·비밀값 가림 테스트 + 서버 `/usage.css`, `/usage.js`, `/api/v1/guide/overview` 인증·응답 테스트).
+   - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: 경고 0 통과.
+   - 연습 서버(포트 8799, 운영 DB 임시 사본) 브라우저 실측: 상단 5탭 1줄 정렬, 실시간 지표(공통 지침 786자·프로젝트 지침 5/14·재주입 2곳 6건·자동 스캔 스킬 11개), 검색 필터, 원클릭 복사, `<details>` 아코디언, `병단 마을`↔`사용법` 탭 전환 전부 통과(콘솔 오류 0건, HTTP 오류 0건).
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `444942f`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/evolve/analyze`, `/proposals`) 확인을 마쳤다.
+
+## D-041 지휘소 상단 `사용법` 탭과 PC 스킬 자동 스캔 API (2026-12-03, 대표 요청)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. 지휘소 화면 상단(`병단 마을 | 프로젝트 | 병단 명부 | 설정`) 옆에 **`사용법`** 탭을 추가해 V2 엔진 작동 원리·실시간 본부 현황·텔레그램 명령어·바로 복사하는 한국어 프롬프트·PC 3곳의 설치 스킬을 한 화면에서 볼 수 있게 했다. 기존 테이블 변경과 새 외부 라이브러리는 없다.
+
+1. **읽기 전용 API (`src/guide.rs`, `GET /api/v1/guide/overview`)**:
+   - PC 개인 스킬 폴더 3곳(`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`)의 `*/SKILL.md` YAML 머리말을 읽기 전용으로 자동 스캔해 도구별 배지(`Antigravity`·`Claude Code`·`Codex`)를 합치고, 숨김·시스템 폴더 제외 및 비밀값 가림(`redact_secrets_in_text`)을 적용한다. 응답에는 OS 사용자 경로를 노출하지 않는다.
+   - 원장에서 공통 지침·프로젝트 지침 등록 현황, 기억 재주입 대기 건수, 승인 대기 규칙 제안 수, D-039 성적표 3줄 요약을 실시간으로 함께 내려 준다.
+2. **디자인 세션 무충돌 독립 UI (`assets/usage.css`, `assets/usage.js`, `assets/index.html`)**:
+   - 진행 중인 디자인 세션이 수정 중인 `assets/app.js`·`assets/styles.css`·`assets/sw.js`는 한 줄도 건드리지 않고, `index.html`에 탭 버튼 1개와 별도 자산(`/usage.css`, `/usage.js`)만 연결했다.
+   - `modern-web-guidance`의 `copy-button`(Invoker Commands `command="--copy" commandfor="..."` + `'CommandEvent' in window` 폴백, 버튼 밖 `role="status"` 라이브 리전 + `opacity` 전환 + `legacyCopy` 폴백)과 `accordion`(네이티브 `<details>`/`<summary>`, `::before` 회전 마커, `prefers-reduced-motion` 존중) 패턴을 적용했다.
+3. **검증 결과**:
+   - `cargo test --locked`: **325 passed, 0 failed** (신규 `guide.rs` 임시 폴더 스킬 스캔·비밀값 가림 테스트 + 서버 `/usage.css`, `/usage.js`, `/api/v1/guide/overview` 인증·응답 테스트).
+   - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: 경고 0 통과.
+   - 연습 서버(포트 8799, 운영 DB 임시 사본) 브라우저 실측: 상단 5탭 1줄 정렬, 실시간 지표(공통 지침 786자·프로젝트 지침 5/14·재주입 2곳 6건·자동 스캔 스킬 11개), 검색 필터, 원클릭 복사, `<details>` 아코디언, `병단 마을`↔`사용법` 탭 전환 전부 통과(콘솔 오류 0건, HTTP 오류 0건).
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
 
 
