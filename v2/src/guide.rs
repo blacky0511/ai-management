@@ -58,6 +58,33 @@ pub struct HabitTip {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ScreenTabGuide {
+    pub tab_name: String,
+    pub one_liner_ko: String,
+    pub actions_ko: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SituationPlaybook {
+    pub situation_ko: String,
+    pub steps_ko: Vec<String>,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SafetyBoundary {
+    pub auto_allowed: Vec<String>,
+    pub human_only: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AiToolGuide {
+    pub tool_name: String,
+    pub best_for_ko: String,
+    pub tip_ko: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LiveEngineStatus {
     pub project_count: usize,
     pub project_guide_count: usize,
@@ -75,6 +102,10 @@ pub struct GuideOverview {
     pub title_ko: String,
     pub intro_metaphor_ko: String,
     pub live_status: LiveEngineStatus,
+    pub screen_tabs: Vec<ScreenTabGuide>,
+    pub playbooks: Vec<SituationPlaybook>,
+    pub safety_boundary: SafetyBoundary,
+    pub ai_tools: Vec<AiToolGuide>,
     pub engine_steps: Vec<GuideStep>,
     pub skills: Vec<DiscoveredSkill>,
     pub skill_roots_scanned: Vec<String>,
@@ -229,6 +260,127 @@ impl Ledger {
                 pending_proposals_count,
                 scorecard_summary_ko,
             },
+            screen_tabs: vec![
+                ScreenTabGuide {
+                    tab_name: "병단 마을".to_string(),
+                    one_liner_ko: "본부 메인 광장 — 일 시키기, 진행 확인, 3줄 영수증 결재".to_string(),
+                    actions_ko: vec![
+                        "아래 입력창에서 엘빈에게 바로 새 업무 지시".to_string(),
+                        "완료된 직원 말풍선을 눌러 3줄 한글 영수증 확인 후 [합병하기] 또는 [되돌리기]".to_string(),
+                        "오른쪽 위 게이지에서 클로드·제미나이·코덱스 주간 남은 한도(%) 확인".to_string(),
+                    ],
+                },
+                ScreenTabGuide {
+                    tab_name: "프로젝트".to_string(),
+                    one_liner_ko: "내 프로젝트 등록과 '프로젝트 지침 3칸' 관리".to_string(),
+                    actions_ko: vec![
+                        "지켜야 할 것 · 기억해야 할 것 · 하지 말아야 할 것 3칸을 적으면 직원 출근 시 자동 전달".to_string(),
+                        "허용 경로(직원이 만져도 되는 폴더)와 자동 검증 명령 확인".to_string(),
+                        "프로젝트별 진행 과제와 과거 이력 조회".to_string(),
+                    ],
+                },
+                ScreenTabGuide {
+                    tab_name: "병단 명부".to_string(),
+                    one_liner_ko: "AI 팀장(엘빈·리바이·한지)과 직원별 모델 배정표".to_string(),
+                    actions_ko: vec![
+                        "각 직원이 Claude / Gemini / Codex 중 어느 모델로 일하는지 확인".to_string(),
+                        "한도가 부족한 모델의 직원을 여유 있는 모델로 교체".to_string(),
+                    ],
+                },
+                ScreenTabGuide {
+                    tab_name: "설정".to_string(),
+                    one_liner_ko: "모든 프로젝트 공통 지침과 본부 기본 환경 확인".to_string(),
+                    actions_ko: vec![
+                        "전체 프로젝트 직원에게 공통으로 적용되는 기본 규칙 확인·수정".to_string(),
+                        "로컬 API 토큰 인증 및 자동조종 상태 확인".to_string(),
+                    ],
+                },
+            ],
+            playbooks: vec![
+                SituationPlaybook {
+                    situation_ko: "새 일을 맡기고 싶을 때".to_string(),
+                    tag: "기본 흐름".to_string(),
+                    steps_ko: vec![
+                        "병단 마을 아래 입력창에 프로젝트를 고르고 원하는 결과를 쉬운 말로 적습니다.".to_string(),
+                        "원탁회의(엘빈·리바이·한지)가 계획을 합의하면 담당 직원이 독립 작업방에서 일하고 코어가 검증합니다.".to_string(),
+                        "완료 알림이 오면 3줄 한글 영수증(①바꾼 것 ②확인 결과 ③남은 위험)만 읽고 [합병하기]를 누릅니다.".to_string(),
+                    ],
+                },
+                SituationPlaybook {
+                    situation_ko: "합병한 결과가 이상하거나 문제가 생겼을 때".to_string(),
+                    tag: "안전 복구".to_string(),
+                    steps_ko: vec![
+                        "완료된 작업 창에서 [되돌리기] 버튼을 누르고 짧은 사유를 적습니다(대표님만 가능).".to_string(),
+                        "코어가 위험한 reset/강제 덮어쓰기 없이 안전한 '되돌리는 새 커밋(git revert)'을 만들고 기록합니다.".to_string(),
+                        "남겨 둔 되돌림 사유는 다음 직원이 출근할 때 근무 인계장(D-038)으로 자동 전달돼 같은 실수를 막습니다.".to_string(),
+                    ],
+                },
+                SituationPlaybook {
+                    situation_ko: "테스트·검사 약화 경고가 떠서 합병이 막혔을 때".to_string(),
+                    tag: "D-031 보호".to_string(),
+                    steps_ko: vec![
+                        "직원이 통과하려고 기존 테스트를 지우거나 건너뛰기(.skip 등)를 넣으면 코어가 합병을 자동으로 막습니다.".to_string(),
+                        "독립 검수자가 붙인 한국어 설명을 보고 '진짜 필요한 변경'이면 사람 사유를 적어 확인 후 합병, 꼼수면 반려합니다.".to_string(),
+                    ],
+                },
+                SituationPlaybook {
+                    situation_ko: "오른쪽 위 AI 주간 한도(%)가 빨갛게 떨어졌을 때".to_string(),
+                    tag: "한도 관리".to_string(),
+                    steps_ko: vec![
+                        "병단 명부 탭에서 한도가 넉넉한 다른 모델(예: 클로드 부족 시 제미나이)로 담당 모델을 바꿉니다.".to_string(),
+                        "채팅이 너무 길어지면 토큰을 빨리 먹으므로 '기능 1개 = 새 채팅 1개' 습관을 지킵니다.".to_string(),
+                    ],
+                },
+                SituationPlaybook {
+                    situation_ko: "특정 프로젝트에서 계속 지켜야 할 규칙이 생겼을 때".to_string(),
+                    tag: "지침·기억".to_string(),
+                    steps_ko: vec![
+                        "프로젝트 탭 → 해당 프로젝트의 3칸(지켜야 할 것 / 기억해야 할 것 / 하지 말아야 할 것)에 1줄로 적습니다.".to_string(),
+                        "저장 즉시 SHA-256 판본이 기록되고, 다음 출근 직원부터 시스템 지침으로 자동 전달됩니다.".to_string(),
+                    ],
+                },
+                SituationPlaybook {
+                    situation_ko: "비슷한 실수가 자꾸 반복되는 것 같을 때".to_string(),
+                    tag: "D-039 · D-040".to_string(),
+                    steps_ko: vec![
+                        "텔레그램 /scorecard(또는 이 화면 맨 위 성적표)에서 반려·결함 추이와 최다 반복 항목을 확인합니다.".to_string(),
+                        "2회 이상 반복된 새 실수는 건의함(/proposals)에 규칙 제안서로 올라오며, 대표님이 승인·반영할 때만 지침에 1줄 추가됩니다.".to_string(),
+                    ],
+                },
+            ],
+            safety_boundary: SafetyBoundary {
+                auto_allowed: vec![
+                    "원탁회의 계획 수립 및 반례 조건 정리".to_string(),
+                    "독립 작업방(git worktree) 안에서 허용 경로 파일만 수정".to_string(),
+                    "프로젝트 검증 명령 실행 · 테스트 약화 감지 · 다른 모델 독립 검수".to_string(),
+                    "3줄 한글 영수증 생성 · 근무 인계장 자동 재주입(비밀값 이중 차단)".to_string(),
+                    "성적표 집계 · 반복 실수 분석 및 '제안서 초안' 작성(자동 수정 없음)".to_string(),
+                ],
+                human_only: vec![
+                    "기준 브랜치 합병([합병하기]) 및 합병 되돌리기([되돌리기])".to_string(),
+                    "테스트 약화 경고 확인 통과 및 규칙 제안 승인·지침 반영".to_string(),
+                    "금전 결제·충전·구독·광고 집행·환불".to_string(),
+                    "파일·DB·계정·게시물 삭제, 초기화, 덮어쓰기".to_string(),
+                    "외부 공개·발송(git push, 게시, 메일, 메시지) 및 운영 exe 교체·재시작".to_string(),
+                ],
+            },
+            ai_tools: vec![
+                AiToolGuide {
+                    tool_name: "Antigravity (제미나이)".to_string(),
+                    best_for_ko: "대표님 일상 대화·기획·그림 계획서(/html-plan)·슬라이더 디자인(/playground)·브라우저 확인·V2 총괄".to_string(),
+                    tip_ko: "새 채팅에서 'ㅎㅇ'만 치면 자주 쓰는 명령어 메뉴판이 바로 뜹니다.".to_string(),
+                },
+                AiToolGuide {
+                    tool_name: "Claude Code (클로드)".to_string(),
+                    best_for_ko: "깊은 코드 수정·복잡한 버그 추적·V2 기본 코딩 워커·설정 건강검진(/checkup)".to_string(),
+                    tip_ko: "기능 1개 작업이 끝나면 새 세션을 열고, 정리할 때 /simplify를 쓰면 깔끔합니다.".to_string(),
+                },
+                AiToolGuide {
+                    tool_name: "Codex (오픈AI)".to_string(),
+                    best_for_ko: "빠른 보조 코드 작성·독립 교차 의견 검토·V2 원탁회의/검수 참여".to_string(),
+                    tip_ko: "/playground, /html-plan 공용 스킬도 똑같이 설치돼 있어 바로 부를 수 있습니다.".to_string(),
+                },
+            ],
             engine_steps: vec![
                 GuideStep {
                     step: 1,
@@ -636,6 +788,11 @@ mod tests {
 
         assert_eq!(overview.live_status.project_count, 1);
         assert!(overview.live_status.common_guide_registered);
+        assert_eq!(overview.screen_tabs.len(), 4);
+        assert_eq!(overview.playbooks.len(), 6);
+        assert!(!overview.safety_boundary.auto_allowed.is_empty());
+        assert!(!overview.safety_boundary.human_only.is_empty());
+        assert_eq!(overview.ai_tools.len(), 3);
         assert_eq!(overview.skills.len(), 2);
         assert_eq!(overview.skills[0].id, "playground");
         assert_eq!(overview.skills[0].category, "core");

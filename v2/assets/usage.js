@@ -47,6 +47,8 @@
 
   function reportCopy(button, ok) {
     const tip = button.nextElementSibling;
+    const defaultLabel = button.dataset.defaultLabel || button.textContent || "복사";
+    if (!button.dataset.defaultLabel) button.dataset.defaultLabel = defaultLabel;
     clearTimeout(copyTimers.get(button));
     button.removeAttribute("data-copied");
     button.removeAttribute("data-failed");
@@ -56,6 +58,7 @@
     if (tip) tip.textContent = "";
     void button.offsetWidth;
     button.setAttribute(ok ? "data-copied" : "data-failed", "");
+    button.textContent = ok ? "복사됨 ✓" : "실패";
     requestAnimationFrame(() => {
       if (tip) tip.textContent = message;
     });
@@ -64,6 +67,7 @@
       setTimeout(() => {
         button.removeAttribute("data-copied");
         button.removeAttribute("data-failed");
+        button.textContent = button.dataset.defaultLabel || "복사";
         if (tip) tip.textContent = "";
       }, 2000)
     );
@@ -124,28 +128,30 @@
   }
 
   function renderCopyButton(targetId, labelText) {
+    const label = labelText || "복사";
     return `<span class="usage-copy-wrap">
-      <button type="button" class="usage-copy-btn" command="--copy" commandfor="${esc(targetId)}">${esc(labelText || "복사")}</button>
+      <button type="button" class="usage-copy-btn" data-default-label="${esc(label)}" command="--copy" commandfor="${esc(targetId)}">${esc(label)}</button>
       <span class="usage-copy-tip" role="status"></span>
     </span>`;
   }
 
-  function paintUsageView() {
-    const host = document.getElementById("viewHost");
-    if (!host || !isUsageTabActive()) return;
-    const data = usageState.data;
-    if (!data) {
-      host.innerHTML = `<div class="usage-page"><div class="usage-section">사용법 교본을 불러오는 중...</div></div>`;
-      return;
-    }
-
-    const st = data.live_status || {};
+  function renderSectionsHtml(data) {
     const f = usageState.filter;
-    const showEngine = f === "all" || f === "engine";
+    const showManual = f === "all" || f === "manual";
     const showSkills = f === "all" || f === "skills";
     const showPrompts = f === "all" || f === "prompts";
+    const showEngine = f === "all" || f === "engine";
     const showTelegram = f === "all" || f === "telegram";
 
+    const filteredTabs = (data.screen_tabs || []).filter((t) =>
+      matchesQuery([t.tab_name, t.one_liner_ko, (t.actions_ko || []).join(" ")])
+    );
+    const filteredPlaybooks = (data.playbooks || []).filter((pb) =>
+      matchesQuery([pb.situation_ko, pb.tag, (pb.steps_ko || []).join(" ")])
+    );
+    const filteredTools = (data.ai_tools || []).filter((t) =>
+      matchesQuery([t.tool_name, t.best_for_ko, t.tip_ko])
+    );
     const filteredSkills = (data.skills || []).filter((sk) =>
       matchesQuery([sk.id, sk.title_ko, sk.description_ko, sk.trigger_example, sk.copy_prompt, (sk.tools || []).join(" ")])
     );
@@ -158,19 +164,63 @@
     const filteredSteps = (data.engine_steps || []).filter((step) =>
       matchesQuery([step.title_ko, step.summary_ko, step.badge])
     );
+    const filteredHabits = (data.habit_tips || []).filter((h) =>
+      matchesQuery([h.title_ko, h.detail_ko])
+    );
 
-    const filterBtns = [
-      ["all", "전체"],
-      ["skills", `내 스킬 (${(data.skills || []).length})`],
-      ["prompts", "복사 프롬프트"],
-      ["engine", "V2 엔진 작동법"],
-      ["telegram", "텔레그램 명령"],
-    ]
-      .map(
-        ([key, label]) =>
-          `<button type="button" class="usage-filter-btn" data-usage-filter="${key}" aria-pressed="${String(f === key)}">${esc(label)}</button>`
-      )
-      .join("");
+    const screenTabsHtml = filteredTabs.length
+      ? `<div class="usage-cards-grid">${filteredTabs
+          .map(
+            (t) => `<article class="usage-card">
+              <div class="usage-card-top">
+                <h4 class="usage-card-title">${esc(t.tab_name)}</h4>
+                <span class="usage-badge core">상단 탭</span>
+              </div>
+              <p class="usage-card-desc">${esc(t.one_liner_ko)}</p>
+              <ul class="usage-list">${(t.actions_ko || []).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>
+            </article>`
+          )
+          .join("")}</div>`
+      : `<div class="usage-empty">검색어와 일치하는 화면 설명이 없습니다.</div>`;
+
+    const playbooksHtml = filteredPlaybooks.length
+      ? filteredPlaybooks
+          .map(
+            (pb, idx) => `<details ${idx === 0 ? "open" : ""}>
+              <summary>${esc(pb.situation_ko)}<span class="usage-playbook-tag">${esc(pb.tag)}</span></summary>
+              <div class="usage-accordion-body">
+                <ol class="usage-playbook-steps">${(pb.steps_ko || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ol>
+              </div>
+            </details>`
+          )
+          .join("")
+      : `<div class="usage-empty">검색어와 일치하는 상황별 안내가 없습니다.</div>`;
+
+    const sb = data.safety_boundary || { auto_allowed: [], human_only: [] };
+    const safetyHtml = `<div class="usage-safety-grid">
+      <div class="usage-safety-box auto">
+        <h4>AI가 자동으로 처리하는 일</h4>
+        <ul class="usage-list">${(sb.auto_allowed || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      </div>
+      <div class="usage-safety-box human">
+        <h4>대표님 클릭·승인 없이 절대 못 하는 일</h4>
+        <ul class="usage-list">${(sb.human_only || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      </div>
+    </div>`;
+
+    const aiToolsHtml = filteredTools.length
+      ? `<div class="usage-cards-grid">${filteredTools
+          .map(
+            (t) => `<article class="usage-card">
+              <div class="usage-card-top">
+                <h4 class="usage-card-title">${esc(t.tool_name)}</h4>
+              </div>
+              <p class="usage-card-desc">${esc(t.best_for_ko)}</p>
+              <p class="usage-card-desc"><strong>활용 팁:</strong> ${esc(t.tip_ko)}</p>
+            </article>`
+          )
+          .join("")}</div>`
+      : `<div class="usage-empty">검색어와 일치하는 AI 도구 설명이 없습니다.</div>`;
 
     const skillsHtml = filteredSkills.length
       ? `<div class="usage-cards-grid">${filteredSkills
@@ -248,52 +298,50 @@
           .join("")}</div>`
       : `<div class="usage-empty">검색어와 일치하는 텔레그램 명령이 없습니다.</div>`;
 
-    const habitsHtml = (data.habit_tips || [])
-      .map(
-        (tip, idx) => `<details ${idx === 0 ? "open" : ""}>
-          <summary>${esc(tip.title_ko)}</summary>
-          <div class="usage-accordion-body">${esc(tip.detail_ko)}</div>
-        </details>`
-      )
-      .join("");
+    const habitsHtml = filteredHabits.length
+      ? filteredHabits
+          .map(
+            (tip, idx) => `<details ${idx === 0 ? "open" : ""}>
+              <summary>${esc(tip.title_ko)}</summary>
+              <div class="usage-accordion-body">${esc(tip.detail_ko)}</div>
+            </details>`
+          )
+          .join("")
+      : `<div class="usage-empty">검색어와 일치하는 습관 팁이 없습니다.</div>`;
 
-    host.innerHTML = `<div class="usage-page">
-      <section class="usage-hero" aria-labelledby="usageHeroTitle">
-        <div class="usage-hero-top">
-          <div>
-            <h2 id="usageHeroTitle">${esc(data.title_ko)}</h2>
-            <p>${esc(data.intro_metaphor_ko)}</p>
-          </div>
-        </div>
-        <div class="usage-status-strip">
-          <div class="usage-stat">
-            <span class="usage-stat-label">공통 워커 지침</span>
-            <span class="usage-stat-value">${st.common_guide_registered ? `등록됨 (${st.common_guide_chars}자)` : "미등록"}</span>
-          </div>
-          <div class="usage-stat">
-            <span class="usage-stat-label">프로젝트 개별 지침</span>
-            <span class="usage-stat-value">${st.project_guide_count || 0} / ${st.project_count || 0}곳</span>
-          </div>
-          <div class="usage-stat">
-            <span class="usage-stat-label">근무 인계장 재주입 대기</span>
-            <span class="usage-stat-value">${st.reinject_ready_projects || 0}곳 · ${st.reinject_ready_items || 0}건</span>
-          </div>
-          <div class="usage-stat">
-            <span class="usage-stat-label">승인 대기 규칙 제안</span>
-            <span class="usage-stat-value">${st.pending_proposals_count || 0}건</span>
-          </div>
-          <div class="usage-stat">
-            <span class="usage-stat-label">자동 스캔된 PC 스킬</span>
-            <span class="usage-stat-value">${(data.skills || []).length}개</span>
-          </div>
-        </div>
-        <div class="usage-scorecard-box">${esc(st.scorecard_summary_ko || "")}</div>
-      </section>
-
-      <div class="usage-toolbar">
-        <input type="search" id="usageSearchInput" class="usage-search" placeholder="스킬·명령어·사용법 검색 (예: 플레이그라운드, 그림, 성적표)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
-        <div class="usage-filters" role="group" aria-label="섹션 필터">${filterBtns}</div>
-      </div>
+    return `
+      ${
+        showManual
+          ? `<section class="usage-section" aria-labelledby="usageScreenTabsTitle">
+              <div class="usage-section-head">
+                <h3 id="usageScreenTabsTitle">화면 탭별 한눈에 보기 (어디서 뭘 누르나요?)</h3>
+                <span class="usage-section-sub">상단 4개 탭의 역할 정리</span>
+              </div>
+              ${screenTabsHtml}
+            </section>
+            <section class="usage-section usage-accordion" aria-labelledby="usagePlaybooksTitle">
+              <div class="usage-section-head">
+                <h3 id="usagePlaybooksTitle">상황별 "이럴 땐 이렇게" (6가지)</h3>
+                <span class="usage-section-sub">막힐 때 해당 상황을 눌러 순서대로 따라 하세요</span>
+              </div>
+              ${playbooksHtml}
+            </section>
+            <section class="usage-section" aria-labelledby="usageSafetyTitle">
+              <div class="usage-section-head">
+                <h3 id="usageSafetyTitle">안전선 한눈에 보기 (AI 자동 범위 vs 대표님 전용)</h3>
+                <span class="usage-section-sub">위험한 작업은 코드와 DB 양쪽에서 차단됩니다</span>
+              </div>
+              ${safetyHtml}
+            </section>
+            <section class="usage-section" aria-labelledby="usageAiToolsTitle">
+              <div class="usage-section-head">
+                <h3 id="usageAiToolsTitle">AI 3종(Antigravity · 클로드 코드 · 코덱스) 언제 뭘 쓰나요?</h3>
+                <span class="usage-section-sub">역할별 추천 도구</span>
+              </div>
+              ${aiToolsHtml}
+            </section>`
+          : ""
+      }
 
       ${
         showSkills
@@ -349,26 +397,96 @@
             </section>`
           : ""
       }
+    `;
+  }
+
+  function updateBodyOnly() {
+    const bodyEl = document.getElementById("usageBody");
+    if (!bodyEl || !usageState.data) return;
+    bodyEl.innerHTML = renderSectionsHtml(usageState.data);
+    document.querySelectorAll("[data-usage-filter]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.usageFilter === usageState.filter));
+    });
+  }
+
+  function paintUsageView() {
+    const host = document.getElementById("viewHost");
+    if (!host || !isUsageTabActive()) return;
+    const data = usageState.data;
+    if (!data) {
+      host.innerHTML = `<div class="usage-page"><div class="usage-section">사용법 교본을 불러오는 중...</div></div>`;
+      return;
+    }
+
+    const st = data.live_status || {};
+    const f = usageState.filter;
+    const filterBtns = [
+      ["all", "전체"],
+      ["manual", "화면·상황별 매뉴얼"],
+      ["skills", `내 스킬 (${(data.skills || []).length})`],
+      ["prompts", "복사 프롬프트"],
+      ["engine", "V2 엔진·습관"],
+      ["telegram", "텔레그램 명령"],
+    ]
+      .map(
+        ([key, label]) =>
+          `<button type="button" class="usage-filter-btn" data-usage-filter="${key}" aria-pressed="${String(f === key)}">${esc(label)}</button>`
+      )
+      .join("");
+
+    host.innerHTML = `<div class="usage-page">
+      <section class="usage-hero" aria-labelledby="usageHeroTitle">
+        <div class="usage-hero-top">
+          <div>
+            <h2 id="usageHeroTitle">${esc(data.title_ko)}</h2>
+            <p>${esc(data.intro_metaphor_ko)}</p>
+          </div>
+        </div>
+        <div class="usage-status-strip">
+          <div class="usage-stat">
+            <span class="usage-stat-label">공통 워커 지침</span>
+            <span class="usage-stat-value">${st.common_guide_registered ? `등록됨 (${st.common_guide_chars}자)` : "미등록"}</span>
+          </div>
+          <div class="usage-stat">
+            <span class="usage-stat-label">프로젝트 개별 지침</span>
+            <span class="usage-stat-value">${st.project_guide_count || 0} / ${st.project_count || 0}곳</span>
+          </div>
+          <div class="usage-stat">
+            <span class="usage-stat-label">근무 인계장 재주입 대기</span>
+            <span class="usage-stat-value">${st.reinject_ready_projects || 0}곳 · ${st.reinject_ready_items || 0}건</span>
+          </div>
+          <div class="usage-stat">
+            <span class="usage-stat-label">승인 대기 규칙 제안</span>
+            <span class="usage-stat-value">${st.pending_proposals_count || 0}건</span>
+          </div>
+          <div class="usage-stat">
+            <span class="usage-stat-label">자동 스캔된 PC 스킬</span>
+            <span class="usage-stat-value">${(data.skills || []).length}개</span>
+          </div>
+        </div>
+        <div class="usage-scorecard-box">${esc(st.scorecard_summary_ko || "")}</div>
+      </section>
+
+      <div class="usage-toolbar">
+        <input type="search" id="usageSearchInput" class="usage-search" placeholder="스킬·상황·명령어 검색 (예: 되돌리기, 플레이그라운드, 한도, 성적표)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
+        <div class="usage-filters" role="group" aria-label="섹션 필터">${filterBtns}</div>
+      </div>
+
+      <div id="usageBody" style="display:flex;flex-direction:column;gap:20px;">${renderSectionsHtml(data)}</div>
     </div>`;
 
     const searchInput = document.getElementById("usageSearchInput");
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
         usageState.query = e.target.value;
-        const pos = searchInput.selectionStart;
-        paintUsageView();
-        const nextInput = document.getElementById("usageSearchInput");
-        if (nextInput) {
-          nextInput.focus();
-          if (typeof pos === "number") nextInput.setSelectionRange(pos, pos);
-        }
+        updateBodyOnly();
       });
     }
 
     host.querySelectorAll("[data-usage-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         usageState.filter = btn.dataset.usageFilter || "all";
-        paintUsageView();
+        updateBodyOnly();
       });
     });
   }
@@ -406,7 +524,6 @@
     const usageTab = document.querySelector('.nav-tab[data-view="usage"]');
     if (!usageTab) return;
     usageTab.addEventListener("click", () => {
-      // Wait one microtask so app.js switchView finishes updating aria-selected & stage classes
       queueMicrotask(() => loadAndRenderUsage(false));
     });
     const refreshBtn = document.getElementById("refreshBtn");

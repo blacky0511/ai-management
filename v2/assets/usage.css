@@ -1,4 +1,19 @@
 /* Survey Corps V2 "사용법" tab styles (standalone, zero edits to styles.css) */
+/* Keep all 5 topbar tabs cleanly visible alongside weekly quota pills at 1280px–1520px */
+@media (max-width: 1520px) {
+  .topbar {
+    gap: 0.65rem;
+    padding-inline: 12px;
+  }
+  .topbar .nav-tabs {
+    gap: 2px;
+  }
+  .topbar .nav-tab {
+    padding-inline: 0.62rem;
+    font-size: 0.9rem;
+  }
+}
+
 .usage-page {
   max-width: 1120px;
   margin: 0 auto;
@@ -351,21 +366,93 @@
   position: absolute;
   inset-block-end: calc(100% + 6px);
   inset-inline-end: 0;
+  z-index: 12;
   white-space: nowrap;
-  padding: 3px 8px;
+  padding: 4px 9px;
   border-radius: 6px;
-  background: #10151d;
-  border: 1px solid rgba(212, 168, 79, 0.45);
-  color: #f7e9c2;
-  font-size: 0.74rem;
+  background: #1b3b2d;
+  border: 1px solid #5bc28c;
+  color: #dffbeb;
+  font-size: 0.76rem;
+  font-weight: 700;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.15s ease;
 }
 
+.usage-copy-btn[data-failed] + .usage-copy-tip {
+  background: #441c22;
+  border-color: #e06c75;
+  color: #ffd7db;
+}
+
 .usage-copy-btn[data-copied] + .usage-copy-tip,
 .usage-copy-btn[data-failed] + .usage-copy-tip {
   opacity: 1;
+}
+
+.usage-list {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: #c5cfdc;
+}
+
+.usage-safety-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.usage-safety-box {
+  background: rgba(14, 18, 25, 0.78);
+  border-radius: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.usage-safety-box.auto {
+  border-color: rgba(91, 194, 140, 0.35);
+}
+
+.usage-safety-box.human {
+  border-color: rgba(224, 108, 117, 0.4);
+}
+
+.usage-safety-box h4 {
+  margin: 0 0 9px;
+  font-size: 0.95rem;
+}
+
+.usage-safety-box.auto h4 {
+  color: #8ee0b4;
+}
+
+.usage-safety-box.human h4 {
+  color: #f6a4ab;
+}
+
+.usage-playbook-steps {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.usage-playbook-tag {
+  margin-inline-start: auto;
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(212, 168, 79, 0.16);
+  color: #f4d68c;
+  font-weight: 600;
 }
 
 .usage-tg-table {
