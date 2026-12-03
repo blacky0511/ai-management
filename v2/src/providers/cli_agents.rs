@@ -457,12 +457,14 @@ pub fn build_cli_args_for_command(
             ];
             if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
                 let mapped = match eff.to_ascii_lowercase().as_str() {
+                    "off" => Some("off"),
                     "minimal" => Some("minimal"),
                     "low" => Some("low"),
                     "medium" | "standard" => Some("medium"),
                     "high" => Some("high"),
                     "xhigh" => Some("xhigh"),
                     "max" => Some("max"),
+                    "auto" => Some("auto"),
                     _ => None,
                 };
                 if let Some(level) = mapped {
@@ -779,19 +781,24 @@ fn apply_omp_home_override(env: &mut HashMap<String, String>, home: Option<&str>
 }
 
 /// When an `OmpCliAdapter` was created with a provider-qualified model (e.g. `openai-codex/gpt-6.2-sol`)
-/// via central OMP routing, a caller passing the bare model id (`gpt-6.2-sol`) still gets routed
-/// to the intended provider prefix instead of ambiguous fuzzy matching.
+/// via central OMP routing, a caller passing the bare model id (`gpt-6.2-sol` or alias `gpt-6.0-astra`)
+/// still gets routed to the intended provider prefix and normalized to the exact OMP catalog ID.
 fn qualify_model_for_adapter(
     kind: SubscriptionCliKind,
     configured_model: Option<&str>,
     requested_model: &str,
 ) -> String {
-    if kind != SubscriptionCliKind::Omp || requested_model.contains('/') {
+    if kind != SubscriptionCliKind::Omp {
         return requested_model.to_string();
+    }
+    if let Some((prefix, bare)) = requested_model.split_once('/') {
+        let normalized = super::normalize_omp_model_name(prefix, bare);
+        return format!("{}/{}", prefix.trim(), normalized);
     }
     if let Some(prefix) = configured_model.and_then(|m| m.split_once('/').map(|(p, _)| p)) {
         if !prefix.trim().is_empty() {
-            return format!("{}/{}", prefix.trim(), requested_model);
+            let normalized = super::normalize_omp_model_name(prefix, requested_model);
+            return format!("{}/{}", prefix.trim(), normalized);
         }
     }
     requested_model.to_string()
@@ -1893,5 +1900,41 @@ mod tests {
             env.get("PI_CODING_AGENT_DIR").map(String::as_str),
             Some(r"C:\Users\test\.v2-worker\omp-home")
         );
+    }
+
+    #[test]
+    fn omp_qualify_normalizes_astra_aliases_and_forwards_all_thinking_levels() {
+        assert_eq!(
+            qualify_model_for_adapter(
+                SubscriptionCliKind::Omp,
+                Some("openai-codex/gpt-6-astra"),
+                "gpt-6.0-astra",
+            ),
+            "openai-codex/gpt-6-astra"
+        );
+        assert_eq!(
+            qualify_model_for_adapter(
+                SubscriptionCliKind::Omp,
+                Some("openai-codex/gpt-6.2-astra"),
+                "openai-codex/gpt-6.0-astra",
+            ),
+            "openai-codex/gpt-6-astra"
+        );
+        for level in [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+        ] {
+            let args = build_cli_args_for_command(
+                SubscriptionCliKind::Omp,
+                "omp.exe",
+                "openai-codex/gpt-6-astra",
+                "Hi",
+                ExecutionMode::CouncilReview,
+                Some(level),
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["--thinking", level]),
+                "missing --thinking {level} in {args:?}"
+            );
+        }
     }
 }

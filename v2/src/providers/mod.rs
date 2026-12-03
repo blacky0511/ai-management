@@ -1168,6 +1168,28 @@ pub fn normalize_provider_id(raw: &str) -> &'static str {
 /// stays on its native CLI adapter.
 pub const OMP_ROUTING_ENV: &str = "V2_OMP_ROUTING";
 
+/// Normalizes friendly/short model aliases (e.g. `gpt-6.0-astra` -> `gpt-6-astra`) to exact OMP
+/// catalog IDs so operators never hit `model not found` on common naming variants.
+pub fn normalize_omp_model_name(omp_prefix: &str, raw_model: &str) -> String {
+    let trimmed = raw_model.trim();
+    match (
+        omp_prefix.trim().to_ascii_lowercase().as_str(),
+        trimmed.to_ascii_lowercase().as_str(),
+    ) {
+        ("openai-codex", "gpt-6.0-astra" | "astra-6.0" | "astra-6") => "gpt-6-astra".to_string(),
+        ("openai-codex", "astra-6.2") => "gpt-6.2-astra".to_string(),
+        ("openai-codex", "gpt-6.0-sol" | "sol-6.0" | "sol-6") => "gpt-6-sol".to_string(),
+        ("openai-codex", "sol-6.1") => "gpt-6.1-sol".to_string(),
+        ("openai-codex", "sol-6.2") => "gpt-6.2-sol".to_string(),
+        ("openai-codex", "gpt-6.0-luna" | "luna-6.0") => "gpt-6-luna".to_string(),
+        ("openai-codex", "gpt-5.6-sol") => "gpt-5.6-luna".to_string(),
+        ("anthropic", "sonnet") => "claude-sonnet-5-5".to_string(),
+        ("anthropic", "opus") => "claude-opus-5-5".to_string(),
+        ("anthropic", "haiku") => "claude-haiku-5-5".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 pub fn omp_routed_model_for(
     provider_id: &str,
     model_id: &str,
@@ -1195,8 +1217,9 @@ pub fn omp_routed_model_for(
     if trimmed_model.is_empty() {
         return None;
     }
-    if trimmed_model.contains('/') {
-        return Some(trimmed_model.to_string());
+    if let Some((prefix, bare)) = trimmed_model.split_once('/') {
+        let resolved_name = normalize_omp_model_name(prefix, bare);
+        return Some(format!("{}/{}", prefix.trim(), resolved_name));
     }
     let omp_prefix = match normalized {
         "openai-codex" => "openai-codex",
@@ -1205,12 +1228,7 @@ pub fn omp_routed_model_for(
         "gemini-cli" => "google",
         _ => return None,
     };
-    let resolved_name = match (normalized, trimmed_model.to_ascii_lowercase().as_str()) {
-        ("claude-cli", "sonnet") => "claude-sonnet-5-5",
-        ("claude-cli", "opus") => "claude-opus-5-5",
-        ("claude-cli", "haiku") => "claude-haiku-5-5",
-        _ => trimmed_model,
-    };
+    let resolved_name = normalize_omp_model_name(omp_prefix, trimmed_model);
     Some(format!("{omp_prefix}/{resolved_name}"))
 }
 
@@ -1287,7 +1305,7 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
                 "gpt-6-sol".to_string(),
                 "gpt-6-astra".to_string(),
                 "gpt-6-luna".to_string(),
-                "gpt-5.6-sol".to_string(),
+                "gpt-5.6-luna".to_string(),
             ],
             readiness: codex_adapter.readiness(),
         },
@@ -1327,6 +1345,8 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
             recommended_models: vec![
                 "openai-codex/gpt-6.2-sol".to_string(),
                 "openai-codex/gpt-6.2-astra".to_string(),
+                "openai-codex/gpt-6.1-sol".to_string(),
+                "openai-codex/gpt-6-astra".to_string(),
                 "anthropic/claude-sonnet-5-5".to_string(),
                 "anthropic/claude-opus-5-5".to_string(),
                 "inferhub/deepseek-v4.1-flash".to_string(),
@@ -1742,6 +1762,23 @@ mod tests {
         assert_eq!(
             omp_routed_model_for("openai-codex", "openai-codex/gpt-6.2-sol", spec).as_deref(),
             Some("openai-codex/gpt-6.2-sol")
+        );
+        // Friendly 6.0/short aliases normalize to exact OMP catalog model IDs.
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "gpt-6.0-astra", spec).as_deref(),
+            Some("openai-codex/gpt-6-astra")
+        );
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "openai-codex/gpt-6.0-astra", spec).as_deref(),
+            Some("openai-codex/gpt-6-astra")
+        );
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "astra-6.2", spec).as_deref(),
+            Some("openai-codex/gpt-6.2-astra")
+        );
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "gpt-6.0-sol", spec).as_deref(),
+            Some("openai-codex/gpt-6-sol")
         );
         // Empty or unset switch preserves all native providers unchanged.
         assert_eq!(

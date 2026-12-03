@@ -108,14 +108,12 @@
   const PROVIDER_MODELS = {
     "openai-codex": [
       { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (최신 플래그십)" },
-      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra (아스트라 6.2)" },
       { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
       { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
       { id: "gpt-6-sol", label: "GPT-6 Sol" },
-      { id: "gpt-6-astra", label: "GPT-6 Astra" },
+      { id: "gpt-6-astra", label: "GPT-6 Astra (아스트라 6.0)" },
       { id: "gpt-6-luna", label: "GPT-6 Luna" },
-      { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
-      { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
       { id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
     ],
     "claude-cli": [
@@ -578,7 +576,7 @@
               </div>
               <div class="form-field">
                 <label for="empReason">생각 깊이</label>
-                <select id="empReason"><option value="high">깊게</option><option value="xhigh">아주 깊게</option><option value="medium">보통</option><option value="low">가볍게</option><option value="standard">기본</option></select>
+                <select id="empReason"><option value="max">최대 깊게</option><option value="xhigh">아주 깊게</option><option value="high" selected>깊게</option><option value="medium">보통</option><option value="low">가볍게</option><option value="standard">기본</option></select>
               </div>
             </div>
             <div class="form-field"><label for="empCaps">잘하는 일 (쉼표로 구분)</label><input id="empCaps" value="rust,backend,testing"></div>
@@ -634,6 +632,7 @@
                 </div>
                 <div class="form-field"><label>생각 깊이</label>
                   <select name="default_reasoning_effort">
+                    <option value="max" ${e.default_reasoning_effort === "max" ? "selected" : ""}>최대 깊게</option>
                     <option value="xhigh" ${e.default_reasoning_effort === "xhigh" ? "selected" : ""}>아주 깊게</option>
                     <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>깊게</option>
                     <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>보통</option>
@@ -671,6 +670,7 @@
     { id: "hange", role: "두 의견이 다를 때만 불려 와 중재합니다" },
   ];
   const SET_EFFORT = [
+    ["max", "최대 깊게"],
     ["xhigh", "아주 깊게"],
     ["high", "깊게"],
     ["medium", "보통"],
