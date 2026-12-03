@@ -88,6 +88,23 @@ body {
   align-items: center;
   gap: 0.7rem;
   flex: none;
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 8px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.brand:hover {
+  opacity: 0.88;
+}
+
+.brand:focus-visible {
+  outline: 2px solid #d4a84f;
+  outline-offset: 2px;
 }
 
 .brand img {

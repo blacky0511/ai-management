@@ -769,6 +769,10 @@
   els.tabs.forEach((tab) => {
     tab.addEventListener("click", () => switchView(tab.dataset.view));
   });
+  const brandHomeBtn = document.getElementById("brandHomeBtn");
+  if (brandHomeBtn) {
+    brandHomeBtn.addEventListener("click", () => switchView("village"));
+  }
   els.projectSelect.addEventListener("change", () => {
     state.projectId = els.projectSelect.value;
     state.selectedRunId = "";
