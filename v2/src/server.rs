@@ -1305,6 +1305,28 @@ fn dispatch_api(
             out["recent"] = json!(autopilot::latest_by_task(ledger)?);
             Ok(HttpResponse::json(200, &out))
         }
+        ("GET", ["api", "v1", "ui", "acked-tasks"]) => {
+            let ids = ledger.list_acked_task_ids()?;
+            Ok(HttpResponse::json(200, &json!({ "task_ids": ids })))
+        }
+        ("POST", ["api", "v1", "ui", "acked-tasks"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                task_id: Option<String>,
+                acked: Option<bool>,
+                #[serde(default)]
+                merge_task_ids: Vec<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let ids = if !parsed.merge_task_ids.is_empty() {
+                ledger.merge_acked_task_ids(&parsed.merge_task_ids)?
+            } else if let Some(tid) = parsed.task_id.filter(|s| !s.trim().is_empty()) {
+                ledger.set_task_acked(&tid, parsed.acked.unwrap_or(true))?
+            } else {
+                ledger.list_acked_task_ids()?
+            };
+            Ok(HttpResponse::json(200, &json!({ "task_ids": ids })))
+        }
         // Project page (D-035): rename, move folder, worker guide.
         ("POST", ["api", "v1", "projects", project_id, "update"]) => {
             #[derive(Deserialize)]
@@ -3207,5 +3229,48 @@ mod tests {
             .headers
             .insert("host".to_string(), "scout.andgivemarketing.com".to_string());
         assert!(is_proxied_or_remote_host(&remote_host));
+    }
+
+    #[test]
+    fn ui_acked_tasks_sync_persists_across_devices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("sync.sqlite3")).expect("ledger");
+        let token = "tok";
+
+        // 1. Merge legacy localStorage acks from mobile.
+        let merge_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/ui/acked-tasks",
+                Some(token),
+                br#"{"merge_task_ids":["t-1","t-2"]}"#,
+            ),
+            token,
+        );
+        assert_eq!(merge_resp.status, 200);
+        let merged: Value = serde_json::from_slice(&merge_resp.body).expect("json");
+        assert_eq!(merged["task_ids"], json!(["t-1", "t-2"]));
+
+        // 2. Toggle one off and verify GET reflects it for another device (PC).
+        let unack_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/ui/acked-tasks",
+                Some(token),
+                br#"{"task_id":"t-1","acked":false}"#,
+            ),
+            token,
+        );
+        assert_eq!(unack_resp.status, 200);
+        let get_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/ui/acked-tasks", Some(token), &[]),
+            token,
+        );
+        assert_eq!(get_resp.status, 200);
+        let got: Value = serde_json::from_slice(&get_resp.body).expect("json");
+        assert_eq!(got["task_ids"], json!(["t-2"]));
     }
 }

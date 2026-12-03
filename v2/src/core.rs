@@ -1338,6 +1338,12 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'a rule proposal decision needs the name of a person');
             END;
 
+            -- Cross-device CEO acknowledgement state for completed/stuck tasks (PC <-> Mobile sync).
+            CREATE TABLE IF NOT EXISTS ui_acked_tasks (
+                task_id TEXT PRIMARY KEY,
+                acked_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project
@@ -1974,6 +1980,52 @@ impl Ledger {
         self.get_council_session(&session_id)?.ok_or_else(|| {
             CoreError::NotFound(format!("council session {session_id} after creation"))
         })
+    }
+
+    pub fn list_acked_task_ids(&self) -> CoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT task_id FROM ui_acked_tasks ORDER BY acked_at ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_task_acked(&mut self, task_id: &str, acked: bool) -> CoreResult<Vec<String>> {
+        let trimmed = task_id.trim();
+        if !trimmed.is_empty() {
+            let tx = self.immediate_transaction()?;
+            if acked {
+                tx.execute(
+                    "INSERT INTO ui_acked_tasks (task_id, acked_at) VALUES (?1, ?2)
+                     ON CONFLICT(task_id) DO UPDATE SET acked_at = excluded.acked_at",
+                    params![trimmed, now()],
+                )?;
+            } else {
+                tx.execute("DELETE FROM ui_acked_tasks WHERE task_id = ?1", [trimmed])?;
+            }
+            tx.commit()?;
+        }
+        self.list_acked_task_ids()
+    }
+
+    pub fn merge_acked_task_ids(&mut self, task_ids: &[String]) -> CoreResult<Vec<String>> {
+        if !task_ids.is_empty() {
+            let timestamp = now();
+            let tx = self.immediate_transaction()?;
+            for raw in task_ids.iter().take(500) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO ui_acked_tasks (task_id, acked_at) VALUES (?1, ?2)",
+                        params![trimmed, timestamp],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        self.list_acked_task_ids()
     }
 
     /// Records a solo Elvin direct-execution approval without invoking Levi or Hange, moving

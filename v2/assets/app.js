@@ -1957,10 +1957,16 @@
     if (s < 86400) return `${Math.floor(s / 3600)}시간 전`;
     return `${Math.floor(s / 86400)}일 전`;
   }
-  function stSaveAcked() {
+  function stSaveAcked(changedTaskId, isAcked) {
     try {
       localStorage.setItem(ST_ACK_KEY, JSON.stringify(Array.from(st.acked).slice(-500)));
     } catch (_) {}
+    if (changedTaskId && !st.demo) {
+      api("/api/v1/ui/acked-tasks", {
+        method: "POST",
+        body: JSON.stringify({ task_id: changedTaskId, acked: Boolean(isAcked) }),
+      }).catch(() => {});
+    }
   }
 
   function stMakeJob(project, task, run, ownerId) {
@@ -2120,10 +2126,11 @@
     const dash = await api("/api/v1/dashboard");
     state.dashboard = dash;
     const projects = dash.projects || [];
-    const [employees, assignments, autopilot, per] = await Promise.all([
+    const [employees, assignments, autopilot, ackedResp, per] = await Promise.all([
       api("/api/v1/employees"),
       api("/api/v1/assignments").catch(() => []),
       api("/api/v1/autopilot").catch(() => null),
+      api("/api/v1/ui/acked-tasks").catch(() => null),
       Promise.all(
         projects.map((p) =>
           Promise.all([
@@ -2133,6 +2140,27 @@
         )
       ),
     ]);
+    if (ackedResp && Array.isArray(ackedResp.task_ids)) {
+      let serverIds = ackedResp.task_ids;
+      if (!st.ackedSyncedOnce) {
+        st.ackedSyncedOnce = true;
+        const serverSet = new Set(serverIds);
+        const localOnly = Array.from(st.acked).filter((id) => id && !serverSet.has(id));
+        if (localOnly.length) {
+          try {
+            const merged = await api("/api/v1/ui/acked-tasks", {
+              method: "POST",
+              body: JSON.stringify({ merge_task_ids: localOnly }),
+            });
+            if (merged && Array.isArray(merged.task_ids)) serverIds = merged.task_ids;
+          } catch (_) {}
+        }
+      }
+      st.acked = new Set(serverIds);
+      try {
+        localStorage.setItem(ST_ACK_KEY, JSON.stringify(serverIds.slice(-500)));
+      } catch (_) {}
+    }
     const owner = {};
     (assignments || []).forEach((a) => {
       if (a.status === "active" && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
@@ -5208,9 +5236,10 @@
       stCloseModal();
     } else if (act === "ack") {
       const id = t.dataset.job;
-      if (st.acked.has(id)) st.acked.delete(id);
-      else st.acked.add(id);
-      stSaveAcked();
+      const nextAcked = !st.acked.has(id);
+      if (nextAcked) st.acked.add(id);
+      else st.acked.delete(id);
+      stSaveAcked(id, nextAcked);
       stCloseModal();
       stRefresh();
       stRenderPanel(true);
@@ -5324,7 +5353,7 @@
           }),
         });
         st.acked.add(j.id);
-        stSaveAcked();
+        stSaveAcked(j.id, true);
         showToast(`${stName(ST_CHIEF)}에게 새로 맡겼습니다.`);
       }
       stCloseModal();
@@ -5436,7 +5465,7 @@
       }
       if (fromJob && fromJob.status === "done") {
         st.acked.add(fromJob.id);
-        stSaveAcked();
+        stSaveAcked(fromJob.id, true);
       }
       const sentKey = stDraftKey();
       if (sentKey && ui.drafts[sentKey]) {
