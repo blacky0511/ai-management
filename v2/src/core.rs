@@ -1258,6 +1258,84 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'measurement comparisons are append-only');
             END;
 
+            -- Evidence-backed rule proposals generated from recurring ledger mistakes (D-040).
+            -- Append-only: proposals are never silently edited or auto-applied.
+            CREATE TABLE IF NOT EXISTS rule_proposals (
+                id TEXT PRIMARY KEY,
+                project_id TEXT REFERENCES projects(id),
+                proposal_kind TEXT NOT NULL
+                    CHECK (proposal_kind IN ('machine_check_proposal', 'project_guide_rule', 'common_guide_rule')),
+                evidence_key TEXT NOT NULL,
+                evidence_count INTEGER NOT NULL CHECK (evidence_count >= 1),
+                evidence_ids_json TEXT NOT NULL,
+                title_ko TEXT NOT NULL,
+                proposed_rule_text TEXT NOT NULL,
+                rationale_ko TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rule_proposals_project_key
+                ON rule_proposals(project_id, evidence_key, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposals_no_update
+            BEFORE UPDATE ON rule_proposals
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposals are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposals_no_delete
+            BEFORE DELETE ON rule_proposals
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposals are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposals_no_replace
+            BEFORE INSERT ON rule_proposals
+            WHEN EXISTS (SELECT 1 FROM rule_proposals WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposals are append-only');
+            END;
+
+            -- Human-only decisions and explicit applications for rule proposals (D-040). Append-only.
+            CREATE TABLE IF NOT EXISTS rule_proposal_decisions (
+                id TEXT PRIMARY KEY,
+                proposal_id TEXT NOT NULL REFERENCES rule_proposals(id),
+                decision TEXT NOT NULL
+                    CHECK (decision IN ('approved', 'rejected', 'applied')),
+                actor TEXT NOT NULL,
+                note TEXT,
+                applied_guide_sha256 TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rule_proposal_decisions_proposal
+                ON rule_proposal_decisions(proposal_id, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposal_decisions_no_update
+            BEFORE UPDATE ON rule_proposal_decisions
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposal decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposal_decisions_no_delete
+            BEFORE DELETE ON rule_proposal_decisions
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposal decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposal_decisions_no_replace
+            BEFORE INSERT ON rule_proposal_decisions
+            WHEN EXISTS (SELECT 1 FROM rule_proposal_decisions WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'rule proposal decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS rule_proposal_decisions_need_actor
+            BEFORE INSERT ON rule_proposal_decisions
+            WHEN trim(NEW.actor) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'a rule proposal decision needs the name of a person');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

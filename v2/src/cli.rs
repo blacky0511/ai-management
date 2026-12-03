@@ -113,6 +113,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: MetricsCommand,
     },
+    /// Light self-improvement: analyze recurring ledger mistakes and manage human-approved rule proposals (D-040).
+    Evolve {
+        #[command(subcommand)]
+        command: EvolveCommand,
+    },
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -887,6 +892,63 @@ pub struct MetricsCompareArgs {
     pub actor: String,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum EvolveCommand {
+    /// Analyze recurring ledger mistakes; read-only by default, or pass `--create` to save proposals (D-040).
+    Analyze(EvolveAnalyzeArgs),
+    /// List recorded rule proposals and their latest human decision status (D-040).
+    List(EvolveListArgs),
+    /// Record a person-only `approved` or `rejected` decision on a rule proposal (D-040).
+    Decide(EvolveDecideArgs),
+    /// Explicitly apply a person-approved guide rule proposal to project/common Worker guides (D-040).
+    Apply(EvolveApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveAnalyzeArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long, default_value_t = 2)]
+    pub min_count: usize,
+    /// Save actionable new candidates into append-only `rule_proposals` (never modifies guides).
+    #[arg(long, default_value_t = false)]
+    pub create: bool,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveListArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    /// Optional status filter: pending, approved, rejected, or applied.
+    #[arg(long)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveDecideArgs {
+    #[arg(long)]
+    pub proposal_id: String,
+    /// `approved` or `rejected`.
+    #[arg(long)]
+    pub decision: String,
+    /// Human actor name (AI/worker actors are refused).
+    #[arg(long)]
+    pub actor: String,
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveApplyArgs {
+    #[arg(long)]
+    pub proposal_id: String,
+    /// Human actor name (AI/worker actors are refused).
+    #[arg(long)]
+    pub actor: String,
+}
+
 #[derive(Debug, Args)]
 pub struct InterventionRecordArgs {
     #[arg(long)]
@@ -1613,6 +1675,39 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
             MetricsCommand::Comparisons(args) => {
                 print_json(&ledger.list_measurement_comparisons(args.project_id.as_deref())?)?;
+            }
+        },
+        Commands::Evolve { command } => match command {
+            EvolveCommand::Analyze(args) => {
+                if args.create {
+                    print_json(&ledger.create_rule_proposals_from_analysis(
+                        args.project_id.as_deref(),
+                        Some(args.min_count),
+                        &args.actor,
+                    )?)?;
+                } else {
+                    print_json(&ledger.analyze_rule_proposals(
+                        args.project_id.as_deref(),
+                        Some(args.min_count),
+                    )?)?;
+                }
+            }
+            EvolveCommand::List(args) => {
+                print_json(
+                    &ledger
+                        .list_rule_proposals(args.project_id.as_deref(), args.status.as_deref())?,
+                )?;
+            }
+            EvolveCommand::Decide(args) => {
+                print_json(&ledger.decide_rule_proposal(
+                    &args.proposal_id,
+                    &args.decision,
+                    &args.actor,
+                    args.note.as_deref(),
+                )?)?;
+            }
+            EvolveCommand::Apply(args) => {
+                print_json(&ledger.apply_rule_proposal(&args.proposal_id, &args.actor)?)?;
             }
         },
         Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),

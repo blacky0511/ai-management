@@ -735,5 +735,69 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - 반려·개입·결함 총 20건(반려 0·개입 6·결함 14), 7일 추세 `insufficient_data`(최근 7일 20건 / 직전 7일 0건), 2회 이상 반복 후보 3건(`worker.instruction_files_leak` 3회, `ledger.base_branch_missing` 2회, `worker.shell_command_refused` 2회).
      - 지침·재주입 코호트: 지침 없음 4건 vs 있음 0건, 재주입 없음 4건 vs 있음 0건 → 표본 부족(그룹당 최소 5건 필요)으로 효과 판단 보류.
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `70b9fe1`을 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/metrics/scorecard`, `/comparisons`) 확인을 마쳤다.
+
+## D-040 가벼운 자기 발전: 반복 실수 장부 분석 → 사람 승인 규칙 제안 (2026-12-03, 작업 방식 층 남은 일 7번)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. `WORKCRAFT_LAYER.md` 4절 7번 "자기 발전(가벼운 것만): 장부 분석으로 규칙 제안(사람 승인), 외부 기술은 후보 목록에만"의 구현이다. 기존 테이블은 고치지 않았고 새 외부 라이브러리도 넣지 않았다.
+
+배경: 대표가 채택한 원칙은 "자동 도입·자동 수정 금지, 매일 외부 기술 조사·자동 스킬 생성 금지, 오직 우리 원장에 반복해서 쌓인 실제 실수만 근거로 규칙 제안서를 올리고 사람이 승인한다"이다(`WORKCRAFT_LAYER.md` 1절·4절 7번). D-039 측정 장부가 반복 `issue_key`와 약화·되돌림·검수 지적을 집계하므로, 이제 그 근거를 읽어 **규칙 제안서**만 만들고 사람 승인·명시 반영으로 이어 주는 가벼운 자기 발전 모듈(`src/evolve.rs`)을 둔다.
+
+1. **무엇을 분석해 제안서를 만드는가 (`src/evolve.rs`, 결정적·무모델 분석)**:
+   모델이 추측해서 규칙을 지어내지 않고, 코어가 원장의 **검증된 반복 증거**만 집계해 제안 후보(`RuleProposalCandidate`)를 만든다(기본 기준 `min_count = 2`, 최소 2회 이상 반복):
+   - **① 반복 반려·개입·결함(`interventions`)**:
+     - 같은 `issue_key`가 `min_count`회 이상 반복된 항목.
+     - 이미 V2 코어 기계 검사로 처리 완료된 알려진 키(`worker.instruction_files_leak`, `worker.shell_command_refused`, `ledger.base_branch_missing`)는 `already_mitigated: true`로 표시해 새 제안 후보에서 자동 제외한다(이미 고친 문제를 다시 제안하지 않음).
+     - `kind`와 프로젝트 분포에 따라 제안 종류를 결정:
+       - `defect` 중심 또는 `worker.*`/`ledger.*` 구조적 결함 → `machine_check_proposal` (기계 검사 추가 제안; 코드 수정 필요하므로 자동 반영 없음)
+       - 1개 프로젝트의 반복 `rejection`/`human_intervention` → `project_guide_rule` (해당 프로젝트 워커 지침 1줄 추가 제안)
+       - 2개 이상 프로젝트에 걸친 공통 반복 `rejection`/`human_intervention` → `common_guide_rule` (공통 워커 지침 1줄 추가 제안)
+   - **② 반복 테스트·검사 약화(`run_check_weakenings`)**:
+     - 같은 약화 종류(`kind`)가 프로젝트 내 또는 전체에서 `min_count`회 이상 반복되면 `project_guide_rule` / `common_guide_rule`로 제안.
+   - **③ 반복 합병 되돌림(`merge_reverts`)**:
+     - 같은 프로젝트에서 사유가 적힌 되돌림이 `min_count`회 이상 누적되면 `project_guide_rule`로 제안.
+   - **보안·중복 방지**:
+     - 모든 제안 문구·근거 요약은 `detect_sensitive_secret` 검사 후 `redact_secrets_in_text`로 가림(비밀값이 섞인 사유는 제안 문구에서 제외).
+     - 모든 제안에 근거 ID 목록(`evidence_ids_json`)과 발생 횟수(`evidence_count`)를 필수로 첨부한다.
+     - 이미 `rule_proposals`에 같은 `(project_id, evidence_key)`로 대기(`pending`)·승인(`approved`)·반영(`applied`)된 제안이 있거나, 같은 발생 횟수에서 이미 거절(`rejected`)된 제안은 중복 생성하지 않는다(거절 후 동일 문제가 추가로 더 쌓이면 새 증거 횟수로 다시 제안 가능).
+
+2. **추가 전용 테이블 2개 (기존 테이블 무변경, 수정·삭제 트리거 차단)**:
+   - `rule_proposals` (append-only): `id`, `project_id`(공통 규칙은 NULL), `proposal_kind` CHECK `('machine_check_proposal','project_guide_rule','common_guide_rule')`, `evidence_key`, `evidence_count`, `evidence_ids_json`, `title_ko`, `proposed_rule_text`, `rationale_ko`, `created_by`, `created_at`.
+   - `rule_proposal_decisions` (append-only): `id`, `proposal_id` REFERENCES `rule_proposals(id)`, `decision` CHECK `('approved','rejected','applied')`, `actor`(비어 있으면 트리거 거부), `note`, `applied_guide_sha256`, `created_at`.
+   - 제안의 현재 상태(`pending` / `approved` / `rejected` / `applied`)는 최신 결정 행으로 계산한다(D-031 `run_check_weakenings` + `run_check_weakening_acks`와 같은 추가 전용 구조).
+
+3. **사람 전용 승인 게이트 및 명시적 반영(자동 수정 금지)**:
+   - **승인·거절(`decide_rule_proposal`)**: D-031/D-037의 `is_person_actor` 규칙을 그대로 적용해 **사람 행위자만** `approved` 또는 `rejected`를 기록할 수 있다(워커·모델·자동 조종·`v2-core`는 `PolicyBlocked`로 거부). `approved`만으로는 어떤 지침·코드도 바뀌지 않는다.
+   - **명시적 지침 반영(`apply_rule_proposal`)**:
+     - 사람 행위자(`is_person_actor`)만, 현재 상태가 `approved`인 `project_guide_rule` 또는 `common_guide_rule`에 대해서만 실행할 수 있다.
+     - 기존 프로젝트 지침(`set_project_worker_guide`) 또는 공통 지침(`set_worker_common_guide`) 뒤에 제안된 1줄 규칙을 붙여 새 판본으로 저장한다(4,000자/2,000자 한도 검사, SHA-256 판본, 이전 판본 원장 보존, 중복 줄 방지 모두 자동 유지).
+     - `machine_check_proposal`은 코드 변경이 필요하므로 `apply`를 거부하고 대표가 별도 개발 과제로 지시하도록 안내한다.
+     - 결정·반영 때마다 `rule_proposal_created`·`rule_proposal_decided`·`rule_proposal_applied` 감사 이벤트를 남긴다.
+
+4. **진입점(CLI · API · 텔레그램)**:
+   - CLI:
+     - `evolve analyze [--project-id <id>] [--min-count <2>] [--create --actor <actor>]` (기본 읽기 전용 미리보기, `--create`로 새 제안 저장)
+     - `evolve list [--project-id <id>] [--status <pending|approved|rejected|applied>]`
+     - `evolve decide --proposal-id <id> --decision <approved|rejected> --actor <person> [--note <사유>]`
+     - `evolve apply --proposal-id <id> --actor <person>`
+   - API(기존 로컬 자동 인증·Bearer 인증 적용):
+     - `GET /api/v1/evolve/analyze` (`?project_id=...&min_count=...`)
+     - `POST /api/v1/evolve/proposals` (분석 후 새 제안 저장)
+     - `GET /api/v1/evolve/proposals` (`?project_id=...&status=...`)
+     - `POST /api/v1/evolve/proposals/{id}/decision` (`{"decision":"approved"|"rejected","actor":"ceo","note":"..."}`)
+     - `POST /api/v1/evolve/proposals/{id}/apply` (`{"actor":"ceo"}`)
+   - 텔레그램(읽기 전용): `/proposals` — 현재 승인 대기(`pending`) 규칙 제안 요약 목록 반환(자동 수정·외부 발송 없음).
+
+5. **바뀌지 않는 것**: 기존 테이블·컬럼, 외부 기술 후보 목록(`REFERENCE_CANDIDATES.md`, 자동 도입·자동 조사 없음), 지침 자동 수정 금지, D-027~D-039 모든 안전장치.
+
+6. **구현 및 검증 결과**:
+   - 코드: `v2/src/core.rs`(추가 전용 `rule_proposals`·`rule_proposal_decisions` 테이블·트리거), `v2/src/evolve.rs`(반복 반려·약화·되돌림 분석, 이미 처리된 3개 키 자동 제외, 비밀값 차단·가림, 중복/거절 재제안 제어, 사람 전용 `is_person_actor` 결재 및 명시적 `apply`), `v2/src/cli.rs`(`evolve analyze|list|decide|apply`), `v2/src/server.rs`(5개 API), `v2/src/channels.rs`(텔레그램 `/proposals`), `v2/src/main.rs`(모듈 등록).
+   - 검증(인메모리/임시 원장만 사용):
+     - `cargo test --locked`: **324 passed, 0 failed** (신규 3건: 이미 처리된 키 필터·비밀값 차단·3종 분류, 사람 전용 결재·명시적 반영·중복/추가전용 트리거, 거절 후 추가 발생 재제안 + 서버 API·텔레그램 `/proposals` 통합 검증 추가).
+     - `cargo fmt --check`: 통과.
+     - `cargo clippy --locked --all-targets -- -D warnings`: 통과(경고 0).
+   - **운영 원장 임시 사본 기준 실측(2026-12-03, 원본 미접촉)**:
+     - `evolve analyze`: 신규 규칙 제안 후보 0건, 이미 기계 검사로 처리된 3개 반복 키(`worker.instruction_files_leak` 3회, `ledger.base_branch_missing` 2회, `worker.shell_command_refused` 2회) 모두 `already_mitigated: true`로 정상 걸러짐.
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
 
 

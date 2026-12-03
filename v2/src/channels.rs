@@ -93,6 +93,9 @@ pub enum TelegramCommand {
     Scorecard {
         project_id: Option<String>,
     },
+    Proposals {
+        project_id: Option<String>,
+    },
     Logs {
         project_id: String,
     },
@@ -139,6 +142,9 @@ impl TelegramCommand {
             "/scorecard" | "/metrics" => Self::Scorecard {
                 project_id: tokens.get(1).map(|s| (*s).to_string()),
             },
+            "/proposals" => Self::Proposals {
+                project_id: tokens.get(1).map(|s| (*s).to_string()),
+            },
             "/logs" if tokens.len() >= 2 => Self::Logs {
                 project_id: tokens[1].to_string(),
             },
@@ -165,6 +171,7 @@ impl TelegramCommand {
             Self::Runs { .. } => "/runs",
             Self::Receipt { .. } => "/receipt",
             Self::Scorecard { .. } => "/scorecard",
+            Self::Proposals { .. } => "/proposals",
             Self::Logs { .. } => "/logs",
             Self::Assign { .. } => "/assign",
             Self::Handover { .. } => "/handover",
@@ -181,7 +188,9 @@ impl TelegramCommand {
             | Self::Runs { project_id }
             | Self::Logs { project_id }
             | Self::Assign { project_id, .. } => Some(project_id.as_str()),
-            Self::Scorecard { project_id } => project_id.as_deref(),
+            Self::Scorecard { project_id } | Self::Proposals { project_id } => {
+                project_id.as_deref()
+            }
             _ => None,
         }
     }
@@ -404,6 +413,35 @@ impl Ledger {
                             "프로젝트 `{}`를 찾을 수 없습니다.",
                             project_id.as_deref().unwrap_or("")
                         ),
+                        "ask_user",
+                    ),
+                }
+            }
+            TelegramCommand::Proposals { project_id } => {
+                match self.list_rule_proposals(project_id.as_deref(), Some("pending")) {
+                    Ok(items) => {
+                        let body = if items.is_empty() {
+                            "[규칙 제안함]\n승인 대기 중인 규칙 제안이 없습니다.".to_string()
+                        } else {
+                            let mut lines = vec![format!(
+                                "[규칙 제안함] 승인 대기 {}건:",
+                                items.len()
+                            )];
+                            for p in items.iter().take(5) {
+                                lines.push(format!(
+                                    "- [{}] {} (ID: {})",
+                                    p.proposal_kind,
+                                    p.title_ko,
+                                    &p.id[..p.id.len().min(8)]
+                                ));
+                            }
+                            lines.join("\n")
+                        };
+                        (project_id.clone(), body, "processed")
+                    }
+                    Err(_) => (
+                        None,
+                        "규칙 제안 목록을 불러오지 못했습니다.".to_string(),
                         "ask_user",
                     ),
                 }
@@ -2134,6 +2172,21 @@ mod tests {
             .unwrap();
         assert!(sc_msg.outbox.body_text.contains("[성적표]"));
         assert!(sc_msg.outbox.body_text.contains("① 성적"));
+
+        // /proposals returns pending human-approval rule proposals (D-040).
+        assert_eq!(
+            TelegramCommand::parse("/proposals"),
+            TelegramCommand::Proposals { project_id: None }
+        );
+        let prop_msg = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".into(),
+                origin_message_id: "804".into(),
+                actor: "@commander".into(),
+                text: "/proposals".into(),
+            })
+            .unwrap();
+        assert!(prop_msg.outbox.body_text.contains("[규칙 제안함]"));
 
         // Proactive run receipt notification starts pending_approval and deduplicates.
         let queued = ledger

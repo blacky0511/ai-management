@@ -5,6 +5,7 @@ mod cli;
 mod core;
 mod council;
 mod errors;
+mod evolve;
 mod isolation;
 mod limits;
 mod memory;

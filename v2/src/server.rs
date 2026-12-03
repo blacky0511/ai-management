@@ -1027,6 +1027,75 @@ fn dispatch_api(
             )?;
             Ok(HttpResponse::json(201, &json!(recorded)))
         }
+        ("GET", ["api", "v1", "evolve", "analyze"]) => {
+            let project_id = query_param(query, "project_id");
+            let min_count = match query_param(query, "min_count") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    CoreError::InvalidState(format!("invalid min_count query parameter: {raw}"))
+                })?),
+                None => None,
+            };
+            let report = ledger.analyze_rule_proposals(project_id.as_deref(), min_count)?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("GET", ["api", "v1", "evolve", "proposals"]) => {
+            let project_id = query_param(query, "project_id");
+            let status = query_param(query, "status");
+            let proposals = ledger.list_rule_proposals(project_id.as_deref(), status.as_deref())?;
+            Ok(HttpResponse::json(200, &json!({ "proposals": proposals })))
+        }
+        ("POST", ["api", "v1", "evolve", "proposals"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                #[serde(default)]
+                project_id: Option<String>,
+                #[serde(default)]
+                min_count: Option<usize>,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body {
+                    project_id: None,
+                    min_count: None,
+                    actor: default_actor(),
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let report = ledger.create_rule_proposals_from_analysis(
+                parsed.project_id.as_deref(),
+                parsed.min_count,
+                &parsed.actor,
+            )?;
+            Ok(HttpResponse::json(201, &json!(report)))
+        }
+        ("POST", ["api", "v1", "evolve", "proposals", proposal_id, "decision"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                decision: String,
+                actor: String,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let updated = ledger.decide_rule_proposal(
+                proposal_id,
+                &parsed.decision,
+                &parsed.actor,
+                parsed.note.as_deref(),
+            )?;
+            Ok(HttpResponse::json(200, &json!(updated)))
+        }
+        ("POST", ["api", "v1", "evolve", "proposals", proposal_id, "apply"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                actor: String,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let applied = ledger.apply_rule_proposal(proposal_id, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(applied)))
+        }
         ("POST", ["api", "v1", "projects", project_id, "worker-guide"]) => {
             #[derive(Deserialize)]
             struct Body {
@@ -2589,5 +2658,43 @@ mod tests {
         assert_eq!(cmp_list.status, 200);
         let cmp_json: Value = serde_json::from_slice(&cmp_list.body).unwrap();
         assert_eq!(cmp_json["total_pairs"].as_u64(), Some(0));
+
+        // 7. D-040 evolve analyze & proposals endpoints enforce auth and return structured payloads.
+        let unauth_evo = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/evolve/analyze", None, &[]),
+            token,
+        );
+        assert_eq!(unauth_evo.status, 401);
+        let evo_an = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/evolve/analyze?project_id=p-rev",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(evo_an.status, 200);
+        let evo_json: Value = serde_json::from_slice(&evo_an.body).unwrap();
+        assert!(evo_json["summary_ko"]
+            .as_str()
+            .unwrap()
+            .contains("신규 규칙 제안"));
+
+        let evo_list = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/evolve/proposals?status=pending",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(evo_list.status, 200);
+        let evo_list_json: Value = serde_json::from_slice(&evo_list.body).unwrap();
+        assert_eq!(evo_list_json["proposals"].as_array().unwrap().len(), 0);
     }
 }
