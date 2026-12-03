@@ -18,6 +18,11 @@ foreach ($k in @(
   "V2_GEMINI_COMMAND",
   "V2_GEMINI_MODEL_ID",
   "V2_API_TOKEN",
+  "V2_ADMIN_USERNAME",
+  "V2_ADMIN_PASSWORD",
+  "V2_ADMIN_PASSWORD_SHA256",
+  "V2_REQUIRE_LOCAL_AUTH",
+  "V2_SESSION_SECRET",
   "V2_TELEGRAM_ALLOWED_CHAT_IDS"
 )) {
   $val = [Environment]::GetEnvironmentVariable($k, "User")
@@ -112,5 +117,29 @@ public static class V2WinCred {
   $tok = [V2WinCred]::ReadGeneric("ScoutOffice/Telegram/ElvinBot")
   if (-not [string]::IsNullOrWhiteSpace($tok)) {
     $env:V2_TELEGRAM_BOT_TOKEN = $tok.Trim()
+  }
+  if ([string]::IsNullOrWhiteSpace($env:V2_ADMIN_USERNAME)) {
+    $adminUser = [V2WinCred]::ReadGeneric("ScoutOffice/V2AdminUser")
+    if (-not [string]::IsNullOrWhiteSpace($adminUser)) {
+      $env:V2_ADMIN_USERNAME = $adminUser.Trim()
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($env:V2_ADMIN_PASSWORD) -and [string]::IsNullOrWhiteSpace($env:V2_ADMIN_PASSWORD_SHA256)) {
+    $adminPass = [V2WinCred]::ReadGeneric("ScoutOffice/V2AdminPassword")
+    if (-not [string]::IsNullOrWhiteSpace($adminPass)) {
+      $env:V2_ADMIN_PASSWORD = $adminPass.Trim()
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($env:V2_SESSION_SECRET)) {
+    $sessSecret = [V2WinCred]::ReadGeneric("ScoutOffice/V2SessionSecret")
+    if (-not [string]::IsNullOrWhiteSpace($sessSecret)) {
+      $env:V2_SESSION_SECRET = $sessSecret.Trim()
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($env:V2_CLOUDFLARE_TUNNEL_TOKEN)) {
+    $tunnelTok = [V2WinCred]::ReadGeneric("ScoutOffice/V2CloudflareTunnelToken")
+    if (-not [string]::IsNullOrWhiteSpace($tunnelTok)) {
+      $env:V2_CLOUDFLARE_TUNNEL_TOKEN = $tunnelTok.Trim()
+    }
   }
 }

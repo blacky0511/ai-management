@@ -369,6 +369,43 @@ dialog {
 
 dialog::backdrop {
   background: rgba(10, 16, 14, 0.72);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.pw-row {
+  display: flex;
+  gap: 0.45rem;
+  align-items: stretch;
+}
+
+.pw-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.auth-error {
+  margin: 0 0 0.75rem;
+  color: #9e2a2b;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.auth-token-fallback {
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed rgba(94, 77, 45, 0.35);
+  font-size: 0.85rem;
+}
+
+.auth-token-fallback summary {
+  cursor: pointer;
+  color: var(--ink-muted);
+  margin-bottom: 0.5rem;
 }
 
 .form-field {

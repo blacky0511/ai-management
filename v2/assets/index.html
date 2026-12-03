@@ -33,7 +33,7 @@
       <div id="clockBox" class="st-date topbar-clock" aria-label="오늘 날짜와 시각" hidden></div>
       <button id="refreshBtn" class="icon-btn" type="button" title="새로고침" aria-label="새로고침"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.9-4.4M16 3.5v3h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button id="bellBtn" class="icon-btn" type="button" title="확인 대기 보기" aria-label="확인 대기 보기"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a4.8 4.8 0 0 0-4.8 4.8c0 3.7-1.7 5-1.7 5.7h13c0-.7-1.7-2-1.7-5.7A4.8 4.8 0 0 0 10 2.5zM8.2 15.5a1.9 1.9 0 0 0 3.6 0z" fill="currentColor"/></svg><b id="bellCount" hidden></b></button>
-      <button id="authBtn" class="icon-btn" type="button" title="인증 토큰" aria-label="인증 토큰"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="7" r="3.3" fill="currentColor"/><path d="M3.8 17c0-3.4 2.8-5.3 6.2-5.3s6.2 1.9 6.2 5.3z" fill="currentColor"/></svg></button>
+      <button id="authBtn" class="icon-btn" type="button" title="로그인 / 인증" aria-label="로그인 / 인증"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="7" r="3.3" fill="currentColor"/><path d="M3.8 17c0-3.4 2.8-5.3 6.2-5.3s6.2 1.9 6.2 5.3z" fill="currentColor"/></svg></button>
     </div>
   </header>
 
@@ -48,18 +48,39 @@
   </main>
 
   <dialog id="authDialog" aria-labelledby="authTitle">
-    <h2 id="authTitle">지휘소 API 인증</h2>
-    <p class="card-meta">서버 시작 시 출력된 V2_API_TOKEN을 입력하세요. 토큰은 브라우저 세션에만 보관됩니다.</p>
+    <h2 id="authTitle">지휘소 로그인</h2>
+    <p id="authSubtitle" class="card-meta">어드민 아이디와 비밀번호를 입력하세요. 로그인하면 이 브라우저에서 30일간 유지됩니다.</p>
     <form id="authForm">
       <div class="form-field">
-        <label for="tokenInput">Bearer Token</label>
-        <input id="tokenInput" type="password" required autocomplete="off">
+        <label for="usernameInput">아이디</label>
+        <input id="usernameInput" name="username" type="text" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" required autofocus>
       </div>
+      <div class="form-field">
+        <label for="passwordInput">비밀번호</label>
+        <div class="pw-row">
+          <input id="passwordInput" name="password" type="password" autocomplete="current-password" enterkeyhint="done" required>
+          <button type="button" id="togglePwBtn" class="btn btn-secondary" aria-pressed="false">보기</button>
+        </div>
+      </div>
+      <p id="authError" class="auth-error" role="alert" hidden></p>
       <div class="row-header">
-        <button type="submit" class="btn">인증 저장</button>
+        <button type="submit" id="loginSubmitBtn" class="btn">로그인</button>
+        <button type="button" id="logoutBtn" class="btn btn-secondary" hidden>로그아웃</button>
         <button type="button" id="closeAuthBtn" class="btn btn-danger">닫기</button>
       </div>
     </form>
+    <details class="auth-token-fallback">
+      <summary>개발자용 API 토큰으로 인증하기</summary>
+      <form id="tokenForm">
+        <div class="form-field">
+          <label for="tokenInput">Bearer Token</label>
+          <input id="tokenInput" name="token" type="password" autocomplete="off">
+        </div>
+        <div class="row-header">
+          <button type="submit" class="btn btn-secondary">토큰 저장</button>
+        </div>
+      </form>
+    </details>
   </dialog>
 
   <script src="/app.js?v=20261203gate"></script>

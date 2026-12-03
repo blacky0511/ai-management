@@ -40,6 +40,14 @@
     projectBar: document.getElementById("projectBar"),
     authDialog: document.getElementById("authDialog"),
     authForm: document.getElementById("authForm"),
+    tokenForm: document.getElementById("tokenForm"),
+    usernameInput: document.getElementById("usernameInput"),
+    passwordInput: document.getElementById("passwordInput"),
+    togglePwBtn: document.getElementById("togglePwBtn"),
+    authError: document.getElementById("authError"),
+    authSubtitle: document.getElementById("authSubtitle"),
+    loginSubmitBtn: document.getElementById("loginSubmitBtn"),
+    logoutBtn: document.getElementById("logoutBtn"),
     tokenInput: document.getElementById("tokenInput"),
     closeAuthBtn: document.getElementById("closeAuthBtn"),
     tabs: Array.from(document.querySelectorAll(".nav-tab")),
@@ -198,15 +206,63 @@
       .filter(Boolean);
   }
 
+  function showAuthError(msg) {
+    if (!els.authError) return;
+    if (!msg) {
+      els.authError.textContent = "";
+      els.authError.hidden = true;
+    } else {
+      els.authError.textContent = msg;
+      els.authError.hidden = false;
+    }
+  }
+
+  async function refreshAuthDialogState() {
+    showAuthError("");
+    if (els.tokenInput) els.tokenInput.value = state.token;
+    try {
+      const headers = {};
+      if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+      const res = await fetch("/api/v1/auth/status", { headers, credentials: "same-origin" });
+      if (res.ok) {
+        const info = await res.json();
+        if (els.logoutBtn) els.logoutBtn.hidden = !info.authenticated || info.local_auto_auth;
+        if (els.authSubtitle) {
+          if (info.authenticated && info.username) {
+            els.authSubtitle.textContent = info.local_auto_auth
+              ? "현재 이 PC에서 자동 인증으로 접속 중입니다."
+              : `현재 '${info.username}' 계정으로 로그인되어 있습니다.`;
+          } else if (info.password_login_enabled === false) {
+            els.authSubtitle.textContent = "서버에 어드민 비밀번호가 아직 설정되지 않았습니다. 아래 API 토큰 칸을 사용하거나 서버에 비밀번호를 설정하세요.";
+          } else {
+            els.authSubtitle.textContent = "어드민 아이디와 비밀번호를 입력하세요. 로그인하면 이 브라우저에서 30일간 유지됩니다.";
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function openAuthDialog() {
+    refreshAuthDialogState();
+    if (!els.authDialog.open) {
+      els.authDialog.showModal();
+    }
+    if (els.usernameInput && !els.usernameInput.value) {
+      els.usernameInput.focus();
+    } else if (els.passwordInput) {
+      els.passwordInput.focus();
+    }
+  }
+
   async function api(path, options = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
     if (state.token) {
       headers["Authorization"] = `Bearer ${state.token}`;
     }
-    const res = await fetch(path, Object.assign({}, options, { headers }));
+    const res = await fetch(path, Object.assign({ credentials: "same-origin" }, options, { headers }));
     if (res.status === 401) {
-      els.authDialog.showModal();
-      throw new Error("인증 토큰이 필요합니다 (401 Unauthorized)");
+      openAuthDialog();
+      throw new Error("로그인이 필요합니다 (401 Unauthorized)");
     }
     const data = await res.json();
     if (!res.ok) {
@@ -789,18 +845,67 @@
     });
   }
   els.authBtn.addEventListener("click", () => {
-    els.tokenInput.value = state.token;
-    els.authDialog.showModal();
+    openAuthDialog();
   });
   els.closeAuthBtn.addEventListener("click", () => els.authDialog.close());
-  els.authForm.addEventListener("submit", (e) => {
+  if (els.togglePwBtn && els.passwordInput) {
+    els.togglePwBtn.addEventListener("click", () => {
+      const showing = els.passwordInput.type === "text";
+      els.passwordInput.type = showing ? "password" : "text";
+      els.togglePwBtn.textContent = showing ? "보기" : "숨기기";
+      els.togglePwBtn.setAttribute("aria-pressed", String(!showing));
+    });
+  }
+  els.authForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    state.token = els.tokenInput.value.trim();
-    localStorage.setItem("v2_api_token", state.token);
-    sessionStorage.setItem("v2_api_token", state.token);
-    els.authDialog.close();
-    render();
+    showAuthError("");
+    const username = els.usernameInput ? els.usernameInput.value.trim() : "";
+    const password = els.passwordInput ? els.passwordInput.value : "";
+    if (els.loginSubmitBtn) els.loginSubmitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showAuthError(data.error || `로그인 실패 (HTTP ${res.status})`);
+        return;
+      }
+      if (els.passwordInput) els.passwordInput.value = "";
+      els.authDialog.close();
+      showToast("로그인되었습니다.");
+      render();
+    } catch (err) {
+      showAuthError(err && err.message ? err.message : "로그인 중 오류가 발생했습니다.");
+    } finally {
+      if (els.loginSubmitBtn) els.loginSubmitBtn.disabled = false;
+    }
   });
+  if (els.tokenForm) {
+    els.tokenForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      state.token = els.tokenInput ? els.tokenInput.value.trim() : "";
+      localStorage.setItem("v2_api_token", state.token);
+      sessionStorage.setItem("v2_api_token", state.token);
+      els.authDialog.close();
+      render();
+    });
+  }
+  if (els.logoutBtn) {
+    els.logoutBtn.addEventListener("click", async () => {
+      await fetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+      state.token = "";
+      localStorage.removeItem("v2_api_token");
+      sessionStorage.removeItem("v2_api_token");
+      if (els.passwordInput) els.passwordInput.value = "";
+      showToast("로그아웃되었습니다.");
+      openAuthDialog();
+      render();
+    });
+  }
 
   els.viewHost.addEventListener("input", (e) => {
     if (e.target.id === "stReorderText") {

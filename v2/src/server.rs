@@ -28,10 +28,12 @@ use crate::worker::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const ASSET_INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -80,6 +82,9 @@ pub struct ServerConfig {
     pub db_path: PathBuf,
     pub api_token: String,
     pub local_auto_auth: bool,
+    pub admin_username: Option<String>,
+    pub admin_password_hash: Option<[u8; 32]>,
+    pub session_secret: [u8; 32],
 }
 
 impl ServerConfig {
@@ -96,12 +101,62 @@ impl ServerConfig {
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let admin_password_hash = std::env::var("V2_ADMIN_PASSWORD_SHA256")
+            .ok()
+            .and_then(|hex| parse_hex_32(hex.trim()))
+            .or_else(|| {
+                std::env::var("V2_ADMIN_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| sha256_bytes(p.as_bytes()))
+            });
+        let admin_username = if admin_password_hash.is_some() {
+            Some(
+                std::env::var("V2_ADMIN_USERNAME")
+                    .ok()
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| "admin".to_string()),
+            )
+        } else {
+            None
+        };
+        let session_secret = std::env::var("V2_SESSION_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| sha256_bytes(s.trim().as_bytes()))
+            .unwrap_or_else(|| derive_session_secret(&api_token, admin_password_hash.as_ref()));
         Self {
             bind_addr,
             db_path,
             api_token,
             local_auto_auth: !require_local_auth,
+            admin_username,
+            admin_password_hash,
+            session_secret,
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(api_token: &str) -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".to_string(),
+            db_path: PathBuf::from(":memory:"),
+            api_token: api_token.to_string(),
+            local_auto_auth: false,
+            admin_username: None,
+            admin_password_hash: None,
+            session_secret: derive_session_secret(api_token, None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_admin_credentials(mut self, username: &str, password: &str) -> Self {
+        let hash = sha256_bytes(password.as_bytes());
+        self.admin_username = Some(username.trim().to_string());
+        self.admin_password_hash = Some(hash);
+        self.session_secret = derive_session_secret(&self.api_token, Some(&hash));
+        self
     }
 }
 
@@ -118,6 +173,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
@@ -126,6 +182,7 @@ impl HttpResponse {
             status: 200,
             content_type,
             body: body.as_bytes().to_vec(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -134,6 +191,7 @@ impl HttpResponse {
             status: 200,
             content_type,
             body: body.to_vec(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -143,11 +201,17 @@ impl HttpResponse {
             status,
             content_type: "application/json; charset=utf-8",
             body: bytes,
+            extra_headers: Vec::new(),
         }
     }
 
     fn error(status: u16, message: impl Into<String>) -> Self {
         Self::json(status, &json!({ "error": message.into() }))
+    }
+
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
     }
 
     fn status_text(code: u16) -> &'static str {
@@ -548,14 +612,15 @@ fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
     };
-    let allow_loopback_bypass = peer_is_loopback && config.local_auto_auth;
-    let authorized = allow_loopback_bypass || is_authorized(&req, &config.api_token);
+    let allow_loopback_bypass =
+        peer_is_loopback && config.local_auto_auth && !is_proxied_or_remote_host(&req);
+    let authorized = allow_loopback_bypass || is_authorized_with_config(&req, config);
     if let Some(resp) = handle_attachment_request(&req, &config.db_path, authorized) {
         write_http_response(&mut stream, &resp)?;
         return Ok(());
     }
     let mut ledger = Ledger::open(&config.db_path)?;
-    let resp = route_request_with_auth(&mut ledger, &req, &config.api_token, allow_loopback_bypass);
+    let resp = route_request_with_config(&mut ledger, &req, config, allow_loopback_bypass);
     write_http_response(&mut stream, &resp)?;
     Ok(())
 }
@@ -614,6 +679,7 @@ pub fn handle_attachment_request(
                     status: 200,
                     content_type,
                     body,
+                    extra_headers: Vec::new(),
                 },
                 Err(_) => HttpResponse::error(404, "attachment not found"),
             }
@@ -628,10 +694,22 @@ pub fn route_request(ledger: &mut Ledger, req: &HttpRequest, api_token: &str) ->
     route_request_with_auth(ledger, req, api_token, false)
 }
 
+#[cfg(test)]
 pub fn route_request_with_auth(
     ledger: &mut Ledger,
     req: &HttpRequest,
     api_token: &str,
+    allow_loopback_bypass: bool,
+) -> HttpResponse {
+    let mut cfg = ServerConfig::for_test(api_token);
+    cfg.local_auto_auth = allow_loopback_bypass;
+    route_request_with_config(ledger, req, &cfg, allow_loopback_bypass)
+}
+
+pub fn route_request_with_config(
+    ledger: &mut Ledger,
+    req: &HttpRequest,
+    config: &ServerConfig,
     allow_loopback_bypass: bool,
 ) -> HttpResponse {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
@@ -738,7 +816,10 @@ pub fn route_request_with_auth(
     }
 
     if path.starts_with("/api/v1/") {
-        if !allow_loopback_bypass && !is_authorized(req, api_token) {
+        if let Some(auth_resp) = handle_auth_routes(req, path, config, allow_loopback_bypass) {
+            return auth_resp;
+        }
+        if !allow_loopback_bypass && !is_authorized_with_config(req, config) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
         return match dispatch_api(ledger, &req.method, path, query, &req.body) {
@@ -753,14 +834,276 @@ pub fn route_request_with_auth(
     HttpResponse::error(404, format!("route not found: {path}"))
 }
 
-fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
+#[derive(Debug, Deserialize)]
+struct LoginBody {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+const SESSION_COOKIE_NAME: &str = "v2_session";
+const SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hasher.finalize().into()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse_hex_32(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn derive_session_secret(api_token: &str, password_hash: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"v2-session-secret:");
+    hasher.update(api_token.as_bytes());
+    if let Some(pw) = password_hash {
+        hasher.update(b":");
+        hasher.update(pw);
+    }
+    hasher.finalize().into()
+}
+
+fn sign_session_value(secret: &[u8; 32], username: &str, exp_unix: u64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"v2-session-v1:");
+    hasher.update(secret);
+    hasher.update(b":");
+    hasher.update(username.as_bytes());
+    hasher.update(b":");
+    hasher.update(exp_unix.to_string().as_bytes());
+    let mac: [u8; 32] = hasher.finalize().into();
+    format!("{exp_unix}.{}", hex_encode(&mac))
+}
+
+fn verify_session_cookie(cookie_val: &str, config: &ServerConfig) -> bool {
+    let Some(username) = config.admin_username.as_deref() else {
+        return false;
+    };
+    let Some((exp_raw, sig_hex)) = cookie_val.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(exp_unix) = exp_raw.parse::<u64>() else {
+        return false;
+    };
+    if exp_unix <= now_unix_secs() {
+        return false;
+    }
+    let Some(sig_bytes) = parse_hex_32(sig_hex) else {
+        return false;
+    };
+    let expected = sign_session_value(&config.session_secret, username, exp_unix);
+    let Some((_, expected_hex)) = expected.split_once('.') else {
+        return false;
+    };
+    let Some(expected_bytes) = parse_hex_32(expected_hex) else {
+        return false;
+    };
+    constant_time_eq(&sig_bytes, &expected_bytes)
+}
+
+fn extract_cookie<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    let header = req.headers.get("cookie")?;
+    for part in header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(req: &HttpRequest) -> bool {
+    if req
+        .headers
+        .get("x-forwarded-proto")
+        .map(|v| v.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    req.headers
+        .get("cf-visitor")
+        .map(|v| v.contains("https"))
+        .unwrap_or(false)
+}
+
+/// Returns true when a loopback TCP peer is actually forwarding an external/proxied HTTP
+/// request (such as `cloudflared` on localhost), so local auto-auth never bypasses login.
+fn is_proxied_or_remote_host(req: &HttpRequest) -> bool {
+    const PROXY_HEADERS: [&str; 7] = [
+        "cf-connecting-ip",
+        "cf-ray",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "x-real-ip",
+    ];
+    if PROXY_HEADERS.iter().any(|h| req.headers.contains_key(*h)) {
+        return true;
+    }
+    if let Some(host_raw) = req.headers.get("host") {
+        let host = host_raw.trim().to_ascii_lowercase();
+        let hostname = if host.starts_with('[') {
+            host.split(']')
+                .next()
+                .map(|s| s.trim_start_matches('['))
+                .unwrap_or("")
+        } else {
+            host.split(':').next().unwrap_or("")
+        };
+        if !matches!(hostname, "127.0.0.1" | "localhost" | "::1") {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_auth_routes(
+    req: &HttpRequest,
+    path: &str,
+    config: &ServerConfig,
+    allow_loopback_bypass: bool,
+) -> Option<HttpResponse> {
+    match (req.method.as_str(), path) {
+        ("GET", "/api/v1/auth/status") => {
+            let authed = allow_loopback_bypass || is_authorized_with_config(req, config);
+            let username = if authed {
+                config
+                    .admin_username
+                    .clone()
+                    .or_else(|| allow_loopback_bypass.then(|| "local".to_string()))
+            } else {
+                None
+            };
+            Some(HttpResponse::json(
+                200,
+                &json!({
+                    "authenticated": authed,
+                    "local_auto_auth": allow_loopback_bypass,
+                    "password_login_enabled": config.admin_password_hash.is_some(),
+                    "username": username,
+                }),
+            ))
+        }
+        ("POST", "/api/v1/auth/login") => {
+            let (Some(expected_user), Some(expected_hash)) = (
+                config.admin_username.as_deref(),
+                config.admin_password_hash.as_ref(),
+            ) else {
+                return Some(HttpResponse::error(
+                    400,
+                    "어드민 비밀번호가 아직 설정되지 않았습니다.",
+                ));
+            };
+            let body: LoginBody = match serde_json::from_slice(&req.body) {
+                Ok(parsed) => parsed,
+                Err(_) => return Some(HttpResponse::error(400, "잘못된 로그인 요청입니다.")),
+            };
+            let user_ok =
+                constant_time_eq(body.username.trim().as_bytes(), expected_user.as_bytes());
+            let pass_hash = sha256_bytes(body.password.as_bytes());
+            let pass_ok = constant_time_eq(&pass_hash, expected_hash);
+            if !(user_ok && pass_ok) {
+                return Some(HttpResponse::error(
+                    401,
+                    "아이디 또는 비밀번호가 올바르지 않습니다.",
+                ));
+            }
+            let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS);
+            let session_val = sign_session_value(&config.session_secret, expected_user, exp_unix);
+            let secure_attr = if is_https_request(req) {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}={session_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure_attr}"
+            );
+            Some(
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "username": expected_user,
+                    }),
+                )
+                .with_header("Set-Cookie", cookie),
+            )
+        }
+        ("POST", "/api/v1/auth/logout") => {
+            let secure_attr = if is_https_request(req) {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
+            );
+            Some(HttpResponse::json(200, &json!({ "ok": true })).with_header("Set-Cookie", cookie))
+        }
+        _ => None,
+    }
+}
+
+fn is_authorized_with_config(req: &HttpRequest, config: &ServerConfig) -> bool {
     if let Some(auth) = req.headers.get("authorization") {
         if let Some(bearer) = auth.strip_prefix("Bearer ") {
-            return bearer.trim() == expected_token;
+            if constant_time_eq(bearer.trim().as_bytes(), config.api_token.as_bytes()) {
+                return true;
+            }
         }
     }
     if let Some(custom) = req.headers.get("x-v2-token") {
-        return custom.trim() == expected_token;
+        if constant_time_eq(custom.trim().as_bytes(), config.api_token.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(cookie_val) = extract_cookie(req, SESSION_COOKIE_NAME) {
+        if verify_session_cookie(cookie_val, config) {
+            return true;
+        }
     }
     false
 }
@@ -1727,7 +2070,17 @@ fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> 
                     content_length = declared.min(1_048_576);
                 }
             }
-            headers.insert(key, val);
+            if key == "cookie" {
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str("; ");
+                        existing.push_str(&val);
+                    })
+                    .or_insert(val);
+            } else {
+                headers.insert(key, val);
+            }
         }
     }
     if too_large {
@@ -1746,13 +2099,17 @@ fn read_http_request(stream: &mut TcpStream) -> CoreResult<Option<HttpRequest>> 
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResult<()> {
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
         resp.status,
         HttpResponse::status_text(resp.status),
         resp.content_type,
         resp.body.len()
     );
+    for (name, value) in &resp.extra_headers {
+        header.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header.push_str("\r\n");
     stream.write_all(header.as_bytes())?;
     stream.write_all(&resp.body)?;
     stream.flush()?;
@@ -2740,5 +3097,108 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn admin_password_login_issues_session_cookie_and_blocks_proxied_bypass() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let cfg = ServerConfig::for_test("api-secret").with_admin_credentials("boss", "s3cr3t-pw!");
+
+        // 1. Unauthenticated status reports password_login_enabled without leaking username.
+        let status_unauth = route_request_with_config(
+            &mut ledger,
+            &make_req("GET", "/api/v1/auth/status", None, &[]),
+            &cfg,
+            false,
+        );
+        assert_eq!(status_unauth.status, 200);
+        let status_json: Value = serde_json::from_slice(&status_unauth.body).unwrap();
+        assert_eq!(status_json["authenticated"], false);
+        assert_eq!(status_json["password_login_enabled"], true);
+        assert!(status_json["username"].is_null());
+
+        // 2. Wrong password returns 401 and sets no cookie.
+        let bad_login = route_request_with_config(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                br#"{"username":"boss","password":"wrong"}"#,
+            ),
+            &cfg,
+            false,
+        );
+        assert_eq!(bad_login.status, 401);
+        assert!(bad_login.extra_headers.is_empty());
+
+        // 3. Correct credentials issue an HttpOnly v2_session cookie.
+        let mut login_req = make_req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            br#"{"username":"boss","password":"s3cr3t-pw!"}"#,
+        );
+        login_req
+            .headers
+            .insert("x-forwarded-proto".to_string(), "https".to_string());
+        let ok_login = route_request_with_config(&mut ledger, &login_req, &cfg, false);
+        assert_eq!(ok_login.status, 200);
+        let set_cookie = ok_login
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Set-Cookie"))
+            .map(|(_, v)| v.as_str())
+            .expect("Set-Cookie header");
+        assert!(set_cookie.contains("v2_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+
+        // 4. Session cookie authenticates protected API routes without Bearer header.
+        let mut dash_req = make_req("GET", "/api/v1/dashboard", None, &[]);
+        dash_req.headers.insert("cookie".to_string(), cookie_kv);
+        let dash_resp = route_request_with_config(&mut ledger, &dash_req, &cfg, false);
+        assert_eq!(dash_resp.status, 200);
+
+        // 5. Tampered cookie is rejected.
+        let mut bad_cookie_req = make_req("GET", "/api/v1/dashboard", None, &[]);
+        bad_cookie_req.headers.insert(
+            "cookie".to_string(),
+            "v2_session=9999999999.0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+        );
+        let tampered_resp = route_request_with_config(&mut ledger, &bad_cookie_req, &cfg, false);
+        assert_eq!(tampered_resp.status, 401);
+
+        // 6. Logout clears session cookie.
+        let logout_resp = route_request_with_config(
+            &mut ledger,
+            &make_req("POST", "/api/v1/auth/logout", None, &[]),
+            &cfg,
+            false,
+        );
+        assert_eq!(logout_resp.status, 200);
+        let clear_cookie = &logout_resp.extra_headers[0].1;
+        assert!(clear_cookie.contains("Max-Age=0"));
+
+        // 7. Reverse-proxy or external Host headers must disable loopback auto-auth bypass.
+        let mut direct_local = make_req("GET", "/api/v1/dashboard", None, &[]);
+        direct_local
+            .headers
+            .insert("host".to_string(), "127.0.0.1:8787".to_string());
+        assert!(!is_proxied_or_remote_host(&direct_local));
+
+        let mut cf_proxied = direct_local.clone();
+        cf_proxied
+            .headers
+            .insert("cf-connecting-ip".to_string(), "203.0.113.10".to_string());
+        assert!(is_proxied_or_remote_host(&cf_proxied));
+
+        let mut remote_host = make_req("GET", "/api/v1/dashboard", None, &[]);
+        remote_host
+            .headers
+            .insert("host".to_string(), "scout.andgivemarketing.com".to_string());
+        assert!(is_proxied_or_remote_host(&remote_host));
     }
 }
