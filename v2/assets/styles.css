@@ -1864,3 +1864,69 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-receipt-lines li { margin: 0; line-height: 1.55; color: var(--ink); }
 .btn-danger { color: var(--crimson); background: #fff5f2; border-color: var(--crimson); }
 .btn-danger:hover { color: #fff; background: var(--crimson); }
+
+/* ③ 엘빈의 요청 · 컨펌할 내용 카드 */
+.st-elvin-brief {
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  border: 1.5px solid rgba(90, 62, 40, 0.3);
+  border-left: 5px solid var(--brass);
+  background: #fffdf6;
+}
+.st-elvin-need { border-left-color: var(--brass); background: #fffbf0; }
+.st-elvin-warn { border-left-color: var(--crimson); background: #fff6f2; }
+.st-elvin-ok { border-left-color: var(--scout-green); background: #f6fbf7; }
+.st-elvin-info { border-left-color: #4b6b7a; background: #f5f9fb; }
+.st-elvin-head { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; }
+.st-elvin-tag {
+  display: inline-block;
+  padding: 0.18rem 0.65rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  border-radius: 999px;
+  color: #fff;
+  background: var(--scout-green);
+}
+.st-elvin-need .st-elvin-tag { background: #9a6c1c; }
+.st-elvin-warn .st-elvin-tag { background: var(--crimson); }
+.st-elvin-info .st-elvin-tag { background: #3f5d6c; }
+.st-elvin-ask {
+  margin: 0 0 0.6rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.6;
+  color: var(--ink);
+}
+.st-elvin-opts {
+  margin: 0.45rem 0 0;
+  padding: 0.55rem 0.8rem 0.55rem 1.45rem;
+  background: rgba(90, 62, 40, 0.05);
+  border-radius: 8px;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.st-elvin-opts li { margin: 0; }
+.st-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.7rem;
+  padding-top: 0.6rem;
+  border-top: 1px dashed rgba(90, 62, 40, 0.22);
+}
+.st-quick-label { font-size: 0.8rem; font-weight: 700; color: var(--ink-muted); margin-right: 0.15rem; }
+.st-quick-chip {
+  padding: 0.32rem 0.75rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--scout-green);
+  background: #fff;
+  border: 1px solid rgba(35, 74, 54, 0.4);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.st-quick-chip:hover { background: var(--scout-green); color: #fff; border-color: var(--scout-green); }

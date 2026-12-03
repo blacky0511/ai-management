@@ -3437,16 +3437,16 @@
       return `${whoGa} 지금 작업하고 있습니다 (${j.stageLabel} · 약 ${Math.floor(j.progress)}%).${revSay}`;
     }
     if (j.status === "done") {
-      if (j.runState === "ready_for_human_merge") return `${whoGa} 작업을 끝냈습니다.${revSay} 이제 대표님이 결과를 확인하고, 실제 반영(병합)을 승인할 차례입니다.`;
-      if (j.runState === "merged") return `${whoGa} 작업을 끝냈고, 실제 반영(병합)까지 마쳤습니다.${revSay}`;
-      return `${whoGa} 작업을 끝냈습니다.${revSay}`;
+      if (j.runState === "ready_for_human_merge") return `${whoGa} 작업을 마쳤습니다.${revSay}`;
+      if (j.runState === "merged") return `${whoGa} 작업을 마치고 실제 반영(병합)까지 끝냈습니다.${revSay}`;
+      return `${whoGa} 작업을 마쳤습니다.${revSay}`;
     }
     if (j.stuck && j.runId) {
-      return `${whoGa} 작업하다가 멈췄습니다. ${ST_RUN_STATE_KO[j.runState] || `기록된 상태는 "${j.runState}"입니다.`} 아래 "내 의견 적기"에서 다시 지시할 수 있습니다.`;
+      return `${whoGa} 작업하다가 멈췄습니다. ${ST_RUN_STATE_KO[j.runState] || `기록된 상태는 "${j.runState}"입니다.`}`;
     }
     if (j.stuck) {
       const why = x && stBlockReason(x.fin);
-      return `${why || "원탁 회의 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다."} 다시 시키려면 아래 "내 의견 적기"에 적어 보내 주세요.`;
+      return `${why || "원탁 회의 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다."}`;
     }
     return "지시가 접수됐습니다. 아직 원탁 회의와 작업은 시작되지 않았습니다.";
   }
@@ -3729,7 +3729,157 @@
   function stReceiptHtml(detail) {
     const rcpt = detail && detail.receipt;
     if (!rcpt || !Array.isArray(rcpt.lines) || !rcpt.lines.length) return "";
-    return `<div class="st-receipt"><h4>3줄 영수증 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${rcpt.lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
+    return `<div class="st-receipt"><h4>핵심 요약 3줄 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${rcpt.lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
+  }
+
+  // ③ 엘빈의 요청 · 컨펌할 내용: 대표님이 무엇을 결정하고 ④번에 무엇을 적으면 좋을지 정리한다.
+  function stElvinBriefHtml(j, detail, x) {
+    const chief = esc(stName(ST_CHIEF));
+    const cw = (detail && detail.check_weakenings) || {};
+    const ir = (detail && detail.independent_review && detail.independent_review.latest) || null;
+    const weak = cw.findings || [];
+    const gateHtml = detail ? stGateHtml(j, detail) : "";
+    const revertErr = st.revertError && st.revertError[j.id]
+      ? `<div class="st-gate"><h4>되돌리기 멈춤</h4><p>${esc(st.revertError[j.id])}</p></div>`
+      : "";
+    const m = j.merge && j.merge.status === "needs_ceo" ? j.merge : null;
+    const isMergeWait = Boolean(m) || (j.runId && j.runState === "ready_for_human_merge");
+
+    let tag = "안내";
+    let tone = "info";
+    let ask = "";
+    let options = [];
+    let chips = [];
+
+    if (j.demo) {
+      tag = "시연용";
+      tone = "info";
+      ask = "시연용 가상 작업이라 별도 컨펌이 필요하지 않습니다.";
+      options = ["실제 일을 맡기시려면 4번 칸에 원하시는 지시를 적어 보내 주세요."];
+    } else if (isMergeWait) {
+      if (m && ["conflict", "branch_moved"].includes(m.kind)) {
+        tag = "재작업 요청";
+        tone = "warn";
+        ask = "작업하는 사이 기준 코드가 바뀌어 자동 합병이 막혔습니다. 최신 코드 기준으로 다시 작업해야 합니다.";
+        options = [
+          `조건 변경 없이 다시 하려면 아래 <b>[${chief}에게 새로 맡기기]</b> 버튼을 눌러 주세요.`,
+          "추가로 고치고 싶은 부분이 있으면 4번 칸에 함께 적어 보내 주세요.",
+        ];
+        chips = [
+          ["최신 코드에 맞춰 다시 작업해 줘", "최신 코드 기준으로 충돌 없이 다시 작업해 줘."],
+          ["조건 추가해서 다시 맡기기", "최신 코드 기준으로 다시 작업해 줘. 추가로 반영할 내용: "],
+        ];
+      } else if (cw.approval_blocked || weak.length > 0) {
+        tag = "컨펌 필요 · 테스트 변경 감지";
+        tone = "warn";
+        ask = `기존 테스트·검사 ${weak.length}곳이 바뀌어 자동 합병을 멈춰 두었습니다. 의도한 변경인지 대표님 확인이 필요합니다.`;
+        options = [
+          "의도한 변경이라면 아래 확인 칸에 이유를 적고 <b>[합병하기]</b>를 눌러 주세요.",
+          "기존 테스트를 유지해야 한다면 4번 칸에 테스트 복구 지시를 적어 보내 주세요.",
+        ];
+        chips = [
+          ["테스트 원복하고 다시 수정해 줘", "기존 테스트를 지우거나 약하게 만들지 말고 원래대로 유지한 채 다시 수정해 줘."],
+          ["수정 방향 다시 지정하기", "이번 결과 대신 아래 방향으로 다시 작업해 줘: "],
+        ];
+      } else if (ir && ir.status !== "pass") {
+        tag = "컨펌 필요 · 검수 확인";
+        tone = "warn";
+        ask = `다른 AI 독립 검수에서 "${ST_IR_SAY[ir.status] || ir.status}" 판정이 나왔습니다. 아래 지적을 보고 그대로 합칠지, 고쳐서 다시 할지 결정해 주세요.`;
+        options = [
+          "지적된 내용을 고쳐야 하면 4번 칸에 수정 요청을 적어 보내 주세요.",
+          "직접 보시기에 문제없다면 아래 <b>[합병하기]</b>를 눌러 바로 반영할 수 있습니다.",
+        ];
+        chips = [
+          ["검수 지적사항 고쳐서 다시 해 줘", "검수에서 지적된 문제를 전부 수정해서 다시 작업해 줘."],
+          ["세부 수정 요청하기", "이번 작업에서 다음 부분만 고쳐서 다시 올려 줘: "],
+        ];
+      } else {
+        tag = "컨펌 요청 · 반영 대기";
+        tone = "need";
+        ask = !ir
+          ? "작업과 확인 테스트가 끝났습니다. 다른 AI 독립 검수 기록은 없어 대표님 확인 후 실제 프로젝트에 반영할 차례입니다."
+          : "작업·테스트·검수가 모두 통과했습니다. 실제 프로젝트에 반영(합병)해도 될까요?";
+        options = [
+          "이대로 반영해도 좋으면 아래 <b>[합병하기]</b> 버튼을 눌러 주세요.",
+          "수정하거나 추가로 바꿀 점이 있으면 4번 칸에 적어 보내 주세요.",
+        ];
+        chips = [
+          ["이 부분만 수정해 줘", "방금 작업 결과에서 아래 부분만 수정해서 다시 올려 줘: "],
+          ["이어서 다음 작업 시키기", "이 작업에 이어서 다음 내용도 같이 처리해 줘: "],
+        ];
+      }
+    } else if (j.runState === "reverted") {
+      tag = "되돌림 완료";
+      tone = "info";
+      ask = "이전 반영을 되돌려 두었습니다. 방향을 바꿔서 다시 작업할지, 이대로 종료할지 알려 주세요.";
+      options = [
+        "다시 시키려면 4번 칸에 보완할 조건을 적어 보내 주세요.",
+        "더 할 일이 없다면 아래 <b>[확인 완료]</b>를 눌러 마무리하세요.",
+      ];
+      chips = [
+        ["조건 보완해서 다시 작업해 줘", "되돌린 작업을 아래 조건을 보완해서 다시 진행해 줘: "],
+      ];
+    } else if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.status === "done") {
+      tag = "완료 보고 · 확인 대기";
+      tone = "ok";
+      ask = "요청하신 작업이 완료되어 반영까지 끝났습니다. 결과를 확인하신 뒤 마무리하거나 후속 지시를 내려 주세요.";
+      options = [
+        "결과가 만족스러우면 아래 <b>[확인 완료]</b>를 눌러 확인 대기에서 내려 주세요.",
+        "추가 수정이나 다음 단계 작업이 필요하면 4번 칸에 적어 보내 주세요.",
+        "반영을 취소해야 하면 아래 <b>[되돌리기]</b>로 안전하게 원복할 수 있습니다.",
+      ];
+      chips = [
+        ["이어서 개선 요청하기", "완료된 결과에서 다음 부분을 추가로 개선해 줘: "],
+        ["버그/불편사항 수정 요청", "확인해 보니 아래 부분이 이상해. 수정해 줘: "],
+      ];
+    } else if (j.stuck || j.autoStop) {
+      tag = "막힘 · 대표님 판단 필요";
+      tone = "warn";
+      const why = j.autoStop
+        ? stAutoStopKo(j.autoStop)
+        : (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
+      ask = `진행이 멈춘 이유: ${why}`;
+      options = [
+        `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
+        "작업 범위나 조건을 바꿔야 한다면 4번 칸에 새 방향을 적어 보내 주세요.",
+      ];
+      chips = [
+        ["범위를 줄여서 다시 해 줘", "한 번에 바꾸지 말고 가장 핵심 부분부터 작게 나눠서 다시 해 줘: "],
+        ["원인 확인 후 다시 시도해 줘", "막힌 원인을 먼저 점검하고 해결한 뒤 다시 진행해 줘."],
+      ];
+    } else if (j.status === "working" || ["queued", "council", "waiting", "merge"].includes(j.autoStage)) {
+      tag = "진행 중";
+      tone = "info";
+      ask = "지금 자동으로 진행 중이라 당장 승인하실 내용은 없습니다. 끝나면 컨펌할 내용을 정리해서 올려 드리겠습니다.";
+      options = [
+        "진행 방향을 바꾸거나 빠뜨린 조건이 있을 때만 4번 칸에 추가 의견을 적어 주세요.",
+      ];
+      chips = [
+        ["추가 조건 전달하기", "진행 중인 작업에 이 조건도 꼭 반영해 줘: "],
+      ];
+    } else {
+      tag = "시작 대기";
+      tone = "info";
+      ask = "지시가 접수되어 차례를 기다리고 있습니다. 빠뜨린 참고 자료나 조건이 있으면 지금 4번 칸에 덧붙여 주세요.";
+      options = [
+        "별도 추가 사항이 없다면 기다려 주시면 자동으로 원탁 회의와 작업이 시작됩니다.",
+      ];
+      chips = [
+        ["추가 참고사항 적기", "아까 시킨 일에 참고사항을 추가할게: "],
+      ];
+    }
+
+    const chipHtml = chips.length
+      ? `<div class="st-quick-row"><span class="st-quick-label">4번 칸 바로 채우기</span>${chips.map(([label, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(label)}</button>`).join("")}</div>`
+      : "";
+
+    return `<div class="st-elvin-brief st-elvin-${tone}">
+      <div class="st-elvin-head"><span class="st-elvin-tag">${esc(tag)}</span></div>
+      <p class="st-elvin-ask">${esc(ask)}</p>
+      ${revertErr}${gateHtml}
+      ${options.length ? `<ul class="st-elvin-opts">${options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}
+      ${chipHtml}
+    </div>`;
   }
 
   function stRenderModal() {
@@ -3815,13 +3965,14 @@
         ${closeBtn}
       </header>
       <div class="st-modal-body">
-        ${sec(1, "내가 시킨 일", "", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
-        ${sec(2, "진행한 일", `${esc(stName(ST_CHIEF))}의 보고`, did)}
-        ${sec(3, "내 의견 적기", "", stOpinionForm({
+        ${sec(1, "내가 시킨 일", "전체 내용", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
+        ${sec(2, "진행한 일", "핵심 요약", did)}
+        ${sec(3, `${esc(stName(ST_CHIEF))}의 요청 · 컨펌할 내용`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
+        ${sec(4, "내 의견 적기", "", stOpinionForm({
           projectId: j.projectId,
           pickProject: false,
           label: "내 의견",
-          placeholder: j.status === "done" ? "결과를 보고 드는 생각이나 다음에 할 일을 적어 주세요." : "고칠 점이나 더 시킬 일을 적어 주세요.",
+          placeholder: "3번 엘빈의 요청·제안을 보고 결정하신 방향이나 수정 지시를 적어 주세요.",
           submit: `${stName(ST_CHIEF)}에게 보내기`,
         }))}
       </div>
@@ -3850,8 +4001,10 @@
       let payload = null;
       let workspace = null;
 
-      // 결과: 요약 한 문단 + 사실 몇 줄
+      let detailObj = null;
+      // 결과: 요약(3줄 영수증)만 먼저 보여 주고, 세부 항목은 "자세히 보기" 안에 넣는다.
       if (detail) {
+        detailObj = detail;
         const arts = detail.artifacts || [];
         const art = arts[arts.length - 1] || null;
         const revs = detail.reviews || [];
@@ -3862,16 +4015,14 @@
         payload = art ? stParse(art.fixture_payload_json) : null;
         workspace = stParse(run.workspace_metadata_json);
         raw["실행 기록"] = Object.assign({}, detail, { run: Object.assign({}, run, { workspace_metadata_json: workspace }), artifacts: arts.map((a) => Object.assign({}, a, { fixture_payload_json: stParse(a.fixture_payload_json) })) });
-        html += stReceiptHtml(detail);
-        if (st.revertError && st.revertError[j.id]) {
-          html += `<div class="st-gate"><h4>되돌리기 멈춤</h4><p>${esc(st.revertError[j.id])}</p></div>`;
-        }
+        const receiptHtml = stReceiptHtml(detail);
+        html += receiptHtml;
         if (payload && payload.summary) {
           more.push(`<h4>직원이 적은 말 (참고용)</h4><p class="st-say">${stRich(payload.summary)}</p>`);
         }
         const facts = [];
         const files = (payload && payload.changed_files) || [];
-        if (files.length) facts.push(`<b>바뀐 파일 ${files.length}개</b> — ${files.slice(0, 4).map((f) => `<code>${esc(f)}</code>`).join(", ")}${files.length > 4 ? ` 외 ${files.length - 4}개` : ""}`);
+        if (files.length) facts.push(`<b>바뀐 파일 ${files.length}개</b> — ${files.slice(0, 8).map((f) => `<code>${esc(f)}</code>`).join(", ")}${files.length > 8 ? ` 외 ${files.length - 8}개` : ""}`);
         const checks = (payload && payload.verification_checks) || [];
         if (checks.length) {
           const ok = checks.filter((c) => c.passed).length;
@@ -3896,13 +4047,18 @@
             facts.push(`<b>되돌림 커밋</b> — <code>${esc(String(mq.revert_commit).slice(0, 7))}</code>${mq.reverted_by ? ` (${esc(mq.reverted_by)})` : ""}`);
           }
         }
-        html += `<ul class="st-facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>`;
-        html += stGateHtml(j, detail);
+        if (facts.length) {
+          if (receiptHtml) {
+            more.unshift(`<h4>세부 진행 항목</h4><ul class="st-facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>`);
+          } else {
+            html += `<ul class="st-facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>`;
+          }
+        }
         const ai = stAiName(run.resolved_provider, run.resolved_model_id);
         if (ai) more.push(`<p class="st-fine">이 일을 한 AI: ${esc(ai)}${workspace.intended_branch ? ` · 작업 브랜치: ${esc(workspace.intended_branch)}` : ""}</p>`);
       }
 
-      // 회의 내용은 "자세한 기록" 안으로
+      // 회의 내용은 "자세히 보기" 안으로
       const session = (councils || []).filter((s) => s.task_id === j.id).pop();
       if (session) {
         const fin = stParse(session.final_decision_json);
@@ -3932,7 +4088,10 @@
       if (payload && Object.keys(payload).length) more.push(stFold("결과물에 딸린 자료", stDataHtml(payload)));
       if (workspace && Object.keys(workspace).length) more.push(stFold("작업한 곳 (브랜치 · 폴더)", stDataHtml(workspace)));
       if (Object.keys(raw).length) more.push(stFold("원본 기록 그대로 (개발자용)", `<pre class="st-raw">${esc(JSON.stringify(raw, null, 2))}</pre>`));
-      if (more.length) html += stFold("자세한 기록 보기 <i>회의 내용 · 테스트 · 원본 자료</i>", more.join(""));
+      if (more.length) html += stFold("자세히 보기 <i>바뀐 파일 · 테스트 · 원탁 회의 · 원본 기록</i>", more.join(""));
+      if (st.openJobId !== j.id) return;
+      const elvinHost = document.getElementById("stModalElvin");
+      if (elvinHost) elvinHost.innerHTML = stElvinBriefHtml(j, detailObj, x);
     } catch (err) {
       html = `<p class="st-hint st-stuck">자세한 내용을 불러오지 못했습니다: ${esc(err.message)}</p>`;
     }
@@ -4588,6 +4747,20 @@
       const gone = st.files.splice(Number(t.dataset.i), 1)[0];
       if (gone && gone.preview) URL.revokeObjectURL(gone.preview);
       stRenderAttach();
+    } else if (act === "quick-opinion") {
+      const box = document.getElementById("stReorderText");
+      if (box) {
+        const fill = t.dataset.fill || "";
+        box.value = fill;
+        const key = stDraftKey();
+        if (key) {
+          ui.drafts[key] = fill;
+          uiSave();
+        }
+        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        box.focus();
+        box.setSelectionRange(box.value.length, box.value.length);
+      }
     } else if (act === "demo") {
       stDemoDispatch();
     } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert") {
