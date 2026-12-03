@@ -1651,7 +1651,7 @@ fn dispatch_api(
                     execute_single_worker_run(ledger, &req, &ProviderContractTestWorker)?
                 }
                 "provider" | "auto" | "codex" | "openai-codex" | "claude" | "claude-cli"
-                | "gemini" | "gemini-cli" | "deepseek" | "inferhub" => {
+                | "gemini" | "gemini-cli" | "omp" | "omp-cli" | "deepseek" | "inferhub" => {
                     let (emp_provider, emp_model) = req
                         .employee_id
                         .as_deref()

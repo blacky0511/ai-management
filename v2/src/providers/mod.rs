@@ -1074,7 +1074,7 @@ impl TimeoutPolicy {
                 Some(self.inferhub_deepseek_v4_1_flash_seconds)
             }
             ("inferhub", Some("kimi-k3.1-pro")) => Some(self.inferhub_kimi_k3_1_pro_seconds),
-            ("gemini-cli", _) | ("claude-cli", _) => Some(120),
+            ("gemini-cli", _) | ("claude-cli", _) | ("omp-cli", _) => Some(120),
             _ => None,
         }
         .filter(|value| *value > 0)
@@ -1155,6 +1155,7 @@ pub fn normalize_provider_id(raw: &str) -> &'static str {
         "openai-codex" | "codex" | "codex-cli" => "openai-codex",
         "claude-cli" | "claude" | "anthropic-claude" => "claude-cli",
         "gemini-cli" | "gemini" | "google-gemini" => "gemini-cli",
+        "omp-cli" | "omp" | "oh-my-pi" => "omp-cli",
         "inferhub" | "deepseek" | "deepseek-api" | "kimi" => "inferhub",
         "fixture" => "fixture",
         _ => "unknown",
@@ -1189,12 +1190,18 @@ pub fn resolve_provider_with_effort(
                 reasoning_effort,
             ),
         )),
+        "omp-cli" => Ok(Box::new(
+            cli_agents::OmpCliAdapter::omp_from_env_with_model_and_effort(
+                model_id,
+                reasoning_effort,
+            ),
+        )),
         "inferhub" => Ok(Box::new(inferhub::InferHubAdapter::from_env_with_model(
             model_id,
         ))),
         "fixture" => Ok(Box::new(fixture::FixtureProvider)),
         _ => Err(format!(
-            "unsupported provider `{provider_id}` (supported: openai-codex, claude-cli, gemini-cli, inferhub, fixture)"
+            "unsupported provider `{provider_id}` (supported: openai-codex, claude-cli, gemini-cli, omp-cli, inferhub, fixture)"
         )),
     }
 }
@@ -1203,6 +1210,7 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
     let codex_adapter = codex::CodexExecAdapter::from_env_with_model("gpt-6.1-sol");
     let claude_adapter = cli_agents::ClaudeCliAdapter::claude_from_env();
     let gemini_adapter = cli_agents::GeminiCliAdapter::gemini_from_env();
+    let omp_adapter = cli_agents::OmpCliAdapter::omp_from_env();
     let deepseek_adapter = inferhub::InferHubAdapter::from_env_with_model("deepseek-v4.1-flash");
 
     vec![
@@ -1250,6 +1258,20 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
                 "claude-sonnet-5-5".to_string(),
             ],
             readiness: gemini_adapter.readiness(),
+        },
+        ProviderCatalogEntry {
+            provider_id: "omp-cli".to_string(),
+            label: "Oh My Pi CLI (OMP 통합 하네스)".to_string(),
+            transport: "omp_cli".to_string(),
+            recommended_models: vec![
+                "openai-codex/gpt-6.2-sol".to_string(),
+                "openai-codex/gpt-6.2-astra".to_string(),
+                "anthropic/claude-sonnet-5-5".to_string(),
+                "anthropic/claude-opus-5-5".to_string(),
+                "inferhub/deepseek-v4.1-flash".to_string(),
+                "inferhub/kimi-k3.1-pro".to_string(),
+            ],
+            readiness: omp_adapter.readiness(),
         },
         ProviderCatalogEntry {
             provider_id: "inferhub".to_string(),

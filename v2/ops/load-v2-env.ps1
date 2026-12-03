@@ -17,6 +17,9 @@ foreach ($k in @(
   "V2_AGY_COMMAND",
   "V2_GEMINI_COMMAND",
   "V2_GEMINI_MODEL_ID",
+  "V2_OMP_COMMAND",
+  "V2_OMP_MODEL_ID",
+  "V2_OMP_HOME",
   "V2_API_TOKEN",
   "V2_ADMIN_USERNAME",
   "V2_ADMIN_PASSWORD",
@@ -45,6 +48,14 @@ if ((Test-Path (Join-Path $claudeWorkerHome ".credentials.json")) -and [string]:
 $geminiWorkerHome = Join-Path $v2WorkerHome "gemini-home"
 if ((Test-Path $geminiWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_GEMINI_HOME)) {
   $env:V2_GEMINI_HOME = $geminiWorkerHome
+}
+$ompWorkerHome = Join-Path $v2WorkerHome "omp-home"
+if ((Test-Path $ompWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_HOME)) {
+  $env:V2_OMP_HOME = $ompWorkerHome
+}
+$ompWorkerExe = Join-Path $v2WorkerHome "omp-bin\omp.exe"
+if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) {
+  $env:V2_OMP_COMMAND = $ompWorkerExe
 }
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler

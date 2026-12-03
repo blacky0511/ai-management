@@ -1,6 +1,7 @@
-//! Subscription CLI adapters for Claude Code CLI (`claude-cli`) and Gemini CLI (`gemini-cli`).
+//! Subscription CLI adapters for Claude Code CLI (`claude-cli`), Gemini CLI (`gemini-cli`),
+//! and Oh My Pi CLI (`omp-cli`).
 //!
-//! Both adapters follow the common `ModelProvider` contract:
+//! All adapters follow the common `ModelProvider` contract:
 //! - `CouncilReview` executes in an isolated empty temporary directory with no workspace write tools.
 //! - `WorkerExecution` executes inside the isolated Git Worktree path provided via `metadata["working_dir"]`.
 //! - No automatic fallback, no automatic retry, and no raw reasoning or secret retention.
@@ -25,9 +26,11 @@ use uuid::Uuid;
 
 pub const CLAUDE_PROVIDER_ID: &str = "claude-cli";
 pub const GEMINI_PROVIDER_ID: &str = "gemini-cli";
+pub const OMP_PROVIDER_ID: &str = "omp-cli";
 
 pub const DEFAULT_CLAUDE_MODEL_ID: &str = "claude-sonnet-4-6";
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-neon";
+pub const DEFAULT_OMP_MODEL_ID: &str = "openai-codex/gpt-6.2-sol";
 
 const CLI_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -44,12 +47,18 @@ const CLI_ENV_ALLOWLIST: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_CLOUD_PROJECT",
+    "INFERHUB_API_KEY",
+    "OPENAI_API_KEY",
+    "PI_CODING_AGENT_DIR",
+    "OMP_WORKTREE_DIR",
+    "PI_AGY_PATH",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionCliKind {
     Claude,
     Gemini,
+    Omp,
 }
 
 impl SubscriptionCliKind {
@@ -57,6 +66,7 @@ impl SubscriptionCliKind {
         match self {
             Self::Claude => CLAUDE_PROVIDER_ID,
             Self::Gemini => GEMINI_PROVIDER_ID,
+            Self::Omp => OMP_PROVIDER_ID,
         }
     }
 
@@ -64,6 +74,7 @@ impl SubscriptionCliKind {
         match self {
             Self::Claude => "Claude Code CLI",
             Self::Gemini => "Gemini CLI",
+            Self::Omp => "Oh My Pi CLI",
         }
     }
 
@@ -71,6 +82,7 @@ impl SubscriptionCliKind {
         match self {
             Self::Claude => DEFAULT_CLAUDE_MODEL_ID,
             Self::Gemini => DEFAULT_GEMINI_MODEL_ID,
+            Self::Omp => DEFAULT_OMP_MODEL_ID,
         }
     }
 
@@ -78,6 +90,7 @@ impl SubscriptionCliKind {
         match self {
             Self::Claude => "V2_CLAUDE_COMMAND",
             Self::Gemini => "V2_GEMINI_COMMAND",
+            Self::Omp => "V2_OMP_COMMAND",
         }
     }
 
@@ -85,6 +98,7 @@ impl SubscriptionCliKind {
         match self {
             Self::Claude => "V2_CLAUDE_MODEL_ID",
             Self::Gemini => "V2_GEMINI_MODEL_ID",
+            Self::Omp => "V2_OMP_MODEL_ID",
         }
     }
 }
@@ -269,6 +283,7 @@ pub fn discover_cli_command(kind: SubscriptionCliKind) -> Option<String> {
             }
             find_executable_in_path(&["gemini.exe", "gemini.cmd", "gemini"])
         }
+        SubscriptionCliKind::Omp => find_executable_in_path(&["omp.exe", "omp.cmd", "omp"]),
     }
 }
 
@@ -423,6 +438,47 @@ pub fn build_cli_args_for_command(
             }
             args
         }
+        SubscriptionCliKind::Omp => {
+            // Oh My Pi (OMP) CLI runs non-interactively with strict isolation:
+            // - `--no-extensions`, `--no-context-files`, `--no-session` prevent user plugins,
+            //   repo AGENTS.md/CLAUDE.md leaks, and cross-run session coupling.
+            // - `--no-tools` disables MCP, LSP, memory, eval, bash, and web tools.
+            // - WorkerExecution enables only file tools (`read,edit,write,grep,glob`);
+            //   shell commands stay blocked and verification runs in the V2 core.
+            // - CouncilReview/WorkerRun leave tools empty unless an evidence file is placed.
+            let mut args = vec![
+                "--model".to_string(),
+                model_id.to_string(),
+                "--no-extensions".to_string(),
+                "--no-context-files".to_string(),
+                "--no-session".to_string(),
+                "--mode".to_string(),
+                "json".to_string(),
+            ];
+            if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                let mapped = match eff.to_ascii_lowercase().as_str() {
+                    "minimal" => Some("minimal"),
+                    "low" => Some("low"),
+                    "medium" | "standard" => Some("medium"),
+                    "high" => Some("high"),
+                    "xhigh" => Some("xhigh"),
+                    "max" => Some("max"),
+                    _ => None,
+                };
+                if let Some(level) = mapped {
+                    args.extend(["--thinking".to_string(), level.to_string()]);
+                }
+            }
+            args.push("--no-tools".to_string());
+            if execution_mode == ExecutionMode::WorkerExecution {
+                args.extend([
+                    "--tools".to_string(),
+                    "read,edit,write,grep,glob".to_string(),
+                ]);
+            }
+            args.extend(["-p".to_string(), prompt.to_string()]);
+            args
+        }
     }
 }
 
@@ -467,14 +523,26 @@ fn place_evidence_file(dir: &Path, file: &Value) -> Result<(), String> {
 /// outside the working directory stay refused: measured 2026-12-03, claude 2.1.285). agy reads
 /// files inside its working directory with the review flags as they are (measured the same
 /// day, agy 1.5.22).
-fn allow_reading_the_evidence_file(kind: SubscriptionCliKind, args: &mut [String]) {
-    if kind != SubscriptionCliKind::Claude {
-        return;
-    }
-    if let Some(index) = args.iter().position(|arg| arg == "--tools") {
-        if let Some(value) = args.get_mut(index + 1) {
-            *value = "Read".to_string();
+fn allow_reading_the_evidence_file(kind: SubscriptionCliKind, args: &mut Vec<String>) {
+    match kind {
+        SubscriptionCliKind::Claude => {
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "Read".to_string();
+                }
+            }
         }
+        SubscriptionCliKind::Omp => {
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "read".to_string();
+                }
+            } else if let Some(p_idx) = args.iter().position(|arg| arg == "-p") {
+                args.insert(p_idx, "read".to_string());
+                args.insert(p_idx, "--tools".to_string());
+            }
+        }
+        SubscriptionCliKind::Gemini => {}
     }
 }
 
@@ -585,6 +653,7 @@ pub struct SubscriptionCliAdapter<R: CliProcessRunner = OsCliRunner> {
 
 pub type ClaudeCliAdapter<R = OsCliRunner> = SubscriptionCliAdapter<R>;
 pub type GeminiCliAdapter<R = OsCliRunner> = SubscriptionCliAdapter<R>;
+pub type OmpCliAdapter<R = OsCliRunner> = SubscriptionCliAdapter<R>;
 
 impl SubscriptionCliAdapter<OsCliRunner> {
     pub fn claude_from_env() -> Self {
@@ -636,6 +705,31 @@ impl SubscriptionCliAdapter<OsCliRunner> {
             runner: OsCliRunner,
         }
     }
+
+    pub fn omp_from_env() -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Omp, None),
+            runner: OsCliRunner,
+        }
+    }
+
+    pub fn omp_from_env_with_model(model_id: &str) -> Self {
+        Self::omp_from_env_with_model_and_effort(model_id, None)
+    }
+
+    pub fn omp_from_env_with_model_and_effort(
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
+        Self {
+            config: SubscriptionCliConfig::from_env_with_effort(
+                SubscriptionCliKind::Omp,
+                Some(model_id),
+                reasoning_effort,
+            ),
+            runner: OsCliRunner,
+        }
+    }
 }
 
 impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
@@ -654,6 +748,8 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         }
         if self.config.kind == SubscriptionCliKind::Gemini {
             apply_gemini_home_override(&mut env, first_env(&[GEMINI_HOME_ENV]).as_deref());
+        } else if self.config.kind == SubscriptionCliKind::Omp {
+            apply_omp_home_override(&mut env, first_env(&[OMP_HOME_ENV]).as_deref());
         }
         env
     }
@@ -665,10 +761,20 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
 /// the profile (measured 2026-12-02, agy 1.5.21, D-027 step 1).
 pub const GEMINI_HOME_ENV: &str = "V2_GEMINI_HOME";
 
+/// Dedicated isolated OMP agent directory for V2 (`PI_CODING_AGENT_DIR` override). Keeps
+/// V2 worker credentials, config locks, and caches separate from personal `~/.omp` or sandbox.
+pub const OMP_HOME_ENV: &str = "V2_OMP_HOME";
+
 fn apply_gemini_home_override(env: &mut HashMap<String, String>, home: Option<&str>) {
     if let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) {
         env.insert("USERPROFILE".to_string(), home.to_string());
         env.insert("HOME".to_string(), home.to_string());
+    }
+}
+
+fn apply_omp_home_override(env: &mut HashMap<String, String>, home: Option<&str>) {
+    if let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) {
+        env.insert("PI_CODING_AGENT_DIR".to_string(), home.to_string());
     }
 }
 
@@ -708,6 +814,9 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 }
                 SubscriptionCliKind::Gemini => {
                     "gemini CLI not found (set V2_GEMINI_COMMAND or install: npm i -g @google/gemini-cli)"
+                }
+                SubscriptionCliKind::Omp => {
+                    "omp CLI not found (set V2_OMP_COMMAND to pinned omp.exe or install Oh My Pi)"
                 }
             };
             return blocked_readiness(
@@ -1049,6 +1158,9 @@ fn parse_cli_output(
     kind: SubscriptionCliKind,
     stdout: &str,
 ) -> (String, Option<String>, Option<String>, Option<Usage>) {
+    if kind == SubscriptionCliKind::Omp {
+        return parse_omp_jsonl_output(stdout);
+    }
     if let Ok(val) = serde_json::from_str::<Value>(stdout) {
         match kind {
             SubscriptionCliKind::Claude => {
@@ -1096,9 +1208,110 @@ fn parse_cli_output(
                 let usage = Usage::from_json_value(&val);
                 return (text, observed_model, request_id, usage);
             }
+            SubscriptionCliKind::Omp => unreachable!("handled above"),
         }
     }
     (stdout.to_string(), None, None, None)
+}
+
+/// Parses `omp --mode json` JSONL event stream without retaining any `thinking` (raw reasoning)
+/// blocks. Sums token usage across assistant turns and extracts the final assistant text block.
+fn parse_omp_jsonl_output(stdout: &str) -> (String, Option<String>, Option<String>, Option<Usage>) {
+    let mut session_id: Option<String> = None;
+    let mut observed_model: Option<String> = None;
+    let mut last_assistant_text = String::new();
+    let mut prompt_sum: u64 = 0;
+    let mut completion_sum: u64 = 0;
+    let mut total_sum: u64 = 0;
+    let mut saw_usage = false;
+    let mut saw_json_event = false;
+
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(ev_type) = ev.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_json_event = true;
+        if ev_type == "session" {
+            if let Some(id) = ev
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                session_id = Some(id.to_string());
+            }
+            continue;
+        }
+        if ev_type != "message_end" && ev_type != "turn_end" {
+            continue;
+        }
+        let Some(msg) = ev.get("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(model) = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let provider = msg
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            observed_model = Some(match provider {
+                Some(prov) if !model.contains('/') => format!("{prov}/{model}"),
+                _ => model.to_string(),
+            });
+        }
+        // Only count usage on `message_end` so `turn_end` does not double-count the same turn.
+        if ev_type == "message_end" {
+            if let Some(u) = msg.get("usage").and_then(Value::as_object) {
+                let inp = u.get("input").and_then(Value::as_u64).unwrap_or(0)
+                    + u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
+                    + u.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+                let out = u.get("output").and_then(Value::as_u64).unwrap_or(0);
+                let tot = u
+                    .get("totalTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(inp + out);
+                prompt_sum = prompt_sum.saturating_add(inp);
+                completion_sum = completion_sum.saturating_add(out);
+                total_sum = total_sum.saturating_add(tot);
+                saw_usage = true;
+            }
+        }
+        // Extract only `type == "text"` blocks; never read `type == "thinking"`.
+        if let Some(content) = msg.get("content").and_then(Value::as_array) {
+            let text_parts: Vec<&str> = content
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect();
+            let joined = text_parts.join("\n");
+            if !joined.trim().is_empty() {
+                last_assistant_text = joined;
+            }
+        }
+    }
+
+    if !saw_json_event {
+        return (stdout.to_string(), None, None, None);
+    }
+    let usage = saw_usage.then_some(Usage {
+        prompt_tokens: Some(prompt_sum),
+        completion_tokens: Some(completion_sum),
+        reasoning_tokens: None,
+        total_tokens: Some(total_sum),
+        unattributed_tokens: None,
+    });
+    (last_assistant_text, observed_model, session_id, usage)
 }
 
 #[cfg(test)]
@@ -1525,5 +1738,135 @@ mod tests {
             EVIDENCE_FILE_METADATA_KEY: { "name": "evidence.md", "content": 7 }
         })));
         assert_eq!(resp.status, ModelResponseStatus::Failed);
+    }
+
+    #[test]
+    fn omp_cli_adapter_parses_jsonl_restricts_tools_and_omits_thinking() {
+        let jsonl = [
+            json!({"type": "session", "id": "omp-sess-42"}).to_string(),
+            json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai-codex",
+                    "model": "gpt-6.2-sol",
+                    "content": [
+                        {"type": "thinking", "thinking": "SECRET_RAW_REASONING_NEVER_STORED"},
+                        {"type": "text", "text": "{\"decision\":\"proceed\"}"}
+                    ],
+                    "usage": {"input": 100, "output": 25, "cacheRead": 50, "cacheWrite": 0, "totalTokens": 175}
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai-codex",
+                    "model": "gpt-6.2-sol",
+                    "content": [{"type": "text", "text": "{\"decision\":\"proceed\"}"}],
+                    "usage": {"input": 100, "output": 25, "cacheRead": 50, "cacheWrite": 0, "totalTokens": 175}
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let runner = FakeCliRunner::new(CliCommandResult {
+            exit_success: true,
+            exit_code: Some(0),
+            stdout: jsonl,
+            stderr: String::new(),
+            timed_out: false,
+        });
+        let adapter = SubscriptionCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Omp,
+                Some("omp.exe".to_string()),
+                Some("openai-codex/gpt-6.2-sol".to_string()),
+            ),
+            runner,
+        );
+        let resp = adapter.complete(&ModelRequest {
+            provider_id: OMP_PROVIDER_ID.to_string(),
+            model_id: "openai-codex/gpt-6.2-sol".to_string(),
+            system_prompt: "Return JSON".to_string(),
+            user_prompt: "Check".to_string(),
+            frozen_packet_hash: "hash-omp-1".to_string(),
+            execution_mode: ExecutionMode::CouncilReview,
+            timeout_seconds: 30,
+            metadata: json!({"reasoning_effort": "medium"}),
+        });
+
+        assert_eq!(resp.status, ModelResponseStatus::Succeeded);
+        assert_eq!(resp.model_identity_status, ModelIdentityStatus::Verified);
+        assert_eq!(
+            resp.observed_model_id.as_deref(),
+            Some("openai-codex/gpt-6.2-sol")
+        );
+        assert_eq!(resp.request_id.as_deref(), Some("omp-sess-42"));
+        assert!(!resp.text.contains("SECRET_RAW_REASONING"));
+        assert_eq!(resp.text, "{\"decision\":\"proceed\"}");
+        assert_eq!(resp.usage.as_ref().and_then(|u| u.total_tokens), Some(175));
+        assert_eq!(resp.usage.as_ref().and_then(|u| u.prompt_tokens), Some(150));
+
+        let seen = adapter.runner.seen_args.lock().expect("lock args");
+        assert!(seen.contains(&"--no-extensions".to_string()));
+        assert!(seen.contains(&"--no-context-files".to_string()));
+        assert!(seen.contains(&"--no-session".to_string()));
+        assert!(seen.contains(&"--no-tools".to_string()));
+        assert!(!seen.contains(&"--tools".to_string()));
+        assert!(seen.windows(2).any(|w| w == ["--thinking", "medium"]));
+    }
+
+    #[test]
+    fn omp_cli_worker_mode_blocks_shell_and_allows_file_tools_only() {
+        let args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            "openai-codex/gpt-6.2-sol",
+            "Fix bug",
+            ExecutionMode::WorkerExecution,
+            Some("high"),
+        );
+        assert!(args.contains(&"--no-extensions".to_string()));
+        assert!(args.contains(&"--no-context-files".to_string()));
+        assert!(args.contains(&"--no-session".to_string()));
+        assert!(args.contains(&"--no-tools".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--tools", "read,edit,write,grep,glob"]));
+        assert!(args.windows(2).any(|w| w == ["--thinking", "high"]));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("bash") || a.contains("eval")));
+    }
+
+    #[test]
+    fn omp_cli_evidence_file_enables_read_tool_only() {
+        let mut args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            "openai-codex/gpt-6.2-sol",
+            "Review evidence",
+            ExecutionMode::CouncilReview,
+            None,
+        );
+        assert!(!args.contains(&"--tools".to_string()));
+        allow_reading_the_evidence_file(SubscriptionCliKind::Omp, &mut args);
+        assert!(args.windows(2).any(|w| w == ["--tools", "read"]));
+        let tools_pos = args.iter().position(|a| a == "--tools").expect("--tools");
+        let prompt_pos = args.iter().position(|a| a == "-p").expect("-p");
+        assert!(tools_pos < prompt_pos);
+    }
+
+    #[test]
+    fn omp_home_override_sets_pi_coding_agent_dir() {
+        let mut env = HashMap::new();
+        apply_omp_home_override(&mut env, Some(r"C:\Users\test\.v2-worker\omp-home"));
+        assert_eq!(
+            env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some(r"C:\Users\test\.v2-worker\omp-home")
+        );
     }
 }
