@@ -20,6 +20,7 @@ foreach ($k in @(
   "V2_OMP_COMMAND",
   "V2_OMP_MODEL_ID",
   "V2_OMP_HOME",
+  "V2_OMP_ROUTING",
   "V2_API_TOKEN",
   "V2_ADMIN_USERNAME",
   "V2_ADMIN_PASSWORD",
@@ -56,6 +57,12 @@ if ((Test-Path $ompWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_HOM
 $ompWorkerExe = Join-Path $v2WorkerHome "omp-bin\omp.exe"
 if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) {
   $env:V2_OMP_COMMAND = $ompWorkerExe
+}
+# Central OMP routing switch: route GPT, Claude, and InferHub (DeepSeek/Kimi) through OMP
+# while keeping Gemini on official agy (gemini-cli). Remove any provider from this list to
+# roll it back to its native CLI immediately without touching employee records.
+if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
+  $env:V2_OMP_ROUTING = "openai-codex,claude-cli,inferhub"
 }
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler

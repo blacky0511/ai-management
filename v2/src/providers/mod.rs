@@ -1162,6 +1162,58 @@ pub fn normalize_provider_id(raw: &str) -> &'static str {
     }
 }
 
+/// Central engine-routing switch (`V2_OMP_ROUTING`): comma-separated normalized provider IDs
+/// (e.g. `openai-codex,claude-cli,inferhub`) whose calls should execute through `OmpCliAdapter`
+/// without rewriting employee records. Any provider absent from the switch (such as `gemini-cli`)
+/// stays on its native CLI adapter.
+pub const OMP_ROUTING_ENV: &str = "V2_OMP_ROUTING";
+
+pub fn omp_routed_model_for(
+    provider_id: &str,
+    model_id: &str,
+    routing_spec: Option<&str>,
+) -> Option<String> {
+    let normalized = normalize_provider_id(provider_id);
+    if matches!(normalized, "omp-cli" | "fixture" | "unknown") {
+        return None;
+    }
+    let spec = routing_spec?.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let matched = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| {
+            entry.eq_ignore_ascii_case("all") || normalize_provider_id(entry) == normalized
+        });
+    if !matched {
+        return None;
+    }
+    let trimmed_model = model_id.trim();
+    if trimmed_model.is_empty() {
+        return None;
+    }
+    if trimmed_model.contains('/') {
+        return Some(trimmed_model.to_string());
+    }
+    let omp_prefix = match normalized {
+        "openai-codex" => "openai-codex",
+        "claude-cli" => "anthropic",
+        "inferhub" => "inferhub",
+        "gemini-cli" => "google",
+        _ => return None,
+    };
+    let resolved_name = match (normalized, trimmed_model.to_ascii_lowercase().as_str()) {
+        ("claude-cli", "sonnet") => "claude-sonnet-5-5",
+        ("claude-cli", "opus") => "claude-opus-5-5",
+        ("claude-cli", "haiku") => "claude-haiku-5-5",
+        _ => trimmed_model,
+    };
+    Some(format!("{omp_prefix}/{resolved_name}"))
+}
+
 pub fn resolve_provider(
     provider_id: &str,
     model_id: &str,
@@ -1174,6 +1226,15 @@ pub fn resolve_provider_with_effort(
     model_id: &str,
     reasoning_effort: Option<&str>,
 ) -> Result<Box<dyn ModelProvider>, String> {
+    let routing_spec = first_env(&[OMP_ROUTING_ENV]);
+    if let Some(omp_model) = omp_routed_model_for(provider_id, model_id, routing_spec.as_deref()) {
+        return Ok(Box::new(
+            cli_agents::OmpCliAdapter::omp_from_env_with_model_and_effort(
+                &omp_model,
+                reasoning_effort,
+            ),
+        ));
+    }
     match normalize_provider_id(provider_id) {
         "openai-codex" => Ok(Box::new(codex::CodexExecAdapter::from_env_with_model(
             model_id,
@@ -1651,5 +1712,45 @@ mod tests {
         assert_eq!(parsed_codex.reasoning_tokens, Some(400));
         assert_eq!(parsed_codex.total_tokens, None);
         assert_eq!(parsed_codex.unattributed_tokens, None);
+    }
+
+    #[test]
+    fn omp_central_routing_maps_listed_providers_and_preserves_unlisted_gemini() {
+        let spec = Some("openai-codex,claude-cli,inferhub");
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "gpt-6.2-sol", spec).as_deref(),
+            Some("openai-codex/gpt-6.2-sol")
+        );
+        assert_eq!(
+            omp_routed_model_for("claude-cli", "claude-sonnet-5-5", spec).as_deref(),
+            Some("anthropic/claude-sonnet-5-5")
+        );
+        assert_eq!(
+            omp_routed_model_for("claude-cli", "opus", spec).as_deref(),
+            Some("anthropic/claude-opus-5-5")
+        );
+        assert_eq!(
+            omp_routed_model_for("inferhub", "deepseek-v4.1-flash", spec).as_deref(),
+            Some("inferhub/deepseek-v4.1-flash")
+        );
+        // Gemini is intentionally omitted from the switch so it stays on official agy CLI.
+        assert_eq!(
+            omp_routed_model_for("gemini-cli", "gemini-4-neon", spec),
+            None
+        );
+        // Already provider-qualified models are never double-prefixed.
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "openai-codex/gpt-6.2-sol", spec).as_deref(),
+            Some("openai-codex/gpt-6.2-sol")
+        );
+        // Empty or unset switch preserves all native providers unchanged.
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "gpt-6.2-sol", None),
+            None
+        );
+        assert_eq!(
+            omp_routed_model_for("claude-cli", "claude-sonnet-5-5", Some("")),
+            None
+        );
     }
 }

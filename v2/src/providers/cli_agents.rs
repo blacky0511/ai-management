@@ -778,6 +778,25 @@ fn apply_omp_home_override(env: &mut HashMap<String, String>, home: Option<&str>
     }
 }
 
+/// When an `OmpCliAdapter` was created with a provider-qualified model (e.g. `openai-codex/gpt-6.2-sol`)
+/// via central OMP routing, a caller passing the bare model id (`gpt-6.2-sol`) still gets routed
+/// to the intended provider prefix instead of ambiguous fuzzy matching.
+fn qualify_model_for_adapter(
+    kind: SubscriptionCliKind,
+    configured_model: Option<&str>,
+    requested_model: &str,
+) -> String {
+    if kind != SubscriptionCliKind::Omp || requested_model.contains('/') {
+        return requested_model.to_string();
+    }
+    if let Some(prefix) = configured_model.and_then(|m| m.split_once('/').map(|(p, _)| p)) {
+        if !prefix.trim().is_empty() {
+            return format!("{}/{}", prefix.trim(), requested_model);
+        }
+    }
+    requested_model.to_string()
+}
+
 impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
     fn provider_id(&self) -> &str {
         self.config.kind.provider_id()
@@ -865,9 +884,15 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 .model_id
                 .as_deref()
                 .unwrap_or(self.config.kind.default_model_id())
+                .to_string()
         } else {
-            request.model_id.trim()
+            qualify_model_for_adapter(
+                self.config.kind,
+                self.config.model_id.as_deref(),
+                request.model_id.trim(),
+            )
         };
+        let requested_model_id = requested_model_id.as_str();
 
         let ready = self.readiness();
         if ready.status != super::ReadinessStatus::Ready {
