@@ -987,24 +987,17 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Enqueues one `pending_approval` Telegram outbox report per chat for a finished Run's
-    /// 3-line Korean receipt (D-037). Deduplicated per `(chat_id, run_id)`.
+    /// Enqueues one `pending_approval` Telegram outbox report per chat for a finished Run
+    /// using the structured Option-A CEO memo format (task, 3-line core receipt, Elvin's
+    /// confirmation request, 3 recommended choices, and web deep link). Deduplicated per `(chat_id, run_id)`.
     pub fn enqueue_run_receipt_notifications(
         &mut self,
         run_id: &str,
         chat_ids: &[String],
     ) -> CoreResult<Vec<TelegramOutboxRecord>> {
         let receipt = self.build_run_receipt(run_id)?;
-        let project_name = self
-            .get_project(&receipt.project_id)?
-            .map(|p| p.name)
-            .unwrap_or_else(|| receipt.project_id.clone());
-        let task_title = self
-            .get_task(&receipt.task_id)?
-            .map(|t| t.title)
-            .unwrap_or_else(|| receipt.task_id.clone());
-        let header = format!("[작업 영수증 · {project_name}] {task_title}");
-        let safe_body = redact_multiline_reply(&format!("{header}\n{}", receipt.text), 3800);
+        let (header, report_body) = self.format_telegram_run_report(run_id, &receipt)?;
+        let safe_body = redact_multiline_reply(&report_body, 3800);
         let body_hash = hash_text(&safe_body);
         let origin_message_id = format!("run-receipt:{}", receipt.run_id);
 
@@ -1074,6 +1067,138 @@ impl Ledger {
             }
         }
         Ok(created)
+    }
+
+    fn format_telegram_run_report(
+        &self,
+        run_id: &str,
+        receipt: &crate::receipt::RunReceipt,
+    ) -> CoreResult<(String, String)> {
+        let project_name = self
+            .get_project(&receipt.project_id)?
+            .map(|p| p.name)
+            .unwrap_or_else(|| receipt.project_id.clone());
+        let task = self.get_task(&receipt.task_id)?;
+        let task_title = task
+            .as_ref()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| receipt.task_id.clone());
+        let order_summary = task
+            .as_ref()
+            .map(|t| compact_task_order(&t.description, &t.title))
+            .unwrap_or_else(|| task_title.clone());
+
+        let ir_status = self.independent_review_status(run_id).ok();
+        let latest_ir = ir_status.as_ref().and_then(|s| s.latest.as_ref());
+        let weak_status = self.check_weakening_status(run_id).ok();
+        let weak_count = weak_status.as_ref().map(|w| w.findings.len()).unwrap_or(0);
+        let weak_blocked = weak_status
+            .as_ref()
+            .map(|w| w.approval_blocked)
+            .unwrap_or(false);
+
+        let is_merged = receipt.run_state == "merged";
+        let is_stuck = matches!(
+            receipt.run_state.as_str(),
+            "failed" | "blocked" | "rejected" | "expired"
+        ) || latest_ir
+            .map(|r| r.status == crate::review::REVIEW_FAIL)
+            .unwrap_or(false);
+
+        let badge = if is_merged {
+            "✅ [반영 완료"
+        } else if is_stuck {
+            "🔴 [막힘 · 확인 필요"
+        } else {
+            "🟡 [컨펌 필요"
+        };
+        let header = format!("{badge} · {project_name}] {task_title}");
+
+        let elvin_request = latest_ir
+            .and_then(|r| r.ceo_request_ko.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if is_merged {
+                    "요청하신 작업이 반영까지 완료되었습니다. 결과를 확인하시고 추가 수정이 필요하면 말씀해 주세요.".to_string()
+                } else if weak_blocked || weak_count > 0 {
+                    format!("기존 테스트·검사 {weak_count}곳이 바뀌어 자동 합병을 멈췄습니다. 의도한 변경인지 확인 후 합병 여부를 결정해 주세요.")
+                } else if latest_ir.is_some_and(|r| r.status == crate::review::REVIEW_FAIL) {
+                    "다른 AI 독립 검수에서 꼭 고칠 문제가 발견되었습니다. 지적을 보고 수정 지시를 내려 주세요.".to_string()
+                } else if latest_ir.is_some_and(|r| r.status != crate::review::REVIEW_PASS) {
+                    "자동 검수만으로 확정하기 어려워 대표님 직접 확인이 필요합니다. 링크에서 내용을 보고 결정해 주세요.".to_string()
+                } else if is_stuck {
+                    "진행 중 문제가 생겨 멈췄습니다. 아래 링크에서 원인을 확인하고 재시도나 방향 수정 의견을 남겨 주세요.".to_string()
+                } else {
+                    "작업과 검증이 끝났습니다. 실제 프로젝트에 반영(합병)해도 될지 확인해 주세요.".to_string()
+                }
+            });
+
+        let fallback_choices: [&str; 3] = if is_merged {
+            [
+                "이어서 다음 작업",
+                "불편한 점 수정 요청",
+                "핵심만 3줄 다시 요약",
+            ]
+        } else if weak_blocked || weak_count > 0 {
+            [
+                "테스트 원복 후 재작업",
+                "변경 이유 쉽게 설명",
+                "다른 방식으로 수정",
+            ]
+        } else if latest_ir.is_some_and(|r| r.status != crate::review::REVIEW_PASS) {
+            ["지적사항 전부 수정", "일부만 수정 요청", "핵심 위험 재점검"]
+        } else if is_stuck {
+            [
+                "범위 줄여서 재시도",
+                "원인 해결 후 재시도",
+                "다른 대안 2가지 제안",
+            ]
+        } else {
+            [
+                "반영 후 다음 작업",
+                "이 부분만 수정해 줘",
+                "한 번 더 검수해 줘",
+            ]
+        };
+
+        let mut choices: Vec<String> = Vec::new();
+        if let Some(ir) = latest_ir {
+            for r in &ir.suggested_replies {
+                if choices.len() >= 3 {
+                    break;
+                }
+                let label = r.label.trim();
+                if !label.is_empty() && !choices.iter().any(|c| c == label) {
+                    choices.push(label.to_string());
+                }
+            }
+        }
+        for fb in fallback_choices {
+            if choices.len() >= 3 {
+                break;
+            }
+            if !choices.iter().any(|c| c == fb) {
+                choices.push(fb.to_string());
+            }
+        }
+
+        let circled = ["①", "②", "③"];
+        let choices_block = choices
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, label)| format!("{} {label}", circled[i]))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let link = format!("{}/?job={}", public_hq_base_url(), receipt.task_id);
+        let body = format!(
+            "{header}\n\n1. 시킨 일\n- {order_summary}\n\n2. 진행 요약\n{}\n\n3. 엘빈의 요청 · 컨펌할 내용\n- {elvin_request}\n\n4. 추천 선택지\n{choices_block}\n\n🔗 이 작업 바로 열기: {link}",
+            receipt.text
+        );
+        Ok((header, body))
     }
 
     pub fn sync_telegram_once<T: TelegramTransport>(
@@ -1247,6 +1372,41 @@ impl Ledger {
 }
 
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+pub const DEFAULT_PUBLIC_HQ_URL: &str = "https://scout.andgivemarketing.com";
+
+fn public_hq_base_url() -> String {
+    std::env::var("V2_PUBLIC_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_PUBLIC_HQ_URL.to_string())
+}
+
+fn compact_task_order(description: &str, fallback_title: &str) -> String {
+    let text = description
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("[첨부 ")
+                && !line.contains("/api/v1/attachments/")
+        })
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chosen = if text.is_empty() {
+        fallback_title.trim()
+    } else {
+        text.as_str()
+    };
+    let count = chosen.chars().count();
+    if count <= 140 {
+        chosen.to_string()
+    } else {
+        let kept: String = chosen.chars().take(139).collect();
+        format!("{kept}…")
+    }
+}
 
 /// On unless `V2_TELEGRAM_RUN_RECEIPT` is 0/false/off/no.
 pub fn telegram_run_receipt_enabled_from_env() -> bool {
@@ -1261,17 +1421,23 @@ pub fn telegram_run_receipt_enabled_from_env() -> bool {
 }
 
 fn redact_multiline_reply(raw: &str, max_chars: usize) -> String {
-    let lines: Vec<String> = raw
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                redact_secrets_in_text(trimmed)
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
             }
-        })
-        .collect();
+        } else if let Some(clean) = redact_secrets_in_text(trimmed) {
+            lines.push(clean);
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
     let joined = lines.join("\n");
     if joined.is_empty() {
         return "처리 완료".to_string();
@@ -2213,5 +2379,13 @@ mod tests {
             .unwrap();
         assert!(rep2.auto_approved >= 1);
         assert!(rep2.dispatched_sent >= 1);
+
+        // Verify Option-A structured format includes sections 1..4 and web deep link.
+        let body = &queued[0].body_text;
+        assert!(body.contains("1. 시킨 일"));
+        assert!(body.contains("2. 진행 요약"));
+        assert!(body.contains("3. 엘빈의 요청 · 컨펌할 내용"));
+        assert!(body.contains("4. 추천 선택지"));
+        assert!(body.contains(&format!("?job={}", task.id)));
     }
 }

@@ -23,6 +23,7 @@ foreach ($k in @(
   "V2_ADMIN_PASSWORD_SHA256",
   "V2_REQUIRE_LOCAL_AUTH",
   "V2_SESSION_SECRET",
+  "V2_PUBLIC_URL",
   "V2_TELEGRAM_ALLOWED_CHAT_IDS"
 )) {
   $val = [Environment]::GetEnvironmentVariable($k, "User")

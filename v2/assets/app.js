@@ -25,6 +25,14 @@
     } catch (_) {}
   }
   if (UI_VIEWS.includes(ui.view)) state.view = ui.view;
+  let pendingDeepLinkJobId = "";
+  try {
+    const qJob = new URLSearchParams(window.location.search).get("job");
+    if (qJob && qJob.trim()) {
+      pendingDeepLinkJobId = qJob.trim();
+      state.view = "village";
+    }
+  } catch (_) {}
 
   const els = {
     projectSelect: document.getElementById("projectSelect"),
@@ -4681,6 +4689,19 @@
   }
 
   function stRestoreModal() {
+    if (pendingDeepLinkJobId) {
+      const target = st.jobs.find((j) => j.id === pendingDeepLinkJobId || j.runId === pendingDeepLinkJobId);
+      pendingDeepLinkJobId = "";
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.delete("job");
+        history.replaceState(null, "", u.pathname + u.search + u.hash);
+      } catch (_) {}
+      if (target) {
+        stOpenJob(target.id);
+        return;
+      }
+    }
     if (ui.openJobId && st.jobs.some((j) => j.id === ui.openJobId)) stOpenJob(ui.openJobId);
     else if (ui.openEmpId && stEmp(ui.openEmpId)) stOpenEmp(ui.openEmpId);
   }
