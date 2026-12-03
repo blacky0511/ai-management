@@ -3523,7 +3523,7 @@
       const label = isWork ? "업무 중" : isApprove ? "승인 필요" : "대기 중";
       const role = leadRole[e.id] ? `<span class="st-rd-role">${leadRole[e.id]}</span>` : "";
       return `<li><button type="button" class="st-rd-row ${cls}" data-st="open-emp" data-emp="${esc(e.id)}" title="${esc(stShortName(e))} 정보·일 시키기 열기">
-        ${stAvatar(e.id, 24, 18, "st-rd-av")}
+        ${stAvatar(e.id, 24, 18, "st-row-av st-rd-av")}
         <span class="st-rd-name">${esc(stShortName(e))}${role}</span>
         <span class="st-rd-stat"><i class="st-rd-dot" aria-hidden="true"></i>${label}</span>
       </button></li>`;

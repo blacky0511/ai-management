@@ -2711,3 +2711,43 @@ button, input, select, textarea, dialog { font-family: inherit; }
     color: #f0cc7a;
   }
 }
+
+/* ===== 모바일 AI 직원 5명 제한 + 알림 꺼짐 사선(\) 표시 ===== */
+#notifyBtn .notify-ico-on {
+  display: none;
+}
+#notifyBtn .notify-ico-off {
+  display: inline-block;
+  opacity: 0.78;
+}
+#notifyBtn.is-on .notify-ico-on {
+  display: inline-block;
+}
+#notifyBtn.is-on .notify-ico-off {
+  display: none;
+}
+#notifyBtn:not(.is-on) {
+  opacity: 0.78;
+  border-color: rgba(240, 138, 137, 0.45);
+}
+
+@media (max-width: 1080px) {
+  .st-roster-dock {
+    left: 10px;
+    top: 234px;
+    width: 176px;
+  }
+  body.mobile-nav-collapsed .st-roster-dock {
+    top: 10px;
+  }
+  .st-rd-row {
+    height: 28px;
+    font-size: 0.76rem;
+    padding: 2px 6px;
+  }
+  /* 모바일에서는 정확히 5명만 보이고 6명부터 스크롤 (5*28 + 4*2 + 10 = 158px) */
+  .st-rd-list,
+  body.mobile-nav-collapsed .st-rd-list {
+    max-height: 158px;
+  }
+}
