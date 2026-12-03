@@ -131,6 +131,17 @@ pub enum ProjectCommand {
     SetWorkerGuide(ProjectSetWorkerGuideArgs),
     /// Remove the project's Worker guide.
     ClearWorkerGuide(ProjectActorArgs),
+    /// Preview the verified memory, rejection, revert and handover context that will be
+    /// reinjected into the next Worker Run for this project (D-038).
+    ShowContext(ProjectContextArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectContextArgs {
+    #[arg(long)]
+    pub project_id: String,
+    #[arg(long)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -987,6 +998,14 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             ProjectCommand::ClearWorkerGuide(args) => {
                 let removed = ledger.clear_project_worker_guide(&args.project_id, &args.actor)?;
                 print_json(&json!({ "project_id": args.project_id, "removed": removed }))?;
+            }
+            ProjectCommand::ShowContext(args) => {
+                let packet = ledger.build_worker_reinjection_packet(
+                    &args.project_id,
+                    args.task_id.as_deref(),
+                    None,
+                )?;
+                print_json(&packet)?;
             }
         },
         Commands::Goal { command } => match command {

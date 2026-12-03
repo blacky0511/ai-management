@@ -622,7 +622,7 @@ pub fn route_request_with_auth(
     api_token: &str,
     allow_loopback_bypass: bool,
 ) -> HttpResponse {
-    let path = req.path.split('?').next().unwrap_or("/");
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
             return HttpResponse::ok_static("text/html; charset=utf-8", ASSET_INDEX_HTML);
@@ -720,7 +720,7 @@ pub fn route_request_with_auth(
         if !allow_loopback_bypass && !is_authorized(req, api_token) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
-        return match dispatch_api(ledger, &req.method, path, &req.body) {
+        return match dispatch_api(ledger, &req.method, path, query, &req.body) {
             Ok(resp) => resp,
             Err(CoreError::NotFound(msg)) => HttpResponse::error(404, msg),
             Err(CoreError::PolicyBlocked(msg)) => HttpResponse::error(403, msg),
@@ -748,6 +748,7 @@ fn dispatch_api(
     ledger: &mut Ledger,
     method: &str,
     path: &str,
+    query: &str,
     body: &[u8],
 ) -> CoreResult<HttpResponse> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -963,6 +964,16 @@ fn dispatch_api(
                     "guide_max_chars": crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS
                 }),
             ))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "worker-context"]) => {
+            let task_id = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("task_id="))
+                .map(attachments::percent_decode)
+                .filter(|s| !s.trim().is_empty());
+            let packet =
+                ledger.build_worker_reinjection_packet(project_id, task_id.as_deref(), None)?;
+            Ok(HttpResponse::json(200, &json!(packet)))
         }
         ("POST", ["api", "v1", "projects", project_id, "worker-guide"]) => {
             #[derive(Deserialize)]
@@ -2465,5 +2476,29 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("되돌림"));
+
+        // 5. D-038 worker-context preview endpoint requires auth and returns revert + memories.
+        let unauth_ctx = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/projects/p-rev/worker-context", None, &[]),
+            token,
+        );
+        assert_eq!(unauth_ctx.status, 401);
+        let ctx_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/projects/p-rev/worker-context?task_id={}", task.id),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(ctx_resp.status, 200);
+        let ctx_json: Value = serde_json::from_slice(&ctx_resp.body).unwrap();
+        assert!(ctx_json["rendered_text"]
+            .as_str()
+            .unwrap()
+            .contains("이전 동작 유지"));
     }
 }

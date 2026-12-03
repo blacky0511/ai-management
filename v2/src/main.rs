@@ -14,6 +14,7 @@ mod project_admin;
 mod providers;
 mod receipt;
 mod recovery;
+mod reinject;
 mod review;
 mod server;
 mod weakening;
