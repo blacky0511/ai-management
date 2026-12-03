@@ -2819,29 +2819,40 @@ button, input, select, textarea, dialog { font-family: inherit; }
     padding: 0.75rem 0.9rem 0.9rem;
   }
   .st-emp {
-    gap: 0.65rem;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.5rem;
   }
   .st-emp-av {
-    transform: scale(0.8);
+    flex: none;
+    transform: scale(0.72);
     transform-origin: center;
-    margin: -8px -6px;
+    margin: -12px -10px;
   }
   .st-emp .st-lead {
-    padding: 0.45rem 0.65rem;
-    font-size: 0.84rem;
-    min-width: 150px;
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0.38rem 0.55rem;
+    font-size: 0.76rem;
+    line-height: 1.35;
   }
   .st-ai {
-    padding: 0.42rem 0.55rem;
-    gap: 0.35rem;
+    flex: 0 0 auto;
+    width: auto;
+    grid-template-columns: 74px minmax(112px, 138px) 66px;
+    padding: 0.36rem 0.48rem;
+    gap: 0.3rem;
   }
   .st-ai-field {
-    font-size: 0.7rem;
+    font-size: 0.66rem;
   }
   .st-ai-field select,
   .st-ai-field input {
-    font-size: 0.8rem;
-    padding: 0.28rem 0.4rem;
+    font-size: 0.73rem;
+    padding: 0.24rem 0.26rem;
+  }
+  .st-ai-note {
+    font-size: 0.64rem;
   }
   .st-box {
     margin-top: 0.65rem;
@@ -2878,8 +2889,18 @@ button, input, select, textarea, dialog { font-family: inherit; }
 
 @media (max-width: 640px) {
   dialog.st-modal {
-    width: 88vw;
+    width: 90vw;
     max-height: 82vh;
+  }
+}
+
+@media (max-width: 520px) {
+  .st-emp {
+    flex-wrap: wrap;
+  }
+  .st-ai {
+    flex: 1 1 100%;
+    grid-template-columns: 1fr 1.5fr 1fr;
   }
 }
 
