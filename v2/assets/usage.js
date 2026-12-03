@@ -3,7 +3,7 @@
   const usageState = {
     data: null,
     loading: false,
-    filter: "all",
+    filter: "tabs",
     query: "",
   };
 
@@ -135,15 +135,26 @@
     </span>`;
   }
 
-  function renderSectionsHtml(data) {
-    const f = usageState.filter;
-    const showManual = f === "all" || f === "manual";
-    const showOmp = f === "all" || f === "omp";
-    const showSkills = f === "all" || f === "skills";
-    const showPrompts = f === "all" || f === "prompts";
-    const showEngine = f === "all" || f === "engine";
-    const showTelegram = f === "all" || f === "telegram";
+  function getUsageTabs(data) {
+    return [
+      ["tabs", "화면 탭별"],
+      ["playbooks", `상황별 (${(data.playbooks || []).length})`],
+      ["omp", "OMP 사용법"],
+      ["safety", "안전선 · AI"],
+      ["skills", `내 스킬 (${(data.skills || []).length})`],
+      ["prompts", "복사 프롬프트"],
+      ["engine", "V2 엔진 · 습관"],
+      ["telegram", "텔레그램 명령"],
+    ];
+  }
 
+  function buildPanelContents(data) {
+    const filteredTabs = (data.screen_tabs || []).filter((t) =>
+      matchesQuery([t.tab_name, t.one_liner_ko, (t.actions_ko || []).join(" ")])
+    );
+    const filteredPlaybooks = (data.playbooks || []).filter((pb) =>
+      matchesQuery([pb.situation_ko, pb.tag, (pb.steps_ko || []).join(" ")])
+    );
     const filteredOmp = (data.omp_guide || []).filter((item) =>
       matchesQuery([
         item.title_ko,
@@ -152,13 +163,6 @@
         (item.bullets_ko || []).join(" "),
         item.copy_command,
       ])
-    );
-
-    const filteredTabs = (data.screen_tabs || []).filter((t) =>
-      matchesQuery([t.tab_name, t.one_liner_ko, (t.actions_ko || []).join(" ")])
-    );
-    const filteredPlaybooks = (data.playbooks || []).filter((pb) =>
-      matchesQuery([pb.situation_ko, pb.tag, (pb.steps_ko || []).join(" ")])
     );
     const filteredTools = (data.ai_tools || []).filter((t) =>
       matchesQuery([t.tool_name, t.best_for_ko, t.tip_ko])
@@ -343,115 +347,210 @@
           .join("")
       : `<div class="usage-empty">검색어와 일치하는 습관 팁이 없습니다.</div>`;
 
-    return `
-      ${
-        showManual
-          ? `<section class="usage-section" aria-labelledby="usageScreenTabsTitle">
-              <div class="usage-section-head">
-                <h3 id="usageScreenTabsTitle">화면 탭별 한눈에 보기 (어디서 뭘 누르나요?)</h3>
-                <span class="usage-section-sub">상단 4개 탭의 역할 정리</span>
-              </div>
-              ${screenTabsHtml}
-            </section>
-            <section class="usage-section usage-accordion" aria-labelledby="usagePlaybooksTitle">
-              <div class="usage-section-head">
-                <h3 id="usagePlaybooksTitle">상황별 "이럴 땐 이렇게" (6가지)</h3>
-                <span class="usage-section-sub">막힐 때 해당 상황을 눌러 순서대로 따라 하세요</span>
-              </div>
-              ${playbooksHtml}
-            </section>
-            <section class="usage-section" aria-labelledby="usageSafetyTitle">
-              <div class="usage-section-head">
-                <h3 id="usageSafetyTitle">안전선 한눈에 보기 (AI 자동 범위 vs 대표님 전용)</h3>
-                <span class="usage-section-sub">위험한 작업은 코드와 DB 양쪽에서 차단됩니다</span>
-              </div>
-              ${safetyHtml}
-            </section>
-            <section class="usage-section" aria-labelledby="usageAiToolsTitle">
-              <div class="usage-section-head">
-                <h3 id="usageAiToolsTitle">AI 3종(Antigravity · 클로드 코드 · 코덱스) 언제 뭘 쓰나요?</h3>
-                <span class="usage-section-sub">역할별 추천 도구</span>
-              </div>
-              ${aiToolsHtml}
-            </section>`
-          : ""
-      }
+    const safetyMatches =
+      matchesQuery([...(sb.auto_allowed || []), ...(sb.human_only || []), "안전선", "승인"]) ||
+      filteredTools.length > 0;
 
-      ${
-        showOmp
-          ? `<section class="usage-section" aria-labelledby="usageOmpTitle">
-              <div class="usage-section-head">
-                <h3 id="usageOmpTitle">OMP 통합 하네스 사용법 (우리 PC 세팅 기준)</h3>
-                <span class="usage-section-sub">V2 자동 연결 · 연습장 실행 · 슈퍼킷 · 단축키 · 1초 롤백</span>
-              </div>
-              ${ompHtml}
-            </section>`
-          : ""
-      }
+    return {
+      tabs: {
+        hasMatch: filteredTabs.length > 0,
+        html: `<section class="usage-section" aria-labelledby="usageScreenTabsTitle">
+          <div class="usage-section-head">
+            <h3 id="usageScreenTabsTitle">화면 탭별 한눈에 보기 (어디서 뭘 누르나요?)</h3>
+            <span class="usage-section-sub">상단 4개 탭의 역할 정리</span>
+          </div>
+          ${screenTabsHtml}
+        </section>`,
+      },
+      playbooks: {
+        hasMatch: filteredPlaybooks.length > 0,
+        html: `<section class="usage-section usage-accordion" aria-labelledby="usagePlaybooksTitle">
+          <div class="usage-section-head">
+            <h3 id="usagePlaybooksTitle">상황별 "이럴 땐 이렇게" (6가지)</h3>
+            <span class="usage-section-sub">막힐 때 해당 상황을 눌러 순서대로 따라 하세요</span>
+          </div>
+          ${playbooksHtml}
+        </section>`,
+      },
+      omp: {
+        hasMatch: filteredOmp.length > 0,
+        html: `<section class="usage-section" aria-labelledby="usageOmpTitle">
+          <div class="usage-section-head">
+            <h3 id="usageOmpTitle">OMP 통합 하네스 사용법 (우리 PC 세팅 기준)</h3>
+            <span class="usage-section-sub">V2 자동 연결 · 연습장 실행 · 슈퍼킷 · 단축키 · 1초 롤백</span>
+          </div>
+          ${ompHtml}
+        </section>`,
+      },
+      safety: {
+        hasMatch: safetyMatches,
+        html: `<div class="usage-panel-stack">
+          <section class="usage-section" aria-labelledby="usageSafetyTitle">
+            <div class="usage-section-head">
+              <h3 id="usageSafetyTitle">안전선 한눈에 보기 (AI 자동 범위 vs 대표님 전용)</h3>
+              <span class="usage-section-sub">위험한 작업은 코드와 DB 양쪽에서 차단됩니다</span>
+            </div>
+            ${safetyHtml}
+          </section>
+          <section class="usage-section" aria-labelledby="usageAiToolsTitle">
+            <div class="usage-section-head">
+              <h3 id="usageAiToolsTitle">AI 3종(Antigravity · 클로드 코드 · 코덱스) 언제 뭘 쓰나요?</h3>
+              <span class="usage-section-sub">역할별 추천 도구</span>
+            </div>
+            ${aiToolsHtml}
+          </section>
+        </div>`,
+      },
+      skills: {
+        hasMatch: filteredSkills.length > 0,
+        html: `<section class="usage-section" aria-labelledby="usageSkillsTitle">
+          <div class="usage-section-head">
+            <h3 id="usageSkillsTitle">내 PC 설치 스킬 (자동 스캔 · 원클릭 복사)</h3>
+            <span class="usage-section-sub">스캔 폴더: ${esc((data.skill_roots_scanned || []).join(" · ") || "없음")}</span>
+          </div>
+          ${skillsHtml}
+        </section>`,
+      },
+      prompts: {
+        hasMatch: filteredPrompts.length > 0,
+        html: `<section class="usage-section" aria-labelledby="usagePromptsTitle">
+          <div class="usage-section-head">
+            <h3 id="usagePromptsTitle">바로 붙여 쓰는 한국어 프롬프트 모음</h3>
+            <span class="usage-section-sub">명령어를 외우지 않아도 복사해서 채팅창에 넣으면 바로 동작합니다</span>
+          </div>
+          ${promptsHtml}
+        </section>`,
+      },
+      engine: {
+        hasMatch: filteredSteps.length > 0 || filteredHabits.length > 0,
+        html: `<div class="usage-panel-stack">
+          <section class="usage-section" aria-labelledby="usageEngineTitle">
+            <div class="usage-section-head">
+              <h3 id="usageEngineTitle">V2 엔진 5단계 작동 원리 (D-027 ~ D-040)</h3>
+              <span class="usage-section-sub">워커의 말을 믿지 않고 코어가 검증·기록·보호합니다</span>
+            </div>
+            ${stepsHtml}
+          </section>
+          <section class="usage-section usage-accordion" aria-labelledby="usageHabitsTitle">
+            <div class="usage-section-head">
+              <h3 id="usageHabitsTitle">AI를 가장 잘 쓰는 황금 습관 5가지</h3>
+              <span class="usage-section-sub">눌러서 펼쳐 보기</span>
+            </div>
+            ${habitsHtml}
+          </section>
+        </div>`,
+      },
+      telegram: {
+        hasMatch: filteredTg.length > 0,
+        html: `<section class="usage-section" aria-labelledby="usageTgTitle">
+          <div class="usage-section-head">
+            <h3 id="usageTgTitle">텔레그램 봇 빠른 명령어</h3>
+            <span class="usage-section-sub">외부에서도 영수증·성적표·건의함을 바로 확인합니다</span>
+          </div>
+          ${tgHtml}
+        </section>`,
+      },
+    };
+  }
 
-      ${
-        showSkills
-          ? `<section class="usage-section" aria-labelledby="usageSkillsTitle">
-              <div class="usage-section-head">
-                <h3 id="usageSkillsTitle">내 PC 설치 스킬 (자동 스캔 · 원클릭 복사)</h3>
-                <span class="usage-section-sub">스캔 폴더: ${esc((data.skill_roots_scanned || []).join(" · ") || "없음")}</span>
-              </div>
-              ${skillsHtml}
-            </section>`
-          : ""
-      }
+  function renderSectionsHtml(data) {
+    const panels = buildPanelContents(data);
+    const tabs = getUsageTabs(data);
+    const q = usageState.query.trim();
 
-      ${
-        showPrompts
-          ? `<section class="usage-section" aria-labelledby="usagePromptsTitle">
-              <div class="usage-section-head">
-                <h3 id="usagePromptsTitle">바로 붙여 쓰는 한국어 프롬프트 모음</h3>
-                <span class="usage-section-sub">명령어를 외우지 않아도 복사해서 채팅창에 넣으면 바로 동작합니다</span>
-              </div>
-              ${promptsHtml}
-            </section>`
-          : ""
-      }
+    if (q) {
+      const matched = tabs
+        .map(([key]) => panels[key])
+        .filter((p) => p && p.hasMatch)
+        .map((p) => p.html)
+        .join("");
+      return matched
+        ? `<div class="usage-panel-stack">${matched}</div>`
+        : `<div class="usage-section"><div class="usage-empty">"${esc(q)}"와 일치하는 사용법 항목이 없습니다.</div></div>`;
+    }
 
-      ${
-        showEngine
-          ? `<section class="usage-section" aria-labelledby="usageEngineTitle">
-              <div class="usage-section-head">
-                <h3 id="usageEngineTitle">V2 엔진 5단계 작동 원리 (D-027 ~ D-040)</h3>
-                <span class="usage-section-sub">워커의 말을 믿지 않고 코어가 검증·기록·보호합니다</span>
-              </div>
-              ${stepsHtml}
-            </section>
-            <section class="usage-section usage-accordion" aria-labelledby="usageHabitsTitle">
-              <div class="usage-section-head">
-                <h3 id="usageHabitsTitle">AI를 가장 잘 쓰는 황금 습관 5가지</h3>
-                <span class="usage-section-sub">눌러서 펼쳐 보기</span>
-              </div>
-              ${habitsHtml}
-            </section>`
-          : ""
-      }
+    const active = tabs.some(([k]) => k === usageState.filter) ? usageState.filter : "tabs";
+    return tabs
+      .map(([key]) => {
+        const isActive = key === active;
+        return `<div class="usage-panel" role="tabpanel" id="usage-panel-${key}" data-usage-panel="${key}" aria-labelledby="usage-tab-${key}" ${
+          isActive ? 'tabindex="0"' : 'hidden="until-found"'
+        }>${panels[key].html}</div>`;
+      })
+      .join("");
+  }
 
-      ${
-        showTelegram
-          ? `<section class="usage-section" aria-labelledby="usageTgTitle">
-              <div class="usage-section-head">
-                <h3 id="usageTgTitle">텔레그램 봇 빠른 명령어</h3>
-                <span class="usage-section-sub">외부에서도 영수증·성적표·건의함을 바로 확인합니다</span>
-              </div>
-              ${tgHtml}
-            </section>`
-          : ""
+  function selectUsageTab(key, opts) {
+    const options = opts || {};
+    usageState.filter = key;
+    const host = document.getElementById("viewHost");
+    if (!host) return;
+    const tabs = Array.from(host.querySelectorAll('[role="tab"][data-usage-filter]'));
+    tabs.forEach((btn) => {
+      const active = btn.dataset.usageFilter === key;
+      btn.setAttribute("aria-selected", String(active));
+      btn.setAttribute("tabindex", active ? "0" : "-1");
+      btn.toggleAttribute("focusgroupstart", active);
+      if (active) {
+        if (options.focusTab) btn.focus({ preventScroll: true });
+        if (typeof btn.scrollIntoView === "function") {
+          try {
+            btn.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+          } catch (_) {
+            btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
+        }
       }
-    `;
+    });
+
+    if (usageState.query.trim()) {
+      usageState.query = "";
+      const searchInput = document.getElementById("usageSearchInput");
+      if (searchInput) searchInput.value = "";
+      updateBodyOnly();
+      return;
+    }
+
+    const panels = Array.from(host.querySelectorAll('[role="tabpanel"][data-usage-panel]'));
+    if (!panels.length) {
+      updateBodyOnly();
+      return;
+    }
+    panels.forEach((panel) => {
+      const active = panel.dataset.usagePanel === key;
+      if (active) {
+        panel.removeAttribute("hidden");
+        panel.setAttribute("tabindex", "0");
+      } else {
+        panel.setAttribute("hidden", "until-found");
+        panel.removeAttribute("tabindex");
+      }
+    });
+  }
+
+  function wirePanelBeforeMatch() {
+    const bodyEl = document.getElementById("usageBody");
+    if (!bodyEl) return;
+    bodyEl.querySelectorAll('[role="tabpanel"][data-usage-panel]').forEach((panel) => {
+      panel.addEventListener("beforematch", () => {
+        const key = panel.dataset.usagePanel;
+        if (key && key !== usageState.filter) {
+          selectUsageTab(key, { focusTab: false });
+        }
+      });
+    });
   }
 
   function updateBodyOnly() {
     const bodyEl = document.getElementById("usageBody");
     if (!bodyEl || !usageState.data) return;
     bodyEl.innerHTML = renderSectionsHtml(usageState.data);
-    document.querySelectorAll("[data-usage-filter]").forEach((btn) => {
-      btn.setAttribute("aria-pressed", String(btn.dataset.usageFilter === usageState.filter));
+    wirePanelBeforeMatch();
+    document.querySelectorAll('[role="tab"][data-usage-filter]').forEach((btn) => {
+      const active = btn.dataset.usageFilter === usageState.filter && !usageState.query.trim();
+      btn.setAttribute("aria-selected", String(active));
+      btn.setAttribute("tabindex", active ? "0" : "-1");
+      btn.toggleAttribute("focusgroupstart", active);
     });
   }
 
@@ -465,20 +564,16 @@
     }
 
     const st = data.live_status || {};
-    const f = usageState.filter;
-    const filterBtns = [
-      ["all", "전체"],
-      ["manual", "화면·상황별 매뉴얼"],
-      ["omp", "OMP 사용법"],
-      ["skills", `내 스킬 (${(data.skills || []).length})`],
-      ["prompts", "복사 프롬프트"],
-      ["engine", "V2 엔진·습관"],
-      ["telegram", "텔레그램 명령"],
-    ]
-      .map(
-        ([key, label]) =>
-          `<button type="button" class="usage-filter-btn" data-usage-filter="${key}" aria-pressed="${String(f === key)}">${esc(label)}</button>`
-      )
+    const tabs = getUsageTabs(data);
+    if (!tabs.some(([k]) => k === usageState.filter)) {
+      usageState.filter = "tabs";
+    }
+    const active = usageState.filter;
+    const filterBtns = tabs
+      .map(([key, label]) => {
+        const isActive = key === active && !usageState.query.trim();
+        return `<button type="button" role="tab" id="usage-tab-${key}" class="usage-filter-btn" data-usage-filter="${key}" aria-selected="${String(isActive)}" tabindex="${isActive ? "0" : "-1"}" ${isActive ? "focusgroupstart" : ""}>${esc(label)}</button>`;
+      })
       .join("");
 
     host.innerHTML = `<div class="usage-page">
@@ -511,16 +606,25 @@
             <span class="usage-stat-value">${(data.skills || []).length}개</span>
           </div>
         </div>
-        <div class="usage-scorecard-box">${esc(st.scorecard_summary_ko || "")}</div>
+        ${
+          st.scorecard_summary_ko
+            ? `<details class="usage-scorecard-details">
+                <summary>성적표 · 현황 요약 보기</summary>
+                <div class="usage-scorecard-box">${esc(st.scorecard_summary_ko)}</div>
+              </details>`
+            : ""
+        }
       </section>
 
       <div class="usage-toolbar">
-        <input type="search" id="usageSearchInput" class="usage-search" placeholder="스킬·상황·명령어 검색 (예: OMP, 슈퍼킷, 되돌리기, 플레이그라운드, 한도)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
-        <div class="usage-filters" role="group" aria-label="섹션 필터">${filterBtns}</div>
+        <input type="search" id="usageSearchInput" class="usage-search" placeholder="전체 탭 빠른 검색 (예: OMP, 슈퍼킷, 되돌리기, 한도)..." value="${esc(usageState.query)}" aria-label="사용법 검색">
+        <div class="usage-filters" role="tablist" focusgroup="tablist nomemory" aria-label="사용법 목차 탭">${filterBtns}</div>
       </div>
 
-      <div id="usageBody" style="display:flex;flex-direction:column;gap:20px;">${renderSectionsHtml(data)}</div>
+      <div id="usageBody" class="usage-panels">${renderSectionsHtml(data)}</div>
     </div>`;
+
+    wirePanelBeforeMatch();
 
     const searchInput = document.getElementById("usageSearchInput");
     if (searchInput) {
@@ -530,10 +634,21 @@
       });
     }
 
-    host.querySelectorAll("[data-usage-filter]").forEach((btn) => {
+    const tabButtons = Array.from(host.querySelectorAll('[role="tab"][data-usage-filter]'));
+    tabButtons.forEach((btn, index) => {
       btn.addEventListener("click", () => {
-        usageState.filter = btn.dataset.usageFilter || "all";
-        updateBodyOnly();
+        selectUsageTab(btn.dataset.usageFilter || "tabs", { focusTab: false });
+      });
+      btn.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (index + 1) % tabButtons.length;
+        else if (e.key === "ArrowLeft") nextIdx = (index - 1 + tabButtons.length) % tabButtons.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabButtons.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          selectUsageTab(tabButtons[nextIdx].dataset.usageFilter || "tabs", { focusTab: true });
+        }
       });
     });
   }
