@@ -1221,6 +1221,43 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'a merge revert needs the name of a person');
             END;
 
+            -- Recorded A/B paired Run comparisons for workcraft measurement (D-039). Append-only.
+            CREATE TABLE IF NOT EXISTS measurement_comparisons (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                label TEXT NOT NULL,
+                baseline_run_id TEXT NOT NULL REFERENCES runs(id),
+                candidate_run_id TEXT NOT NULL REFERENCES runs(id),
+                verdict TEXT NOT NULL
+                    CHECK (verdict IN ('candidate_better', 'baseline_better', 'tie', 'inconclusive')),
+                dimensions_json TEXT NOT NULL,
+                summary_ko TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                CHECK (baseline_run_id <> candidate_run_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_measurement_comparisons_project
+                ON measurement_comparisons(project_id, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS measurement_comparisons_no_update
+            BEFORE UPDATE ON measurement_comparisons
+            BEGIN
+                SELECT RAISE(ABORT, 'measurement comparisons are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS measurement_comparisons_no_delete
+            BEFORE DELETE ON measurement_comparisons
+            BEGIN
+                SELECT RAISE(ABORT, 'measurement comparisons are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS measurement_comparisons_no_replace
+            BEFORE INSERT ON measurement_comparisons
+            WHEN EXISTS (SELECT 1 FROM measurement_comparisons WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'measurement comparisons are append-only');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

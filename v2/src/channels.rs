@@ -90,6 +90,9 @@ pub enum TelegramCommand {
     Receipt {
         run_id: String,
     },
+    Scorecard {
+        project_id: Option<String>,
+    },
     Logs {
         project_id: String,
     },
@@ -133,6 +136,9 @@ impl TelegramCommand {
             "/receipt" if tokens.len() >= 2 => Self::Receipt {
                 run_id: tokens[1].to_string(),
             },
+            "/scorecard" | "/metrics" => Self::Scorecard {
+                project_id: tokens.get(1).map(|s| (*s).to_string()),
+            },
             "/logs" if tokens.len() >= 2 => Self::Logs {
                 project_id: tokens[1].to_string(),
             },
@@ -158,6 +164,7 @@ impl TelegramCommand {
             Self::Goal { .. } => "/goal",
             Self::Runs { .. } => "/runs",
             Self::Receipt { .. } => "/receipt",
+            Self::Scorecard { .. } => "/scorecard",
             Self::Logs { .. } => "/logs",
             Self::Assign { .. } => "/assign",
             Self::Handover { .. } => "/handover",
@@ -174,6 +181,7 @@ impl TelegramCommand {
             | Self::Runs { project_id }
             | Self::Logs { project_id }
             | Self::Assign { project_id, .. } => Some(project_id.as_str()),
+            Self::Scorecard { project_id } => project_id.as_deref(),
             _ => None,
         }
     }
@@ -383,6 +391,23 @@ impl Ledger {
                     "ask_user",
                 ),
             },
+            TelegramCommand::Scorecard { project_id } => {
+                match self.build_metrics_scorecard(project_id.as_deref(), None) {
+                    Ok(sc) => (
+                        sc.project_id.clone(),
+                        format!("[성적표]\n{}", sc.summary_ko),
+                        "processed",
+                    ),
+                    Err(_) => (
+                        None,
+                        format!(
+                            "프로젝트 `{}`를 찾을 수 없습니다.",
+                            project_id.as_deref().unwrap_or("")
+                        ),
+                        "ask_user",
+                    ),
+                }
+            }
             TelegramCommand::Logs { project_id } => match self.get_project(project_id)? {
                 Some(project) => {
                     let events = self.list_events(None, 20)?;
@@ -2087,6 +2112,28 @@ mod tests {
             .unwrap();
         assert!(sum.outbox.body_text.contains("① "));
         assert!(sum.outbox.body_text.contains("③ "));
+
+        // /scorecard and /metrics return the core-verified scorecard summary (D-039).
+        assert_eq!(
+            TelegramCommand::parse("/scorecard"),
+            TelegramCommand::Scorecard { project_id: None }
+        );
+        assert_eq!(
+            TelegramCommand::parse("/metrics scout-alpha"),
+            TelegramCommand::Scorecard {
+                project_id: Some("scout-alpha".into())
+            }
+        );
+        let sc_msg = ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "777001".into(),
+                origin_message_id: "803".into(),
+                actor: "@commander".into(),
+                text: "/scorecard scout-alpha".into(),
+            })
+            .unwrap();
+        assert!(sc_msg.outbox.body_text.contains("[성적표]"));
+        assert!(sc_msg.outbox.body_text.contains("① 성적"));
 
         // Proactive run receipt notification starts pending_approval and deduplicates.
         let queued = ledger

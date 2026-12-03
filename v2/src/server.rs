@@ -222,6 +222,16 @@ fn default_scope() -> String {
     "global".to_string()
 }
 
+fn query_param(query: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&prefix))
+        .map(attachments::percent_decode)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn default_actor() -> String {
     "operator".to_string()
 }
@@ -966,14 +976,56 @@ fn dispatch_api(
             ))
         }
         ("GET", ["api", "v1", "projects", project_id, "worker-context"]) => {
-            let task_id = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("task_id="))
-                .map(attachments::percent_decode)
-                .filter(|s| !s.trim().is_empty());
+            let task_id = query_param(query, "task_id");
             let packet =
                 ledger.build_worker_reinjection_packet(project_id, task_id.as_deref(), None)?;
             Ok(HttpResponse::json(200, &json!(packet)))
+        }
+        ("GET", ["api", "v1", "metrics", "scorecard"]) => {
+            let project_id = query_param(query, "project_id");
+            let days = match query_param(query, "days") {
+                Some(raw) => Some(raw.parse::<u32>().map_err(|_| {
+                    CoreError::InvalidState(format!("invalid days query parameter: {raw}"))
+                })?),
+                None => None,
+            };
+            let scorecard = ledger.build_metrics_scorecard(project_id.as_deref(), days)?;
+            Ok(HttpResponse::json(200, &json!(scorecard)))
+        }
+        ("GET", ["api", "v1", "metrics", "compare"]) => {
+            let baseline = query_param(query, "baseline_run_id").ok_or_else(|| {
+                CoreError::InvalidState("baseline_run_id query parameter is required".to_string())
+            })?;
+            let candidate = query_param(query, "candidate_run_id").ok_or_else(|| {
+                CoreError::InvalidState("candidate_run_id query parameter is required".to_string())
+            })?;
+            let label = query_param(query, "label");
+            let report = ledger.compare_runs(&baseline, &candidate, label.as_deref())?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("GET", ["api", "v1", "metrics", "comparisons"]) => {
+            let project_id = query_param(query, "project_id");
+            let summary = ledger.list_measurement_comparisons(project_id.as_deref())?;
+            Ok(HttpResponse::json(200, &json!(summary)))
+        }
+        ("POST", ["api", "v1", "metrics", "comparisons"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                baseline_run_id: String,
+                candidate_run_id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let recorded = ledger.record_measurement_comparison(
+                &parsed.baseline_run_id,
+                &parsed.candidate_run_id,
+                parsed.label.as_deref(),
+                &parsed.actor,
+            )?;
+            Ok(HttpResponse::json(201, &json!(recorded)))
         }
         ("POST", ["api", "v1", "projects", project_id, "worker-guide"]) => {
             #[derive(Deserialize)]
@@ -2500,5 +2552,42 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("이전 동작 유지"));
+
+        // 6. D-039 metrics scorecard & comparisons endpoints enforce auth and reflect the reverted run.
+        let unauth_sc = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/metrics/scorecard", None, &[]),
+            token,
+        );
+        assert_eq!(unauth_sc.status, 401);
+        let sc_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/metrics/scorecard?project_id=p-rev",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(sc_resp.status, 200);
+        let sc_json: Value = serde_json::from_slice(&sc_resp.body).unwrap();
+        assert_eq!(sc_json["overall"]["run_count"].as_u64(), Some(1));
+        assert_eq!(sc_json["overall"]["reverted_count"].as_u64(), Some(1));
+        assert!(sc_json["summary_ko"].as_str().unwrap().contains("① 성적"));
+
+        let cmp_list = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/metrics/comparisons?project_id=p-rev",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(cmp_list.status, 200);
+        let cmp_json: Value = serde_json::from_slice(&cmp_list.body).unwrap();
+        assert_eq!(cmp_json["total_pairs"].as_u64(), Some(0));
     }
 }

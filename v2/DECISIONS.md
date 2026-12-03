@@ -666,5 +666,74 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - `cargo fmt --check`: 통과.
      - `cargo clippy --locked --all-targets -- -D warnings`: 통과(경고 0).
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
+   - **배포 완료(2026-12-03, 대표 승인)**: `65fbfab`를 `origin/main`에 푸시하고, DB·exe 백업 후 운영 exe 교체·재시작(8787 서버·텔레그램 봇) 및 실시간 API(`/api/v1/projects/{id}/worker-context`, 14개 중 2개 프로젝트 6건) 확인을 마쳤다.
+
+## D-039 측정: 지침·재주입 전후 비교와 원장 성적표·반려 추이 (2026-12-03, 작업 방식 층 남은 일 6번)
+
+상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. `WORKCRAFT_LAYER.md` 4절 6번 "측정: 같은 과제를 지침 전후로 비교, 이후 장부로 반려·결함 추이 확인"의 구현이다. 기존 테이블은 고치지 않았고 새 외부 라이브러리도 넣지 않았다.
+
+배경: D-029~D-038로 프로젝트 지침·공통 지침·약화 감지·독립 검수·3줄 영수증·되돌리기·기억 재주입이 모두 들어갔지만, 이것들이 실제로 결과 품질을 높였는지·반려와 결함이 줄고 있는지 숫자로 보여 주는 장치가 없다(`WORKCRAFT_LAYER.md` 2절: D-030 10항의 1쌍뿐, `REFERENCE_CANDIDATES.md`: 외부 도구들도 "절차 표시 횟수"만 셀 뿐 결과 품질은 재지 않음). 7번 자기 발전으로 넘어가기 전에, 코어가 검증한 객관 증거만으로 성적표와 전후 비교를 계산하는 측정 층을 둔다.
+
+1. **원장 성적표 · 반려·결함 추이 (`src/metrics.rs`, 기존 테이블 읽기 전용 집계)**:
+   - 입력: 선택적 `project_id`, 선택적 기간 `days`(기본 전체).
+   - **전체 품질 지표(워커 자기 보고 배제, 코어 증거만 집계)**:
+     - 총 Run 수, 검증 통과율(검증 통과·병합 대기·병합 완료·되돌림 이력 포함), 실패·차단율.
+     - 독립 검수(`run_independent_reviews`): `pass`·`fail`·`needs_human`·`unavailable` 건수와 통과율.
+     - 테스트·검사 약화 감지(`run_check_weakenings`): 약화가 발견된 Run 수와 비율.
+     - 병합 및 되돌림(`merge_queue`, `merge_reverts`): 병합 완료 수, 되돌림 수와 되돌림 비율.
+   - **반려·개입·결함 추이(`interventions`)**:
+     - 종류별(`rejection`·`human_intervention`·`defect`) 건수.
+     - 일별 추이 버킷(날짜별 건수)과 최근 7일 vs 직전 7일 비교(`improving` / `worsening` / `steady` / `insufficient_data`).
+     - 반복 문제 TOP(`issue_key`별 횟수, 2회 이상은 `machine_check_candidate` 표시 — 7번 자기 발전의 직접 입력).
+   - **조건별 코호트 성적표(지침·재주입 전후 비교)**:
+     - 각 Run의 `events`(`worker_project_guide_supplied`, `worker_common_guide_supplied`, `worker_context_reinjected`)로 자동 분류:
+       - 지침 없음 vs 지침 있음(프로젝트 지침 / 공통 지침 / 둘 다)
+       - 재주입 꺼짐 vs 재주입 켜짐
+     - 그룹별 Run 수, 검증 통과율, 독립 검수 통과율, 약화 발견율, 되돌림 수, 반려 건수를 나란히 계산한다.
+     - **표본 부족 가드**: 비교할 두 그룹 모두 최소 **5건 이상**일 때만 우열 경향을 표시하며, 5건 미만이면 `sample_sufficient: false`와 `"표본 부족(그룹당 최소 5건 필요) — 효과 판단 보류"`를 명시해 1~2쌍으로 성급히 단정하지 않게 한다(D-030 10항 원칙).
+   - **대표용 한국어 요약(`summary_ko`)**: 3~5줄로 전체 성적, 반려 추세, 반복 문제 1위, 전후 비교 표본 상태를 요약한다.
+
+2. **같은 과제 전후 비교(A/B 대조 채점·기록)**:
+   - **Run 단위 실험 스위치(`WorkerRunRequest`·CLI `worker execute`)**:
+     - 기존 `independent_review: bool`(D-036)과 같은 방식으로 `include_project_guide`(기본 켜짐), `include_common_guide`(기본 켜짐), `include_reinjection`(기본 `V2_MEMORY_REINJECT` 환경변수)을 추가하고, CLI에 `--no-project-guide`, `--no-common-guide`, `--no-reinject` 옵션을 둔다.
+     - 원장에 등록된 운영 지침·기억을 지우거나 덮어쓰지 않고도, 같은 과제에 대해 OFF vs ON 두 Run을 안전하게 대조할 수 있다.
+   - **객관 증거 5단계 비교(`Ledger::compare_runs`)**:
+     - 같은 프로젝트의 서로 다른 두 Run(`baseline_run_id`, `candidate_run_id`)을 받아 아래 5가지 객관 증거만 순서대로 비교한다(워커 요약 길이나 말투는 점수에 넣지 않는다):
+       1. 코어 검증 통과 여부(통과 > 실패·차단)
+       2. 병합 뒤 되돌림 여부(되돌림 없음 > 되돌림 있음)
+       3. 독립 검수 판정(`pass` > `needs_human` > `fail`, 막는 지적 건수 적을수록 우수)
+       4. 테스트·검사 약화 발견 건수(적을수록 우수)
+       5. 해당 Run에 연결된 반려·결함 건수(적을수록 우수)
+     - 종합 판정: `candidate_better` / `baseline_better` / `tie` / `inconclusive`(두 Run 모두 미완료 등) + 조건 차이(지침 SHA·재주입 유무·모델) + 비개발자용 한국어 요약(`summary_ko`).
+   - **추가 전용 테이블 `measurement_comparisons`**(기존 테이블 무변경, `BEFORE UPDATE`/`BEFORE DELETE` 트리거로 수정·삭제 차단):
+     - 비교 결과(`id`, `project_id`, `label`, `baseline_run_id`, `candidate_run_id`, `verdict`, `dimensions_json`, `summary_ko`, `actor`, `created_at`)를 영구 저장하고 `measurement_comparison_recorded` 이벤트를 남긴다.
+     - 누적 비교 목록 조회 시 총 쌍 수와 `candidate_better`·`baseline_better`·`tie`·`inconclusive` 집계를 함께 돌려준다.
+
+3. **진입점(CLI · API · 텔레그램)**:
+   - CLI:
+     - `metrics scorecard [--project-id <id>] [--days <N>]`
+     - `metrics compare --baseline-run <id> --candidate-run <id> [--label <실험명>] [--record --actor <행위자>]`
+     - `metrics comparisons [--project-id <id>]`
+     - `worker execute ... [--no-project-guide] [--no-common-guide] [--no-reinject]`
+   - API(기존 로컬 자동 인증·Bearer 인증 적용):
+     - `GET /api/v1/metrics/scorecard` (`?project_id=...&days=...`)
+     - `GET /api/v1/metrics/compare` (`?baseline_run_id=...&candidate_run_id=...&label=...`)
+     - `GET /api/v1/metrics/comparisons` (`?project_id=...`)
+     - `POST /api/v1/metrics/comparisons` (비교 기록 저장)
+   - 텔레그램(읽기 전용): `/scorecard` (별칭 `/metrics`) 명령으로 3~5줄 한글 성적표·반려 추이를 돌려준다(기존 승인 게이트 유지).
+
+4. **바뀌지 않는 것**: 기존 테이블·컬럼, 원탁회의·워커 격리·허용 경로·검증 명령(D-027~D-030), 약화 감지(D-031), 독립 검수(D-036), 3줄 영수증·되돌리기(D-037), 기억 재주입(D-038). 자동 규칙 수정이나 모델 자동 교체는 하지 않는다(7번 이후 범위).
+
+5. **구현 및 검증 결과**:
+   - 코드: `v2/src/core.rs`(추가 전용 `measurement_comparisons` 테이블·트리거), `v2/src/metrics.rs`(성적표·코호트 비교·5건 표본 가드·7일 반려 추이·반복 `issue_key` 집계·5단계 객관 1:1 비교·기록·조회), `v2/src/worker.rs`(Run 단위 실험 끄기 스위치 `include_project_guide`·`include_common_guide`·`include_reinjection`), `v2/src/cli.rs`(`metrics scorecard|compare|comparisons`, `worker execute --no-project-guide --no-common-guide --no-reinject`), `v2/src/server.rs`(4개 측정 API), `v2/src/channels.rs`(텔레그램 `/scorecard`·`/metrics`), `v2/src/main.rs`(모듈 등록).
+   - 검증(임시 git 저장소·인메모리/임시 원장만 사용):
+     - `cargo test --locked`: **321 passed, 0 failed** (신규 5건: 빈 원장 성적표, 코호트·5건 표본 가드·7일 반려 추이, 5단계 1:1 비교·추가 전용 트리거, 타임스탬프 파싱, Run 단위 실험 끄기 스위치 + 서버 API·텔레그램 `/scorecard` 통합 검증 추가).
+     - `cargo fmt --check`: 통과.
+     - `cargo clippy --locked --all-targets -- -D warnings`: 통과(경고 0).
+   - **운영 원장 임시 사본 기준 실측(2026-12-03, 원본 미접촉)**:
+     - 전체 Run 4건(검증 통과 4건 100.0%, 독립 검수 0/0, 약화 0건, 합병 1건, 되돌림 0건).
+     - 반려·개입·결함 총 20건(반려 0·개입 6·결함 14), 7일 추세 `insufficient_data`(최근 7일 20건 / 직전 7일 0건), 2회 이상 반복 후보 3건(`worker.instruction_files_leak` 3회, `ledger.base_branch_missing` 2회, `worker.shell_command_refused` 2회).
+     - 지침·재주입 코호트: 지침 없음 4건 vs 있음 0건, 재주입 없음 4건 vs 있음 0건 → 표본 부족(그룹당 최소 5건 필요)으로 효과 판단 보류.
+   - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
 
 

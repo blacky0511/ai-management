@@ -9,6 +9,7 @@ mod isolation;
 mod limits;
 mod memory;
 mod merge;
+mod metrics;
 mod probe;
 mod project_admin;
 mod providers;

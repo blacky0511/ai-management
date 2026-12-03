@@ -108,6 +108,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: InterventionCommand,
     },
+    /// Workcraft measurement: ledger scorecard, intervention trends, and A/B Run comparisons (D-039).
+    Metrics {
+        #[command(subcommand)]
+        command: MetricsCommand,
+    },
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -432,6 +437,15 @@ pub struct WorkerExecuteArgs {
     pub keep_worktree: bool,
     #[arg(long, default_value_t = false)]
     pub enqueue_merge: bool,
+    /// Disable the project Worker guide for this Run only (A/B measurement, D-039).
+    #[arg(long, default_value_t = false)]
+    pub no_project_guide: bool,
+    /// Disable the common Worker guide for this Run only (A/B measurement, D-039).
+    #[arg(long, default_value_t = false)]
+    pub no_common_guide: bool,
+    /// Disable verified memory/rejection/handover reinjection for this Run only (D-039).
+    #[arg(long, default_value_t = false)]
+    pub no_reinject: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -840,6 +854,39 @@ pub enum InterventionCommand {
     Summary(OptionalProjectIdArgs),
 }
 
+#[derive(Debug, Subcommand)]
+pub enum MetricsCommand {
+    /// Core-verified scorecard, guide/reinjection cohort comparison, and intervention trend (D-039).
+    Scorecard(MetricsScorecardArgs),
+    /// Compare two Runs in the same project by objective core-verified outcomes (D-039).
+    Compare(MetricsCompareArgs),
+    /// List recorded A/B Run comparisons with win/loss/tie totals (D-039).
+    Comparisons(OptionalProjectIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MetricsScorecardArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long)]
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct MetricsCompareArgs {
+    #[arg(long)]
+    pub baseline_run: String,
+    #[arg(long)]
+    pub candidate_run: String,
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Persist the comparison into append-only `measurement_comparisons`.
+    #[arg(long, default_value_t = false)]
+    pub record: bool,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
 #[derive(Debug, Args)]
 pub struct InterventionRecordArgs {
     #[arg(long)]
@@ -1112,6 +1159,15 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                 req.cargo_target_dir = args.cargo_target_dir;
                 req.cleanup_worktree = !args.keep_worktree;
                 req.enqueue_merge_queue = args.enqueue_merge;
+                if args.no_project_guide {
+                    req.include_project_guide = false;
+                }
+                if args.no_common_guide {
+                    req.include_common_guide = false;
+                }
+                if args.no_reinject {
+                    req.include_reinjection = false;
+                }
                 let report = match args.executor {
                     WorkerExecutorArg::Deterministic => {
                         execute_single_worker_run(&mut ledger, &req, &ProviderContractTestWorker)?
@@ -1531,6 +1587,32 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
             InterventionCommand::Summary(args) => {
                 print_json(&ledger.summarize_interventions(args.project_id.as_deref())?)?;
+            }
+        },
+        Commands::Metrics { command } => match command {
+            MetricsCommand::Scorecard(args) => {
+                print_json(
+                    &ledger.build_metrics_scorecard(args.project_id.as_deref(), args.days)?,
+                )?;
+            }
+            MetricsCommand::Compare(args) => {
+                if args.record {
+                    print_json(&ledger.record_measurement_comparison(
+                        &args.baseline_run,
+                        &args.candidate_run,
+                        args.label.as_deref(),
+                        &args.actor,
+                    )?)?;
+                } else {
+                    print_json(&ledger.compare_runs(
+                        &args.baseline_run,
+                        &args.candidate_run,
+                        args.label.as_deref(),
+                    )?)?;
+                }
+            }
+            MetricsCommand::Comparisons(args) => {
+                print_json(&ledger.list_measurement_comparisons(args.project_id.as_deref())?)?;
             }
         },
         Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),

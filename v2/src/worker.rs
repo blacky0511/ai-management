@@ -39,6 +39,11 @@ pub struct WorkerRunRequest {
     /// Ask a reviewer of another model family to review the verified result (D-036). On by
     /// default; `V2_INDEPENDENT_REVIEW=0` switches the step off for the whole process.
     pub independent_review: bool,
+    /// Per-run measurement toggles (D-039): on by default so A/B comparisons can disable
+    /// guides or reinjection for a single Run without altering ledger settings.
+    pub include_project_guide: bool,
+    pub include_common_guide: bool,
+    pub include_reinjection: bool,
 }
 
 impl WorkerRunRequest {
@@ -56,6 +61,9 @@ impl WorkerRunRequest {
             enqueue_merge_queue: false,
             cargo_target_dir: None,
             independent_review: true,
+            include_project_guide: true,
+            include_common_guide: true,
+            include_reinjection: crate::reinject::reinject_enabled_from_env(),
         }
     }
 }
@@ -802,8 +810,16 @@ fn execute_run_with_gate_and_review(
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
     let worker_settings = ledger.get_project_worker_settings(&project.id)?;
-    let project_guide = ledger.get_project_worker_guide(&project.id)?;
-    let common_guide = ledger.get_worker_common_guide()?;
+    let project_guide = if request.include_project_guide {
+        ledger.get_project_worker_guide(&project.id)?
+    } else {
+        None
+    };
+    let common_guide = if request.include_common_guide {
+        ledger.get_worker_common_guide()?
+    } else {
+        None
+    };
     let allowed_paths: Vec<String> = worker_settings
         .as_ref()
         .map(|settings| settings.allowed_paths.clone())
@@ -911,18 +927,19 @@ fn execute_run_with_gate_and_review(
         ));
     }
 
-    let reinjection_packet = if crate::reinject::reinject_enabled_from_env() {
-        ledger
-            .build_worker_reinjection_packet(
-                &project.id,
-                Some(&task.id),
-                run.parent_run_id.as_deref(),
-            )
-            .ok()
-            .filter(|pkt| !pkt.is_empty())
-    } else {
-        None
-    };
+    let reinjection_packet =
+        if request.include_reinjection && crate::reinject::reinject_enabled_from_env() {
+            ledger
+                .build_worker_reinjection_packet(
+                    &project.id,
+                    Some(&task.id),
+                    run.parent_run_id.as_deref(),
+                )
+                .ok()
+                .filter(|pkt| !pkt.is_empty())
+        } else {
+            None
+        };
 
     let exec_context = WorkerExecutionContext {
         project_id: project.id.clone(),
@@ -5678,5 +5695,94 @@ mod tests {
             .expect("worker_context_reinjected event");
         assert!(ev.payload_json.contains("\"item_count\":2"));
         assert!(!ev.payload_json.contains("부동소수점 오차"));
+    }
+
+    #[test]
+    fn per_run_measurement_switches_disable_guides_and_reinjection_without_changing_ledger() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Seen {
+            project_guide: Option<String>,
+            common_guide: Option<String>,
+            reinjected_context: Option<String>,
+        }
+        struct InspectWorker {
+            seen: Arc<Mutex<Seen>>,
+        }
+        impl WorkerExecutor for InspectWorker {
+            fn execute(
+                &self,
+                worktree_dir: &Path,
+                context: &WorkerExecutionContext,
+            ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+                let mut g = self.seen.lock().unwrap();
+                g.project_guide = context.project_guide.clone();
+                g.common_guide = context.common_guide.clone();
+                g.reinjected_context = context.reinjected_context.clone();
+                fs::write(worktree_dir.join("app.py"), "VALUE = 3\n").unwrap();
+                Ok(WorkerExecutionOutput {
+                    summary: "updated app.py".to_string(),
+                })
+            }
+        }
+
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["app.py".to_string()],
+                &[vec!["git".to_string(), "--version".to_string()]],
+                "ceo",
+            )
+            .unwrap();
+        ledger
+            .set_project_worker_guide(&project_id, "project rule A", "ceo")
+            .unwrap();
+        ledger
+            .set_worker_common_guide("common rule B", "ceo")
+            .unwrap();
+        ledger
+            .remember_explicit(crate::memory::ExplicitMemoryInput {
+                source_message: "기억해".into(),
+                content: "항상 정수 연산 사용".into(),
+                scope: "project".into(),
+                project_id: Some(project_id.clone()),
+                actor: "ceo".into(),
+                expires_at: None,
+            })
+            .unwrap();
+
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let worker = InspectWorker {
+            seen: Arc::clone(&seen),
+        };
+        let mut req = WorkerRunRequest::for_task(&task_id);
+        req.independent_review = false;
+        req.include_project_guide = false;
+        req.include_common_guide = false;
+        req.include_reinjection = false;
+        let report =
+            execute_single_worker_run_with_gate(&mut ledger, &req, &worker, &PassingTestGate)
+                .expect("run");
+
+        let g = seen.lock().unwrap();
+        assert!(g.project_guide.is_none());
+        assert!(g.common_guide.is_none());
+        assert!(g.reinjected_context.is_none());
+        let events = ledger.list_events(Some(&report.run.id), 50).unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e.event_type.as_str(),
+            "worker_project_guide_supplied"
+                | "worker_common_guide_supplied"
+                | "worker_context_reinjected"
+        )));
+        // Ledger settings remain intact!
+        assert!(ledger
+            .get_project_worker_guide(&project_id)
+            .unwrap()
+            .is_some());
+        assert!(ledger.get_worker_common_guide().unwrap().is_some());
     }
 }
