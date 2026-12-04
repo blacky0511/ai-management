@@ -184,10 +184,18 @@ fn collect_app_server_child(
         if let Some(status) = child.try_wait().map_err(|_| ProviderError::ProviderError)? {
             break status;
         }
+        if crate::autopilot::is_current_task_cancelled() {
+            crate::autopilot::kill_child_tree(&mut child);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(ProviderError::ProviderError);
+        }
         if started.elapsed() >= timeout {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait().map_err(|_| ProviderError::ProviderError)?;
+            if let Some(status) = crate::autopilot::kill_child_tree(&mut child) {
+                break status;
+            }
+            return Err(ProviderError::Timeout);
         }
         thread::sleep(Duration::from_millis(10));
     };

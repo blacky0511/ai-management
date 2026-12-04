@@ -1316,6 +1316,19 @@ fn dispatch_api(
             }
             Ok(HttpResponse::json(200, &json!({ "autopilot": "queued" })))
         }
+        ("POST", ["api", "v1", "tasks", task_id, "cancel"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                reason: Option<String>,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let outcome = autopilot::cancel_task(ledger, task_id, parsed.reason.as_deref())?;
+            Ok(HttpResponse::json(200, &json!(outcome)))
+        }
         ("GET", ["api", "v1", "autopilot"]) => {
             let mut out = json!(autopilot::status());
             out["auto_merge"] = json!(autopilot::auto_merge_from_env());

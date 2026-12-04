@@ -196,17 +196,21 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                if crate::autopilot::is_current_task_cancelled() {
+                    crate::autopilot::kill_child_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(ProviderError::ProviderError);
+                }
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::autopilot::kill_child_tree(&mut child);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::autopilot::kill_child_tree(&mut child);
                 break None;
             }
         }

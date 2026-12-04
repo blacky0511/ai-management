@@ -2656,6 +2656,37 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after failure update")))
     }
 
+    pub fn cancel_run(&mut self, run_id: &str, reason: &str) -> CoreResult<RunRecord> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        if matches!(
+            run.state.as_str(),
+            "merged" | "reverted" | "completed" | "cancelled" | "failed" | "blocked"
+        ) {
+            return Ok(run);
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE runs SET state = 'cancelled', policy_state = 'auto_allowed', updated_at = ? WHERE id = ?",
+            params![timestamp, run.id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            &run.id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "run_cancelled",
+            &run.employee_id,
+            json!({ "state": "cancelled", "policy_state": "auto_allowed", "reason": reason }),
+        )?;
+        tx.commit()?;
+        self.get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after cancel update")))
+    }
+
     #[allow(dead_code)]
     pub fn mark_run_ready_for_human_merge(&mut self, run_id: &str) -> CoreResult<RunRecord> {
         let run = self

@@ -2726,6 +2726,8 @@
         return "직원 작업을 시작하지 못했습니다.";
       case "restart":
         return "서버가 다시 켜지면서 진행 중이던 일이 멈췄습니다. 다시 보내 주세요.";
+      case "cancelled":
+        return "대표님이 작업을 취소했습니다. 원본 프로젝트 코드는 변경되지 않았습니다.";
       default:
         return "자동 진행 중 오류로 멈췄습니다.";
     }
@@ -2787,9 +2789,12 @@
       }
       if (!l) return;
       if (l.event_type === "autopilot_stopped") {
+        // 서버 재시작·취소 등으로 멈춘 작업은 run 상태가 잠시 남아 있더라도 더 이상 "진행 중"으로 묶어 두지 않는다.
+        if (j.status === "working") j.status = "waiting";
         j.stuck = true;
         j.autoStop = d;
-        j.stageLabel = "막힘";
+        j.cancelled = d.stage === "cancelled" || j.runState === "cancelled";
+        j.stageLabel = j.cancelled ? "취소됨" : "막힘";
       } else if (l.event_type === "autopilot_finished" && d.merge) {
         if (j.runState === "reverted") {
           j.stuck = false;
@@ -4758,6 +4763,7 @@
       if (acked) return "완료";
       return j.runState === "ready_for_human_merge" ? "병합 승인 필요" : "결과 확인 필요";
     }
+    if (j.cancelled || j.runState === "cancelled") return "취소됨";
     if (j.stuck) return acked ? "중단 · 확인함" : "막힘 · 결정 필요";
     return "시작 전";
   }
@@ -5401,6 +5407,18 @@
     const chief = esc(stName(ST_CHIEF));
     const out = [];
     const m = j.merge && j.merge.status === "needs_ceo" ? j.merge : null;
+    const bucket = stBucket(j);
+    const canCancel =
+      !j.demo &&
+      !j.cancelled &&
+      j.runState !== "cancelled" &&
+      j.runState !== "merged" &&
+      j.runState !== "reverted" &&
+      (!j.merge || j.merge.status !== "merged") &&
+      (j.status === "working" || j.autoStage === "queued" || bucket === "given" || bucket === "working" || bucket === "approval");
+    if (canCancel) {
+      out.push(`<button type="button" class="btn btn-danger" data-st="cancel-task" data-job="${esc(j.id)}">작업 취소</button>`);
+    }
     if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
     }
@@ -5408,7 +5426,8 @@
       out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
     }
     if (m || (j.autoStop && j.runId)) {
-      out.push(`<button type="button" class="btn ${m && ["conflict", "branch_moved"].includes(m.kind) ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
+      const highlightRedo = Boolean(j.autoStop || (m && ["conflict", "branch_moved"].includes(m.kind)));
+      out.push(`<button type="button" class="btn ${highlightRedo ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
     } else if (j.autoStop) {
       out.push(`<button type="button" class="btn btn-brass" data-st="resend" data-job="${esc(j.id)}">${chief}에게 다시 보내기</button>`);
     }
@@ -7366,7 +7385,7 @@
       }
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert") {
+    } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
       stAutoAction(act, t);
     }
   });
@@ -7460,6 +7479,22 @@
           await stLoadModalExtra(j);
           return;
         }
+      } else if (act === "cancel-task") {
+        const confirmMsg =
+          j.status === "working"
+            ? "진행 중인 이 작업을 취소할까요?\n실행 중인 AI 작업이 즉시 중단되고 임시 작업 폴더만 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)"
+            : "이 작업을 취소할까요?\n합병되지 않고 취소 처리되며 임시 작업 폴더·브랜치도 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)";
+        if (!window.confirm(confirmMsg)) {
+          btn.disabled = false;
+          return;
+        }
+        await api(`/api/v1/tasks/${stEnc(j.id)}/cancel`, {
+          method: "POST",
+          body: JSON.stringify({ reason: "대표님이 작업을 취소했습니다." }),
+        });
+        st.acked.add(j.id);
+        stSaveAcked(j.id, true);
+        showToast("작업을 취소했습니다. (원본 코드 변경 없음)");
       } else if (act === "resend") {
         await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
         showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);

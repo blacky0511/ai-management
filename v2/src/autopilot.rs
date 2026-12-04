@@ -20,7 +20,7 @@
 //! are automatically resumed (up to `MAX_AUTO_RESUME_ATTEMPTS` = 2 times) unless disabled via
 //! `V2_AUTOPILOT_AUTO_RESUME=off`.
 
-use crate::core::{append_event, EmployeeRecord, Ledger, TaskInput};
+use crate::core::{append_event, EmployeeRecord, Ledger, RunRecord, TaskInput};
 use crate::council::{run_dynamic_live_council, CouncilDecision};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
@@ -29,8 +29,10 @@ use crate::worker::{execute_single_worker_run, ProviderWorkerExecutor, WorkerRun
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const ACTOR: &str = "v2-autopilot";
@@ -387,8 +389,16 @@ pub fn run_job(
             )?;
             let step = match steps.council(ledger, task_id) {
                 Ok(step) => step,
-                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+                Err(err) => {
+                    if is_task_cancelled(task_id) {
+                        return Ok(EVENT_STOPPED);
+                    }
+                    return stop(ledger, task_id, project_id, "council", err.to_string());
+                }
             };
+            if is_task_cancelled(task_id) {
+                return Ok(EVENT_STOPPED);
+            }
             record(
                 ledger,
                 task_id,
@@ -461,16 +471,38 @@ pub fn run_job(
         }),
     )?;
 
+    if is_task_cancelled(task_id) {
+        return Ok(EVENT_STOPPED);
+    }
     // 3. The employee works, once one of their parallel slots is free.
     on_stage("waiting", Some(&employee.id));
     let slot = SlotGuard::take(slots, &employee.id);
+    if is_task_cancelled(task_id) {
+        drop(slot);
+        return Ok(EVENT_STOPPED);
+    }
     on_stage("work", Some(&employee.id));
     let outcome = steps.work(ledger, task_id, &employee, route_assignment);
     drop(slot);
+    if is_task_cancelled(task_id) {
+        for run in ledger.list_runs_for_task(task_id)? {
+            if matches!(
+                run.state.as_str(),
+                "queued" | "created" | "running" | "in_progress" | "verifying" | "ready_for_human_merge"
+            ) {
+                let _ = ledger.cancel_run(&run.id, "대표님이 작업을 취소했습니다.");
+            }
+            cleanup_run_worktree(&run);
+        }
+        return Ok(EVENT_STOPPED);
+    }
     match outcome {
         Ok(work) => {
             // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
             let merge = if work.final_state == "ready_for_human_merge" {
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
                 on_stage("merge", Some(&employee.id));
                 match steps.merge(ledger, &work.run_id) {
                     Ok(m) => json!({ "status": "merged", "merge_commit": m.merge_commit }),
@@ -654,6 +686,10 @@ impl EmployeeLimiter {
         }
     }
 
+    pub fn wake_all(&self) {
+        self.freed.notify_all();
+    }
+
     #[cfg(test)]
     fn load_of(&self, employee_id: &str) -> usize {
         self.load
@@ -669,6 +705,9 @@ impl EmployeeSlots for EmployeeLimiter {
             return;
         };
         while load.get(employee_id).copied().unwrap_or(0) >= self.per_employee {
+            if is_current_task_cancelled() {
+                break;
+            }
             load = match self.freed.wait(load) {
                 Ok(guard) => guard,
                 Err(_) => return,
@@ -711,6 +750,215 @@ struct Runner {
 }
 
 static RUNNER: OnceLock<Runner> = OnceLock::new();
+static CANCELLED_TASKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+thread_local! {
+    static CURRENT_TASK_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct CurrentTaskGuard(Option<String>);
+
+impl CurrentTaskGuard {
+    fn enter(task_id: &str) -> Self {
+        let prev = CURRENT_TASK_ID.with(|cell| cell.borrow_mut().replace(task_id.to_string()));
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentTaskGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_TASK_ID.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn cancelled_registry() -> &'static Mutex<HashSet<String>> {
+    CANCELLED_TASKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn mark_task_cancelled(task_id: &str) {
+    if let Ok(mut set) = cancelled_registry().lock() {
+        set.insert(task_id.to_string());
+    }
+}
+
+pub fn clear_task_cancelled(task_id: &str) {
+    if let Ok(mut set) = cancelled_registry().lock() {
+        set.remove(task_id);
+    }
+}
+
+pub fn is_task_cancelled(task_id: &str) -> bool {
+    cancelled_registry()
+        .lock()
+        .map(|set| set.contains(task_id))
+        .unwrap_or(false)
+}
+
+pub fn is_current_task_cancelled() -> bool {
+    CURRENT_TASK_ID.with(|cell| {
+        cell.borrow()
+            .as_deref()
+            .map(is_task_cancelled)
+            .unwrap_or(false)
+    })
+}
+
+/// Terminates a spawned CLI child process and any subprocesses it created (e.g. `.cmd` -> `node.exe` on Windows).
+pub fn kill_child_tree(child: &mut Child) -> Option<ExitStatus> {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+/// Removes an isolated worker worktree and its temporary `codex/v2-worker/*` branch without touching the main repo.
+pub fn cleanup_run_worktree(run: &RunRecord) -> bool {
+    let Ok(meta) = serde_json::from_str::<Value>(&run.workspace_metadata_json) else {
+        return false;
+    };
+    let Some(repo_root) = meta.get("repository_root").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(wt_path_str) = meta.get("worktree_path").and_then(Value::as_str) else {
+        return false;
+    };
+    let branch_name = meta.get("branch_name").and_then(Value::as_str).unwrap_or("");
+    let wt_path = Path::new(wt_path_str);
+    let safe_wt = wt_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("v2-worker-wt-"))
+        .unwrap_or(false);
+    if !safe_wt {
+        return false;
+    }
+    let existed = wt_path.exists();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "remove", "--force"])
+        .arg(wt_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if branch_name.starts_with("codex/v2-worker/") {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["branch", "-D", branch_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(wt_path);
+    existed
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CancelTaskOutcome {
+    pub cancelled: bool,
+    pub task_id: String,
+    pub was_queued: bool,
+    pub was_running: bool,
+    pub closed_runs: usize,
+    pub cleaned_worktrees: usize,
+}
+
+/// Cancels a queued, waiting, or in-progress task immediately.
+/// Any running AI CLI subprocess is terminated via `CANCELLED_TASKS`, isolated worktrees are removed,
+/// and the original project repository remains untouched.
+pub fn cancel_task(
+    ledger: &mut Ledger,
+    task_id: &str,
+    reason: Option<&str>,
+) -> CoreResult<CancelTaskOutcome> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let runs = ledger.list_runs_for_task(task_id)?;
+    if runs.iter().any(|r| r.state == "merged" || r.state == "reverted") {
+        return Err(CoreError::InvalidState(
+            "이미 합병 완료된 작업은 취소할 수 없습니다. '되돌리기' 버튼을 사용해 주세요."
+                .to_string(),
+        ));
+    }
+
+    let cancel_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("대표님이 작업을 취소했습니다.");
+
+    mark_task_cancelled(task_id);
+
+    let mut was_queued = false;
+    let mut was_running = false;
+    if let Some(runner) = RUNNER.get() {
+        if let Ok(mut board) = runner.board.lock() {
+            let before_q = board.queue.len();
+            board.queue.retain(|j| j.task_id != task_id);
+            was_queued = board.queue.len() < before_q;
+
+            let before_r = board.running.len();
+            board.running.retain(|r| r.task_id != task_id);
+            was_running = board.running.len() < before_r;
+        }
+        runner.limiter.wake_all();
+    }
+
+    let mut closed_runs = 0usize;
+    let mut cleaned_worktrees = 0usize;
+    for run in &runs {
+        if matches!(
+            run.state.as_str(),
+            "queued" | "created" | "running" | "in_progress" | "verifying" | "ready_for_human_merge"
+        ) && ledger.cancel_run(&run.id, cancel_reason).is_ok()
+        {
+            closed_runs += 1;
+        }
+        if cleanup_run_worktree(run) {
+            cleaned_worktrees += 1;
+        }
+    }
+
+    stop(
+        ledger,
+        task_id,
+        &task.project_id,
+        "cancelled",
+        cancel_reason.to_string(),
+    )?;
+    let _ = ledger.set_task_acked(task_id, true);
+
+    if !was_running {
+        clear_task_cancelled(task_id);
+    }
+
+    Ok(CancelTaskOutcome {
+        cancelled: true,
+        task_id: task_id.to_string(),
+        was_queued,
+        was_running,
+        closed_runs,
+        cleaned_worktrees,
+    })
+}
 
 fn switch_is_on(raw: &str) -> bool {
     !matches!(
@@ -818,6 +1066,48 @@ fn count_restart_stops_for_task(ledger: &Ledger, task_id: &str) -> usize {
         .count()
 }
 
+fn close_non_terminal_runs_for_task(
+    ledger: &mut Ledger,
+    task_id: &str,
+    reason: &str,
+) -> CoreResult<()> {
+    let runs = ledger.list_runs_for_task(task_id)?;
+    for run in &runs {
+        if matches!(
+            run.state.as_str(),
+            "queued" | "created" | "running" | "in_progress" | "verifying"
+        ) {
+            let _ = ledger.fail_or_block_run(&run.id, "blocked", reason);
+        }
+    }
+    Ok(())
+}
+
+fn close_orphaned_active_runs(ledger: &mut Ledger) -> CoreResult<usize> {
+    let orphan_ids: Vec<String> = {
+        let mut stmt = ledger.conn().prepare(
+            "SELECT id FROM runs
+             WHERE state IN ('queued', 'created', 'running', 'in_progress', 'verifying')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.flatten().collect()
+    };
+    let mut closed = 0usize;
+    for run_id in orphan_ids {
+        if ledger
+            .fail_or_block_run(
+                &run_id,
+                "blocked",
+                "server restarted while run was open; closed orphaned active run",
+            )
+            .is_ok()
+        {
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
 /// Examines every task left mid-flight when the previous server process stopped and returns
 /// the list of `AutopilotJob`s that should be re-queued once the runner starts.
 ///
@@ -843,6 +1133,11 @@ pub fn prepare_startup_recovery(
             .unwrap_or(false);
 
         if !auto_resume || !project_active || task.policy_state != "auto_allowed" {
+            close_non_terminal_runs_for_task(
+                ledger,
+                &task_id,
+                "server restarted while run was open; auto-resume disabled or skipped",
+            )?;
             stop(
                 ledger,
                 &task_id,
@@ -859,6 +1154,11 @@ pub fn prepare_startup_recovery(
             .max(count_restart_stops_for_task(ledger, &task_id));
 
         if prior_attempts >= MAX_AUTO_RESUME_ATTEMPTS {
+            close_non_terminal_runs_for_task(
+                ledger,
+                &task_id,
+                "server restarted while run was open; max auto-resume attempts reached",
+            )?;
             stop(
                 ledger,
                 &task_id,
@@ -891,18 +1191,11 @@ pub fn prepare_startup_recovery(
             // A worker run was already open: V2 enforces one run per task, so cleanly close
             // any non-terminal run, archive/ack the interrupted card, and spawn a fresh
             // continuation task on a clean worktree.
-            for run in &runs {
-                if matches!(
-                    run.state.as_str(),
-                    "queued" | "created" | "running" | "in_progress" | "verifying"
-                ) {
-                    let _ = ledger.fail_or_block_run(
-                        &run.id,
-                        "blocked",
-                        "server restarted mid-run; auto-resumed in continuation task",
-                    );
-                }
-            }
+            close_non_terminal_runs_for_task(
+                ledger,
+                &task_id,
+                "server restarted mid-run; auto-resumed in continuation task",
+            )?;
             let next_attempt = prior_attempts + 1;
             let short_id: String = task_id.chars().take(8).collect();
             let base_desc = strip_auto_resume_prefix(&task.description);
@@ -937,6 +1230,7 @@ pub fn prepare_startup_recovery(
             });
         }
     }
+    let _ = close_orphaned_active_runs(ledger)?;
     Ok(to_resume)
 }
 
@@ -1020,6 +1314,7 @@ fn runner_loop(db_path: &std::path::Path) {
             }
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _task_guard = CurrentTaskGuard::enter(&job.task_id);
             let mut ledger = Ledger::open(db_path)?;
             let result = run_job(
                 &mut ledger,
@@ -1029,11 +1324,13 @@ fn runner_loop(db_path: &std::path::Path) {
                 &|stage, emp| set_stage(&job.task_id, stage, emp),
             );
             if let Err(err) = &result {
-                stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
+                if !is_task_cancelled(&job.task_id) {
+                    stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
+                }
             }
             result
         }));
-        if outcome.is_err() {
+        if outcome.is_err() && !is_task_cancelled(&job.task_id) {
             if let Ok(mut ledger) = Ledger::open(db_path) {
                 stop_by_task(
                     &mut ledger,
@@ -1043,6 +1340,7 @@ fn runner_loop(db_path: &std::path::Path) {
                 );
             }
         }
+        clear_task_cancelled(&job.task_id);
         if let Ok(mut board) = runner.board.lock() {
             board.running.retain(|r| r.task_id != job.task_id);
         }
@@ -1078,6 +1376,7 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
             task.id
         )));
     }
+    clear_task_cancelled(&task.id);
     record(
         ledger,
         &task.id,
@@ -1859,5 +2158,68 @@ mod tests {
         let resumed = prepare_startup_recovery(&mut ledger, true).expect("recover");
         assert!(resumed.is_empty());
         assert!(unfinished_tasks(&ledger).expect("u").is_empty());
+    }
+
+    #[test]
+    fn cancel_task_closes_active_run_marks_stopped_and_acks() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task_id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+
+        let out = cancel_task(&mut ledger, &task_id, Some("대표님이 취소")).expect("cancel");
+        assert!(out.cancelled);
+        assert_eq!(out.closed_runs, 1);
+
+        let updated_run = ledger.get_run(&run.id).expect("get run").expect("exists");
+        assert_eq!(updated_run.state, "cancelled");
+
+        let latest = latest_by_task(&ledger).expect("latest");
+        let entry = latest.iter().find(|p| p.task_id == task_id).expect("entry");
+        assert_eq!(entry.event_type, EVENT_STOPPED);
+        assert_eq!(entry.detail["stage"], "cancelled");
+
+        let acked = ledger.list_acked_task_ids().expect("acked");
+        assert!(acked.contains(&task_id));
+    }
+
+    #[test]
+    fn startup_recovery_closes_orphaned_active_run_when_auto_resume_off() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task_id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "assign_to": "jean", "solo": false }),
+        )
+        .expect("q");
+
+        let resumed = prepare_startup_recovery(&mut ledger, false).expect("recover");
+        assert!(resumed.is_empty());
+        let updated = ledger.get_run(&run.id).expect("get").expect("exists");
+        assert_eq!(updated.state, "blocked");
     }
 }
