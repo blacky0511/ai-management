@@ -858,6 +858,10 @@ main.stage-mode {
   visibility: hidden;
   transition: opacity 0.6s ease, visibility 0s 0.6s;
 }
+/* 화면에 보이지 않는 반대편 씬(마을↔전장)의 무한 CSS 애니메이션을 일시정지해 GPU 낭비를 없앤다 */
+.st-scene:not(.is-on) * {
+  animation-play-state: paused !important;
+}
 .st-scene.is-on {
   opacity: 1;
   visibility: visible;
@@ -865,8 +869,8 @@ main.stage-mode {
 }
 .st-village { background-image: url("/sprites/bg-village.webp?v=wartable-1"); }
 .st-battle { background-image: url("/sprites/bg-battle.webp?v=seta-1"); }
-/* isolation: 말풍선·카드의 높은 z-index 가 무대 위 표지판·현황 막대를 덮지 않게 한다 */
-.st-layer { position: absolute; inset: 0; isolation: isolate; }
+/* isolation + contain: 레이아웃·스타일 경계를 가둬 전장 파티클이 전체 페이지 리플로우를 유발하지 않게 한다 */
+.st-layer { position: absolute; inset: 0; isolation: isolate; contain: layout style; }
 
 .st-battle-empty {
   position: absolute;
@@ -988,7 +992,7 @@ main.stage-mode {
   80% { opacity: 1; translate: 0 -1.4cqh; scale: 1; }
   100% { opacity: 0; translate: 0 -2.2cqh; scale: 0.92; }
 }
-.actor.in-battle .actor-sprite { filter: drop-shadow(0 0 0.5cqh rgba(255, 255, 255, 0.55)); }
+.actor.in-battle .actor-sprite { filter: none; }
 .actor:is(:hover, :focus-visible) { z-index: 6500 !important; }
 .actor:is(:hover, :focus-visible) .actor-tag-main {
   background: rgba(56, 41, 19, 0.96);
@@ -1176,11 +1180,15 @@ main.stage-mode {
   top: 0;
   width: 100px;
   will-change: transform;
-  height: 1px;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.15));
+  height: 1.2px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.92), rgba(226, 240, 255, 0.28));
   transform-origin: 0 50%;
   pointer-events: none;
   z-index: 2900;
+}
+.wire.is-taut {
+  height: 1.7px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 1), rgba(205, 238, 255, 0.62));
 }
 
 /* ---- 거인 (작업 1건 = 1마리) ---- */
@@ -1329,8 +1337,8 @@ main.stage-mode {
   background: linear-gradient(180deg, rgba(10, 18, 52, 0.68) 0%, rgba(14, 24, 58, 0.56) 55%, rgba(8, 14, 38, 0.64) 100%);
   mix-blend-mode: multiply;
 }
-.st-stage[data-tod="dusk"] .st-layer { filter: sepia(0.12) saturate(1.08); }
-.st-stage[data-tod="night"] .st-layer { filter: brightness(0.88) contrast(1.04); }
+/* .st-layer 전체에 filter를 걸면 매 프레임 전체 화면(1920x1080) GPU 후처리가 돌아 렉이 생기므로
+   이미 배경 위에 깔린 .st-tod-tint 로만 시간대 분위기를 표현한다 */
 
 /* 1) 성문 화롯불 2개: 일렁이는 불빛 + 위로 흩어지는 불씨 */
 .st-brazier {
@@ -1621,6 +1629,7 @@ main.stage-mode {
   animation: st-flash-fade 0.55s ease-out forwards;
 }
 .st-stage.is-shake .st-world { animation: st-stage-shake 0.32s ease-out; }
+.st-stage.is-shake-soft .st-world { animation: st-stage-shake-soft 0.2s ease-out; }
 @keyframes st-lightning-strike {
   0% { opacity: 0; transform: translateX(-50%) scaleY(0.15); transform-origin: 50% 0; }
   14% { opacity: 1; transform: translateX(-50%) scaleY(1); }
@@ -1639,6 +1648,11 @@ main.stage-mode {
   65% { translate: -3px 2px; }
   85% { translate: 2px -1px; }
 }
+@keyframes st-stage-shake-soft {
+  0%, 100% { translate: 0 0; }
+  30% { translate: -2px 1.2px; }
+  65% { translate: 1.8px -1px; }
+}
 
 /* 입체기동(ODM) 압축 가스 궤적 */
 .st-gas {
@@ -1646,15 +1660,98 @@ main.stage-mode {
   width: var(--sz, 2.2cqh);
   height: var(--sz, 2.2cqh);
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(245, 252, 255, 0.85) 0%, rgba(214, 236, 248, 0.32) 52%, transparent 74%);
+  background: radial-gradient(circle, rgba(245, 252, 255, 0.86) 0%, rgba(214, 236, 248, 0.32) 52%, transparent 74%);
   transform: translate(-50%, -50%) scale(0.5);
   pointer-events: none;
   z-index: 2950;
-  animation: st-gas-puff 0.56s ease-out forwards;
+  animation: st-gas-puff 0.52s ease-out forwards;
+}
+.st-gas.is-burst {
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.94) 0%, rgba(216, 242, 255, 0.48) 48%, transparent 76%);
+  animation-duration: 0.42s;
 }
 @keyframes st-gas-puff {
-  0% { opacity: 0.82; transform: translate(-50%, -50%) scale(0.45); }
-  100% { opacity: 0; transform: translate(calc(-50% + var(--dx, 0cqw)), calc(-50% + var(--dy, 0cqh))) scale(2.1); }
+  0% { opacity: 0.84; transform: translate(-50%, -50%) scale(0.45); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--dx, 0cqw)), calc(-50% + var(--dy, 0cqh))) scale(2.15); }
+}
+
+/* 고속 입체기동 만화풍 잔상(Afterimage) — filter·will-change 없이 순수 GPU 투명도만 사용해 60fps 유지 */
+.st-ghost {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 11.5cqh;
+  aspect-ratio: 4 / 3;
+  transform-origin: 50% 100%;
+  pointer-events: none;
+  z-index: 2970;
+  opacity: 0;
+}
+.st-ghost.hd {
+  height: 12.4cqh;
+  background-image: url("/sprites/cast.webp?v=salute-1");
+  background-repeat: no-repeat;
+  image-rendering: auto;
+}
+.st-ghost img {
+  display: block;
+  height: 100%;
+  width: auto;
+}
+
+/* 초승달 형태 고속 칼빛 궤적(Arc Slash) — 무거운 box-shadow 블러 대신 선명한 이중 테두리 사용 */
+.arc-slash {
+  position: absolute;
+  width: 13cqh;
+  height: 13cqh;
+  border-radius: 50%;
+  border: 0.6cqh solid transparent;
+  border-top-color: rgba(255, 255, 255, 0.96);
+  border-right-color: rgba(205, 244, 255, 0.82);
+  transform: translate(-50%, -50%) scaleX(var(--sx, 1)) rotate(var(--rot, 20deg));
+  pointer-events: none;
+  z-index: 4220;
+  animation: st-arc-slash 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes st-arc-slash {
+  0% { opacity: 1; transform: translate(-50%, -50%) scaleX(var(--sx, 1)) rotate(var(--rot, 20deg)) scale(0.45, 0.72); }
+  45% { opacity: 0.95; transform: translate(-50%, -50%) scaleX(var(--sx, 1)) rotate(var(--rot, 20deg)) scale(1.15, 1.05); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scaleX(var(--sx, 1)) rotate(var(--rot, 20deg)) scale(1.38, 1.16); }
+}
+
+/* 칼날 타격 순간 튀는 불꽃 파편 */
+.hit-spark {
+  position: absolute;
+  width: 1.8cqw;
+  height: 0.32cqh;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #fffbe0, #ffd166, rgba(255, 140, 66, 0));
+  transform: translate(-50%, -50%) rotate(var(--rot, 0deg));
+  pointer-events: none;
+  z-index: 4230;
+  animation: st-hit-spark 0.28s ease-out forwards;
+}
+@keyframes st-hit-spark {
+  0% { opacity: 1; transform: translate(-50%, -50%) rotate(var(--rot, 0deg)) scaleX(0.5); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--dx, 3cqw)), calc(-50% + var(--dy, -2cqh))) rotate(var(--rot, 0deg)) scaleX(1.35); }
+}
+
+/* 숲 나무 기둥에 갈고리가 박히는 순간의 섬광 */
+.hook-spark {
+  position: absolute;
+  width: 2.1cqh;
+  height: 2.1cqh;
+  border-radius: 50%;
+  background: radial-gradient(circle, #ffffff 0%, #ffe9a8 44%, rgba(255, 214, 102, 0) 74%);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 2960;
+  animation: st-hook-spark 0.28s ease-out forwards;
+}
+@keyframes st-hook-spark {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(0.4); }
+  40% { opacity: 0.95; transform: translate(-50%, -50%) scale(1.35); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(0.2); }
 }
 
 /* 리바이 · 미카사 초고속 회전 베기(스핀 슬래시) */
@@ -4175,24 +4272,44 @@ button, input, select, textarea, dialog { font-family: inherit; }
 
 .st-council-flow {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.35rem 0.4rem;
   margin: 0 0 0.55rem;
-  padding: 0;
+  padding: 0.1rem 0 0.35rem;
   list-style: none;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scroll-snap-type: inline proximity;
 }
 .st-cflow-step {
+  position: relative;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.24rem 0.58rem;
+  padding: 0.28rem 0.65rem;
   border-radius: 999px;
-  border: 1px solid rgba(90, 62, 40, 0.22);
+  border: 1.5px solid rgba(90, 62, 40, 0.22);
   background: #fffdf8;
+  font-family: inherit;
   font-size: 0.8rem;
   line-height: 1.3;
   color: var(--ink);
+  white-space: nowrap;
+  scroll-snap-align: start;
+}
+button.st-cflow-step {
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+button.st-cflow-step:hover {
+  border-color: var(--scout-green);
+  background: #f2f8f4;
+}
+button.st-cflow-step:focus-visible {
+  outline: 2px solid var(--scout-green);
+  outline-offset: 2px;
 }
 .st-cflow-step b { font-weight: 700; }
 .st-cflow-step span {
@@ -4208,16 +4325,46 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-cflow-need span { color: #8c4d04; }
 .st-cflow-stop { border-color: rgba(168, 42, 42, 0.44); background: #fdeeee; }
 .st-cflow-stop span { color: var(--crimson); }
+button.st-cflow-step[aria-selected="true"] {
+  border-color: var(--scout-green);
+  background: var(--scout-green);
+  color: #fff;
+}
+button.st-cflow-step[aria-selected="true"] span {
+  color: #e6f5ec;
+}
+button.st-cflow-step[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.55rem -0.32rem;
+  border-block-end: 3px solid var(--scout-green);
+  border-radius: 2px;
+}
+button.st-cflow-step.st-cflow-stop[aria-selected="true"] {
+  border-color: var(--crimson);
+  background: var(--crimson);
+}
+button.st-cflow-step.st-cflow-stop[aria-selected="true"] span {
+  color: #ffe5e5;
+}
+button.st-cflow-step.st-cflow-stop[aria-selected="true"]::after {
+  border-block-end-color: var(--crimson);
+}
 .st-cflow-step.is-active { border-color: rgba(52, 108, 128, 0.45); background: #ebf6fa; }
 .st-cflow-step.is-active span { color: #2b5d70; }
 .st-cflow-step.is-pending { border-style: dashed; opacity: 0.8; }
-.st-cflow-arrow { color: var(--ink-muted); font-size: 0.85rem; user-select: none; }
+.st-cflow-arrow { flex: none; color: var(--ink-muted); font-size: 0.85rem; user-select: none; }
 
 .st-council-lead {
   margin: 0;
   font-size: 0.94rem;
   line-height: 1.6;
   color: var(--ink);
+}
+.st-council-tip {
+  margin: 0.3rem 0 0;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
 }
 .st-council-solo-head {
   display: flex;
@@ -4233,10 +4380,14 @@ button, input, select, textarea, dialog { font-family: inherit; }
 }
 .st-council-solo-head .st-cbadge { margin-left: auto; }
 
-.st-council-list {
-  display: grid;
-  gap: 0.65rem;
+.st-council-panels {
   margin-top: 0.7rem;
+}
+.st-council-panel {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
 }
 .st-council-card {
   padding: 0.7rem 0.85rem;
@@ -4430,6 +4581,24 @@ button, input, select, textarea, dialog { font-family: inherit; }
   border-color: rgba(224, 186, 108, 0.26);
   color: #edf2ee;
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) button.st-cflow-step:hover {
+  border-color: #7ee3a2;
+  background: rgba(126, 227, 162, 0.14);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) button.st-cflow-step[aria-selected="true"] {
+  background: #2b6e49;
+  border-color: #7ee3a2;
+  color: #fff;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) button.st-cflow-step[aria-selected="true"] span {
+  color: #dcf7e6;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) button.st-cflow-step[aria-selected="true"]::after {
+  border-block-end-color: #7ee3a2;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-tip {
+  color: #9ba89f;
+}
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-ok span { color: #8be6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-warn span { color: #f2c76b; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-need span { color: #f6b365; }
@@ -4496,6 +4665,24 @@ button, input, select, textarea, dialog { font-family: inherit; }
     background: rgba(255, 255, 255, 0.06);
     border-color: rgba(224, 186, 108, 0.26);
     color: #edf2ee;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) button.st-cflow-step:hover {
+    border-color: #7ee3a2;
+    background: rgba(126, 227, 162, 0.14);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) button.st-cflow-step[aria-selected="true"] {
+    background: #2b6e49;
+    border-color: #7ee3a2;
+    color: #fff;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) button.st-cflow-step[aria-selected="true"] span {
+    color: #dcf7e6;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) button.st-cflow-step[aria-selected="true"]::after {
+    border-block-end-color: #7ee3a2;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-tip {
+    color: #9ba89f;
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-ok span { color: #8be6ae; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-warn span { color: #f2c76b; }

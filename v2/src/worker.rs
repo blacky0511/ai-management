@@ -331,11 +331,38 @@ fn bullet_list(items: &[String]) -> String {
     }
 }
 
-/// Builds the Worker prompts. The Worker receives the task itself, the Goal Version it is
-/// bound to and the approved Council decision, not only their IDs.
+const WORKER_UI_DESIGN_CRAFT_RULE: &str = "\
+UI & visual design craft rules (auto-injected for UI/design tasks):\n\
+- Avoid vertical card sprawl: when showing 2 or more similar items, stages, participants, or options, \
+do NOT stack identical cards vertically. Prefer a single-row clickable tab/step strip with ONE active \
+panel below that switches in place, defaulting to the most important final/current item.\n\
+- Progressive disclosure: keep the visible surface concise (2-3 summary lines + clear status badge) \
+and put full details, logs, or raw records inside native <details> disclosures or tabs.\n\
+- Avoid AI-slop defaults: no nested cards (cards inside cards), no decorative purple gradients/glows, \
+no emoji prefixes on every label, no unrequested visual noise.\n\
+- Match the project's existing palette, spacing, and component vocabulary; preserve light/dark mode, \
+mobile responsiveness, keyboard accessibility, and real empty/loading/error states.";
+
+const WORKER_UI_MAJOR_REDESIGN_ADDON: &str = "\n\
+- Major redesign scope: commit to a deliberate visual direction, clear typography/spacing hierarchy, \
+and craft discipline (aligned with installed design skills such as impeccable / frontend-design / unslop \
+when available), rather than assembling generic rounded SaaS cards.";
+
+/// Builds the Worker prompts without design-tier overrides (used by non-design unit tests).
+#[cfg(test)]
 pub fn build_worker_prompts(
     context: &WorkerExecutionContext,
     instruction: &str,
+) -> (String, String) {
+    build_worker_prompts_with_design(context, instruction, crate::routing::DesignTier::None)
+}
+
+/// Builds the Worker prompts, appending compact UI/design craft rules when `design_tier`
+/// indicates a standard UI or major redesign task.
+pub fn build_worker_prompts_with_design(
+    context: &WorkerExecutionContext,
+    instruction: &str,
+    design_tier: crate::routing::DesignTier,
 ) -> (String, String) {
     // The project guide (D-029) goes into the system prompt, after the core rules. The user
     // prompt is clipped to PROMPT_TOTAL_MAX_CHARS and the guide must never be cut; the ledger
@@ -389,6 +416,17 @@ pub fn build_worker_prompts(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let design_block = match design_tier {
+        crate::routing::DesignTier::StandardDesign => {
+            format!("\n\n{WORKER_UI_DESIGN_CRAFT_RULE}")
+        }
+        crate::routing::DesignTier::MajorRedesign => {
+            format!("\n\n{WORKER_UI_DESIGN_CRAFT_RULE}{WORKER_UI_MAJOR_REDESIGN_ADDON}")
+        }
+        crate::routing::DesignTier::None | crate::routing::DesignTier::MinorUiTweak => {
+            String::new()
+        }
+    };
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
@@ -397,8 +435,8 @@ pub fn build_worker_prompts(
          test, format or git commands): they are refused in this mode, and the core runs \
          formatting, build, tests and lints itself after you finish. \
          {WORKER_CHECK_WEAKENING_RULE} \
-         Return a brief summary of edits.{}{}",
-        context.employee_id, context.worktree_id, allowed, guide_block, common_block
+         Return a brief summary of edits.{}{}{}",
+        context.employee_id, context.worktree_id, allowed, guide_block, common_block, design_block
     );
     let description = if context.task_description.trim().is_empty() {
         "(no description recorded)".to_string()
@@ -480,7 +518,20 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
             )));
         }
         let timeout_seconds = self.worker_timeout_seconds.max(1);
-        let (system_prompt, user_prompt) = build_worker_prompts(context, &self.task_instruction);
+        let effective_design_tier = if self.design_tier.is_design_override() {
+            self.design_tier
+        } else {
+            crate::routing::classify_design_work(
+                &context.task_title,
+                &context.task_description,
+                &context.allowed_paths,
+            )
+        };
+        let (system_prompt, user_prompt) = build_worker_prompts_with_design(
+            context,
+            &self.task_instruction,
+            effective_design_tier,
+        );
         let frozen_packet_hash = sha256_hex(&format!("{system_prompt}\n{user_prompt}"));
         let request = ModelRequest {
             provider_id: context.provider_id.clone(),
@@ -501,36 +552,38 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
         };
 
         let response = self.provider.complete(&request);
-        let try_quota_fallback = |err_msg: &str| -> Option<Result<WorkerExecutionOutput, WorkerFailure>> {
-            if !self.allow_quota_fallback || !crate::routing::is_quota_error(err_msg) {
-                return None;
-            }
-            let (fb_prov, fb_model, fb_eff, note) = crate::routing::resolve_runtime_quota_fallback(
-                &context.provider_id,
-                &self.desired_effort,
-                self.design_tier,
-                err_msg,
-            )?;
-            let fb_adapter = crate::providers::resolve_provider_with_effort(
-                &fb_prov,
-                &fb_model,
-                Some(&fb_eff),
-            )
-            .ok()?;
-            if !fb_adapter.capability().supports_tools {
-                return None;
-            }
-            let mut fb_req = request.clone();
-            fb_req.provider_id = fb_prov.clone();
-            fb_req.model_id = fb_model.clone();
-            let fb_resp = fb_adapter.complete(&fb_req);
-            match fb_resp.status {
-                ModelResponseStatus::Succeeded => {
-                    crate::routing::clear_provider_quota_cooldown(&fb_prov);
-                    let clipped = redact_secrets_in_text(&fb_resp.text)
-                        .unwrap_or_else(|| "provider worker completed".to_string());
-                    Some(Ok(WorkerExecutionOutput {
-                        summary: format!(
+        let try_quota_fallback =
+            |err_msg: &str| -> Option<Result<WorkerExecutionOutput, WorkerFailure>> {
+                if !self.allow_quota_fallback || !crate::routing::is_quota_error(err_msg) {
+                    return None;
+                }
+                let (fb_prov, fb_model, fb_eff, note) =
+                    crate::routing::resolve_runtime_quota_fallback(
+                        &context.provider_id,
+                        &self.desired_effort,
+                        self.design_tier,
+                        err_msg,
+                    )?;
+                let fb_adapter = crate::providers::resolve_provider_with_effort(
+                    &fb_prov,
+                    &fb_model,
+                    Some(&fb_eff),
+                )
+                .ok()?;
+                if !fb_adapter.capability().supports_tools {
+                    return None;
+                }
+                let mut fb_req = request.clone();
+                fb_req.provider_id = fb_prov.clone();
+                fb_req.model_id = fb_model.clone();
+                let fb_resp = fb_adapter.complete(&fb_req);
+                match fb_resp.status {
+                    ModelResponseStatus::Succeeded => {
+                        crate::routing::clear_provider_quota_cooldown(&fb_prov);
+                        let clipped = redact_secrets_in_text(&fb_resp.text)
+                            .unwrap_or_else(|| "provider worker completed".to_string());
+                        Some(Ok(WorkerExecutionOutput {
+                            summary: format!(
                             "[{note}] provider={} model={} identity={} latency_ms={} summary={}",
                             fb_resp.provider_id,
                             fb_resp.requested_model_id,
@@ -538,22 +591,24 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                             fb_resp.latency_ms,
                             clipped
                         ),
-                    }))
-                }
-                _ => {
-                    let fb_err = fb_resp.error_message.unwrap_or_else(|| {
-                        fb_resp
-                            .error_type
-                            .map(|e| e.as_str().to_string())
-                            .unwrap_or_else(|| "fallback provider failed".to_string())
-                    });
-                    if crate::routing::is_quota_error(&fb_err) {
-                        crate::routing::mark_provider_quota_exhausted(&fb_prov, &fb_err);
+                        }))
                     }
-                    Some(Err(WorkerFailure::Blocked(format!("{note} 후에도 실패: {fb_err}"))))
+                    _ => {
+                        let fb_err = fb_resp.error_message.unwrap_or_else(|| {
+                            fb_resp
+                                .error_type
+                                .map(|e| e.as_str().to_string())
+                                .unwrap_or_else(|| "fallback provider failed".to_string())
+                        });
+                        if crate::routing::is_quota_error(&fb_err) {
+                            crate::routing::mark_provider_quota_exhausted(&fb_prov, &fb_err);
+                        }
+                        Some(Err(WorkerFailure::Blocked(format!(
+                            "{note} 후에도 실패: {fb_err}"
+                        ))))
+                    }
                 }
-            }
-        };
+            };
 
         match response.status {
             ModelResponseStatus::Succeeded => {
@@ -5875,5 +5930,26 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(ledger.get_worker_common_guide().unwrap().is_some());
+    }
+
+    #[test]
+    fn build_worker_prompts_injects_compact_ui_design_rules_only_for_design_tiers() {
+        let ctx = guide_prompt_context(None);
+        let (sys_none, _) =
+            build_worker_prompts_with_design(&ctx, "", crate::routing::DesignTier::None);
+        let (sys_minor, _) =
+            build_worker_prompts_with_design(&ctx, "", crate::routing::DesignTier::MinorUiTweak);
+        let (sys_std, _) =
+            build_worker_prompts_with_design(&ctx, "", crate::routing::DesignTier::StandardDesign);
+        let (sys_major, _) =
+            build_worker_prompts_with_design(&ctx, "", crate::routing::DesignTier::MajorRedesign);
+
+        assert!(!sys_none.contains("Avoid vertical card sprawl"));
+        assert!(!sys_minor.contains("Avoid vertical card sprawl"));
+        assert!(sys_std.contains("Avoid vertical card sprawl"));
+        assert!(sys_std.contains("Progressive disclosure"));
+        assert!(!sys_std.contains("Major redesign scope"));
+        assert!(sys_major.contains("Avoid vertical card sprawl"));
+        assert!(sys_major.contains("Major redesign scope"));
     }
 }

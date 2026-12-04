@@ -3220,6 +3220,9 @@
     a.missionId = a.job ? a.job.id : "";
     a.leaving = false;
     a.b = null;
+    a.hitStop = 0;
+    a.ghostT = 0;
+    a.el.classList.remove("is-slashing");
     a.snapBattle = false;
     a.x = -6;
     a.y = stRand(28, 55);
@@ -3235,6 +3238,9 @@
     a.x = ST_GATE.x;
     a.y = ST_GATE.y;
     a.tilt = 0;
+    a.hitStop = 0;
+    a.ghostT = 0;
+    a.el.classList.remove("is-slashing");
     a.at = 0;
     a.path = [];
     a.rest = false;
@@ -3640,9 +3646,41 @@
     }
   }
 
-  // ---------- 전장 연출 ----------
-  // 대원: 공중 대기 → 접근(호를 그리며 가속) → 목덜미 베기 → 반대편으로 솟구쳐 이탈 → 다시 대기.
-  // 거인: 천천히 걸어 다니다가 가끔 대원에게 팔을 휘두르고(대원은 회피), 베이면 움찔하며 증기를 뿜는다.
+  // ---------- 전장 연출 (B안: 입체기동 풀패키지) ----------
+  // 대원: 짧은 공중 숨 고르기 → 3종 코스(급강하/올려베기/고속선회) 돌진 → 히트스톱 타격 → 숲 나무 갈고리 이탈 → (확률로 즉시 2연격 콤보).
+  // 거인: 천천히 걸어 다니다가 가끔 대원에게 팔을 휘두르고(대원은 나무로 회피), 베이면 순간 경직 후 크게 휘청이며 증기를 뿜는다.
+
+  // 배경 거대나무 숲(bg-battle.webp)의 기둥 앵커 좌표(%) — 이탈·선회 시 와이어를 쏘는 지점
+  const ST_TREE_ANCHORS = [
+    { x: 8, y: 20 },
+    { x: 20, y: 16 },
+    { x: 34, y: 18 },
+    { x: 50, y: 15 },
+    { x: 61, y: 19 },
+    { x: 78, y: 16 },
+    { x: 91, y: 20 },
+  ];
+  const ST_ATTACK_STYLES = ["dive", "uppercut", "swoop"];
+
+  function stPickTreeAnchor(preferX, side) {
+    const targetX = stClamp(preferX + side * stRand(6, 16), 6, 94);
+    let best = ST_TREE_ANCHORS[0];
+    let bestD = Infinity;
+    for (let i = 0; i < ST_TREE_ANCHORS.length; i += 1) {
+      const p = ST_TREE_ANCHORS[i];
+      const d = Math.abs(p.x - targetX) + stRand(0, 5);
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+    return { x: best.x + stRand(-1.2, 1.2), y: stClamp(best.y + stRand(-4, 7), 10, 34) };
+  }
+
+  function stPickAttackStyle(prev) {
+    const pool = ST_ATTACK_STYLES.filter((s) => s !== prev);
+    return pool[Math.floor(Math.random() * pool.length)] || "swoop";
+  }
 
   // 거인 몸 위의 한 지점(%). k = 발끝에서부터의 높이 비율 (0.88 머리, 0.8 목덜미)
   function stTitanPoint(t, k) {
@@ -3652,39 +3690,68 @@
     };
   }
 
-  // 대원이 떠서 기다리는 자리: 거인 머리 기준 옆·위쪽
-  function stHoverOffset(t, side, high) {
+  // 대원이 떠서 기다리거나 이탈해 도달하는 자리: 거인 머리 기준 옆·위/아래쪽
+  function stHoverOffset(t, side, high, style) {
     const half = t.h * 0.19;
-    return { dx: side * (half + stRand(3, 7.5)), dy: high ? stRand(-12, -4) : stRand(-9, 6) };
+    const dx = side * (half + stRand(4.5, 11.5));
+    if (style === "dive") return { dx, dy: stRand(-17, -10) };
+    if (style === "uppercut") return { dx, dy: stRand(-2, 8) };
+    return { dx, dy: high ? stRand(-14, -5) : stRand(-10, 4) };
   }
 
   function stBattlePhase(a, t, phase, T) {
-    const b = a.b || (a.b = { side: Math.random() < 0.5 ? -1 : 1, off: { dx: 0, dy: 0 } });
+    const b = a.b || (a.b = { side: Math.random() < 0.5 ? -1 : 1, off: { dx: 0, dy: 0 }, style: "swoop", comboLeft: 0 });
+    const prevPhase = b.phase;
     b.phase = phase;
     b.t = 0;
     b.bob = 0;
     b.titanId = t.id;
     b.p0 = { x: a.x, y: a.y };
     b.cdy = 0;
+    const head = stTitanPoint(t, 0.88);
     if (phase === "enter") {
-      b.off = stHoverOffset(t, b.side, true);
-      b.T = 2.4;
-      b.cdy = -8;
+      b.style = stPickAttackStyle("");
+      b.off = stHoverOffset(t, b.side, true, b.style);
+      b.T = 1.9;
+      b.cdy = -9;
+      b.anchor = stPickTreeAnchor(head.x + b.off.dx, b.side);
     } else if (phase === "hover") {
-      // 왕복 간격은 대표 요청(2026-12-03 "텀을 반으로, 자주 싸우게")으로 예전(대기 1.6~3.4초·베기 0.95~1.2초·이탈 1.15~1.5초)의 절반이다.
-      b.T = T || stRand(0.8, 1.7);
+      // 비행 자체는 부드럽게 유지하고, 공중 대기 텀만 짧게(0.35~0.75초) 줄인다.
+      b.T = T || stRand(0.35, 0.75);
+      if (!b.anchor) b.anchor = stPickTreeAnchor(a.x, b.side);
     } else if (phase === "swing") {
-      b.T = stRand(0.48, 0.6);
-      b.cdy = 9; // 진자처럼 아래로 처졌다가 올라오며 벤다
+      b.style = stPickAttackStyle(b.style);
+      const isCombo = prevPhase === "retreat";
+      b.T = isCombo ? stRand(0.48, 0.58) : stRand(0.52, 0.64);
+      b.cdy = b.style === "dive" ? -9 : b.style === "uppercut" ? 13 : 9.5;
+      b.anchor = null; // 돌진 중에는 거인 목덜미·어깨로 와이어를 팽팽히 건다
+      const nape = stTitanPoint(t, 0.8);
+      stOdmBurst(a, nape.x - a.x, nape.y - a.y, isCombo ? 3 : 2);
     } else if (phase === "retreat") {
-      b.side = -b.side; // 거인을 지나쳐 반대편으로
-      b.off = stHoverOffset(t, b.side, true);
-      b.T = stRand(0.58, 0.75);
-      b.cdy = -10;
+      b.side = -b.side; // 거인을 지나쳐 반대편으로 부드럽게 솟구친다
+      const isAce = a.id === "levi" || a.id === "mikasa";
+      if (!b.comboLeft && Math.random() < (isAce ? 0.5 : 0.34)) {
+        b.comboLeft = 1; // 34~50% 확률로 8자 선회하듯 유려하게 2연격 연결
+      }
+      const nextStyle = b.comboLeft > 0 ? stPickAttackStyle(b.style) : b.style;
+      b.off = stHoverOffset(t, b.side, b.style !== "uppercut", nextStyle);
+      b.T = b.comboLeft > 0 ? stRand(0.52, 0.64) : stRand(0.62, 0.78);
+      b.cdy = b.style === "dive" ? 11 : b.style === "uppercut" ? -12 : -10;
+      b.anchor = stPickTreeAnchor(head.x + b.off.dx, b.side);
+      if (st.scene === "battle") {
+        stFx("hook-spark", b.anchor.x, b.anchor.y, 340);
+        stOdmBurst(a, head.x + b.off.dx - a.x, head.y + b.off.dy - a.y, 2);
+      }
     } else if (phase === "dodge") {
+      b.comboLeft = 0;
       b.off = { dx: b.side * (t.h * 0.19 + stRand(10, 15)), dy: stRand(-17, -9) };
-      b.T = 0.55;
-      b.cdy = -3;
+      b.T = 0.54;
+      b.cdy = -4;
+      b.anchor = stPickTreeAnchor(a.x, b.side);
+      if (st.scene === "battle") {
+        stFx("hook-spark", b.anchor.x, b.anchor.y, 340);
+        stOdmBurst(a, b.side * 10, -8, 3);
+      }
     }
   }
 
@@ -3710,12 +3777,13 @@
     }
   }
 
-  function stStageShake() {
+  function stStageShake(soft) {
     if (ST_REDUCED || !st.dom.stage) return;
-    st.dom.stage.classList.remove("is-shake");
+    const cls = soft ? "is-shake-soft" : "is-shake";
+    st.dom.stage.classList.remove("is-shake", "is-shake-soft");
     void st.dom.stage.offsetWidth;
-    st.dom.stage.classList.add("is-shake");
-    setTimeout(() => st.dom.stage && st.dom.stage.classList.remove("is-shake"), 340);
+    st.dom.stage.classList.add(cls);
+    setTimeout(() => st.dom.stage && st.dom.stage.classList.remove(cls), soft ? 220 : 340);
   }
 
   function stTitanLightning(t) {
@@ -3750,34 +3818,92 @@
   function stOdmGas(a, vx, vy) {
     if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
     const len = Math.max(1, Math.hypot(vx, vy));
-    const dx = (-vx / len) * stRand(1.4, 2.8);
-    const dy = (-vy / len) * stRand(1.2, 2.4);
+    const dx = (-vx / len) * stRand(1.6, 3.2);
+    const dy = (-vy / len) * stRand(1.3, 2.7);
     stFx("st-gas", a.x - (vx / len) * 1.1, a.y - 3.6 - (vy / len) * 0.6, 580, {
       "--dx": `${dx.toFixed(2)}cqw`,
       "--dy": `${dy.toFixed(2)}cqh`,
-      "--sz": `${stRand(1.8, 3.1).toFixed(1)}cqh`,
+      "--sz": `${stRand(2.0, 3.5).toFixed(1)}cqh`,
     });
   }
 
+  // 급가속·방향 전환 순간 압축 가스를 한 번에 터뜨린다
+  function stOdmBurst(a, vx, vy, count) {
+    if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
+    const len = Math.max(1, Math.hypot(vx, vy));
+    const ux = -vx / len;
+    const uy = -vy / len;
+    const n = count || 3;
+    for (let i = 0; i < n; i += 1) {
+      const spreadX = stRand(-1.2, 1.2);
+      const spreadY = stRand(-1.0, 1.0);
+      stFx("st-gas is-burst", a.x + ux * 1.0 + stRand(-0.6, 0.6), a.y - 3.6 + uy * 0.6 + stRand(-0.5, 0.5), 480, {
+        "--dx": `${(ux * stRand(2.2, 4.2) + spreadX).toFixed(2)}cqw`,
+        "--dy": `${(uy * stRand(1.8, 3.4) + spreadY).toFixed(2)}cqh`,
+        "--sz": `${stRand(2.6, 4.6).toFixed(1)}cqh`,
+      });
+    }
+  }
+
+  // 고속 입체기동 중 대원 뒤에 남는 만화풍 잔상(Afterimage)
+  function stAfterimage(a) {
+    if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
+    const g = document.createElement("span");
+    const isHd = a.castRow >= 0;
+    g.className = isHd ? "st-ghost hd" : "st-ghost";
+    const s = isHd ? 0.85 : 0.75;
+    const flip = a.pf || a.face || 1;
+    const tilt = Math.round(a.tilt || 0);
+    g.style.transform = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)}) scaleX(${flip}) rotate(${tilt}deg)`;
+    if (isHd) {
+      g.style.backgroundSize = `${ST_POSES.length * 100}% ${ST_CAST.length * 100}%`;
+      g.style.backgroundPosition = a.spriteEl.style.backgroundPosition;
+    } else if (a.spriteEl && a.spriteEl.src) {
+      const img = document.createElement("img");
+      img.src = a.spriteEl.src;
+      img.alt = "";
+      g.appendChild(img);
+    }
+    st.dom.battleLayer.appendChild(g);
+    setTimeout(() => g.remove(), 320);
+  }
+
   // 대원의 칼이 목덜미를 지나갔다
-  function stHit(t, side, attackerId) {
-    t.flinch = 1;
-    t.flinchSide = side;
-    const p = stTitanPoint(t, 0.8);
+  function stHit(t, side, attackerId, style, isComboFinish) {
     const isAce = attackerId === "levi" || attackerId === "mikasa";
-    stFx("slash", p.x, p.y, 380, { "--rot": `${(side * stRand(12, 38)).toFixed(0)}deg` });
-    stFx("slash", p.x, p.y, 380, { "--rot": `${(-side * stRand(20, 46)).toFixed(0)}deg` });
+    t.flinch = isAce ? 1.3 : isComboFinish ? 1.2 : 1.08;
+    t.flinchSide = side;
+    t.hitStop = 0; // 끊김 없이 부드럽게 베고 지나가도록 정지 경직 제거
+    const p = stTitanPoint(t, 0.8);
+    const arcBase = style === "dive" ? 38 : style === "uppercut" ? -34 : 16;
+    stFx("arc-slash", p.x, p.y, 340, {
+      "--rot": `${(side * arcBase + stRand(-10, 10)).toFixed(0)}deg`,
+      "--sx": String(side),
+    });
+    stFx("slash", p.x, p.y, 340, { "--rot": `${(side * stRand(14, 40)).toFixed(0)}deg` });
+    stFx("slash", p.x, p.y, 340, { "--rot": `${(-side * stRand(20, 48)).toFixed(0)}deg` });
+    const sparkN = isAce ? 7 : isComboFinish ? 6 : 4;
+    for (let i = 0; i < sparkN; i += 1) {
+      const ang = stRand(0, Math.PI * 2);
+      const dist = stRand(3.2, 7.8);
+      stFx("hit-spark", p.x, p.y, 320, {
+        "--dx": `${(Math.cos(ang) * dist).toFixed(2)}cqw`,
+        "--dy": `${(Math.sin(ang) * dist * 0.85).toFixed(2)}cqh`,
+        "--rot": `${((ang * 180) / Math.PI).toFixed(0)}deg`,
+      });
+    }
     if (isAce) {
       // 리바이 · 미카사 전용 초고속 회전 베기(스핀 슬래시)
       stFx("spin-slash", p.x, p.y, 440);
-      stSteam(p.x, p.y, 5, 2.6);
-      if (st.scene === "battle") stStageShake();
+      stSteam(p.x, p.y, 6, 2.8);
+      if (st.scene === "battle") stStageShake(false);
     } else {
-      stSteam(p.x, p.y, 3, 1.8);
+      stSteam(p.x, p.y, isComboFinish ? 5 : 3, 2.1);
+      if (isComboFinish && st.scene === "battle") stStageShake(true);
     }
     if (st.scene === "battle") v2Notify.playOdmSlash(isAce);
     t.el.classList.add("hit");
-    setTimeout(() => t.el.classList.remove("hit"), 150);
+    setTimeout(() => t.el.classList.remove("hit"), 180);
   }
 
   // 거인이 팔을 휘두른 순간: 대원이 근처에 떠 있으면 급히 피한다
@@ -3795,6 +3921,10 @@
   }
 
   function stTickTitan(t, dt) {
+    if (t.hitStop > 0) {
+      t.hitStop = Math.max(0, t.hitStop - dt);
+      return;
+    }
     const attacking = t.atk >= 0;
     if (!attacking && t.state === "walk") {
       const dx = t.tx - t.x;
@@ -3827,7 +3957,7 @@
     if (attacking) {
       // 뒤로 젖혔다가(준비) → 대원 쪽으로 확 숙이며 휘두르고 → 천천히 돌아온다
       t.atk += dt;
-      const p = t.atk / 1.1;
+      const p = t.atk / 1.0;
       const s = t.atkSide;
       if (p < 0.4) {
         lean += -s * 5 * stEase(p / 0.4);
@@ -3846,27 +3976,29 @@
       }
       if (p >= 1) {
         t.atk = -1;
-        t.nextAtk = stRand(5, 9);
+        t.nextAtk = stRand(4.2, 7.5);
       }
     } else {
       t.nextAtk -= dt;
       if (t.nextAtk <= 0) {
         const a = t.attacker;
-        if (a && a.loc === "battle" && a.b && a.b.phase === "hover" && a.b.T - a.b.t > 0.9) {
+        if (a && a.loc === "battle" && a.b && a.b.phase === "hover" && a.b.T - a.b.t > 0.18) {
           t.atk = 0;
           t.atkDone = false;
           t.atkSide = a.x < t.x ? -1 : 1;
         } else {
-          t.nextAtk = 0.4;
+          t.nextAtk = 0.25;
         }
       }
     }
     if (t.flinch > 0) {
-      t.flinch = Math.max(0, t.flinch - dt * 2.4);
-      lean += -t.flinchSide * 6 * t.flinch * t.flinch;
+      t.flinch = Math.max(0, t.flinch - dt * 2.6);
+      const f2 = t.flinch * t.flinch;
+      lean += -t.flinchSide * 8.5 * f2;
+      shift += -t.flinchSide * 1.3 * f2;
     }
-    t.leanRad += ((lean * Math.PI) / 180 - t.leanRad) * Math.min(1, dt * 14);
-    t.leanX += (shift - t.leanX) * Math.min(1, dt * 14);
+    t.leanRad += ((lean * Math.PI) / 180 - t.leanRad) * Math.min(1, dt * 15);
+    t.leanX += (shift - t.leanX) * Math.min(1, dt * 15);
   }
 
   function stTickBattle(a, dt) {
@@ -3879,6 +4011,8 @@
         a.snapBattle = false;
       }
       a.b = null;
+      a.hitStop = 0;
+      a.el.classList.remove("is-slashing");
       a.tilt += (0 - a.tilt) * Math.min(1, dt * 6);
       if (!a.wire.hidden) a.wire.hidden = true;
       return;
@@ -3889,7 +4023,7 @@
         // 화면을 처음 열었을 때: 날아오는 과정 없이 바로 대기 자리에
         a.snapBattle = false;
         stBattlePhase(a, t, "hover");
-        a.b.off = stHoverOffset(t, a.b.side, false);
+        a.b.off = stHoverOffset(t, a.b.side, false, a.b.style);
         const h0 = stTitanPoint(t, 0.88);
         a.x = h0.x + a.b.off.dx;
         a.y = h0.y + a.b.off.dy;
@@ -3905,17 +4039,22 @@
     let done = false;
     if (b.phase === "hover") {
       b.bob += dt;
-      nx = head.x + b.off.dx + Math.sin(b.bob * 1.1) * 0.35;
-      ny = head.y + b.off.dy + Math.sin(b.bob * 1.9) * 0.7;
+      nx = head.x + b.off.dx + Math.sin(b.bob * 1.45) * 0.45;
+      ny = head.y + b.off.dy + Math.sin(b.bob * 2.15) * 0.85;
       done = b.t >= b.T;
     } else {
       const tt = Math.min(1, b.t / b.T);
-      // 접근은 점점 빨라지고(가속), 이탈·회피는 점점 느려진다(감속)
-      const u = b.phase === "swing" ? tt * tt : b.phase === "enter" ? stEase(tt) : 1 - (1 - tt) * (1 - tt);
+      // 부드러운 가감속 곡선: 접근은 매끄럽게 가속하고, 이탈·회피는 탄력 있게 서서히 감속한다
+      const u =
+        b.phase === "swing"
+          ? 0.18 * tt + 0.82 * tt * tt
+          : b.phase === "enter"
+            ? stEase(tt)
+            : 1 - (1 - tt) * (1 - tt) * (1 - tt);
       let target;
       if (b.phase === "swing") {
         const nape = stTitanPoint(t, 0.8);
-        target = { x: nape.x + b.side * 1.5, y: nape.y };
+        target = { x: nape.x + b.side * 1.4, y: nape.y };
       } else {
         target = { x: head.x + b.off.dx, y: head.y + b.off.dy };
       }
@@ -3926,7 +4065,7 @@
       ny = k * k * b.p0.y + 2 * k * u * cy + u * u * target.y;
       done = tt >= 1;
     }
-    ny = stClamp(ny, 31, 88);
+    ny = stClamp(ny, 29, 88);
     // 왼쪽 위 표지판·날짜·주요 업무 상자 밑으로 들어가지 않게 한다.
     nx = stClamp(nx, ny < 47 ? 27 : 15, 86);
     const vx = (nx - a.x) * 16;
@@ -3934,35 +4073,60 @@
     const speed = Math.hypot(vx, vy) / Math.max(dt, 0.001);
     if (b.phase === "hover") a.face = t.x + t.leanX < nx ? -1 : 1; // 거인을 바라본다
     else if (Math.abs(vx) > 0.02) a.face = vx < 0 ? -1 : 1;
-    // 기울기 = 내려가는 각도(양수면 머리가 아래로). 좌우 반전은 CSS 가 처리한다.
-    const want = speed > 12 ? stClamp((Math.atan2(vy, Math.abs(vx)) * 180) / Math.PI, -32, 32) * 0.85 : 0;
-    a.tilt += (want - a.tilt) * Math.min(1, dt * 9);
+    // 기울기 = 내려가는 각도(양수면 머리가 아래로). 급격히 꺾이지 않게 부드럽게 따라간다.
+    const want = speed > 11 ? stClamp((Math.atan2(vy, Math.abs(vx)) * 180) / Math.PI, -36, 36) * 0.88 : 0;
+    a.tilt += (want - a.tilt) * Math.min(1, dt * 8.5);
     a.x = nx;
     a.y = ny;
-    if (b.phase !== "hover" && speed > 22) {
+    if (b.phase !== "hover" && speed > 18) {
       a.gasT = (a.gasT || 0) - dt;
       if (a.gasT <= 0) {
-        a.gasT = 0.085;
+        a.gasT = 0.068;
         stOdmGas(a, vx, vy);
       }
+      // 고속 돌진·이탈·회피 중 부드러운 잔상 생성
+      const ghostActive =
+        (b.phase === "swing" && b.t > b.T * 0.25) ||
+        (b.phase === "retreat" && b.t < b.T * 0.48) ||
+        b.phase === "dodge";
+      if (ghostActive && speed > 22) {
+        a.ghostT = (a.ghostT || 0) - dt;
+        if (a.ghostT <= 0) {
+          const busyScale = st.titans.size >= 4 ? 1.5 : 1;
+          a.ghostT = 0.075 * busyScale;
+          stAfterimage(a);
+        }
+      }
     }
+    const slashingNow = (b.phase === "swing" && b.t > b.T * 0.6) || (b.phase === "retreat" && b.t < b.T * 0.24);
+    a.el.classList.toggle("is-slashing", slashingNow);
     if (done) {
       if (b.phase === "hover") {
         stBattlePhase(a, t, "swing");
       } else if (b.phase === "swing") {
-        stHit(t, b.side, a.id);
+        const isComboFinish = !!b.inCombo;
+        b.inCombo = false;
+        stHit(t, b.side, a.id, b.style, isComboFinish);
+        // 멈칫거림 없이 베고 그대로 반대편 나무로 유려하게 솟구친다
         stBattlePhase(a, t, "retreat");
+      } else if (b.phase === "retreat" && b.comboLeft > 0) {
+        // 2연격 콤보: 부드럽게 방향을 틀어 8자 선회로 재돌입
+        b.comboLeft -= 1;
+        b.inCombo = true;
+        stBattlePhase(a, t, "swing");
       } else {
-        stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.4, 0.75) : 0);
+        stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.28, 0.48) : 0);
       }
     }
-    if (b.phase !== "dodge" && !(b.phase === "enter" && b.t < b.T * 0.5)) {
-      const nape = stTitanPoint(t, 0.8);
+    if (!(b.phase === "enter" && b.t < b.T * 0.35)) {
+      // 돌진 시에는 거인 목덜미에, 이탈·대기·회피 시에는 숲 속 거대 나무 줄기에 와이어를 건다
+      const targetPt = b.phase === "swing" ? stTitanPoint(t, 0.8) : b.anchor || stTitanPoint(t, 0.8);
       const ax = a.x;
       const ay = a.y - 3.5;
-      const dxp = ((nape.x - ax) / 100) * st.W;
-      const dyp = ((nape.y - ay) / 100) * st.H;
+      const dxp = ((targetPt.x - ax) / 100) * st.W;
+      const dyp = ((targetPt.y - ay) / 100) * st.H;
       if (a.wire.hidden) a.wire.hidden = false;
+      a.wire.classList.toggle("is-taut", b.phase === "swing" || b.phase === "dodge");
       // 와이어는 길이 100px 짜리 선을 늘이고 돌려서 그린다(배치 계산 없음).
       a.wire.style.transform = `translate3d(${((ax / 100) * st.W).toFixed(1)}px, ${((ay / 100) * st.H).toFixed(1)}px, 0) rotate(${Math.atan2(dyp, dxp).toFixed(3)}rad) scaleX(${(Math.hypot(dxp, dyp) / 100).toFixed(3)})`;
     } else if (!a.wire.hidden) {
@@ -5610,20 +5774,56 @@
     }
 
     const allOps = (session.opinions || [])
-      .map((o) => ({ actor: o.actor, info: stCouncilActorInfo(o.actor), body: stParse(o.opinion_json) }))
+      .map((o) => ({ actor: String(o.actor || "").toLowerCase(), rawActor: o.actor, info: stCouncilActorInfo(o.actor), body: stParse(o.opinion_json) }))
       .sort((a, b) => a.info.order - b.info.order);
     const byActor = {};
-    allOps.forEach((o) => { byActor[String(o.actor || "").toLowerCase()] = o; });
-    const hasElvinFinal = Boolean(byActor.elvin_final);
+    allOps.forEach((o) => { byActor[o.actor] = o; });
     const hangeCalled = Boolean(session.hange_called || byActor.hange);
 
-    // 1) 상단 의사결정 흐름 스트립
-    const flowSteps = [];
-    const pushStep = (empId, title, badgeText, tone, active) => {
-      if (flowSteps.length) flowSteps.push(`<li class="st-cflow-arrow" aria-hidden="true">→</li>`);
-      flowSteps.push(`<li class="st-cflow-step st-cflow-${tone}${active ? " is-active" : ""}"><b>${esc(title)}</b><span>${esc(badgeText)}</span></li>`);
+    const buildOpCard = (info, body, actorKey, isFinalOverride) => {
+      const dm = stDecisionMeta(body.decision || body.verdict);
+      const conf = ST_LEVEL_KO[body.confidence] ? `확신 ${ST_LEVEL_KO[body.confidence]}` : "";
+      const ai = stCouncilModelLabel(body, findAttempt(actorKey));
+      const isFinal = Boolean(isFinalOverride || actorKey === "elvin_final");
+      return `<article class="st-council-card${isFinal ? " is-final" : ""}">
+        <header class="st-council-card-head">
+          ${stAvatar(info.empId, 34, 26, "st-council-av")}
+          <div class="st-council-who">
+            <strong>${esc(info.name)}</strong>
+            <span class="st-crole">${esc(info.role)}</span>
+          </div>
+          <div class="st-council-badges">
+            <span class="st-cbadge st-cbadge-${dm.tone}">${esc(dm.label)}</span>
+            ${conf ? `<span class="st-cmeta">${esc(conf)}</span>` : ""}
+            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
+          </div>
+        </header>
+        <div class="st-council-card-body">${stCouncilPreviewHtml(body)}</div>
+      </article>`;
     };
 
+    const buildErrCard = (actorKey) => {
+      const info = stCouncilActorInfo(actorKey);
+      const at = (fin.provider_attempts || []).find((a) => a.actor === actorKey) || findAttempt(actorKey);
+      const ai = stCouncilModelLabel(null, at);
+      return `<article class="st-council-card is-error">
+        <header class="st-council-card-head">
+          ${stAvatar(info.empId, 34, 26, "st-council-av")}
+          <div class="st-council-who">
+            <strong>${esc(info.name)}</strong>
+            <span class="st-crole">${esc(info.role)}</span>
+          </div>
+          <div class="st-council-badges">
+            <span class="st-cbadge st-cbadge-stop">응답 멈춤</span>
+            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
+          </div>
+        </header>
+        <div class="st-council-card-body"><p class="st-council-say">${esc(stBlockReason(fin))}</p></div>
+      </article>`;
+    };
+
+    // 1) 단계별 탭 목록 구성 (각 단계를 누르면 아래 1개 카드가 전환됨 · 기본값은 엘빈 최종)
+    const steps = [];
     const elvinOp = byActor.elvin;
     const leviOp = byActor.levi;
     const hangeOp = byActor.hange;
@@ -5632,38 +5832,60 @@
 
     if (elvinOp) {
       const m = stDecisionMeta(elvinOp.body.decision || elvinOp.body.verdict);
-      pushStep("elvin", stName("elvin"), m.label, m.tone);
+      steps.push({ key: "elvin", title: stName("elvin"), badge: m.label, tone: m.tone, cardHtml: buildOpCard(elvinOp.info, elvinOp.body, "elvin", false) });
     } else if (fin.error_type && blockedActor === "elvin") {
-      pushStep("elvin", stName("elvin"), "응답 멈춤", "stop");
+      steps.push({ key: "elvin", title: stName("elvin"), badge: "응답 멈춤", tone: "stop", cardHtml: buildErrCard("elvin") });
     }
 
     if (leviOp) {
       const m = stDecisionMeta(leviOp.body.decision || leviOp.body.verdict);
-      pushStep("levi", stName("levi"), m.label, m.tone);
+      steps.push({ key: "levi", title: stName("levi"), badge: m.label, tone: m.tone, cardHtml: buildOpCard(leviOp.info, leviOp.body, "levi", false) });
     } else if (fin.error_type && blockedActor === "levi") {
-      pushStep("levi", stName("levi"), "응답 멈춤", "stop");
-    } else if (!fin.error_type && elvinOp) {
-      pushStep("levi", stName("levi"), "검토 기록 없음", "info");
+      steps.push({ key: "levi", title: stName("levi"), badge: "응답 멈춤", tone: "stop", cardHtml: buildErrCard("levi") });
     }
 
     if (hangeCalled || blockedActor === "hange") {
       if (hangeOp) {
         const m = stDecisionMeta(hangeOp.body.decision || hangeOp.body.verdict);
-        pushStep("hange", `${stName("hange")} 중재`, m.label, m.tone);
+        steps.push({ key: "hange", title: `${stName("hange")} 중재`, badge: m.label, tone: m.tone, cardHtml: buildOpCard(hangeOp.info, hangeOp.body, "hange", false) });
       } else if (fin.error_type && blockedActor === "hange") {
-        pushStep("hange", `${stName("hange")} 중재`, "응답 멈춤", "stop");
+        steps.push({ key: "hange", title: `${stName("hange")} 중재`, badge: "응답 멈춤", tone: "stop", cardHtml: buildErrCard("hange") });
       }
     }
 
-    if (!fin.error_type && decision) {
-      if (finalOp || hangeCalled) {
-        pushStep("elvin", `${stName("elvin")} 최종`, dMeta.label, dMeta.tone);
-      } else if (elvinOp && leviOp) {
-        pushStep("elvin", "합의 완료", dMeta.label, dMeta.tone);
+    // 추가 비표준 참여자가 있으면 중간에 포함
+    allOps.forEach((o) => {
+      if (!["elvin", "levi", "hange", "elvin_final"].includes(o.actor)) {
+        const m = stDecisionMeta(o.body.decision || o.body.verdict);
+        steps.push({ key: o.actor, title: o.info.name, badge: m.label, tone: m.tone, cardHtml: buildOpCard(o.info, o.body, o.actor, false) });
       }
+    });
+
+    if (finalOp) {
+      const m = stDecisionMeta(finalOp.body.decision || finalOp.body.verdict);
+      steps.push({ key: "elvin_final", title: `${stName("elvin")} 최종`, badge: m.label, tone: m.tone, cardHtml: buildOpCard(finalOp.info, finalOp.body, "elvin_final", true) });
     } else if (fin.error_type && blockedActor === "elvin_final") {
-      pushStep("elvin", `${stName("elvin")} 최종`, "응답 멈춤", "stop");
+      steps.push({ key: "elvin_final", title: `${stName("elvin")} 최종`, badge: "응답 멈춤", tone: "stop", cardHtml: buildErrCard("elvin_final") });
+    } else if (!fin.error_type && decision && (plan || (elvinOp && leviOp))) {
+      const finalBody = plan || (elvinOp && elvinOp.body) || {};
+      const finalInfo = { empId: ST_CHIEF, name: stName(fin.actor || ST_CHIEF), role: hangeCalled ? "최종 결정" : "최종 합의", order: 4 };
+      const finalTitle = hangeCalled ? `${stName("elvin")} 최종` : `${stName("elvin")} 최종`;
+      steps.push({ key: "elvin_final", title: finalTitle, badge: dMeta.label, tone: dMeta.tone, cardHtml: buildOpCard(finalInfo, finalBody, "elvin", true) });
     }
+
+    // 기본 선택 단계: 엘빈 최종(elvin_final) 우선, 없으면 마지막 단계(오류 시 멈춘 단계)
+    const defaultKey = steps.some((s) => s.key === "elvin_final")
+      ? "elvin_final"
+      : (steps.length ? steps[steps.length - 1].key : "");
+
+    const flowTabsHtml = steps.length
+      ? `<div class="st-council-flow" role="tablist" aria-label="원탁 회의 의사결정 단계">${steps.map((s, idx) => {
+          const sel = s.key === defaultKey;
+          const tabId = `stCtab-${s.key}`;
+          const arrow = idx > 0 ? `<span class="st-cflow-arrow" aria-hidden="true">→</span>` : "";
+          return `${arrow}<button type="button" role="tab" id="${esc(tabId)}" class="st-cflow-step st-cflow-${s.tone}" data-st="council-tab" data-step="${esc(s.key)}" aria-selected="${sel}" tabindex="${sel ? "0" : "-1"}"><b>${esc(s.title)}</b><span>${esc(s.badge)}</span></button>`;
+        }).join("")}</div>`
+      : "";
 
     // 2) 상단 한 줄 결론
     let note = "엘빈 · 리바이 · 한지";
@@ -5692,58 +5914,23 @@
       leadHtml = `<p class="st-council-lead">저장된 원탁 회의 의견을 아래에서 확인할 수 있습니다.</p>`;
     }
 
+    const tipHtml = steps.length > 1
+      ? `<p class="st-council-tip">위 단계 버튼을 누르면 해당 참여자의 의견으로 바뀝니다.</p>`
+      : "";
+
     const summaryHtml = `<div class="st-council-summary st-council-tone-${sumTone}">
-      ${flowSteps.length ? `<ol class="st-council-flow" aria-label="원탁 회의 의사결정 흐름">${flowSteps.join("")}</ol>` : ""}
+      ${flowTabsHtml}
       ${leadHtml}
+      ${tipHtml}
     </div>`;
 
-    // 3) 참여자별 의견 카드
-    const cards = allOps.map((o) => {
-      const dm = stDecisionMeta(o.body.decision || o.body.verdict);
-      const conf = ST_LEVEL_KO[o.body.confidence] ? `확신 ${ST_LEVEL_KO[o.body.confidence]}` : "";
-      const ai = stCouncilModelLabel(o.body, findAttempt(o.actor));
-      const isFinal = o.actor === "elvin_final";
-      return `<article class="st-council-card${isFinal ? " is-final" : ""}">
-        <header class="st-council-card-head">
-          ${stAvatar(o.info.empId, 34, 26, "st-council-av")}
-          <div class="st-council-who">
-            <strong>${esc(o.info.name)}</strong>
-            <span class="st-crole">${esc(o.info.role)}</span>
-          </div>
-          <div class="st-council-badges">
-            <span class="st-cbadge st-cbadge-${dm.tone}">${esc(dm.label)}</span>
-            ${conf ? `<span class="st-cmeta">${esc(conf)}</span>` : ""}
-            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
-          </div>
-        </header>
-        <div class="st-council-card-body">${stCouncilPreviewHtml(o.body)}</div>
-      </article>`;
-    });
-
-    // 회의 도중 멈춘 참여자가 의견 목록에 없으면 멈춤 카드 추가
-    if (fin.error_type && blockedActor && !byActor[blockedActor]) {
-      const info = stCouncilActorInfo(blockedActor);
-      const at = (fin.provider_attempts || []).find((a) => a.actor === blockedActor) || findAttempt(blockedActor);
-      const ai = stCouncilModelLabel(null, at);
-      cards.push(`<article class="st-council-card is-error">
-        <header class="st-council-card-head">
-          ${stAvatar(info.empId, 34, 26, "st-council-av")}
-          <div class="st-council-who">
-            <strong>${esc(info.name)}</strong>
-            <span class="st-crole">${esc(info.role)}</span>
-          </div>
-          <div class="st-council-badges">
-            <span class="st-cbadge st-cbadge-stop">응답 멈춤</span>
-            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
-          </div>
-        </header>
-        <div class="st-council-card-body"><p class="st-council-say">${esc(stBlockReason(fin))}</p></div>
-      </article>`);
-    }
-
-    // 최종 계획이 elvin_final 카드로 아직 표시되지 않았고, 합의안/별도 계획이 있을 때만 접이식 제공
-    const extraPlanHtml = plan && !hasElvinFinal && !allOps.length
-      ? stFold("회의에서 정한 최종 계획", stPlanHtml(plan))
+    // 3) 선택된 1개 의견 카드만 표시 (나머지는 hidden="until-found"로 숨겨 전환·Ctrl+F 모두 지원)
+    const panelsHtml = steps.length
+      ? `<div class="st-council-panels">${steps.map((s) => {
+          const sel = s.key === defaultKey;
+          const tabId = `stCtab-${s.key}`;
+          return `<div class="st-council-panel" role="tabpanel" aria-labelledby="${esc(tabId)}" data-step="${esc(s.key)}"${sel ? "" : ` hidden="until-found"`}>${s.cardHtml}</div>`;
+        }).join("")}</div>`
       : "";
 
     const serialized = JSON.stringify(allOps.map((o) => o.body)) + (plan ? JSON.stringify(plan) : "");
@@ -5753,8 +5940,34 @@
 
     return {
       note,
-      html: `${summaryHtml}${cards.length ? `<div class="st-council-list">${cards.join("")}</div>` : ""}${extraPlanHtml}${engNote}`,
+      html: `${summaryHtml}${panelsHtml}${engNote}`,
     };
+  }
+
+  function stSelectCouncilTab(tabEl, focusTab) {
+    if (!tabEl) return;
+    const host = tabEl.closest("#stModalCouncil");
+    if (!host) return;
+    const step = tabEl.dataset.step;
+    if (!step) return;
+    host.querySelectorAll('[role="tab"][data-st="council-tab"]').forEach((btn) => {
+      const active = btn.dataset.step === step;
+      btn.setAttribute("aria-selected", String(active));
+      btn.tabIndex = active ? 0 : -1;
+    });
+    host.querySelectorAll('.st-council-panel[role="tabpanel"]').forEach((panel) => {
+      if (panel.dataset.step === step) {
+        panel.hidden = false;
+      } else {
+        panel.hidden = "until-found";
+      }
+    });
+    if (focusTab) tabEl.focus();
+    try {
+      tabEl.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+    } catch (_) {
+      tabEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
   function stRenderModal() {
@@ -7076,6 +7289,8 @@
       const gone = st.files.splice(Number(t.dataset.i), 1)[0];
       if (gone && gone.preview) URL.revokeObjectURL(gone.preview);
       stRenderAttach();
+    } else if (act === "council-tab") {
+      stSelectCouncilTab(t, false);
     } else if (act === "quick-opinion") {
       const box = document.getElementById("stReorderText");
       if (box) {
@@ -7105,6 +7320,33 @@
     st.elvinClickTimer = 0;
     if (st.dom.modal && st.dom.modal.open) st.dom.modal.close();
     stTriggerSaluteRally(true);
+  });
+
+  // ② 원탁 회의 단계 탭: 좌우 방향키·Home/End 전환 및 Ctrl+F(beforematch) 동기화
+  els.viewHost.addEventListener("keydown", (e) => {
+    const tab = e.target.closest('[role="tab"][data-st="council-tab"]');
+    if (!tab) return;
+    const list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    const tabs = Array.from(list.querySelectorAll('[role="tab"][data-st="council-tab"]'));
+    const i = tabs.indexOf(tab);
+    if (i < 0) return;
+    let next = -1;
+    if (e.key === "ArrowRight") next = (i + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") next = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = tabs.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    stSelectCouncilTab(tabs[next], true);
+  });
+
+  els.viewHost.addEventListener("beforematch", (e) => {
+    const panel = e.target && e.target.closest ? e.target.closest('.st-council-panel[role="tabpanel"]') : null;
+    if (!panel || !panel.dataset.step) return;
+    const host = panel.closest("#stModalCouncil");
+    const tab = host && host.querySelector(`[role="tab"][data-st="council-tab"][data-step="${CSS.escape(panel.dataset.step)}"]`);
+    if (tab) stSelectCouncilTab(tab, false);
   });
 
   async function stAutoAction(act, btn) {
