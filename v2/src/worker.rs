@@ -261,6 +261,9 @@ pub struct ProviderWorkerExecutor<'a, P: ModelProvider + ?Sized> {
     pub provider: &'a P,
     pub task_instruction: String,
     pub worker_timeout_seconds: u64,
+    pub allow_quota_fallback: bool,
+    pub design_tier: crate::routing::DesignTier,
+    pub desired_effort: String,
 }
 
 impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
@@ -269,7 +272,21 @@ impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
             provider,
             task_instruction: task_instruction.into(),
             worker_timeout_seconds: resolve_worker_timeout_from_env(),
+            allow_quota_fallback: false,
+            design_tier: crate::routing::DesignTier::None,
+            desired_effort: "high".to_string(),
         }
+    }
+
+    pub fn with_quota_fallback(
+        mut self,
+        design_tier: crate::routing::DesignTier,
+        desired_effort: impl Into<String>,
+    ) -> Self {
+        self.allow_quota_fallback = true;
+        self.design_tier = design_tier;
+        self.desired_effort = desired_effort.into();
+        self
     }
 }
 
@@ -484,8 +501,65 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
         };
 
         let response = self.provider.complete(&request);
+        let try_quota_fallback = |err_msg: &str| -> Option<Result<WorkerExecutionOutput, WorkerFailure>> {
+            if !self.allow_quota_fallback || !crate::routing::is_quota_error(err_msg) {
+                return None;
+            }
+            let (fb_prov, fb_model, fb_eff, note) = crate::routing::resolve_runtime_quota_fallback(
+                &context.provider_id,
+                &self.desired_effort,
+                self.design_tier,
+                err_msg,
+            )?;
+            let fb_adapter = crate::providers::resolve_provider_with_effort(
+                &fb_prov,
+                &fb_model,
+                Some(&fb_eff),
+            )
+            .ok()?;
+            if !fb_adapter.capability().supports_tools {
+                return None;
+            }
+            let mut fb_req = request.clone();
+            fb_req.provider_id = fb_prov.clone();
+            fb_req.model_id = fb_model.clone();
+            let fb_resp = fb_adapter.complete(&fb_req);
+            match fb_resp.status {
+                ModelResponseStatus::Succeeded => {
+                    crate::routing::clear_provider_quota_cooldown(&fb_prov);
+                    let clipped = redact_secrets_in_text(&fb_resp.text)
+                        .unwrap_or_else(|| "provider worker completed".to_string());
+                    Some(Ok(WorkerExecutionOutput {
+                        summary: format!(
+                            "[{note}] provider={} model={} identity={} latency_ms={} summary={}",
+                            fb_resp.provider_id,
+                            fb_resp.requested_model_id,
+                            fb_resp.model_identity_status.as_str(),
+                            fb_resp.latency_ms,
+                            clipped
+                        ),
+                    }))
+                }
+                _ => {
+                    let fb_err = fb_resp.error_message.unwrap_or_else(|| {
+                        fb_resp
+                            .error_type
+                            .map(|e| e.as_str().to_string())
+                            .unwrap_or_else(|| "fallback provider failed".to_string())
+                    });
+                    if crate::routing::is_quota_error(&fb_err) {
+                        crate::routing::mark_provider_quota_exhausted(&fb_prov, &fb_err);
+                    }
+                    Some(Err(WorkerFailure::Blocked(format!("{note} 후에도 실패: {fb_err}"))))
+                }
+            }
+        };
+
         match response.status {
             ModelResponseStatus::Succeeded => {
+                if self.allow_quota_fallback {
+                    crate::routing::clear_provider_quota_cooldown(&context.provider_id);
+                }
                 // The whole report is kept (secrets masked), not a 200-character diagnostic
                 // clip: the common guide asks the Worker for a structured summary and, when it
                 // cannot find the cause, for its open questions instead of a guess (D-030).
@@ -510,6 +584,9 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                         .map(|e| e.as_str().to_string())
                         .unwrap_or_else(|| "provider blocked worker run".to_string())
                 });
+                if let Some(res) = try_quota_fallback(&msg) {
+                    return res;
+                }
                 Err(WorkerFailure::Blocked(msg))
             }
             ModelResponseStatus::Failed => {
@@ -520,6 +597,11 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                         .map(|e| e.as_str().to_string())
                         .unwrap_or_else(|| "provider worker failed".to_string())
                 });
+                if !is_timeout {
+                    if let Some(res) = try_quota_fallback(&msg) {
+                        return res;
+                    }
+                }
                 if is_timeout {
                     Err(WorkerFailure::Blocked(format!(
                         "timeout after {timeout_seconds}s: {msg}"
@@ -3154,6 +3236,9 @@ mod tests {
             provider: &provider,
             task_instruction: "Add verified comment inside v2/src/providers/mod.rs".to_string(),
             worker_timeout_seconds: 900,
+            allow_quota_fallback: false,
+            design_tier: crate::routing::DesignTier::None,
+            desired_effort: "high".to_string(),
         };
         let mut req = fixture_request(&task_id);
         req.enqueue_merge_queue = true;
@@ -3198,6 +3283,9 @@ mod tests {
             provider: &provider,
             task_instruction: "Trigger timeout".to_string(),
             worker_timeout_seconds: 900,
+            allow_quota_fallback: false,
+            design_tier: crate::routing::DesignTier::None,
+            desired_effort: "high".to_string(),
         };
         let mut req = WorkerRunRequest::for_task(&task_id);
         req.run_cargo_checks = false;
@@ -3389,6 +3477,9 @@ mod tests {
             provider: &provider,
             task_instruction: "Edit a file".to_string(),
             worker_timeout_seconds: 900,
+            allow_quota_fallback: false,
+            design_tier: crate::routing::DesignTier::None,
+            desired_effort: "high".to_string(),
         };
         let mut req = WorkerRunRequest::for_task(&task_id);
         req.run_cargo_checks = false;

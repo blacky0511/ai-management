@@ -1020,6 +1020,7 @@
     { id: "hange", role: "두 의견이 다를 때만 불려 와 중재합니다" },
   ];
   const SET_EFFORT = [
+    ["auto", "자동 (상황별)"],
     ["max", "최대 깊게"],
     ["xhigh", "아주 깊게"],
     ["high", "깊게"],
@@ -2897,14 +2898,14 @@
     if (sig === a.sig) return;
     a.sig = sig;
     const dotHtml = `<i class="actor-dot ${dotCls}" aria-hidden="true"></i>`;
-    const projHtml = proj.primary
-      ? `<span class="actor-proj-sep" aria-hidden="true">·</span><span class="actor-proj">${esc(proj.primary)}</span>${proj.extraCount ? `<span class="actor-proj-more">+${proj.extraCount}</span>` : ""}`
+    const projSubHtml = proj.primary
+      ? `<span class="actor-tag-sub"><span class="actor-proj">${esc(proj.primary)}</span>${proj.extraCount ? `<span class="actor-proj-more">+${proj.extraCount}</span>` : ""}</span>`
       : "";
     if (inBattle && a.job) {
       const pct = Math.floor(a.job.progress);
-      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>${projHtml}<i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
+      a.tagEl.innerHTML = `<span class="actor-tag-main">${dotHtml}<b>${esc(name)}</b><i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em></span>${projSubHtml}`;
     } else {
-      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>${projHtml}`;
+      a.tagEl.innerHTML = `<span class="actor-tag-main">${dotHtml}<b>${esc(name)}</b></span>${projSubHtml}`;
     }
     a.tagEl.classList.toggle("has-project", !!proj.primary);
     let mark = `<span class="mk mk-zz">Zz</span>`;
@@ -4978,6 +4979,7 @@
   }
 
   function stEffortLabel(effort) {
+    if (effort === "auto") return "자동";
     const hit = SET_EFFORT.find(([v]) => v === effort);
     return hit ? hit[1] : String(effort || "보통");
   }

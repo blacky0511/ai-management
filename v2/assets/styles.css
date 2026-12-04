@@ -990,42 +990,73 @@ main.stage-mode {
 }
 .actor.in-battle .actor-sprite { filter: drop-shadow(0 0 0.5cqh rgba(255, 255, 255, 0.55)); }
 .actor:is(:hover, :focus-visible) { z-index: 6500 !important; }
-.actor:is(:hover, :focus-visible) .actor-tag { background: rgba(60, 44, 20, 0.96); }
+.actor:is(:hover, :focus-visible) .actor-tag {
+  background: rgba(56, 41, 19, 0.96);
+  border-color: var(--brass-bright);
+}
 
 .actor-tag {
   position: absolute;
   left: 50%;
-  top: calc(100% + 0.3cqh);
+  top: calc(100% + 0.2cqh);
   transform: translateX(-50%);
-  display: flex;
+  display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  gap: 0.4em;
+  gap: 0.22em;
   white-space: nowrap;
-  line-height: 1.25;
-  font-size: max(10px, 1.75cqh);
+  line-height: 1.2;
+  font-size: max(10px, 1.56cqh);
   font-weight: 700;
   color: #fff;
-  background: rgba(28, 22, 16, 0.88);
-  border: 1px solid var(--brass);
+  background: rgba(24, 19, 14, 0.82);
+  border: 1px solid rgba(212, 168, 79, 0.42);
   border-radius: 999px;
-  padding: 0.12em 0.7em;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  padding: 0.22em 0.62em;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
-.actor-tag.has-project { gap: 0.34em; padding: 0.12em 0.68em; }
+.actor-tag.has-project {
+  background: rgba(28, 22, 16, 0.9);
+  border-color: var(--brass);
+  border-radius: 0.68em;
+  padding: 0.28em 0.64em 0.26em;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(247, 226, 174, 0.14);
+}
+.actor-tag-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34em;
+}
+.actor-tag-sub {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.24em;
+  max-inline-size: 100%;
+}
 .actor-tag b { flex: none; font-weight: 700; }
-.actor-proj-sep { flex: none; color: rgba(224, 186, 108, 0.68); font-weight: 600; }
 .actor-proj {
   min-inline-size: 0;
-  max-inline-size: 8.8em;
+  max-inline-size: 9.2em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--brass-bright);
-  font-size: 0.88em;
+  font-size: 0.8em;
   font-weight: 600;
   interpolate-size: allow-keywords;
 }
-.actor.in-battle .actor-proj { max-inline-size: 6.5em; }
+.actor-tag b,
+.actor-tag em,
+.actor-proj,
+.actor-proj-more {
+  text-box: trim-both cap alphabetic;
+}
+@supports (text-box: trim-both cap alphabetic) {
+  .actor-tag { padding-block: 0.38em; }
+  .actor-tag.has-project { padding-block: 0.4em 0.36em; gap: 0.32em; }
+}
+.actor.in-battle .actor-proj { max-inline-size: 8.5em; }
 .actor:is(:hover, :focus-visible) .actor-proj { max-inline-size: var(--actor-proj-expanded, max-content); }
 @supports not (interpolate-size: allow-keywords) {
   .actor-proj { --actor-proj-expanded: 22em; }
@@ -1035,13 +1066,13 @@ main.stage-mode {
 }
 .actor-proj-more {
   flex: none;
-  font-size: 0.78em;
+  font-size: 0.72em;
   font-weight: 700;
   color: #f7e4b2;
   background: rgba(224, 186, 108, 0.22);
   border-radius: 999px;
-  padding: 0 0.36em;
-  line-height: 1.3;
+  padding: 0.14em 0.34em;
+  line-height: 1;
 }
 .actor-dot {
   flex: none;
@@ -2183,7 +2214,7 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
 }
 
 /* 큰 화면에서 이름표·말풍선·카드 글씨가 그림만큼 커지지 않게 상한을 둔다 */
-.actor-tag { font-size: clamp(10px, 1.75cqh, 19px); }
+.actor-tag { font-size: clamp(10px, 1.56cqh, 17px); }
 .actor-mark { font-size: clamp(10px, 1.7cqh, 18px); }
 .bubble { font-size: clamp(13px, 2.3cqh, 24px); }
 .titan-label { font-size: clamp(10px, 1.65cqh, 17px); }

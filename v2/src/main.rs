@@ -19,6 +19,7 @@ mod receipt;
 mod recovery;
 mod reinject;
 mod review;
+mod routing;
 mod server;
 mod weakening;
 mod worker;

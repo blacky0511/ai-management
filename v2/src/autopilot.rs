@@ -190,7 +190,15 @@ impl AutopilotSteps for LiveSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep> {
-        let (provider_id, model_id, effort) = worker_route(employee, assignment);
+        let task = ledger
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let route = crate::routing::resolve_worker_route_from_ledger(
+            ledger, &task, employee, assignment,
+        );
+        let provider_id = route.provider_id.clone();
+        let model_id = route.model_id.clone();
+        let effort = route.effort.clone();
         let adapter = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
             .map_err(CoreError::InvalidState)?;
         if !adapter.capability().supports_tools {
@@ -203,12 +211,13 @@ impl AutopilotSteps for LiveSteps {
         req.employee_id = Some(employee.id.clone());
         req.provider_override = Some(provider_id);
         req.model_override = Some(model_id);
-        req.reasoning_override = Some(effort);
+        req.reasoning_override = Some(effort.clone());
         req.run_cargo_checks = true;
         req.cleanup_worktree = true;
         req.enqueue_merge_queue = true;
         // An empty instruction is filled in from the task, the goal and the council decision.
-        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), String::new());
+        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), String::new())
+            .with_quota_fallback(route.design_tier, effort);
         let report = execute_single_worker_run(ledger, &req, &executor)?;
         Ok(WorkStep {
             run_id: report.run.id,
@@ -236,6 +245,7 @@ impl AutopilotSteps for LiveSteps {
 
 /// Provider, model and effort for the worker: the assignment's overrides first, then the
 /// employee's defaults.
+#[cfg(test)]
 fn worker_route(
     employee: &EmployeeRecord,
     assignment: Option<&ProjectAssignmentRecord>,
@@ -425,7 +435,12 @@ pub fn run_job(
     };
     // An override on the project's assignment belongs to its own employee only.
     let route_assignment = assignment.as_ref().filter(|a| a.employee_id == employee.id);
-    let (provider_id, model_id, _) = worker_route(&employee, route_assignment);
+    let route = crate::routing::resolve_worker_route_from_ledger(
+        ledger,
+        &task,
+        &employee,
+        route_assignment,
+    );
     record(
         ledger,
         task_id,
@@ -435,8 +450,13 @@ pub fn run_job(
         json!({
             "employee_id": employee.id,
             "direct": job.assign_to.is_some(),
-            "provider": provider_id,
-            "model": model_id
+            "provider": route.provider_id,
+            "model": route.model_id,
+            "effort": route.effort,
+            "design_tier": route.design_tier.as_str(),
+            "auto_effort": route.auto_effort_used,
+            "quota_fallback_from": route.quota_fallback_from,
+            "routing_summary_ko": route.summary_ko()
         }),
     )?;
 

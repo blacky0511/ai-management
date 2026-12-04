@@ -70,6 +70,46 @@ pub fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderRemainingQuota {
+    pub claude: Option<i64>,
+    pub gemini: Option<i64>,
+    pub codex: Option<i64>,
+}
+
+fn read_cached_only(cache: &Cached, now: i64) -> Option<(i64, String)> {
+    let slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, res) = slot.as_ref()?;
+    if now - *at >= CACHE_SECONDS * 2 {
+        return None;
+    }
+    res.as_ref().ok().map(|text| (*at, text.clone()))
+}
+
+fn extract_remaining_pct(v: &Value) -> Option<i64> {
+    if v.get("known").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    v.get("remaining_percent").and_then(Value::as_i64)
+}
+
+/// Non-blocking (<1ms) reader for routing decisions: reads already-warm Claude/Gemini caches
+/// (never stalls 25s on subprocesses) plus local Codex rollout files.
+pub fn cached_remaining_percents(sources: &LimitSources, now: i64) -> ProviderRemainingQuota {
+    let claude = read_cached_only(&CLAUDE_CACHE, now)
+        .map(|(at, text)| claude_from_output(&text, at, now))
+        .and_then(|v| extract_remaining_pct(&v));
+    let gemini = read_cached_only(&GEMINI_CACHE, now)
+        .map(|(at, text)| gemini_from_output(&text, at, now))
+        .and_then(|v| extract_remaining_pct(&v));
+    let codex = extract_remaining_pct(&codex_limit(sources.codex_home.as_deref(), now));
+    ProviderRemainingQuota {
+        claude,
+        gemini,
+        codex,
+    }
+}
+
 /// 화면에 내줄 한도 현황. 순서는 클로드 · 제미나이 · 코덱스.
 pub fn snapshot(sources: &LimitSources, now: i64) -> Value {
     // 클로드와 제미나이는 명령을 실행해야 해서 동시에 물어본다.

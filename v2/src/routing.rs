@@ -1,0 +1,1085 @@
+//! Intelligent Worker Routing:
+//! 1. Design/UI task detection -> auto-upgrades to `openai-codex / gpt-6.2-astra` (`xhigh` for
+//!    standard UI/design, `max` for full redesign / new page / unslop), while keeping tiny
+//!    1-line UI copy tweaks fast and avoiding backend "API/DB design" false positives.
+//! 2. 5-tier Dynamic Reasoning Effort (`low`, `medium`, `high`, `xhigh`, `max`) when employee or
+//!    assignment effort is `auto` (or empty), plus automatic +1 tier retry escalation on prior
+//!    failed/blocked attempts and per-model ceiling clamping (`gemini-4-neon` maxes at `xhigh`,
+//!    `gemini-4-carbon` at `high`, `deepseek` maps cleanly to `low`/`high`/`max`).
+//! 3. Bidirectional 3-provider Quota Fallback (`openai-codex` <-> `claude-cli` <-> `gemini-cli`):
+//!    uses cached remaining quota (`limits.rs`) + live runtime 429/quota cooldown tracker to
+//!    switch across *different* billing pools (never `6.2-astra` -> `6.2-sol`, which share the
+//!    same Codex quota), picking the backup provider with the highest remaining quota and
+//!    recording transparent Korean reasons for the ledger and 3-line receipt.
+
+use crate::core::{EmployeeRecord, Ledger, TaskRecord};
+use crate::isolation::ProjectAssignmentRecord;
+use crate::limits::{cached_remaining_percents, now_seconds, LimitSources, ProviderRemainingQuota};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+pub const DEFAULT_QUOTA_MIN_REMAINING_PCT: i64 = 5;
+pub const QUOTA_COOLDOWN_SECONDS: i64 = 15 * 60;
+
+pub const DESIGN_PROVIDER: &str = "openai-codex";
+pub const DESIGN_MODEL: &str = "gpt-6.2-astra";
+
+pub const FALLBACK_CODEX_MODEL: &str = "gpt-6.2-sol";
+pub const FALLBACK_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const FALLBACK_GEMINI_MODEL: &str = "gemini-4-neon";
+pub const FALLBACK_EMERGENCY_PROVIDER: &str = "inferhub";
+pub const FALLBACK_EMERGENCY_MODEL: &str = "deepseek-v4.1-flash";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignTier {
+    None,
+    MinorUiTweak,
+    StandardDesign,
+    MajorRedesign,
+}
+
+impl DesignTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MinorUiTweak => "minor_ui_tweak",
+            Self::StandardDesign => "standard_design",
+            Self::MajorRedesign => "major_redesign",
+        }
+    }
+
+    pub fn is_design_override(self) -> bool {
+        matches!(self, Self::StandardDesign | Self::MajorRedesign)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedWorkerRoute {
+    pub provider_id: String,
+    pub model_id: String,
+    pub effort: String,
+    pub original_provider_id: String,
+    pub original_model_id: String,
+    pub original_effort: String,
+    pub design_tier: DesignTier,
+    pub auto_effort_used: bool,
+    pub escalated_from_failures: usize,
+    pub quota_fallback_from: Option<String>,
+    pub reasons_ko: Vec<String>,
+}
+
+impl ResolvedWorkerRoute {
+    pub fn summary_ko(&self) -> String {
+        if self.reasons_ko.is_empty() {
+            format!(
+                "{}/{} ({})",
+                self.provider_id,
+                self.model_id,
+                effort_label_ko(&self.effort)
+            )
+        } else {
+            self.reasons_ko.join(" · ")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CooldownEntry {
+    until_unix: i64,
+    #[allow(dead_code)]
+    reason: String,
+}
+
+fn cooldown_store() -> &'static Mutex<HashMap<String, CooldownEntry>> {
+    static STORE: OnceLock<Mutex<HashMap<String, CooldownEntry>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn normalize_provider_family(provider_id: &str) -> &'static str {
+    let lower = provider_id.trim().to_ascii_lowercase();
+    if lower.contains("codex") || lower.contains("openai") {
+        "openai-codex"
+    } else if lower.contains("claude") || lower.contains("anthropic") {
+        "claude-cli"
+    } else if lower.contains("gemini") || lower.contains("agy") {
+        "gemini-cli"
+    } else if lower.contains("inferhub") || lower.contains("deepseek") || lower.contains("kimi") {
+        "inferhub"
+    } else {
+        "other"
+    }
+}
+
+pub fn mark_provider_quota_exhausted(provider_id: &str, reason: &str) {
+    let fam = normalize_provider_family(provider_id);
+    if fam == "other" {
+        return;
+    }
+    let until = now_seconds() + QUOTA_COOLDOWN_SECONDS;
+    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        fam.to_string(),
+        CooldownEntry {
+            until_unix: until,
+            reason: reason.chars().take(200).collect(),
+        },
+    );
+}
+
+pub fn clear_provider_quota_cooldown(provider_id: &str) {
+    let fam = normalize_provider_family(provider_id);
+    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(fam);
+}
+
+pub fn is_provider_in_cooldown(provider_id: &str, now: i64) -> bool {
+    let fam = normalize_provider_family(provider_id);
+    let guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(fam)
+        .map(|entry| entry.until_unix > now)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub fn clear_all_cooldowns_for_test() {
+    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+pub fn quota_min_remaining_pct() -> i64 {
+    std::env::var("V2_QUOTA_FALLBACK_MIN_REMAINING_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.clamp(0, 50))
+        .unwrap_or(DEFAULT_QUOTA_MIN_REMAINING_PCT)
+}
+
+/// Detects clear quota / rate-limit / credit exhaustion errors so runtime fallback triggers
+/// ONLY for real quota walls (never for ordinary code/syntax/test failures).
+pub fn is_quota_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "429",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "quota exceeded",
+        "quota exhausted",
+        "insufficient_quota",
+        "usage limit",
+        "weekly limit",
+        "limit reached",
+        "credit balance",
+        "out of credits",
+        "한도 초과",
+        "한도 소진",
+        "사용량 한도",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+pub fn effort_label_ko(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "off" => "끄기",
+        "minimal" => "최소",
+        "low" => "가볍게",
+        "medium" | "standard" => "보통",
+        "high" => "깊게",
+        "xhigh" => "아주 깊게",
+        "max" => "최대 깊게",
+        "auto" => "자동",
+        _ => "보통",
+    }
+}
+
+fn provider_label_ko(provider_id: &str) -> &'static str {
+    match normalize_provider_family(provider_id) {
+        "openai-codex" => "코덱스(GPT)",
+        "claude-cli" => "클로드",
+        "gemini-cli" => "제미나이",
+        "inferhub" => "딥시크",
+        _ => "AI",
+    }
+}
+
+/// Clamps any requested effort tier cleanly to what the specific provider + model supports,
+/// preventing HTTP 400 / invalid thinking-level errors across heterogeneous models.
+pub fn clamp_effort_for_model(provider_id: &str, model_id: &str, raw_effort: &str) -> String {
+    let norm = match raw_effort.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" | "standard" | "" | "auto" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "medium",
+    };
+    let fam = normalize_provider_family(provider_id);
+    let model = model_id.trim().to_ascii_lowercase();
+
+    match fam {
+        "gemini-cli" => {
+            if model.contains("carbon") {
+                match norm {
+                    "xhigh" | "max" => "high",
+                    "off" | "minimal" => "low",
+                    other => other,
+                }
+            } else {
+                // gemini-4-neon / gemini-4-hydrogen support low..xhigh
+                match norm {
+                    "max" => "xhigh",
+                    "off" | "minimal" => "low",
+                    other => other,
+                }
+            }
+        }
+        "inferhub" => {
+            // deepseek-v4.1-flash / kimi support low, high, max (and off)
+            match norm {
+                "off" => "off",
+                "minimal" | "low" => "low",
+                "medium" | "high" | "xhigh" => "high",
+                "max" => "max",
+                _ => "high",
+            }
+        }
+        "claude-cli" | "openai-codex" => {
+            // Claude 5.5 and Codex GPT-6.x via OMP support low..max cleanly
+            match norm {
+                "off" => "low",
+                "minimal" => "low",
+                other => other,
+            }
+        }
+        _ => norm,
+    }
+    .to_string()
+}
+
+/// Classifies whether a task is a visual/UI design task while guarding against backend
+/// "API design / DB schema design" false positives and tiny 1-line text tweaks.
+pub fn classify_design_work(title: &str, description: &str, target_files: &[String]) -> DesignTier {
+    let combined = format!("{title}\n{description}");
+    let lower = combined.to_ascii_lowercase();
+
+    let has_ui_files = target_files.iter().any(|f| {
+        let fl = f.trim().to_ascii_lowercase();
+        fl.ends_with(".css")
+            || fl.ends_with(".scss")
+            || fl.ends_with(".html")
+            || fl.ends_with(".mustache")
+            || fl.ends_with(".tsx")
+            || fl.ends_with(".jsx")
+            || fl.ends_with(".vue")
+            || fl.ends_with(".svelte")
+            || fl.contains("design.md")
+            || fl.contains("/assets/")
+            || fl.contains("\\assets\\")
+    });
+
+    const STRONG_MAJOR_DESIGN: &[&str] = &[
+        "전면 리디자인",
+        "전체 리디자인",
+        "리디자인",
+        "새 페이지 디자인",
+        "랜딩페이지",
+        "랜딩 페이지",
+        "홈페이지 디자인",
+        "전체 디자인",
+        "새로 디자인",
+        "ai 티",
+        "ai티",
+        "unslop",
+        "redesign",
+        "landing page",
+        "design system",
+        "디자인 시스템",
+        "디자인 개편",
+        "화면 개편",
+        "전면 개편",
+    ];
+
+    const STRONG_STANDARD_DESIGN: &[&str] = &[
+        "디자인",
+        "ui ",
+        " ui",
+        "ui/",
+        "ux",
+        "레이아웃",
+        "다크모드",
+        "다크 모드",
+        "라이트모드",
+        "반응형",
+        "스타일링",
+        "스타일시트",
+        "ui 스타일",
+        "css 스타일",
+        "화면 스타일",
+        "css",
+        "모달",
+        "타이포",
+        "폰트",
+        "컬러",
+        "팔레트",
+        "그라데이션",
+        "애니메이션",
+        "미감",
+        "예쁘게",
+        "깔끔하게 꾸며",
+        "화면 심플하게",
+        "ui 심플하게",
+        "디자인 심플하게",
+        "화면 꾸미기",
+        "화면 배치",
+        "요소 배치",
+        "카드 배치",
+        "버튼 배치",
+        "레이아웃 배치",
+        "impeccable",
+        "frontend-design",
+        "tailwindcss",
+        "tailwind",
+        "shadcn",
+        "visual design",
+        "ui polish",
+    ];
+
+    const BACKEND_DESIGN_GUARD: &[&str] = &[
+        "api 설계",
+        "api 디자인",
+        "db 설계",
+        "db 디자인",
+        "스키마 설계",
+        "스키마 디자인",
+        "아키텍처 설계",
+        "테이블 설계",
+        "백엔드 설계",
+        "코드 스타일",
+        "코딩 스타일",
+        "code style",
+        "system design",
+        "schema design",
+        "api design",
+        "database design",
+    ];
+
+    const MINOR_TWEAK_HINTS: &[&str] = &[
+        "오타",
+        "문구만",
+        "텍스트만",
+        "글자만",
+        "라벨만",
+        "문구 수정",
+        "문구 바꿔",
+        "글자 바꿔",
+        "단어 바꿔",
+        "typo",
+        "copy tweak",
+        "rename label",
+    ];
+
+    let has_major = STRONG_MAJOR_DESIGN.iter().any(|k| lower.contains(k));
+    if has_major {
+        return DesignTier::MajorRedesign;
+    }
+
+    let has_backend_guard = BACKEND_DESIGN_GUARD.iter().any(|k| lower.contains(k));
+    let has_standard_kw = STRONG_STANDARD_DESIGN.iter().any(|k| lower.contains(k));
+    // Exclude bare English "design" when it's explicitly backend/API/DB design without UI signals.
+    let is_ui_task = if has_backend_guard && !has_ui_files {
+        false
+    } else {
+        has_standard_kw || has_ui_files
+    };
+
+    if !is_ui_task {
+        return DesignTier::None;
+    }
+
+    let is_minor_tweak = MINOR_TWEAK_HINTS.iter().any(|k| lower.contains(k))
+        && !lower.contains("레이아웃")
+        && !lower.contains("다크모드")
+        && !lower.contains("반응형")
+        && !lower.contains("디자인");
+    if is_minor_tweak {
+        return DesignTier::MinorUiTweak;
+    }
+
+    DesignTier::StandardDesign
+}
+
+/// Computes the 5-tier dynamic reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`)
+/// based on research-backed phase, scope, risk, explicit user boosters, and retry escalation.
+pub fn resolve_auto_effort(
+    title: &str,
+    description: &str,
+    target_files: &[String],
+    design_tier: DesignTier,
+    prior_failures: usize,
+) -> &'static str {
+    let lower = format!("{title}\n{description}").to_ascii_lowercase();
+
+    // 1. Explicit maximum-effort user booster (Claude Code `ultrathink` convention + Korean).
+    const EXPLICIT_MAX: &[&str] = &[
+        "ultrathink",
+        "최대 깊게",
+        "최고 깊게",
+        "max effort",
+        "보안 감사",
+        "security audit",
+        "전면 마이그레이션",
+    ];
+    if EXPLICIT_MAX.iter().any(|k| lower.contains(k)) {
+        return "max";
+    }
+
+    // 2. Design tier takes clear precedence when design work is detected.
+    let mut tier: usize = match design_tier {
+        DesignTier::MajorRedesign => 4,  // max
+        DesignTier::StandardDesign => 3, // xhigh
+        DesignTier::MinorUiTweak => 0,   // low
+        DesignTier::None => {
+            const LOW_SIGNALS: &[&str] = &[
+                "오타",
+                "주석",
+                "문구 수정",
+                "문구 바꿔",
+                "글자만",
+                "이름만",
+                "typo",
+                "comment",
+                "readme",
+                "로그 한 줄",
+                "단순 조회",
+            ];
+            const HIGH_SIGNALS: &[&str] = &[
+                "버그",
+                "오류",
+                "에러",
+                "실패",
+                "원인",
+                "디버그",
+                "충돌",
+                "마이그레이션",
+                "스키마",
+                "db ",
+                "sqlite",
+                "postgres",
+                "인증",
+                "로그인",
+                "토큰",
+                "권한",
+                "결제",
+                "정산",
+                "병합",
+                "동시성",
+                "race",
+                "deadlock",
+                "memory leak",
+                "검수",
+                "리팩터",
+                "refactor",
+            ];
+            const XHIGH_SIGNALS: &[&str] = &[
+                "아키텍처",
+                "전면 개편",
+                "전체 구조",
+                "새 서비스",
+                "멀티에이전트",
+                "오케스트레이션",
+                "프로토콜",
+                "엔진 교체",
+                "architecture",
+                "redesign",
+                "cross-provider",
+            ];
+
+            if XHIGH_SIGNALS.iter().any(|k| lower.contains(k)) || target_files.len() >= 8 {
+                3 // xhigh
+            } else if HIGH_SIGNALS.iter().any(|k| lower.contains(k)) || target_files.len() >= 5 {
+                2 // high
+            } else if LOW_SIGNALS.iter().any(|k| lower.contains(k))
+                && target_files.len() <= 1
+                && lower.chars().count() < 160
+            {
+                0 // low
+            } else {
+                1 // medium (industry sweet-spot baseline)
+            }
+        }
+    };
+
+    // 3. Evidence-based retry escalation (+1 tier per prior failed/blocked run, capped at max).
+    if prior_failures > 0 {
+        tier = (tier + prior_failures).min(4);
+    }
+
+    match tier {
+        0 => "low",
+        1 => "medium",
+        2 => "high",
+        3 => "xhigh",
+        _ => "max",
+    }
+}
+
+fn provider_remaining(quota: &ProviderRemainingQuota, provider_id: &str) -> Option<i64> {
+    match normalize_provider_family(provider_id) {
+        "openai-codex" => quota.codex,
+        "claude-cli" => quota.claude,
+        "gemini-cli" => quota.gemini,
+        _ => None,
+    }
+}
+
+fn is_provider_exhausted(
+    provider_id: &str,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+) -> Option<String> {
+    if is_provider_in_cooldown(provider_id, now) {
+        return Some(format!(
+            "{} 최근 한도 초과 쿨다운 중",
+            provider_label_ko(provider_id)
+        ));
+    }
+    if let Some(rem) = provider_remaining(quota, provider_id) {
+        if rem <= min_remaining_pct {
+            return Some(format!(
+                "{} 잔량 부족({rem}%)",
+                provider_label_ko(provider_id)
+            ));
+        }
+    }
+    None
+}
+
+/// Picks the best available cross-provider fallback candidate when the primary provider is
+/// exhausted (pre-dispatch quota check or runtime 429 error). Never picks a model from the
+/// same billing pool as `failed_provider`.
+pub fn pick_cross_provider_fallback(
+    failed_provider: &str,
+    desired_effort: &str,
+    design_tier: DesignTier,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+    exclude_families: &[&str],
+) -> Option<(String, String, String)> {
+    let failed_fam = normalize_provider_family(failed_provider);
+    let is_design = design_tier.is_design_override();
+
+    // Candidate pool across the 3 flagship subscription providers:
+    // - Codex: gpt-6.2-astra (for design) or gpt-6.2-sol (for general)
+    // - Claude: claude-opus-5-5
+    // - Gemini: gemini-4-neon
+    let mut candidates: Vec<(&'static str, &'static str, &'static str, i64)> = Vec::new();
+    let codex_model = if is_design {
+        DESIGN_MODEL
+    } else {
+        FALLBACK_CODEX_MODEL
+    };
+    let codex_effort = if is_design {
+        if design_tier == DesignTier::MajorRedesign {
+            "max"
+        } else {
+            "xhigh"
+        }
+    } else if matches!(desired_effort, "xhigh" | "max") {
+        desired_effort_static(desired_effort)
+    } else {
+        "high"
+    };
+
+    let all = [
+        ("openai-codex", codex_model, codex_effort, 1),
+        ("claude-cli", FALLBACK_CLAUDE_MODEL, "high", 2),
+        ("gemini-cli", FALLBACK_GEMINI_MODEL, "high", 3),
+    ];
+
+    for (prov, model, base_eff, priority) in all {
+        if prov == failed_fam || exclude_families.contains(&prov) {
+            continue;
+        }
+        if is_provider_exhausted(prov, quota, min_remaining_pct, now).is_some() {
+            continue;
+        }
+        // Sort score: highest known remaining % first; unknown defaults to 50% so healthy
+        // unprobed providers stay usable, tie-broken by priority order.
+        let score = provider_remaining(quota, prov).unwrap_or(50) * 10 - priority;
+        let eff = if matches!(desired_effort, "xhigh" | "max") {
+            desired_effort_static(desired_effort)
+        } else {
+            base_eff
+        };
+        candidates.push((prov, model, eff, score));
+    }
+
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.3));
+    if let Some((prov, model, eff, _)) = candidates.first() {
+        let clamped = clamp_effort_for_model(prov, model, eff);
+        return Some(((*prov).to_string(), (*model).to_string(), clamped));
+    }
+
+    // Emergency backup only if all 3 flagship subscription pools are exhausted.
+    if failed_fam != FALLBACK_EMERGENCY_PROVIDER
+        && !exclude_families.contains(&FALLBACK_EMERGENCY_PROVIDER)
+    {
+        let clamped = clamp_effort_for_model(
+            FALLBACK_EMERGENCY_PROVIDER,
+            FALLBACK_EMERGENCY_MODEL,
+            desired_effort,
+        );
+        return Some((
+            FALLBACK_EMERGENCY_PROVIDER.to_string(),
+            FALLBACK_EMERGENCY_MODEL.to_string(),
+            clamped,
+        ));
+    }
+    None
+}
+
+fn desired_effort_static(eff: &str) -> &'static str {
+    match eff.trim().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        "medium" | "standard" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "high",
+    }
+}
+
+/// Pure, unit-testable worker route resolver.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_worker_route_pure(
+    base_provider: &str,
+    base_model: &str,
+    base_effort: &str,
+    title: &str,
+    description: &str,
+    target_files: &[String],
+    prior_failures: usize,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+) -> ResolvedWorkerRoute {
+    let design_tier = classify_design_work(title, description, target_files);
+    let mut provider = base_provider.trim().to_string();
+    let mut model = base_model.trim().to_string();
+    let base_effort_clean = base_effort.trim().to_ascii_lowercase();
+    let auto_effort_used = base_effort_clean.is_empty() || base_effort_clean == "auto";
+    let mut reasons_ko: Vec<String> = Vec::new();
+
+    // 1. Determine target effort (auto 5-tier vs manual pin + escalation).
+    let mut effort = if auto_effort_used {
+        let picked = resolve_auto_effort(title, description, target_files, design_tier, prior_failures);
+        reasons_ko.push(format!("자동 사고 판단 → {}({picked})", effort_label_ko(picked)));
+        picked.to_string()
+    } else if prior_failures > 0 {
+        let escalated = escalate_effort(&base_effort_clean, prior_failures);
+        if escalated != base_effort_clean {
+            reasons_ko.push(format!(
+                "이전 실패 {prior_failures}회 감지 → 사고 승급({} → {})",
+                effort_label_ko(&base_effort_clean),
+                effort_label_ko(&escalated)
+            ));
+        }
+        escalated
+    } else {
+        base_effort_clean.clone()
+    };
+
+    // 2. Design override: force `openai-codex / gpt-6.2-astra` (`xhigh` or `max`).
+    //    Applies ONLY to real coding providers (never overrides `fixture` in unit tests!).
+    let is_real_provider = normalize_provider_family(&provider) != "other";
+    if is_real_provider && design_tier.is_design_override() {
+        let design_eff = if design_tier == DesignTier::MajorRedesign || prior_failures > 0 {
+            "max"
+        } else {
+            "xhigh"
+        };
+        provider = DESIGN_PROVIDER.to_string();
+        model = DESIGN_MODEL.to_string();
+        effort = design_eff.to_string();
+        reasons_ko.push(format!(
+            "{} 감지 → GPT 6.2 Astra ({}) 자동 배정",
+            if design_tier == DesignTier::MajorRedesign {
+                "전면 디자인/리디자인"
+            } else {
+                "UI/디자인 작업"
+            },
+            effort_label_ko(design_eff)
+        ));
+    }
+
+    // 3. Pre-dispatch cross-provider quota fallback (only for real providers).
+    let mut quota_fallback_from: Option<String> = None;
+    if is_real_provider {
+        if let Some(exhaust_reason) = is_provider_exhausted(&provider, quota, min_remaining_pct, now)
+        {
+            let prev = provider.clone();
+            if let Some((fb_prov, fb_model, fb_eff)) = pick_cross_provider_fallback(
+                &provider,
+                &effort,
+                design_tier,
+                quota,
+                min_remaining_pct,
+                now,
+                &[],
+            ) {
+                quota_fallback_from = Some(prev);
+                provider = fb_prov;
+                model = fb_model;
+                effort = fb_eff;
+                reasons_ko.push(format!(
+                    "{exhaust_reason} → {} {} ({}) 자동 전환",
+                    provider_label_ko(&provider),
+                    model,
+                    effort_label_ko(&effort)
+                ));
+            }
+        }
+    }
+
+    // 4. Clamp effort to the selected provider + model's supported ceiling.
+    let clamped = clamp_effort_for_model(&provider, &model, &effort);
+    if clamped != effort && is_real_provider {
+        reasons_ko.push(format!(
+            "{model} 지원 범위 보정({} → {})",
+            effort_label_ko(&effort),
+            effort_label_ko(&clamped)
+        ));
+    }
+    effort = clamped;
+
+    ResolvedWorkerRoute {
+        provider_id: provider,
+        model_id: model,
+        effort,
+        original_provider_id: base_provider.to_string(),
+        original_model_id: base_model.to_string(),
+        original_effort: base_effort.to_string(),
+        design_tier,
+        auto_effort_used,
+        escalated_from_failures: prior_failures,
+        quota_fallback_from,
+        reasons_ko,
+    }
+}
+
+fn escalate_effort(current: &str, steps: usize) -> String {
+    let levels = ["low", "medium", "high", "xhigh", "max"];
+    let idx = match current {
+        "off" | "minimal" | "low" => 0,
+        "medium" | "standard" => 1,
+        "high" => 2,
+        "xhigh" => 3,
+        "max" => 4,
+        _ => 1,
+    };
+    levels[(idx + steps).min(levels.len() - 1)].to_string()
+}
+
+/// Extracts `target_files` from the latest council session of a task (if any).
+fn latest_council_target_files(ledger: &Ledger, task: &TaskRecord) -> Vec<String> {
+    let Ok(sessions) = ledger.list_council_sessions_for_project(&task.project_id) else {
+        return Vec::new();
+    };
+    let Some(last) = sessions.into_iter().rev().find(|s| s.task_id == task.id) else {
+        return Vec::new();
+    };
+    let Some(raw) = last.final_decision_json else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    val.pointer("/packet/target_files")
+        .or_else(|| val.pointer("/opinion/target_files"))
+        .or_else(|| val.get("target_files"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Counts recent failed/blocked attempts on this task or an explicit `[다시 맡김:` retry chain
+/// so retries automatically escalate reasoning effort by +1 tier.
+fn count_prior_failures(ledger: &Ledger, task: &TaskRecord) -> usize {
+    let mut count = 0usize;
+    if task.description.contains("[다시 맡김:") {
+        count += 1;
+    }
+    if let Ok(runs) = ledger.list_runs_for_project(&task.project_id) {
+        let same_title_failures = runs
+            .iter()
+            .filter(|r| r.task_id == task.id && (r.state == "failed" || r.state == "blocked"))
+            .count();
+        count += same_title_failures;
+    }
+    count.min(2)
+}
+
+/// Resolves the live worker route from ledger state + non-blocking cached quotas.
+pub fn resolve_worker_route_from_ledger(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    employee: &EmployeeRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+) -> ResolvedWorkerRoute {
+    let pick = |over: Option<&String>, default: &str| {
+        over.filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+    let base_provider = pick(
+        assignment.and_then(|a| a.provider_override.as_ref()),
+        &employee.default_provider,
+    );
+    let base_model = pick(
+        assignment.and_then(|a| a.model_override.as_ref()),
+        &employee.default_model_id,
+    );
+    let base_effort = pick(
+        assignment.and_then(|a| a.reasoning_override.as_ref()),
+        &employee.default_reasoning_effort,
+    );
+
+    let target_files = latest_council_target_files(ledger, task);
+    let prior_failures = count_prior_failures(ledger, task);
+    let now = now_seconds();
+    let quota = if cfg!(test) {
+        ProviderRemainingQuota::default()
+    } else {
+        cached_remaining_percents(&LimitSources::from_env(), now)
+    };
+    resolve_worker_route_pure(
+        &base_provider,
+        &base_model,
+        &base_effort,
+        &task.title,
+        &task.description,
+        &target_files,
+        prior_failures,
+        &quota,
+        quota_min_remaining_pct(),
+        now,
+    )
+}
+
+/// Runtime fallback helper called if an active provider fails with a clear 429/quota error.
+pub fn resolve_runtime_quota_fallback(
+    failed_provider: &str,
+    desired_effort: &str,
+    design_tier: DesignTier,
+    error_message: &str,
+) -> Option<(String, String, String, String)> {
+    mark_provider_quota_exhausted(failed_provider, error_message);
+    let now = now_seconds();
+    let quota = cached_remaining_percents(&LimitSources::from_env(), now);
+    let (prov, model, eff) = pick_cross_provider_fallback(
+        failed_provider,
+        desired_effort,
+        design_tier,
+        &quota,
+        quota_min_remaining_pct(),
+        now,
+        &[],
+    )?;
+    let note = format!(
+        "{} 한도 오류 감지 → {} {} ({}) 자동 롤백",
+        provider_label_ko(failed_provider),
+        provider_label_ko(&prov),
+        model,
+        effort_label_ko(&eff)
+    );
+    Some((prov, model, eff, note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_design_does_not_false_trigger_ui_design_override() {
+        let tier = classify_design_work(
+            "API 설계 및 DB 스키마 디자인 수정",
+            "결제 정산 테이블 API design을 정리합니다.",
+            &["v2/src/core.rs".to_string()],
+        );
+        assert_eq!(tier, DesignTier::None);
+    }
+
+    #[test]
+    fn ui_design_tiers_split_minor_standard_and_major_redesign() {
+        assert_eq!(
+            classify_design_work("버튼 문구 수정", "확인 버튼 글자만 바꿔줘", &["v2/assets/app.js".to_string()]),
+            DesignTier::MinorUiTweak
+        );
+        assert_eq!(
+            classify_design_work("모달 다크모드 레이아웃 개선", "모바일 반응형 간격 다듬기", &["v2/assets/styles.css".to_string()]),
+            DesignTier::StandardDesign
+        );
+        assert_eq!(
+            classify_design_work("홈페이지 전면 리디자인", "AI 티 빼고 랜딩페이지 새로 디자인해줘", &[]),
+            DesignTier::MajorRedesign
+        );
+    }
+
+    #[test]
+    fn design_work_forces_gpt_6_2_astra_xhigh_or_max_over_other_models() {
+        clear_all_cooldowns_for_test();
+        let quota = ProviderRemainingQuota {
+            claude: Some(80),
+            gemini: Some(80),
+            codex: Some(80),
+        };
+        let std_route = resolve_worker_route_pure(
+            "gemini-cli",
+            "gemini-4-neon",
+            "medium",
+            "대시보드 반응형 레이아웃 디자인",
+            "카드 배치와 다크모드 스타일 개선",
+            &["v2/assets/styles.css".to_string()],
+            0,
+            &quota,
+            5,
+            1_000,
+        );
+        assert_eq!(std_route.provider_id, "openai-codex");
+        assert_eq!(std_route.model_id, "gpt-6.2-astra");
+        assert_eq!(std_route.effort, "xhigh");
+
+        let major_route = resolve_worker_route_pure(
+            "claude-cli",
+            "claude-sonnet-5-5",
+            "auto",
+            "랜딩페이지 전면 리디자인",
+            "unslop 적용해서 AI 티 제거",
+            &[],
+            0,
+            &quota,
+            5,
+            1_000,
+        );
+        assert_eq!(major_route.provider_id, "openai-codex");
+        assert_eq!(major_route.model_id, "gpt-6.2-astra");
+        assert_eq!(major_route.effort, "max");
+    }
+
+    #[test]
+    fn auto_effort_covers_all_five_tiers_and_escalates_on_retry() {
+        clear_all_cooldowns_for_test();
+        assert_eq!(resolve_auto_effort("오타 수정", "문구 수정해줘", &[], DesignTier::None, 0), "low");
+        assert_eq!(resolve_auto_effort("검색 필터 추가", "목록에 날짜 필터 1개 추가", &[], DesignTier::None, 0), "medium");
+        assert_eq!(resolve_auto_effort("로그인 인증 버그 수정", "원인 찾아 고쳐줘", &[], DesignTier::None, 0), "high");
+        assert_eq!(resolve_auto_effort("새 아키텍처 엔진 교체", "전체 구조 개편", &[], DesignTier::None, 0), "xhigh");
+        assert_eq!(resolve_auto_effort("ultrathink 난제 해결", "깊게 분석", &[], DesignTier::None, 0), "max");
+        // Retry escalation: medium + 1 failure -> high, + 2 failures -> xhigh
+        assert_eq!(resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 1), "high");
+        assert_eq!(resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 2), "xhigh");
+    }
+
+    #[test]
+    fn bidirectional_quota_fallback_crosses_billing_pools_and_picks_highest_remaining() {
+        clear_all_cooldowns_for_test();
+        // 1. Codex exhausted (2%) on design task -> skips 6.2-sol (same pool!), picks Claude (70% > Gemini 40%)
+        let q_codex_low = ProviderRemainingQuota {
+            claude: Some(70),
+            gemini: Some(40),
+            codex: Some(2),
+        };
+        let r1 = resolve_worker_route_pure(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "모달 레이아웃 디자인 개선",
+            "CSS 정리",
+            &["v2/assets/styles.css".to_string()],
+            0,
+            &q_codex_low,
+            5,
+            1_000,
+        );
+        assert_eq!(r1.provider_id, "claude-cli");
+        assert_eq!(r1.model_id, "claude-opus-5-5");
+        assert_eq!(r1.effort, "xhigh");
+        assert_eq!(r1.quota_fallback_from.as_deref(), Some("openai-codex"));
+
+        // 2. Claude exhausted (0%) -> Gemini has 90%, Codex has 30% -> picks Gemini Neon (clamped cleanly!)
+        let q_claude_low = ProviderRemainingQuota {
+            claude: Some(0),
+            gemini: Some(90),
+            codex: Some(30),
+        };
+        let r2 = resolve_worker_route_pure(
+            "claude-cli",
+            "claude-opus-5-5",
+            "max",
+            "결제 정산 버그 수정",
+            "트랜잭션 원인 추적",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &q_claude_low,
+            5,
+            1_000,
+        );
+        assert_eq!(r2.provider_id, "gemini-cli");
+        assert_eq!(r2.model_id, "gemini-4-neon");
+        assert_eq!(r2.effort, "xhigh"); // Gemini Neon safely clamps max -> xhigh!
+
+        // 3. Gemini exhausted (4%) -> Codex has 85%, Claude has 20% -> picks GPT 6.2 Sol high
+        let q_gemini_low = ProviderRemainingQuota {
+            claude: Some(20),
+            gemini: Some(4),
+            codex: Some(85),
+        };
+        let r3 = resolve_worker_route_pure(
+            "gemini-cli",
+            "gemini-4-neon",
+            "high",
+            "배치 스케줄러 수정",
+            "백엔드 로직 정리",
+            &["v2/src/autopilot.rs".to_string()],
+            0,
+            &q_gemini_low,
+            5,
+            1_000,
+        );
+        assert_eq!(r3.provider_id, "openai-codex");
+        assert_eq!(r3.model_id, "gpt-6.2-sol");
+        assert_eq!(r3.effort, "high");
+    }
+
+    #[test]
+    fn effort_clamping_respects_each_models_supported_ceiling() {
+        assert_eq!(clamp_effort_for_model("openai-codex", "gpt-6.2-astra", "max"), "max");
+        assert_eq!(clamp_effort_for_model("claude-cli", "claude-opus-5-5", "max"), "max");
+        assert_eq!(clamp_effort_for_model("gemini-cli", "gemini-4-neon", "max"), "xhigh");
+        assert_eq!(clamp_effort_for_model("gemini-cli", "gemini-4-carbon", "xhigh"), "high");
+        assert_eq!(clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "medium"), "high");
+        assert_eq!(clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "max"), "max");
+    }
+
+    #[test]
+    fn quota_error_detector_catches_429_and_ignores_ordinary_bugs() {
+        assert!(is_quota_error("HTTP 429 Too Many Requests: weekly limit reached"));
+        assert!(is_quota_error("insufficient_quota on openai-codex"));
+        assert!(is_quota_error("사용량 한도 초과"));
+        assert!(!is_quota_error("cargo test failed: assertion left != right"));
+        assert!(!is_quota_error("timeout after 900s"));
+    }
+}

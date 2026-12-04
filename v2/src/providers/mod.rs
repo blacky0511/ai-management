@@ -1244,12 +1244,21 @@ pub fn resolve_provider_with_effort(
     model_id: &str,
     reasoning_effort: Option<&str>,
 ) -> Result<Box<dyn ModelProvider>, String> {
+    // Non-task callers (council leads, independent reviewers, manual CLI) pass raw employee
+    // effort ("auto") without task-level 5-tier classification. Resolve "auto" to the
+    // model-clamped "high" tier so OMP does not call `--thinking auto` without TYPESAFE_API_KEY.
+    let resolved_auto = reasoning_effort
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("auto"))
+        .map(|_| crate::routing::clamp_effort_for_model(provider_id, model_id, "high"));
+    let effective_effort = resolved_auto.as_deref().or(reasoning_effort);
+
     let routing_spec = first_env(&[OMP_ROUTING_ENV]);
     if let Some(omp_model) = omp_routed_model_for(provider_id, model_id, routing_spec.as_deref()) {
         return Ok(Box::new(
             cli_agents::OmpCliAdapter::omp_from_env_with_model_and_effort(
                 &omp_model,
-                reasoning_effort,
+                effective_effort,
             ),
         ));
     }
@@ -1260,19 +1269,19 @@ pub fn resolve_provider_with_effort(
         "claude-cli" => Ok(Box::new(
             cli_agents::ClaudeCliAdapter::claude_from_env_with_model_and_effort(
                 model_id,
-                reasoning_effort,
+                effective_effort,
             ),
         )),
         "gemini-cli" => Ok(Box::new(
             cli_agents::GeminiCliAdapter::gemini_from_env_with_model_and_effort(
                 model_id,
-                reasoning_effort,
+                effective_effort,
             ),
         )),
         "omp-cli" => Ok(Box::new(
             cli_agents::OmpCliAdapter::omp_from_env_with_model_and_effort(
                 model_id,
-                reasoning_effort,
+                effective_effort,
             ),
         )),
         "inferhub" => Ok(Box::new(inferhub::InferHubAdapter::from_env_with_model(
