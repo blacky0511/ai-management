@@ -12,8 +12,8 @@ use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
     codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text,
-    redact_secrets_in_text, resolve_provider, ExecutionMode, ModelProvider, ModelRequest,
-    ModelResponseStatus,
+    redact_secrets_in_text, resolve_provider_with_effort, ExecutionMode, ModelProvider,
+    ModelRequest, ModelResponseStatus,
 };
 use reqwest::blocking::Client;
 use rusqlite::{params, OptionalExtension};
@@ -900,7 +900,7 @@ impl Ledger {
                 )
             });
 
-        let adapter = match resolve_provider(&provider_id, &model_id) {
+        let adapter = match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort)) {
             Ok(p) => p,
             Err(err) => {
                 return ElvinDirectChatCoreOut {
