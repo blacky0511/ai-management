@@ -1208,7 +1208,7 @@ main.stage-mode {
   transform-origin: 50% 100%;
   will-change: transform;
 }
-.titan.hit { filter: brightness(1.55) saturate(0.6); }
+.titan.hit { opacity: 0.78; }
 .titan.dying { opacity: 0; }
 .titan.dying svg { animation: st-fall 1.5s ease-in forwards; }
 /* 거인 그림(아틀라스 titans.webp): 칸 320x480, 가로로 N마리 */
@@ -1220,7 +1220,6 @@ main.stage-mode {
   /* 걷기·기울기·숨쉬기는 app.js 가 매 프레임 transform 으로 넣는다 */
   transform-origin: 50% 100%;
   will-change: transform;
-  filter: drop-shadow(0 0.6cqh 0.9cqh rgba(0, 0, 0, 0.4));
 }
 .titan.dying .titan-body { animation: st-fall 1.5s ease-in forwards; }
 .titan-label {

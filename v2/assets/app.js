@@ -3139,6 +3139,7 @@
       // 화면을 열면 2초 뒤부터 1~2명만 차분하게 돌길을 거닐도록 출발 시각을 넉넉히 펼친다.
       a.nextStroll = st.clock + 1.8 + ((Math.max(0, a.castRow) * 7) % 16) * 2.1 + stRand(0, 1.2);
       a.wire.hidden = true;
+      stClearGhosts(a);
       st.dom.villageLayer.appendChild(a.el);
     }
   }
@@ -3215,6 +3216,13 @@
     }
   }
 
+  function stClearGhosts(a) {
+    if (!a.ghostPool) return;
+    a.ghostPool.forEach((g) => g.remove());
+    a.ghostPool = null;
+    a.ghostIdx = 0;
+  }
+
   function stEnterBattle(a) {
     a.loc = "battle";
     a.missionId = a.job ? a.job.id : "";
@@ -3222,7 +3230,7 @@
     a.b = null;
     a.hitStop = 0;
     a.ghostT = 0;
-    a.el.classList.remove("is-slashing");
+    a.pt = "";
     a.snapBattle = false;
     a.x = -6;
     a.y = stRand(28, 55);
@@ -3240,7 +3248,8 @@
     a.tilt = 0;
     a.hitStop = 0;
     a.ghostT = 0;
-    a.el.classList.remove("is-slashing");
+    a.pt = "";
+    stClearGhosts(a);
     a.at = 0;
     a.path = [];
     a.rest = false;
@@ -3756,7 +3765,7 @@
   }
 
   function stFx(cls, x, y, ms, vars, text) {
-    if (ST_REDUCED || st.catchup) return;
+    if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
     const fx = document.createElement("i");
     fx.className = cls;
     fx.style.left = `${x.toFixed(2)}%`;
@@ -3768,22 +3777,35 @@
   }
 
   function stSteam(x, y, n, spread) {
+    if (st.scene !== "battle") return;
     for (let i = 0; i < n; i += 1) {
-      stFx("steam", x + stRand(-spread, spread), y + stRand(-spread, spread * 0.6), 1500, {
+      stFx("steam", x + stRand(-spread, spread), y + stRand(-spread, spread * 0.6), 1400, {
         "--dx": `${stRand(-2.5, 2.5).toFixed(1)}cqw`,
-        "--sz": `${stRand(3.5, 7).toFixed(1)}cqh`,
+        "--sz": `${stRand(3.5, 6.8).toFixed(1)}cqh`,
         "--dl": `${(i * 0.07).toFixed(2)}s`,
       });
     }
   }
 
+  // 강제 레이아웃(offsetWidth) 없이 Web Animations API 합성 스레드에서만 흔든다
   function stStageShake(soft) {
-    if (ST_REDUCED || !st.dom.stage) return;
-    const cls = soft ? "is-shake-soft" : "is-shake";
-    st.dom.stage.classList.remove("is-shake", "is-shake-soft");
-    void st.dom.stage.offsetWidth;
-    st.dom.stage.classList.add(cls);
-    setTimeout(() => st.dom.stage && st.dom.stage.classList.remove(cls), soft ? 220 : 340);
+    if (ST_REDUCED || !st.dom.world || typeof st.dom.world.animate !== "function") return;
+    const frames = soft
+      ? [
+          { translate: "0 0" },
+          { translate: "-2px 1.2px", offset: 0.3 },
+          { translate: "1.8px -1px", offset: 0.65 },
+          { translate: "0 0" },
+        ]
+      : [
+          { translate: "0 0" },
+          { translate: "-4px 2px", offset: 0.2 },
+          { translate: "4px -3px", offset: 0.4 },
+          { translate: "-3px 2px", offset: 0.65 },
+          { translate: "2px -1px", offset: 0.85 },
+          { translate: "0 0" },
+        ];
+    st.dom.world.animate(frames, { duration: soft ? 200 : 320, easing: "ease-out" });
   }
 
   function stTitanLightning(t) {
@@ -3845,27 +3867,40 @@
     }
   }
 
-  // 고속 입체기동 중 대원 뒤에 남는 만화풍 잔상(Afterimage)
+  // 고속 입체기동 중 대원 뒤에 남는 만화풍 잔상(3칸 재사용 풀 — 매번 DOM 생성/삭제 없음)
   function stAfterimage(a) {
     if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
-    const g = document.createElement("span");
     const isHd = a.castRow >= 0;
-    g.className = isHd ? "st-ghost hd" : "st-ghost";
+    if (!a.ghostPool) {
+      a.ghostPool = [];
+      a.ghostIdx = 0;
+      for (let i = 0; i < 3; i += 1) {
+        const g = document.createElement("span");
+        g.className = isHd ? "st-ghost hd" : "st-ghost";
+        if (isHd) {
+          g.style.backgroundSize = `${ST_POSES.length * 100}% ${ST_CAST.length * 100}%`;
+        } else if (a.spriteEl && a.spriteEl.src) {
+          const img = document.createElement("img");
+          img.src = a.spriteEl.src;
+          img.alt = "";
+          g.appendChild(img);
+        }
+        st.dom.battleLayer.appendChild(g);
+        a.ghostPool.push(g);
+      }
+    }
+    const g = a.ghostPool[a.ghostIdx % a.ghostPool.length];
+    a.ghostIdx += 1;
     const s = isHd ? 0.85 : 0.75;
     const flip = a.pf || a.face || 1;
     const tilt = Math.round(a.tilt || 0);
     g.style.transform = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)}) scaleX(${flip}) rotate(${tilt}deg)`;
     if (isHd) {
-      g.style.backgroundSize = `${ST_POSES.length * 100}% ${ST_CAST.length * 100}%`;
       g.style.backgroundPosition = a.spriteEl.style.backgroundPosition;
-    } else if (a.spriteEl && a.spriteEl.src) {
-      const img = document.createElement("img");
-      img.src = a.spriteEl.src;
-      img.alt = "";
-      g.appendChild(img);
     }
-    st.dom.battleLayer.appendChild(g);
-    setTimeout(() => g.remove(), 320);
+    if (typeof g.animate === "function") {
+      g.animate([{ opacity: 0.3 }, { opacity: 0 }], { duration: 280, easing: "ease-out", fill: "forwards" });
+    }
   }
 
   // 대원의 칼이 목덜미를 지나갔다
@@ -3875,35 +3910,36 @@
     t.flinchSide = side;
     t.hitStop = 0; // 끊김 없이 부드럽게 베고 지나가도록 정지 경직 제거
     const p = stTitanPoint(t, 0.8);
-    const arcBase = style === "dive" ? 38 : style === "uppercut" ? -34 : 16;
-    stFx("arc-slash", p.x, p.y, 340, {
-      "--rot": `${(side * arcBase + stRand(-10, 10)).toFixed(0)}deg`,
-      "--sx": String(side),
-    });
-    stFx("slash", p.x, p.y, 340, { "--rot": `${(side * stRand(14, 40)).toFixed(0)}deg` });
-    stFx("slash", p.x, p.y, 340, { "--rot": `${(-side * stRand(20, 48)).toFixed(0)}deg` });
-    const sparkN = isAce ? 7 : isComboFinish ? 6 : 4;
-    for (let i = 0; i < sparkN; i += 1) {
-      const ang = stRand(0, Math.PI * 2);
-      const dist = stRand(3.2, 7.8);
-      stFx("hit-spark", p.x, p.y, 320, {
-        "--dx": `${(Math.cos(ang) * dist).toFixed(2)}cqw`,
-        "--dy": `${(Math.sin(ang) * dist * 0.85).toFixed(2)}cqh`,
-        "--rot": `${((ang * 180) / Math.PI).toFixed(0)}deg`,
+    if (st.scene === "battle") {
+      const arcBase = style === "dive" ? 38 : style === "uppercut" ? -34 : 16;
+      stFx("arc-slash", p.x, p.y, 300, {
+        "--rot": `${(side * arcBase + stRand(-10, 10)).toFixed(0)}deg`,
+        "--sx": String(side),
       });
+      stFx("slash", p.x, p.y, 320, { "--rot": `${(-side * stRand(18, 44)).toFixed(0)}deg` });
+      const sparkN = isAce ? 4 : 3;
+      for (let i = 0; i < sparkN; i += 1) {
+        const ang = stRand(0, Math.PI * 2);
+        const dist = stRand(3.2, 7.2);
+        stFx("hit-spark", p.x, p.y, 300, {
+          "--dx": `${(Math.cos(ang) * dist).toFixed(2)}cqw`,
+          "--dy": `${(Math.sin(ang) * dist * 0.85).toFixed(2)}cqh`,
+          "--rot": `${((ang * 180) / Math.PI).toFixed(0)}deg`,
+        });
+      }
+      if (isAce) {
+        // 리바이 · 미카사 전용 초고속 회전 베기(스핀 슬래시)
+        stFx("spin-slash", p.x, p.y, 440);
+        stSteam(p.x, p.y, 3, 2.5);
+        stStageShake(false);
+      } else {
+        stSteam(p.x, p.y, 2, 1.9);
+        if (isComboFinish) stStageShake(true);
+      }
+      v2Notify.playOdmSlash(isAce);
     }
-    if (isAce) {
-      // 리바이 · 미카사 전용 초고속 회전 베기(스핀 슬래시)
-      stFx("spin-slash", p.x, p.y, 440);
-      stSteam(p.x, p.y, 6, 2.8);
-      if (st.scene === "battle") stStageShake(false);
-    } else {
-      stSteam(p.x, p.y, isComboFinish ? 5 : 3, 2.1);
-      if (isComboFinish && st.scene === "battle") stStageShake(true);
-    }
-    if (st.scene === "battle") v2Notify.playOdmSlash(isAce);
     t.el.classList.add("hit");
-    setTimeout(() => t.el.classList.remove("hit"), 180);
+    setTimeout(() => t.el.classList.remove("hit"), 160);
   }
 
   // 거인이 팔을 휘두른 순간: 대원이 근처에 떠 있으면 급히 피한다
@@ -4081,25 +4117,23 @@
     if (b.phase !== "hover" && speed > 18) {
       a.gasT = (a.gasT || 0) - dt;
       if (a.gasT <= 0) {
-        a.gasT = 0.068;
+        a.gasT = 0.11;
         stOdmGas(a, vx, vy);
       }
-      // 고속 돌진·이탈·회피 중 부드러운 잔상 생성
+      // 고속 돌진·이탈·회피 중 부드러운 잔상 생성 (재사용 풀)
       const ghostActive =
         (b.phase === "swing" && b.t > b.T * 0.25) ||
-        (b.phase === "retreat" && b.t < b.T * 0.48) ||
+        (b.phase === "retreat" && b.t < b.T * 0.45) ||
         b.phase === "dodge";
       if (ghostActive && speed > 22) {
         a.ghostT = (a.ghostT || 0) - dt;
         if (a.ghostT <= 0) {
           const busyScale = st.titans.size >= 4 ? 1.5 : 1;
-          a.ghostT = 0.075 * busyScale;
+          a.ghostT = 0.095 * busyScale;
           stAfterimage(a);
         }
       }
     }
-    const slashingNow = (b.phase === "swing" && b.t > b.T * 0.6) || (b.phase === "retreat" && b.t < b.T * 0.24);
-    a.el.classList.toggle("is-slashing", slashingNow);
     if (done) {
       if (b.phase === "hover") {
         stBattlePhase(a, t, "swing");
@@ -4213,7 +4247,11 @@
     // 전장에서는 거인이 커 보이도록 대원을 작게 그린다 (대표 피드백: 전장 캐릭터가 너무 크다).
     const s = inVillage ? 0.9 + ((a.y - 30) / 62) * 0.18 : a.castRow >= 0 ? 0.85 : 0.75;
     const el = a.el;
-    el.style.transform = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)})`;
+    const tf = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)})`;
+    if (tf !== a.pt) {
+      a.pt = tf;
+      el.style.transform = tf;
+    }
     // 전장에서는 대원과 이름표가 거인·거인 이름표에 가리지 않게 항상 앞에 둔다.
     const z = (inVillage ? 0 : 3000) + (a.sayT > 0 ? 6000 : 0) + Math.round(a.y * 10); // 말하는 대원은 맨 앞
     if (z !== a.pz) {
@@ -4297,9 +4335,17 @@
   }
 
   function stApplyTitan(t) {
-    t.el.style.transform = `translate3d(${(((t.x + t.leanX) / 100) * st.W).toFixed(2)}px, ${((t.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%)`;
+    const tf = `translate3d(${(((t.x + t.leanX) / 100) * st.W).toFixed(2)}px, ${((t.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%)`;
+    if (tf !== t.pt) {
+      t.pt = tf;
+      t.el.style.transform = tf;
+    }
     // 몸통: 발끝을 축으로 기울고(걷기·공격·움찔), 걸음마다 살짝 들썩이고, 숨쉬듯 늘었다 줄어든다.
-    t.bodyEl.style.transform = `translateY(${(-(t.lift / 100) * st.H).toFixed(2)}px) rotate(${(t.leanRad * 57.2958).toFixed(2)}deg) scaleY(${t.breath.toFixed(4)})`;
+    const btf = `translateY(${(-(t.lift / 100) * st.H).toFixed(2)}px) rotate(${(t.leanRad * 57.2958).toFixed(2)}deg) scaleY(${t.breath.toFixed(4)})`;
+    if (btf !== t.pbt) {
+      t.pbt = btf;
+      t.bodyEl.style.transform = btf;
+    }
   }
 
   // ---------- 거인 (작업 1건 = 거인 1마리) ----------
@@ -4679,6 +4725,14 @@
     st.dom.village.classList.toggle("is-on", scene === "village");
     st.dom.battle.classList.toggle("is-on", scene === "battle");
     stLayout();
+    if (scene === "battle") {
+      st.titans.forEach((t) => {
+        if (!t.dying) stApplyTitan(t);
+      });
+    }
+    st.actors.forEach((a) => {
+      if ((scene === "village") === (a.loc === "village")) stApply(a);
+    });
     stRenderHud();
   }
 
@@ -6776,10 +6830,15 @@
       remain -= dt;
       stStep(dt);
     }
-    st.titans.forEach((t) => {
-      if (!t.dying) stApplyTitan(t);
+    const inBattleScene = st.scene === "battle";
+    if (inBattleScene) {
+      st.titans.forEach((t) => {
+        if (!t.dying) stApplyTitan(t);
+      });
+    }
+    st.actors.forEach((a) => {
+      if ((a.loc === "village") !== inBattleScene) stApply(a);
     });
-    st.actors.forEach((a) => stApply(a));
     st.raf = requestAnimationFrame(stTick);
   }
 
