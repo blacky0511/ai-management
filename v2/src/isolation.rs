@@ -451,6 +451,11 @@ impl Ledger {
                 "UPDATE project_assignments SET status = 'superseded' WHERE project_id = ? AND task_id = ? AND status = 'active'",
                 params![input.project_id, task_id],
             )?;
+        } else {
+            tx.execute(
+                "UPDATE project_assignments SET status = 'superseded' WHERE project_id = ? AND task_id IS NULL AND status = 'active'",
+                params![input.project_id],
+            )?;
         }
         tx.execute(
             "INSERT INTO project_assignments (id, project_id, task_id, employee_id, reviewer, scope_json, provider_override, model_override, reasoning_override, revision, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
@@ -540,6 +545,78 @@ impl Ledger {
         )?;
         let rows = statement.query_map([project_id], assignment_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_project_assignment(
+        &mut self,
+        project_id: &str,
+        actor: &str,
+    ) -> CoreResult<usize> {
+        let _project = self
+            .get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+        let tx = self.immediate_transaction()?;
+        let active_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, employee_id FROM project_assignments WHERE project_id = ? AND task_id IS NULL AND status = 'active'",
+            )?;
+            let mapped = stmt.query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let cleared = tx.execute(
+            "UPDATE project_assignments SET status = 'cleared' WHERE project_id = ? AND task_id IS NULL AND status = 'active'",
+            [project_id],
+        )?;
+        for (assignment_id, employee_id) in &active_rows {
+            append_event(
+                &tx,
+                "project_assignment",
+                assignment_id,
+                None,
+                None,
+                "project_assignment_cleared",
+                actor,
+                json!({
+                    "project_id": project_id,
+                    "employee_id": employee_id,
+                }),
+            )?;
+        }
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    pub fn clear_all_project_assignments(&mut self, actor: &str) -> CoreResult<usize> {
+        let tx = self.immediate_transaction()?;
+        let active_rows: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, project_id, employee_id FROM project_assignments WHERE task_id IS NULL AND status = 'active'",
+            )?;
+            let mapped =
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let cleared = tx.execute(
+            "UPDATE project_assignments SET status = 'cleared' WHERE task_id IS NULL AND status = 'active'",
+            [],
+        )?;
+        for (assignment_id, project_id, employee_id) in &active_rows {
+            append_event(
+                &tx,
+                "project_assignment",
+                assignment_id,
+                None,
+                None,
+                "project_assignment_cleared",
+                actor,
+                json!({
+                    "project_id": project_id,
+                    "employee_id": employee_id,
+                }),
+            )?;
+        }
+        tx.commit()?;
+        Ok(cleared)
     }
 
     /// Creates an isolated Run supporting multiple independent Runs for the same employee
@@ -1728,5 +1805,77 @@ mod tests {
         assert_eq!(merged.status, "merged");
         assert_eq!(ledger.get_run(&r1.id).unwrap().unwrap().state, "merged");
         assert_eq!(ledger.get_task(&t1.id).unwrap().unwrap().state, "completed");
+    }
+
+    #[test]
+    fn clear_project_assignment_and_clear_all_unassign_cleanly() {
+        let (_dir, mut ledger) = setup_ledger();
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("p-iso-2".to_string()),
+                name: "Isolation Project 2".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "codex/iso-2".to_string(),
+                summary: "Project 2".to_string(),
+                objective: "Verify clear all".to_string(),
+                scope: vec!["v2/**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("project 2");
+
+        for pid in ["p-iso", "p-iso-2"] {
+            ledger
+                .create_project_assignment(ProjectAssignmentInput {
+                    project_id: pid.to_string(),
+                    task_id: None,
+                    employee_id: "emp-a".to_string(),
+                    reviewer: "elvin".to_string(),
+                    scope: vec!["**".to_string()],
+                    provider_override: None,
+                    model_override: None,
+                    reasoning_override: None,
+                })
+                .expect("assign");
+        }
+        // Re-assigning supersedes the prior project-level assignment cleanly.
+        ledger
+            .create_project_assignment(ProjectAssignmentInput {
+                project_id: "p-iso".to_string(),
+                task_id: None,
+                employee_id: "emp-b".to_string(),
+                reviewer: "elvin".to_string(),
+                scope: vec!["**".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("reassign");
+        assert_eq!(
+            ledger.get_active_assignment("p-iso", None).unwrap().unwrap().employee_id,
+            "emp-b"
+        );
+        let active_p1: Vec<_> = ledger
+            .list_project_assignments(Some("p-iso"))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.status == "active" && a.task_id.is_none())
+            .collect();
+        assert_eq!(active_p1.len(), 1);
+
+        let cleared_one = ledger
+            .clear_project_assignment("p-iso", "ceo")
+            .expect("clear p-iso");
+        assert_eq!(cleared_one, 1);
+        assert!(ledger.get_active_assignment("p-iso", None).unwrap().is_none());
+        assert!(ledger.get_active_assignment("p-iso-2", None).unwrap().is_some());
+
+        let cleared_all = ledger
+            .clear_all_project_assignments("ceo")
+            .expect("clear all");
+        assert_eq!(cleared_all, 1);
+        assert!(ledger.get_active_assignment("p-iso-2", None).unwrap().is_none());
     }
 }

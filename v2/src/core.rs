@@ -56,6 +56,7 @@ pub struct ProjectRecord {
     pub summary: String,
     pub active_goal_version_id: Option<String>,
     pub created_at: String,
+    pub archived_at: Option<String>,
 }
 
 /// Per-project Worker settings (D-028). Without a row the Worker keeps the original
@@ -259,6 +260,17 @@ pub struct EmployeeRecord {
     pub default_reasoning_effort: String,
     pub capabilities: Vec<String>,
     pub availability: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElvinChatMessage {
+    pub id: String,
+    pub source: String,
+    pub role: String,
+    pub body_text: String,
+    pub project_id: Option<String>,
+    pub linked_task_id: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -637,7 +649,8 @@ impl Ledger {
                 development_branch TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 active_goal_version_id TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                archived_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS goal_versions (
@@ -1344,6 +1357,20 @@ impl Ledger {
                 acked_at TEXT NOT NULL
             );
 
+            -- Shared CEO <-> Elvin direct chat history (Web + Telegram synced).
+            CREATE TABLE IF NOT EXISTS elvin_chat_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                source TEXT NOT NULL CHECK (source IN ('web', 'telegram')),
+                role TEXT NOT NULL CHECK (role IN ('ceo', 'elvin')),
+                body_text TEXT NOT NULL,
+                project_id TEXT,
+                linked_task_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_elvin_chat_created
+                ON elvin_chat_messages(created_at, seq);
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project
@@ -1383,6 +1410,19 @@ impl Ledger {
             "#,
         )?;
         self.ensure_independent_review_reply_columns()?;
+        self.ensure_project_archive_column()?;
+        Ok(())
+    }
+
+    fn ensure_project_archive_column(&self) -> CoreResult<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(projects)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !existing.iter().any(|c| c == "archived_at") {
+            self.conn
+                .execute("ALTER TABLE projects ADD COLUMN archived_at TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -2806,7 +2846,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at FROM projects WHERE id = ?",
+                "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at, archived_at FROM projects WHERE id = ?",
                 [id],
                 |row| {
                     Ok(ProjectRecord {
@@ -2818,10 +2858,119 @@ impl Ledger {
                         summary: row.get(5)?,
                         active_goal_version_id: row.get(6)?,
                         created_at: row.get(7)?,
+                        archived_at: row.get(8)?,
                     })
                 },
             )
             .optional()?)
+    }
+
+    pub fn archive_project(
+        &mut self,
+        project_id: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectRecord> {
+        let project = self
+            .get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+        if project.archived_at.is_some() {
+            return Ok(project);
+        }
+        let active_runs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM runs r JOIN tasks t ON r.task_id = t.id WHERE t.project_id = ? AND r.state IN ('queued', 'running')",
+            [project_id],
+            |row| row.get(0),
+        )?;
+        if active_runs > 0 {
+            return Err(CoreError::InvalidState(format!(
+                "실행 중이거나 대기 중인 작업이 {active_runs}건 있어 프로젝트를 삭제할 수 없습니다."
+            )));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        let active_assignments: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, employee_id FROM project_assignments WHERE project_id = ? AND task_id IS NULL AND status = 'active'",
+            )?;
+            let mapped = stmt.query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "UPDATE project_assignments SET status = 'cleared' WHERE project_id = ? AND task_id IS NULL AND status = 'active'",
+            [project_id],
+        )?;
+        for (assignment_id, employee_id) in &active_assignments {
+            append_event(
+                &tx,
+                "project_assignment",
+                assignment_id,
+                None,
+                None,
+                "project_assignment_cleared",
+                actor,
+                json!({
+                    "project_id": project_id,
+                    "employee_id": employee_id,
+                    "reason": "project_archived"
+                }),
+            )?;
+        }
+        tx.execute(
+            "UPDATE projects SET archived_at = ? WHERE id = ?",
+            params![timestamp, project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_archived",
+            actor,
+            json!({
+                "project_id": project_id,
+                "name": project.name,
+                "archived_at": timestamp,
+                "cleared_assignments": active_assignments.len()
+            }),
+        )?;
+        tx.commit()?;
+        self.get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))
+    }
+
+    pub fn restore_project(
+        &mut self,
+        project_id: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectRecord> {
+        let project = self
+            .get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+        if project.archived_at.is_none() {
+            return Ok(project);
+        }
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE projects SET archived_at = NULL WHERE id = ?",
+            [project_id],
+        )?;
+        append_event(
+            &tx,
+            "project",
+            project_id,
+            None,
+            None,
+            "project_restored",
+            actor,
+            json!({
+                "project_id": project_id,
+                "name": project.name
+            }),
+        )?;
+        tx.commit()?;
+        self.get_project(project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))
     }
 
     /// Sets the Worker scope and verification commands of a project (D-028).
@@ -3543,7 +3692,7 @@ impl Ledger {
 
     pub fn list_projects(&self) -> CoreResult<Vec<ProjectRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at FROM projects ORDER BY created_at, id",
+            "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at, archived_at FROM projects WHERE archived_at IS NULL ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(ProjectRecord {
@@ -3555,6 +3704,27 @@ impl Ledger {
                 summary: row.get(5)?,
                 active_goal_version_id: row.get(6)?,
                 created_at: row.get(7)?,
+                archived_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_archived_projects(&self) -> CoreResult<Vec<ProjectRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, repository_root, base_branch, development_branch, summary, active_goal_version_id, created_at, archived_at FROM projects WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                repository_root: row.get(2)?,
+                base_branch: row.get(3)?,
+                development_branch: row.get(4)?,
+                summary: row.get(5)?,
+                active_goal_version_id: row.get(6)?,
+                created_at: row.get(7)?,
+                archived_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -3702,6 +3872,108 @@ impl Ledger {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn sync_telegram_chats_into_shared(&mut self) -> CoreResult<()> {
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+             SELECT 'tg-u:' || m.id, 'telegram', 'ceo', m.redacted_summary, m.project_id, m.linked_task_id, m.created_at
+             FROM telegram_messages m
+             WHERE m.command_name = 'chat'
+             ORDER BY m.created_at ASC, m.id ASC",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+             SELECT 'tg-a:' || o.id, 'telegram', 'elvin', o.body_text, o.project_id, m.linked_task_id, o.created_at
+             FROM telegram_outbox o
+             INNER JOIN telegram_messages m ON m.id = o.inbound_message_id
+             WHERE m.command_name = 'chat'
+             ORDER BY o.created_at ASC, o.id ASC",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_elvin_chat_message(
+        &mut self,
+        id: Option<&str>,
+        source: &str,
+        role: &str,
+        body_text: &str,
+        project_id: Option<&str>,
+        linked_task_id: Option<&str>,
+        created_at: Option<&str>,
+    ) -> CoreResult<ElvinChatMessage> {
+        let msg_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(new_id);
+        let ts = created_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(now);
+        let project_id_clean = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let linked_task_clean = linked_task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg_id,
+                source,
+                role,
+                body_text,
+                project_id_clean,
+                linked_task_clean,
+                ts
+            ],
+        )?;
+        tx.commit()?;
+        Ok(ElvinChatMessage {
+            id: msg_id,
+            source: source.to_string(),
+            role: role.to_string(),
+            body_text: body_text.to_string(),
+            project_id: project_id_clean,
+            linked_task_id: linked_task_clean,
+            created_at: ts,
+        })
+    }
+
+    pub fn list_elvin_chat_messages(&self, limit: usize) -> CoreResult<Vec<ElvinChatMessage>> {
+        let clamped = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, role, body_text, project_id, linked_task_id, created_at
+             FROM elvin_chat_messages
+             ORDER BY created_at DESC, CASE WHEN role = 'elvin' THEN 1 ELSE 0 END DESC, seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([clamped], |row| {
+            Ok(ElvinChatMessage {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                role: row.get(2)?,
+                body_text: row.get(3)?,
+                project_id: row.get(4)?,
+                linked_task_id: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        let mut items: Vec<ElvinChatMessage> = rows.collect::<Result<Vec<_>, _>>()?;
+        items.reverse();
+        Ok(items)
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -4437,5 +4709,78 @@ mod tests {
             .filter(|event| event.event_type == "task_created")
             .count();
         assert_eq!(task_events, 1);
+    }
+
+    #[test]
+    fn archive_and_restore_project_hides_clears_assignments_and_blocks_active_runs() {
+        let (_directory, mut ledger) = test_ledger();
+        let proj = project(&mut ledger);
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "jean".to_string(),
+                display_name: "장 키르슈타인".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.2-sol".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("jean");
+        ledger
+            .create_project_assignment(crate::isolation::ProjectAssignmentInput {
+                project_id: proj.id.clone(),
+                task_id: None,
+                employee_id: "jean".to_string(),
+                reviewer: "elvin".to_string(),
+                scope: vec!["**".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assign");
+
+        // Running/queued task blocks archiving
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: None,
+                title: "active task".to_string(),
+                description: "active".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        assert!(matches!(
+            ledger.archive_project(&proj.id, "ceo"),
+            Err(CoreError::InvalidState(_))
+        ));
+
+        // Finish run so archive can proceed
+        ledger
+            .conn
+            .execute("UPDATE runs SET state = 'completed' WHERE id = ?", [&run.id])
+            .expect("complete run");
+        let archived = ledger.archive_project(&proj.id, "ceo").expect("archive");
+        assert!(archived.archived_at.is_some());
+        assert!(ledger.list_projects().unwrap().is_empty());
+        assert_eq!(ledger.list_archived_projects().unwrap().len(), 1);
+        assert!(ledger.get_active_assignment(&proj.id, None).unwrap().is_none());
+
+        // Restore brings it back
+        let restored = ledger.restore_project(&proj.id, "ceo").expect("restore");
+        assert!(restored.archived_at.is_none());
+        assert_eq!(ledger.list_projects().unwrap().len(), 1);
+        assert!(ledger.list_archived_projects().unwrap().is_empty());
     }
 }

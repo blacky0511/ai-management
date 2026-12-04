@@ -278,13 +278,15 @@
   }
 
   function renderAlerts(blockedRuns) {
-    if (!blockedRuns || blockedRuns.length === 0) {
+    state.lastBlockedRuns = Array.isArray(blockedRuns) ? blockedRuns : [];
+    const active = state.lastBlockedRuns.filter((r) => !(st && st.acked && r && r.task_id && st.acked.has(r.task_id)));
+    if (active.length === 0) {
       els.alertHost.innerHTML = "";
       return;
     }
     els.alertHost.innerHTML = `<div class="alert-banner" role="alert">
-      <strong>차단 경보 (${blockedRuns.length}건)</strong> —
-      ${blockedRuns.map((r) => `${esc(r.id.slice(0, 8))} (${esc(r.employee_id)} · ${esc(r.policy_state)})`).join(", ")}
+      <strong>차단 경보 (${active.length}건)</strong> —
+      ${active.map((r) => `${esc(r.id.slice(0, 8))} (${esc(r.employee_id)} · ${esc(r.policy_state)})`).join(", ")}
     </div>`;
   }
 
@@ -308,7 +310,7 @@
     { key: "remember", title: "기억해야 할 것", hint: "예: 운영 서버는 매일 새벽 3시에 재시작된다" },
     { key: "avoid", title: "하지 말아야 할 것", hint: "예: 결제 관련 파일은 건드리지 않는다" },
   ];
-  const pj = { open: ui.pjOpen || "", cache: {} };
+  const pj = { open: "", cache: {}, emps: [], owner: {}, nameOf: {} };
 
   function pjLines(text) {
     return String(text || "")
@@ -344,12 +346,132 @@
       .join("\n\n");
   }
 
+  function pjListHtml(projects, owner, nameOf) {
+    if (!projects.length) {
+      return `<p class="card-meta">아직 등록된 프로젝트가 없습니다. 왼쪽에서 첫 프로젝트를 등록해 주세요.</p>`;
+    }
+    return projects.map((p) => {
+      const own = owner[p.id];
+      return `<section class="pj-item" data-pj="${esc(p.id)}">
+        <button class="pj-head" type="button" data-pj-toggle="${esc(p.id)}" aria-haspopup="dialog">
+          <span class="pj-name">${esc(p.name)}</span>
+          <span class="pj-owner">${own ? `담당 ${esc(nameOf[own] || own)}` : `<em>담당 없음</em>`}</span>
+          <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
+          <span class="pj-caret" aria-hidden="true">›</span>
+        </button>
+      </section>`;
+    }).join("");
+  }
+
+  function wireProjectModal(dlg) {
+    if (!dlg || dlg.dataset.wired === "1") return;
+    dlg.dataset.wired = "1";
+    dlg.addEventListener("click", (e) => {
+      if (e.target.closest("[data-pj-close]")) {
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("cancel", (e) => {
+      if (!supportsTopLayerExit()) {
+        e.preventDefault();
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
+      dlg.removeAttribute("data-closing");
+      pj.open = "";
+      ui.pjOpen = "";
+      uiSave();
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dlg.addEventListener("pointerdown", (e) => {
+        pressedOutside = outside(e);
+      });
+      dlg.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e)) {
+          pressedOutside = false;
+          closeTopLayerDialog(dlg);
+        }
+      });
+    }
+  }
+
+  function pjArchivedHtml(archived) {
+    if (!archived || !archived.length) return "";
+    return `<details class="pj-archived-box" id="pjArchivedBox">
+      <summary>삭제된 프로젝트 복구 <small>${archived.length}개</small></summary>
+      <div class="pj-archived-list">
+        ${archived.map((p) => `<div class="pj-archived-row">
+          <div class="pj-archived-info">
+            <span class="pj-name">${esc(p.name)}</span>
+            <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
+          </div>
+          <button class="btn btn-sm" type="button" data-pj-restore="${esc(p.id)}">복구</button>
+        </div>`).join("")}
+      </div>
+    </details>`;
+  }
+
+  function wireProjectDeleteModal(dlg) {
+    if (!dlg || dlg.dataset.wired === "1") return;
+    dlg.dataset.wired = "1";
+    dlg.addEventListener("click", (e) => {
+      if (e.target.closest("[data-pj-del-cancel]")) {
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("cancel", (e) => {
+      if (!supportsTopLayerExit()) {
+        e.preventDefault();
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
+      dlg.removeAttribute("data-closing");
+    });
+  }
+
+  function openProjectDeleteConfirm(projectId) {
+    const dlg = document.getElementById("pjDeleteConfirmModal");
+    if (!dlg) return;
+    const cached = pj.cache[projectId] && pj.cache[projectId].project;
+    const listed = ((state.dashboard && state.dashboard.projects) || []).find((x) => x.id === projectId);
+    const p = cached || listed;
+    if (!p) return;
+    dlg.removeAttribute("data-closing");
+    dlg.innerHTML = `
+      <header class="st-modal-head pj-confirm-head">
+        <div class="st-modal-title">
+          <span class="st-chip st-chip-need">삭제 확인</span>
+          <h1 id="pjDelConfirmTitle">「${esc(p.name)}」 프로젝트를 삭제할까요?</h1>
+        </div>
+        <button type="button" class="st-modal-x" data-pj-del-cancel aria-label="닫기" title="닫기 (Esc)">×</button>
+      </header>
+      <div class="st-modal-body">
+        <p style="margin:0 0 0.6rem;">프로젝트 목록·병단 마을·텔레그램에서 즉시 숨겨지고, 배정된 담당 직원도 자동으로 해제됩니다.</p>
+        <p class="card-meta" style="margin:0;">※ 내 PC의 실제 코드 폴더(<code>${esc(p.repository_root)}</code>)와 과거 작업 이력은 삭제되지 않으며, 아래 <b>삭제된 프로젝트 복구</b>에서 언제든 되살릴 수 있습니다.</p>
+      </div>
+      <footer class="st-modal-foot">
+        <button class="btn btn-quiet" type="button" data-pj-del-cancel autofocus>취소</button>
+        <button class="btn btn-danger" type="button" data-pj-del-confirm="${esc(projectId)}">삭제하기</button>
+      </footer>`;
+    if (!dlg.open) dlg.showModal();
+  }
+
   async function renderProjects() {
     const dash = state.dashboard || (await api("/api/v1/dashboard"));
     const projects = dash.projects || [];
-    const [emps, assignments] = await Promise.all([
+    const [emps, assignments, archived] = await Promise.all([
       api("/api/v1/employees").catch(() => []),
       api("/api/v1/assignments").catch(() => []),
+      api("/api/v1/projects/archived").catch(() => []),
     ]);
     const nameOf = {};
     (emps || []).forEach((e) => (nameOf[e.id] = stShortName(e)));
@@ -357,6 +479,22 @@
     (assignments || []).forEach((a) => {
       if (a.status === "active" && !a.task_id && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
     });
+    pj.emps = emps || [];
+    pj.owner = owner;
+    pj.nameOf = nameOf;
+
+    const existingList = document.getElementById("pjListHost");
+    const existingModal = document.getElementById("pjModal");
+    if (existingList && existingModal) {
+      const countEl = document.getElementById("pjCount");
+      if (countEl) countEl.textContent = `${projects.length}개`;
+      existingList.innerHTML = pjListHtml(projects, owner, nameOf);
+      const archHost = document.getElementById("pjArchivedHost");
+      if (archHost) archHost.innerHTML = pjArchivedHtml(archived);
+      if (pj.open && projects.some((p) => p.id === pj.open)) await pjOpen(pj.open, true);
+      else if (pj.open && existingModal.open) closeTopLayerDialog(existingModal);
+      return;
+    }
 
     els.viewHost.innerHTML = `
       <div class="pj-page">
@@ -384,57 +522,56 @@
 
         <article class="card pj-listcard">
           <div class="row-header">
-            <h2>등록된 프로젝트 관리하기 <small>${projects.length}개</small></h2>
+            <h2>등록된 프로젝트 관리하기 <small id="pjCount">${projects.length}개</small></h2>
           </div>
-          <div class="pj-list">
-            ${projects.length ? projects.map((p) => {
-              const own = owner[p.id];
-              return `<section class="pj-item${pj.open === p.id ? " is-open" : ""}" data-pj="${esc(p.id)}">
-                <button class="pj-head" type="button" data-pj-toggle="${esc(p.id)}" aria-expanded="${pj.open === p.id}">
-                  <span class="pj-name">${esc(p.name)}</span>
-                  <span class="pj-owner">${own ? `담당 ${esc(nameOf[own] || own)}` : `<em>담당 없음</em>`}</span>
-                  <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
-                  <span class="pj-caret" aria-hidden="true">›</span>
-                </button>
-                <div class="pj-body" id="pjBody-${esc(p.id)}" ${pj.open === p.id ? "" : "hidden"}></div>
-              </section>`;
-            }).join("") : `<p class="card-meta">아직 등록된 프로젝트가 없습니다. 위에서 첫 프로젝트를 등록해 주세요.</p>`}
-          </div>
+          <p class="card-meta" style="margin:0 0 0.6rem;">프로젝트를 누르면 상세 창에서 담당 직원과 목표·지침서를 바꿀 수 있습니다.</p>
+          <div class="pj-list" id="pjListHost">${pjListHtml(projects, owner, nameOf)}</div>
+          <div id="pjArchivedHost">${pjArchivedHtml(archived)}</div>
         </article>
-      </div>`;
-    if (pj.open) await pjOpen(pj.open, true);
+      </div>
+      <dialog class="st-modal pj-modal" id="pjModal" closedby="any" aria-labelledby="pjModalTitle"></dialog>
+      <dialog class="st-modal pj-confirm-modal" id="pjDeleteConfirmModal" aria-labelledby="pjDelConfirmTitle"></dialog>`;
+    wireProjectModal(document.getElementById("pjModal"));
+    wireProjectDeleteModal(document.getElementById("pjDeleteConfirmModal"));
+    if (pj.open && projects.some((p) => p.id === pj.open)) await pjOpen(pj.open, true);
   }
 
-  async function pjOpen(projectId, keep) {
-    const body = document.getElementById(`pjBody-${projectId}`);
-    if (!body) return;
-    if (!keep && pj.open === projectId) {
-      pj.open = "";
-      ui.pjOpen = "";
-      uiSave();
-      body.hidden = true;
-      body.closest(".pj-item").classList.remove("is-open");
-      return;
-    }
-    document.querySelectorAll(".pj-item.is-open").forEach((el) => {
-      if (el.dataset.pj !== projectId) {
-        el.classList.remove("is-open");
-        const b = el.querySelector(".pj-body");
-        if (b) b.hidden = true;
-      }
-    });
+  async function pjOpen(projectId, preserveScroll = false) {
+    const dlg = document.getElementById("pjModal");
+    if (!dlg) return;
+    const prevBody = dlg.querySelector(".st-modal-body");
+    const prevScroll = preserveScroll && prevBody ? prevBody.scrollTop : 0;
     pj.open = projectId;
     ui.pjOpen = projectId;
     uiSave();
-    body.hidden = false;
-    body.closest(".pj-item").classList.add("is-open");
-    body.innerHTML = `<p class="card-meta">불러오는 중...</p>`;
+
+    const listProj = ((state.dashboard && state.dashboard.projects) || []).find((x) => x.id === projectId);
+    const curOwnerPreview = pj.owner[projectId] || "";
+    dlg.removeAttribute("data-closing");
+    if (!preserveScroll || !dlg.open) {
+      dlg.innerHTML = `
+        <header class="st-modal-head">
+          <div class="st-modal-title">
+            <span class="st-chip st-chip-${curOwnerPreview ? "info" : "wait"}">${curOwnerPreview ? `담당: ${esc(pj.nameOf[curOwnerPreview] || curOwnerPreview)}` : "담당 없음"}</span>
+            <h1 id="pjModalTitle">${esc(listProj ? listProj.name : "프로젝트 상세")}</h1>
+            <p>${esc(listProj ? listProj.repository_root : "불러오는 중...")}</p>
+          </div>
+          <button type="button" class="st-modal-x" data-pj-close aria-label="닫기" title="닫기 (Esc)">×</button>
+        </header>
+        <div class="st-modal-body"><p class="card-meta">불러오는 중...</p></div>
+        <footer class="st-modal-foot">
+          <button class="btn btn-quiet" type="button" data-pj-close>닫기</button>
+        </footer>`;
+      if (!dlg.open) dlg.showModal();
+    }
+
     try {
       const enc = encodeURIComponent(projectId);
       const [summary, worker] = await Promise.all([
         api(`/api/v1/projects/${enc}/summary`),
         api(`/api/v1/projects/${enc}/worker`),
       ]);
+      if (pj.open !== projectId) return;
       const p = summary.project;
       const g = summary.active_goal || {};
       const guide = (worker.guide && worker.guide.guide_text) || "";
@@ -443,36 +580,74 @@
       if (!parts.avoid && (g.prohibited_scope || []).length) parts.avoid = g.prohibited_scope.join("\n");
       const max = worker.guide_max_chars || 4000;
       const allowed = (worker.settings && worker.settings.allowed_paths) || [];
-      pj.cache[projectId] = { project: p, goal: g, guide, parts };
-      body.innerHTML = `
-        <form class="pj-form pj-edit" data-pj-form="${esc(projectId)}">
-          <div class="pj-grid">
-            <div class="form-field">
-              <label>프로젝트명</label>
-              <input name="name" value="${esc(p.name)}" required>
+      const curOwner = pj.owner[projectId] || "";
+      const assignedCount = {};
+      Object.values(pj.owner || {}).forEach((eid) => {
+        if (eid) assignedCount[eid] = (assignedCount[eid] || 0) + 1;
+      });
+      const ownerEmp = pj.emps.find((e) => e.id === curOwner) || null;
+      pj.cache[projectId] = { project: p, goal: g, guide, parts, ownerId: curOwner };
+
+      dlg.innerHTML = `
+        <header class="st-modal-head">
+          <div class="st-modal-title">
+            <span class="st-chip st-chip-${curOwner ? "info" : "wait"}">${curOwner ? `담당: ${esc(ownerEmp ? ownerEmp.display_name : (pj.nameOf[curOwner] || curOwner))}` : "담당 없음"}</span>
+            <h1 id="pjModalTitle">${esc(p.name)}</h1>
+            <p>${esc(p.repository_root)} · 기준 브랜치: ${esc(p.base_branch)}</p>
+          </div>
+          <button type="button" class="st-modal-x" data-pj-close aria-label="닫기" title="닫기 (Esc)">×</button>
+        </header>
+        <div class="st-modal-body">
+          <form id="pjEditForm" class="pj-form pj-edit" data-pj-form="${esc(projectId)}">
+            <div class="pj-owner-box">
+              <div class="pj-owner-row">
+                <label for="pjOwnerSelect">담당 직원</label>
+                <select id="pjOwnerSelect" name="employee_id" autofocus>
+                  <option value="" ${!curOwner ? "selected" : ""}>담당 없음 (미배정)</option>
+                  ${pj.emps.map((e) => {
+                    const cnt = assignedCount[e.id] || 0;
+                    const suffix = cnt ? ` · ${cnt}개 담당 중` : "";
+                    return `<option value="${esc(e.id)}" ${curOwner === e.id ? "selected" : ""}>${esc(e.display_name)} — ${esc(stAiName(e.default_provider, e.default_model_id))}${suffix}</option>`;
+                  }).join("")}
+                </select>
+              </div>
+              <small class="card-meta">이 프로젝트 일을 맡을 직원을 선택하고 저장하세요. '담당 없음'을 고르면 배정이 해제됩니다.</small>
+            </div>
+            <div class="pj-grid">
+              <div class="form-field">
+                <label for="pjEditName">프로젝트명</label>
+                <input id="pjEditName" name="name" value="${esc(p.name)}" required>
+              </div>
+              <div class="form-field">
+                <label for="pjEditPath">경로</label>
+                <input id="pjEditPath" name="repository_root" value="${esc(p.repository_root)}" required>
+                <small class="card-meta">기준 브랜치: ${esc(p.base_branch)}${allowed.length ? ` · 직원이 고칠 수 있는 곳: ${esc(allowed.join(", "))}` : ""}</small>
+              </div>
             </div>
             <div class="form-field">
-              <label>경로</label>
-              <input name="repository_root" value="${esc(p.repository_root)}" required>
-              <small class="card-meta">기준 브랜치: ${esc(p.base_branch)}${allowed.length ? ` · 직원이 고칠 수 있는 곳: ${esc(allowed.join(", "))}` : ""}</small>
+              <label for="pjEditGoal">프로젝트 목표</label>
+              <textarea id="pjEditGoal" name="objective" rows="2" required>${esc(g.objective || "")}</textarea>
             </div>
+            ${PJ_SECTIONS.map((s) => `<div class="form-field">
+              <label for="pjSec-${s.key}">${s.title} <small>한 줄에 하나씩</small></label>
+              <textarea id="pjSec-${s.key}" name="${s.key}" rows="${s.key === "keep" ? 4 : 3}" placeholder="${esc(s.hint)}">${esc(parts[s.key])}</textarea>
+            </div>`).join("")}
+            <p class="card-meta pj-note">지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 이 프로젝트 일을 맡는 직원에게 매번 전달되고, 원탁 회의(엘빈·리바이·한지)도 봅니다. 세 칸 합쳐 ${max.toLocaleString()}자까지 · 지금 <b data-pj-count>${pjJoinGuide(parts).length.toLocaleString()}</b>자</p>
+          </form>
+        </div>
+        <footer class="st-modal-foot pj-modal-foot">
+          <button class="btn btn-danger pj-del-btn" type="button" data-pj-delete="${esc(projectId)}">프로젝트 삭제</button>
+          <div class="pj-modal-foot-right">
+            <button class="btn btn-brass" type="submit" form="pjEditForm">저장</button>
+            <button class="btn btn-quiet" type="button" data-pj-close>닫기</button>
           </div>
-          <div class="form-field">
-            <label>프로젝트 목표</label>
-            <textarea name="objective" rows="2" required>${esc(g.objective || "")}</textarea>
-          </div>
-          ${PJ_SECTIONS.map((s) => `<div class="form-field">
-            <label>${s.title} <small>한 줄에 하나씩</small></label>
-            <textarea name="${s.key}" rows="${s.key === "keep" ? 5 : 3}" placeholder="${esc(s.hint)}">${esc(parts[s.key])}</textarea>
-          </div>`).join("")}
-          <p class="card-meta pj-note">지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 이 프로젝트 일을 맡는 직원에게 매번 전달되고, 원탁 회의(엘빈·리바이·한지)도 봅니다. 세 칸 합쳐 ${max.toLocaleString()}자까지 · 지금 <b data-pj-count>${pjJoinGuide(parts).length.toLocaleString()}</b>자</p>
-          <div class="btn-row">
-            <button class="btn btn-brass" type="submit">저장</button>
-            <button class="btn" type="button" data-pj-toggle="${esc(projectId)}">닫기</button>
-          </div>
-        </form>`;
+        </footer>`;
+      const nextBody = dlg.querySelector(".st-modal-body");
+      if (nextBody) nextBody.scrollTop = prevScroll;
     } catch (err) {
-      body.innerHTML = `<p class="card-meta">불러오지 못했습니다: ${esc(err.message)}</p>`;
+      if (pj.open !== projectId) return;
+      const bodyEl = dlg.querySelector(".st-modal-body");
+      if (bodyEl) bodyEl.innerHTML = `<p class="card-meta">불러오지 못했습니다: ${esc(err.message)}</p>`;
     }
   }
 
@@ -484,6 +659,23 @@
     const val = (k) => String(fd.get(k) || "").trim();
     const enc = encodeURIComponent(projectId);
     const done = [];
+
+    const nextOwner = val("employee_id");
+    if (nextOwner !== (before.ownerId || "")) {
+      if (!nextOwner) {
+        await api(`/api/v1/projects/${enc}/assignments/clear`, {
+          method: "POST",
+          body: "{}",
+        });
+        done.push("담당 직원 해제");
+      } else {
+        await api(`/api/v1/projects/${enc}/assignments`, {
+          method: "POST",
+          body: JSON.stringify({ employee_id: nextOwner, task_id: null, reviewer: "elvin", scope: ["**"] }),
+        });
+        done.push("담당 직원");
+      }
+    }
 
     if (val("name") !== before.project.name || val("repository_root") !== before.project.repository_root) {
       await api(`/api/v1/projects/${enc}/update`, {
@@ -529,6 +721,201 @@
     await renderProjects();
   }
 
+  const rosterState = { emps: [], assignments: [], ownerOf: {}, nameOf: {} };
+  const ROSTER_AVAIL_KO = { available: "일할 수 있음", busy: "작업 중", paused: "쉬는 중" };
+  let supportsDisplayTransitionCache;
+
+  function canTransitionDisplay() {
+    if (supportsDisplayTransitionCache !== undefined) return supportsDisplayTransitionCache;
+    if (!window.CSS?.supports?.("transition-behavior", "allow-discrete") || !document.body) {
+      return false;
+    }
+    const probe = document.createElement("div");
+    probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
+    document.body.appendChild(probe);
+    getComputedStyle(probe).display;
+    probe.style.display = "none";
+    supportsDisplayTransitionCache = getComputedStyle(probe).display === "block";
+    probe.remove();
+    return supportsDisplayTransitionCache;
+  }
+
+  function supportsTopLayerExit() {
+    return Boolean(window.CSS?.supports?.("overlay", "auto") && canTransitionDisplay());
+  }
+
+  async function closeTopLayerDialog(dlg) {
+    if (!dlg || !dlg.open) return;
+    if (!supportsTopLayerExit()) {
+      if (dlg.hasAttribute("data-closing")) return;
+      dlg.setAttribute("data-closing", "");
+      const animations = dlg.getAnimations ? dlg.getAnimations({ subtree: true }) : [];
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
+      }
+      if (!dlg.hasAttribute("data-closing")) return;
+      dlg.removeAttribute("data-closing");
+    }
+    if (dlg.open) dlg.close();
+  }
+
+  function rosterAvailChip(availability) {
+    return availability === "available" ? "done" : availability === "busy" ? "need" : "wait";
+  }
+
+  function rosterCardsHtml(emps, projects, ownerOf) {
+    return emps.map((e) => {
+      const isLead = ["elvin", "levi", "hange"].includes(e.id);
+      const mine = projects.filter((p) => ownerOf[p.id] === e.id);
+      return `<button type="button" class="emp-card ${isLead ? "emp-lead" : ""}" data-roster-emp="${esc(e.id)}" aria-haspopup="dialog">
+        ${stAvatar(e.id, 84, 63, "emp-avatar-hd")}
+        <div class="emp-summary-info">
+          <div class="emp-summary-title">
+            ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
+            <span>${esc(e.display_name)}</span>
+          </div>
+          <div class="emp-summary-line">쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))}</div>
+          <div class="emp-summary-line">담당: ${esc(mine.map((p) => p.name).join(", ") || "아직 없음")}</div>
+          <div class="emp-summary-line">지금 하는 일 <b>${e.active_run_count}건</b> · 지금까지 ${e.total_run_count}건</div>
+        </div>
+        <div class="emp-summary-right">
+          <span class="st-chip st-chip-${rosterAvailChip(e.availability)}">${esc(ROSTER_AVAIL_KO[e.availability] || e.availability)}</span>
+          <span class="emp-chevron" aria-hidden="true">›</span>
+        </div>
+      </button>`;
+    }).join("");
+  }
+
+  function rosterModalInnerHtml(e, projects, ownerOf) {
+    const isLead = ["elvin", "levi", "hange"].includes(e.id);
+    const mine = projects.filter((p) => ownerOf[p.id] === e.id);
+    const availText = ROSTER_AVAIL_KO[e.availability] || e.availability;
+    return `
+      <header class="st-modal-head roster-modal-head">
+        ${stAvatar(e.id, 72, 54, "roster-modal-av")}
+        <div class="st-modal-title">
+          <div class="roster-modal-badges">
+            <span class="st-chip st-chip-${rosterAvailChip(e.availability)}">${esc(availText)}</span>
+            ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
+          </div>
+          <h1 id="rosterEmpModalTitle">${esc(e.display_name)}</h1>
+          <p>쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))} · 지금 하는 일 ${e.active_run_count}건 · 지금까지 ${e.total_run_count}건</p>
+        </div>
+        <button type="button" class="st-modal-x" data-roster-close aria-label="닫기" title="닫기 (Esc)">×</button>
+      </header>
+      <div class="st-modal-body">
+        <section class="emp-sec">
+          <h2>담당 프로젝트</h2>
+          <p class="emp-proj-now">${mine.length ? mine.map((p) => `<span class="st-chip st-chip-info">${esc(p.name)}</span>`).join(" ") : "아직 맡은 프로젝트가 없습니다."}</p>
+          <p class="card-meta" style="margin:0;">담당 프로젝트 배정·변경은 <b>프로젝트</b> 탭에서 할 수 있습니다.</p>
+        </section>
+        <section class="emp-sec">
+          <h2>쓰는 AI · 상태</h2>
+          <p class="card-meta" style="margin:0 0 0.55rem;">잘하는 일: ${esc((e.capabilities || []).join(", ") || "-")}</p>
+          <form class="emp-update-form" data-emp-id="${esc(e.id)}">
+            <div class="roster-form-grid">
+              <div class="form-field">
+                <label for="rosterEmpProvider">AI 회사</label>
+                <select id="rosterEmpProvider" name="default_provider" class="js-provider-select" autofocus>${providerOptionsHtml(e.default_provider)}</select>
+              </div>
+              <div class="form-field">
+                <label for="rosterEmpModel">AI 모델</label>
+                <select id="rosterEmpModel" name="default_model_id" class="js-model-select">${modelOptionsHtml(e.default_provider, e.default_model_id)}</select>
+                <input name="custom_model_id" class="custom-model-input" placeholder="직접 모델 ID 입력" style="display:none;">
+              </div>
+              <div class="form-field">
+                <label for="rosterEmpReason">생각 깊이</label>
+                <select id="rosterEmpReason" name="default_reasoning_effort">
+                  <option value="max" ${e.default_reasoning_effort === "max" ? "selected" : ""}>최대 깊게</option>
+                  <option value="xhigh" ${e.default_reasoning_effort === "xhigh" ? "selected" : ""}>아주 깊게</option>
+                  <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>깊게</option>
+                  <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>보통</option>
+                  <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>가볍게</option>
+                  <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>기본</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="rosterEmpAvail">상태</label>
+                <select id="rosterEmpAvail" name="availability">
+                  <option value="available" ${e.availability === "available" ? "selected" : ""}>일할 수 있음</option>
+                  <option value="busy" ${e.availability === "busy" ? "selected" : ""}>작업 중</option>
+                  <option value="paused" ${e.availability === "paused" ? "selected" : ""}>쉬는 중</option>
+                </select>
+              </div>
+            </div>
+            <div class="roster-form-actions">
+              <button class="btn btn-brass" type="submit">변경 저장</button>
+            </div>
+          </form>
+        </section>
+      </div>
+      <footer class="st-modal-foot">
+        <button type="button" class="btn btn-quiet" data-roster-close>닫기</button>
+      </footer>`;
+  }
+
+  function wireRosterModal(dlg) {
+    if (!dlg || dlg.dataset.wired === "1") return;
+    dlg.dataset.wired = "1";
+    dlg.addEventListener("click", (e) => {
+      if (e.target.closest("[data-roster-close]")) {
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("cancel", (e) => {
+      if (!supportsTopLayerExit()) {
+        e.preventDefault();
+        closeTopLayerDialog(dlg);
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
+      dlg.removeAttribute("data-closing");
+      state.rosterOpen = "";
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dlg.addEventListener("pointerdown", (e) => {
+        pressedOutside = outside(e);
+      });
+      dlg.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e)) {
+          pressedOutside = false;
+          closeTopLayerDialog(dlg);
+        }
+      });
+    }
+  }
+
+  function openRosterEmpModal(empId, preserveScroll = false) {
+    const dlg = document.getElementById("rosterEmpModal");
+    if (!dlg) return;
+    const emp = rosterState.emps.find((x) => x.id === empId);
+    if (!emp) {
+      if (dlg.open) closeTopLayerDialog(dlg);
+      state.rosterOpen = "";
+      return;
+    }
+    const projects = (state.dashboard && state.dashboard.projects) || [];
+    const prevBody = dlg.querySelector(".st-modal-body");
+    const prevScroll = preserveScroll && prevBody ? prevBody.scrollTop : 0;
+    state.rosterOpen = emp.id;
+    dlg.removeAttribute("data-closing");
+    dlg.innerHTML = rosterModalInnerHtml(emp, projects, rosterState.ownerOf);
+    if (!dlg.open) {
+      dlg.showModal();
+    }
+    const nextBody = dlg.querySelector(".st-modal-body");
+    if (nextBody) nextBody.scrollTop = prevScroll;
+  }
+
   async function renderRoster() {
     const [emps, assignments] = await Promise.all([
       api("/api/v1/employees"),
@@ -542,19 +929,34 @@
     });
     const nameOf = {};
     emps.forEach((e) => { nameOf[e.id] = stShortName(e); });
-    const availKo = { available: "일할 수 있음", busy: "작업 중", paused: "쉬는 중" };
+
+    rosterState.emps = emps;
+    rosterState.assignments = assignments;
+    rosterState.ownerOf = ownerOf;
+    rosterState.nameOf = nameOf;
+
+    const existingGrid = document.getElementById("rosterEmpGrid");
+    const existingModal = document.getElementById("rosterEmpModal");
+    if (existingGrid && existingModal) {
+      const countEl = document.getElementById("rosterCount");
+      if (countEl) countEl.textContent = `${emps.length}명`;
+      existingGrid.innerHTML = rosterCardsHtml(emps, projects, ownerOf);
+      if (state.rosterOpen && existingModal.open) {
+        openRosterEmpModal(state.rosterOpen, true);
+      }
+      return;
+    }
 
     els.viewHost.innerHTML = `
         <article class="card roster-card">
           <div class="row-header" style="margin-bottom:0.3rem;">
-            <h2>병단 명부 <small>${emps.length}명</small></h2>
+            <h2>병단 명부 <small id="rosterCount">${emps.length}명</small></h2>
             <div class="btn-row">
-              <button class="btn btn-sm" type="button" id="toggleAllEmpsBtn">설정 모두 펼치기</button>
               <button class="btn btn-sm" type="button" id="newEmpBtn">＋ 새 직원 등록</button>
               <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명 등록</button>
             </div>
           </div>
-          <p class="card-meta">대원을 누르면 담당 프로젝트를 맡기고, 쓰는 AI와 상태를 바꿀 수 있습니다.</p>
+          <p class="card-meta">대원을 누르면 상세 창에서 쓰는 AI와 상태를 바꿀 수 있습니다. 담당 프로젝트 배정은 '프로젝트' 탭에서 관리합니다.</p>
           <div id="newEmpBox" class="new-emp-box" hidden>
             <h3>새 직원 등록</h3>
           <form id="createEmployeeForm">
@@ -583,78 +985,15 @@
             <button class="btn btn-brass" type="submit">직원 등록</button>
           </form>
           </div>
-          <div class="emp-grid">${emps.map((e) => {
-            const isLead = ["elvin", "levi", "hange"].includes(e.id);
-            const mine = projects.filter((p) => ownerOf[p.id] === e.id);
-            const others = projects.filter((p) => ownerOf[p.id] !== e.id);
-            return `<details class="emp-accordion emp-card ${isLead ? "emp-lead" : ""}" ${state.rosterOpen === e.id ? "open" : ""}>
-            <summary class="emp-summary">
-              ${stAvatar(e.id, 84, 63, "emp-avatar-hd")}
-              <div class="emp-summary-info">
-                <div class="emp-summary-title">
-                  ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
-                  <span>${esc(e.display_name)}</span>
-                </div>
-                <div class="emp-summary-line">쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))}</div>
-                <div class="emp-summary-line">담당: ${esc(mine.map((p) => p.name).join(", ") || "아직 없음")}</div>
-                <div class="emp-summary-line">지금 하는 일 <b>${e.active_run_count}건</b> · 지금까지 ${e.total_run_count}건</div>
-              </div>
-              <div class="emp-summary-right">
-                <span class="st-chip st-chip-${e.availability === "available" ? "done" : e.availability === "busy" ? "need" : "wait"}">${esc(availKo[e.availability] || e.availability)}</span>
-                <span class="emp-chevron">▼</span>
-              </div>
-            </summary>
-            <div class="emp-body">
-              <section class="emp-sec">
-                <h4>담당 프로젝트</h4>
-                <p class="emp-proj-now">${mine.length ? mine.map((p) => `<span class="st-chip st-chip-info">${esc(p.name)}</span>`).join(" ") : "아직 맡은 프로젝트가 없습니다."}</p>
-                ${others.length ? `<form class="emp-assign-form form-row" data-emp-id="${esc(e.id)}" style="align-items:end;">
-                  <div class="form-field">
-                    <label>맡길 프로젝트</label>
-                    <select name="project_id">${others.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} — ${ownerOf[p.id] ? `지금 담당: ${esc(nameOf[ownerOf[p.id]] || ownerOf[p.id])}` : "담당 없음"}</option>`).join("")}</select>
-                  </div>
-                  <button class="btn btn-sm btn-brass" type="submit">이 대원에게 맡기기</button>
-                </form>
-                <p class="card-meta">프로젝트 하나의 담당은 한 명입니다. 맡기면 그 프로젝트의 담당이 이 대원으로 바뀝니다.</p>` : ""}
-              </section>
-              <section class="emp-sec">
-                <h4>쓰는 AI · 상태</h4>
-                <p class="card-meta" style="margin:0 0 0.45rem;">잘하는 일: ${esc((e.capabilities || []).join(", ") || "-")}</p>
-              <form class="emp-update-form form-row" data-emp-id="${esc(e.id)}" style="align-items:end;">
-                <div class="form-field">
-                  <label>AI 회사</label>
-                  <select name="default_provider" class="js-provider-select">${providerOptionsHtml(e.default_provider)}</select>
-                </div>
-                <div class="form-field">
-                  <label>AI 모델</label>
-                  <select name="default_model_id" class="js-model-select">${modelOptionsHtml(e.default_provider, e.default_model_id)}</select>
-                  <input name="custom_model_id" class="custom-model-input" placeholder="직접 모델 ID 입력" style="display:none;">
-                </div>
-                <div class="form-field"><label>생각 깊이</label>
-                  <select name="default_reasoning_effort">
-                    <option value="max" ${e.default_reasoning_effort === "max" ? "selected" : ""}>최대 깊게</option>
-                    <option value="xhigh" ${e.default_reasoning_effort === "xhigh" ? "selected" : ""}>아주 깊게</option>
-                    <option value="high" ${e.default_reasoning_effort === "high" ? "selected" : ""}>깊게</option>
-                    <option value="medium" ${e.default_reasoning_effort === "medium" ? "selected" : ""}>보통</option>
-                    <option value="low" ${e.default_reasoning_effort === "low" ? "selected" : ""}>가볍게</option>
-                    <option value="standard" ${e.default_reasoning_effort === "standard" ? "selected" : ""}>기본</option>
-                  </select>
-                </div>
-                <div class="form-field"><label>상태</label>
-                  <select name="availability">
-                    <option value="available" ${e.availability === "available" ? "selected" : ""}>일할 수 있음</option>
-                    <option value="busy" ${e.availability === "busy" ? "selected" : ""}>작업 중</option>
-                    <option value="paused" ${e.availability === "paused" ? "selected" : ""}>쉬는 중</option>
-                  </select>
-                </div>
-                <button class="btn btn-sm btn-brass" type="submit">변경 저장</button>
-              </form>
-              </section>
-            </div>
-          </details>`;
-          }).join("")}</div>
+          <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(emps, projects, ownerOf)}</div>
         </article>
+        <dialog class="st-modal roster-emp-modal" id="rosterEmpModal" closedby="any" aria-labelledby="rosterEmpModalTitle"></dialog>
     `;
+    const dlg = document.getElementById("rosterEmpModal");
+    wireRosterModal(dlg);
+    if (state.rosterOpen) {
+      openRosterEmpModal(state.rosterOpen);
+    }
   }
 
   // ---------- 설정 (모델 관리) ----------
@@ -1341,11 +1680,52 @@
         await pjOpen(btn.dataset.pjToggle);
         return;
       }
-      if (btn.id === "toggleAllEmpsBtn") {
-        const cards = Array.from(els.viewHost.querySelectorAll("details.emp-accordion"));
-        const anyClosed = cards.some((d) => !d.open);
-        cards.forEach((d) => { d.open = anyClosed; });
-        btn.textContent = anyClosed ? "설정 모두 접기" : "설정 모두 펼치기";
+      if (btn.dataset.pjDelete) {
+        openProjectDeleteConfirm(btn.dataset.pjDelete);
+        return;
+      }
+      if (btn.dataset.pjDelConfirm) {
+        const pid = btn.dataset.pjDelConfirm;
+        btn.disabled = true;
+        try {
+          const archivedProj = await api(`/api/v1/projects/${encodeURIComponent(pid)}/archive`, {
+            method: "POST",
+            body: "{}",
+          });
+          const confirmDlg = document.getElementById("pjDeleteConfirmModal");
+          const mainDlg = document.getElementById("pjModal");
+          if (confirmDlg && confirmDlg.open) confirmDlg.close();
+          if (mainDlg && mainDlg.open) mainDlg.close();
+          pj.open = "";
+          ui.pjOpen = "";
+          uiSave();
+          if (state.projectId === pid) state.projectId = "";
+          showToast(`'${archivedProj.name}' 프로젝트를 삭제했습니다. 아래 '삭제된 프로젝트 복구'에서 되살릴 수 있습니다.`);
+          state.dashboard = await api("/api/v1/dashboard");
+          await renderProjects();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.pjRestore) {
+        const pid = btn.dataset.pjRestore;
+        btn.disabled = true;
+        try {
+          const restored = await api(`/api/v1/projects/${encodeURIComponent(pid)}/restore`, {
+            method: "POST",
+            body: "{}",
+          });
+          showToast(`'${restored.name}' 프로젝트를 복구했습니다.`);
+          state.dashboard = await api("/api/v1/dashboard");
+          await renderProjects();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.rosterEmp) {
+        openRosterEmpModal(btn.dataset.rosterEmp);
         return;
       }
       if (btn.id === "newEmpBtn") {
@@ -1396,7 +1776,8 @@
         return;
       }
       if (form.dataset.pjForm) {
-        const btn = form.querySelector('button[type="submit"]');
+        const btn = form.querySelector('button[type="submit"]')
+          || (form.id ? document.querySelector(`button[type="submit"][form="${form.id}"]`) : null);
         if (btn) btn.disabled = true;
         try {
           await pjSave(form);
@@ -1437,30 +1818,24 @@
           showToast("모델 ID를 입력해 주세요.", true);
           return;
         }
-        await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
-          method: "POST",
-          body: JSON.stringify({
-            default_provider: fd.get("default_provider"),
-            default_model_id: finalModel,
-            default_reasoning_effort: fd.get("default_reasoning_effort"),
-            availability: fd.get("availability"),
-            actor: "operator",
-          }),
-        });
-        showToast(`직원 ${empId} 모델(${fd.get("default_provider")} / ${finalModel}) 변경 완료!`);
-        await renderRoster();
-        return;
-      }
-      if (form.classList.contains("emp-assign-form")) {
-        const pid = String(new FormData(form).get("project_id") || "");
-        if (!pid) return;
-        await api(`/api/v1/projects/${encodeURIComponent(pid)}/assignments`, {
-          method: "POST",
-          body: JSON.stringify({ employee_id: form.dataset.empId, task_id: null, reviewer: "elvin", scope: ["**"] }),
-        });
-        showToast("프로젝트 담당을 바꿨습니다.");
-        state.rosterOpen = form.dataset.empId;
-        await renderRoster();
+        const submitBtn = form.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          await api(`/api/v1/employees/${encodeURIComponent(empId)}/update`, {
+            method: "POST",
+            body: JSON.stringify({
+              default_provider: fd.get("default_provider"),
+              default_model_id: finalModel,
+              default_reasoning_effort: fd.get("default_reasoning_effort"),
+              availability: fd.get("availability"),
+              actor: "operator",
+            }),
+          });
+          showToast(`직원 ${empId} 모델(${fd.get("default_provider")} / ${finalModel}) 변경 완료!`);
+          await renderRoster();
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
         return;
       }
       if (form.classList.contains("lead-model-form")) {
@@ -2026,7 +2401,7 @@
         if (/final decision is (ask_user|block)/.test(why)) return "원탁 회의 결과, 엘빈이 대표님 확인이 필요하다고 판단해 작업을 시작하지 않았습니다.";
         return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI가 제대로 답하지 못했습니다.";
       case "dispatch":
-        if (/no assigned employee/.test(why)) return "이 프로젝트에 담당 직원이 없어서 엘빈이 일을 넘기지 못했습니다. 병단 명부에서 담당을 정해 주세요.";
+        if (/no assigned employee/.test(why)) return "이 프로젝트에 담당 직원이 없어서 엘빈이 일을 넘기지 못했습니다. 프로젝트 탭에서 담당 직원을 정해 주세요.";
         if (/not in the roster/.test(why)) return "지정한 직원이 병단 명부에 없어서 일을 넘기지 못했습니다.";
         return "엘빈이 직원에게 일을 넘기지 못했습니다.";
       case "work":
@@ -2161,6 +2536,7 @@
         localStorage.setItem(ST_ACK_KEY, JSON.stringify(serverIds.slice(-500)));
       } catch (_) {}
     }
+    renderAlerts(dash.blocked_runs || []);
     const owner = {};
     (assignments || []).forEach((a) => {
       if (a.status === "active" && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
@@ -3994,28 +4370,150 @@
       : `<input type="hidden" name="project_id" value="${esc(opt.projectId)}">`;
     // 대원에게 직접 맡기는 칸이면 그 대원 id 를 같이 보낸다. 회의는 그대로 거치고, 보고는 엘빈이 한다.
     const assign = opt.assignTo ? `<input type="hidden" name="assign_to" value="${esc(opt.assignTo)}">` : "";
+    const directOn = Boolean(opt.allowDirectChief && st.chiefDirect);
     const directChief = opt.allowDirectChief
       ? `<label class="st-direct-check" for="stChiefDirectCheck">
-          <input type="checkbox" id="stChiefDirectCheck" name="assign_to" value="${esc(opt.allowDirectChief)}">
-          <span><strong>${esc(stName(opt.allowDirectChief))}이 직접 하기</strong> <small>체크하면 대원에게 넘기지 않고 ${esc(stName(opt.allowDirectChief))}이 직접 작업합니다</small></span>
+          <input type="checkbox" id="stChiefDirectCheck" name="assign_to" value="${esc(opt.allowDirectChief)}" ${directOn ? "checked" : ""}>
+          <span><strong>${esc(stName(opt.allowDirectChief))}이 직접 하기</strong> <small>체크하면 텔레그램처럼 바로 대답하고, 일이면 ${esc(stName(opt.allowDirectChief))}이 단독 착수합니다</small></span>
         </label>`
       : "";
-    const hint = opt.assignTo
+    const chatBox = opt.allowDirectChief
+      ? `<div class="st-elvin-chat" id="stElvinChat" ${directOn ? "" : "hidden"}>
+          <div class="st-elvin-chat-bar">
+            <span class="st-elvin-chat-title"><i class="st-elvin-chat-dot" aria-hidden="true"></i>엘빈 직통 대화 <small>텔레그램과 대화 기록 연동</small></span>
+            <button type="button" class="st-elvin-chat-sync" data-st="elvin-chat-refresh" title="텔레그램·웹 최신 대화 새로고침">↻ 새로고침</button>
+          </div>
+          <div class="st-elvin-chat-log" id="stElvinChatLog" role="log" aria-live="polite" aria-relevant="additions"></div>
+        </div>`
+      : "";
+    const defaultHint = opt.assignTo
       ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지).`
       : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). 보내면 엘빈에게 새 지시로 전달됩니다.";
+    const directHint = "텔레그램 자연어와 같은 직통방입니다. 질문은 바로 대답하고, 작업 요청은 엘빈이 단독으로 바로 착수합니다. (Enter 전송 · Shift+Enter 줄바꿈)";
+    const directPlaceholder = "엘빈에게 바로 물어보거나 시킬 일을 적어 주세요. (Enter 전송 · Shift+Enter 줄바꿈)";
     return `<form id="stReorderForm" class="st-form">${assign}
+      ${chatBox}
       <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
-      <textarea id="stReorderText" name="text" rows="4" placeholder="${esc(opt.placeholder)}"></textarea>
+      <textarea id="stReorderText" name="text" rows="${directOn ? 2 : 4}" class="${directOn ? "st-chat-input" : ""}" data-default-placeholder="${esc(opt.placeholder)}" placeholder="${esc(directOn ? directPlaceholder : opt.placeholder)}"></textarea>
       <div class="st-attach" id="stAttachList"></div>
       ${directChief}
       <div class="st-form-row">
         <button type="button" class="btn btn-quiet" data-st="attach-pick"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.2 9 14.7a3 3 0 0 1-4.2-4.2l6.3-6.3a2 2 0 0 1 2.8 2.8l-6.2 6.2a1 1 0 0 1-1.4-1.4L11.8 6.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>사진·파일 붙이기</button>
         <input type="file" id="stAttachInput" multiple hidden>
         ${project}
-        <button type="submit" class="btn btn-brass" data-default-submit="${esc(opt.submit)}">${esc(opt.submit)}</button>
+        <button type="submit" class="btn btn-brass" data-default-submit="${esc(opt.submit)}">${esc(directOn ? `${stName(opt.allowDirectChief)}에게 말하기` : opt.submit)}</button>
       </div>
-      <p class="st-hint">${hint}</p>
+      <p class="st-hint" id="stReorderHint" data-default-hint="${esc(defaultHint)}">${directOn ? directHint : defaultHint}</p>
     </form>`;
+  }
+
+  function stElvinChatTime(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const ms = n > 1e14 ? Math.floor(n / 1000) : n;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const hm = d.toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" });
+    return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  function stRenderElvinChat(scrollBottom) {
+    const log = document.getElementById("stElvinChatLog");
+    if (!log) return;
+    const list = Array.isArray(st.elvinChatMessages) ? st.elvinChatMessages : [];
+    const pending = st.elvinChatPending || null;
+    if (!list.length && !pending) {
+      log.innerHTML = `<div class="st-elvin-chat-empty">
+        ${st.elvinChatLoading ? "최근 대화를 불러오는 중입니다..." : "궁금한 점을 편하게 물어보세요. 실제 수정이나 작업을 말씀하시면 엘빈이 바로 답장하고 단독 착수합니다."}
+      </div>`;
+      return;
+    }
+    const items = list.map((m) => {
+      const isCeo = m.role === "ceo";
+      const srcLabel = m.source === "telegram" ? "텔레그램" : "웹";
+      const timeLabel = stElvinChatTime(m.created_at);
+      const taskBtn = !isCeo && m.linked_task_id
+        ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">📋 작업 상세 보기</button>`
+        : "";
+      return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
+        <div class="st-chat-bubble">
+          <div class="st-chat-body">${stDescHtml(m.body_text || "")}</div>
+          ${taskBtn}
+          <div class="st-chat-meta"><span class="st-chat-src ${m.source === "telegram" ? "is-tg" : ""}">${srcLabel}</span>${timeLabel ? `<span>${esc(timeLabel)}</span>` : ""}</div>
+        </div>
+      </div>`;
+    });
+    if (pending) {
+      items.push(`<div class="st-chat-row is-ceo">
+        <div class="st-chat-bubble">
+          <div class="st-chat-body">${stDescHtml(pending.text || "")}</div>
+          <div class="st-chat-meta"><span class="st-chat-src">웹</span><span>방금</span></div>
+        </div>
+      </div>`);
+      items.push(`<div class="st-chat-row is-elvin is-thinking">
+        <div class="st-chat-bubble">
+          <div class="st-chat-typing"><span></span><span></span><span></span><em>엘빈이 답변을 정리하고 있습니다...</em></div>
+        </div>
+      </div>`);
+    }
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+    log.innerHTML = items.join("");
+    stHydrateAtts(log);
+    if (scrollBottom || nearBottom) {
+      log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  async function stLoadElvinChat(silent) {
+    if (st.demo) {
+      st.elvinChatMessages = [];
+      stRenderElvinChat(false);
+      return;
+    }
+    if (!silent) {
+      st.elvinChatLoading = true;
+      stRenderElvinChat(false);
+    }
+    try {
+      const data = await api("/api/v1/elvin/chat?limit=40");
+      const next = Array.isArray(data && data.messages) ? data.messages : [];
+      const prevLast = st.elvinChatMessages && st.elvinChatMessages.length ? st.elvinChatMessages[st.elvinChatMessages.length - 1].id : "";
+      const nextLast = next.length ? next[next.length - 1].id : "";
+      st.elvinChatMessages = next;
+      st.elvinChatLoading = false;
+      stRenderElvinChat(!silent || prevLast !== nextLast);
+    } catch (err) {
+      st.elvinChatLoading = false;
+      if (!silent) showToast(`엘빈 대화를 불러오지 못했습니다: ${err.message}`, true);
+      stRenderElvinChat(false);
+    }
+  }
+
+  function stApplyDirectChatUi(form, checked) {
+    if (!form) return;
+    const chatBox = form.querySelector("#stElvinChat");
+    if (chatBox) chatBox.hidden = !checked;
+    const box = form.querySelector("#stReorderText");
+    if (box) {
+      box.classList.toggle("st-chat-input", checked);
+      box.rows = checked ? 2 : 4;
+      box.placeholder = checked
+        ? "엘빈에게 바로 물어보거나 시킬 일을 적어 주세요. (Enter 전송 · Shift+Enter 줄바꿈)"
+        : (box.dataset.defaultPlaceholder || "시킬 일을 적어 주세요. 첫 줄이 제목이 됩니다.");
+    }
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) {
+      const def = submitBtn.dataset.defaultSubmit || `${stName(ST_CHIEF)}에게 보내기`;
+      submitBtn.textContent = checked ? `${stName(ST_CHIEF)}에게 말하기` : def;
+    }
+    const hint = form.querySelector("#stReorderHint");
+    if (hint) {
+      hint.textContent = checked
+        ? "텔레그램 자연어와 같은 직통방입니다. 질문은 바로 대답하고, 작업 요청은 엘빈이 단독으로 바로 착수합니다. (Enter 전송 · Shift+Enter 줄바꿈)"
+        : (hint.dataset.defaultHint || "");
+    }
   }
 
   // ---------- 가운데 창 (일 내용 · 대원 정보) ----------
@@ -4455,6 +4953,7 @@
         </div>`;
       stRestoreDraft();
       if (!m.open) m.showModal();
+      if (isChief && st.chiefDirect) stLoadElvinChat(false);
       return;
     }
     const j = st.jobs.find((x) => x.id === st.openJobId);
@@ -4649,6 +5148,10 @@
   function stSyncModal() {
     const m = st.dom.modal;
     if (!m || !m.open) return;
+    if (st.openEmpId === ST_CHIEF && st.chiefDirect) {
+      if (!st.elvinChatPending) stLoadElvinChat(true);
+      return;
+    }
     const typing = m.querySelector("#stReorderText");
     if ((typing && typing.value.trim()) || st.files.length || st.sending) return;
     if (st.openJobId) {
@@ -5267,12 +5770,15 @@
     } else if (act === "ai-pop-close") {
       const pop = document.getElementById("stAiPop");
       if (pop) pop.removeAttribute("open");
+    } else if (act === "elvin-chat-refresh") {
+      stLoadElvinChat(false);
     } else if (act === "ack") {
       const id = t.dataset.job;
       const nextAcked = !st.acked.has(id);
       if (nextAcked) st.acked.add(id);
       else st.acked.delete(id);
       stSaveAcked(id, nextAcked);
+      renderAlerts(state.lastBlockedRuns || []);
       stCloseModal();
       stRefresh();
       stRenderPanel(true);
@@ -5433,10 +5939,25 @@
     if (!chk || chk.id !== "stChiefDirectCheck") return;
     const form = chk.closest("#stReorderForm");
     if (!form) return;
-    const submitBtn = form.querySelector('button[type="submit"]');
-    if (submitBtn) {
-      const def = submitBtn.dataset.defaultSubmit || `${stName(ST_CHIEF)}에게 보내기`;
-      submitBtn.textContent = chk.checked ? `${stName(ST_CHIEF)}이 직접 하기` : def;
+    st.chiefDirect = Boolean(chk.checked);
+    stApplyDirectChatUi(form, st.chiefDirect);
+    if (st.chiefDirect) {
+      stLoadElvinChat(false);
+      const box = form.querySelector("#stReorderText");
+      if (box) box.focus();
+    }
+  });
+
+  // 엘빈 직접 하기(직통 대화) 모드에서는 IME 조합 중(한글) 안전하게 Enter 전송, Shift+Enter 줄바꿈
+  els.viewHost.addEventListener("keydown", (e) => {
+    if (e.target.id !== "stReorderText") return;
+    const chk = document.getElementById("stChiefDirectCheck");
+    if (!chk || !chk.checked) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (e.isComposing || e.keyCode === 229) return;
+      const form = e.target.closest("#stReorderForm");
+      if (form) form.requestSubmit();
     }
   });
 
@@ -5449,12 +5970,14 @@
     const text = String(fd.get("text") || "").trim();
     const projectId = String(fd.get("project_id") || "");
     const assignTo = String(fd.get("assign_to") || "");
+    const directChk = form.querySelector("#stChiefDirectCheck");
+    const isDirectChat = Boolean(directChk && directChk.checked);
     const files = st.files.slice();
     if (!text && !files.length) {
       showToast("의견을 적거나 사진·파일을 붙여 주세요.", true);
       return;
     }
-    if (!projectId) {
+    if (!isDirectChat && !projectId) {
       showToast("프로젝트가 없습니다. [프로젝트] 칸에서 프로젝트를 먼저 등록해 주세요.", true);
       return;
     }
@@ -5465,9 +5988,66 @@
     st.sending = true;
     if (btn) {
       btn.disabled = true;
-      btn.textContent = files.length ? "파일 올리는 중..." : "보내는 중...";
+      btn.textContent = files.length ? "파일 올리는 중..." : (isDirectChat ? "생각 중..." : "보내는 중...");
     }
     try {
+      if (isDirectChat) {
+        if (st.demo) {
+          st.elvinChatMessages = (st.elvinChatMessages || []).concat([
+            { id: `demo-u-${Date.now()}`, source: "web", role: "ceo", body_text: text, created_at: String(Date.now() * 1000) },
+            { id: `demo-a-${Date.now()}`, source: "web", role: "elvin", body_text: "시연 모드에서는 가상 답장을 보여드립니다. 실제 서버에서는 엘빈 AI가 텔레그램과 똑같이 바로 답장합니다.", created_at: String(Date.now() * 1000 + 1) },
+          ]);
+          const box = form.querySelector("#stReorderText");
+          if (box) box.value = "";
+          stClearFiles();
+          stRenderElvinChat(true);
+        } else {
+          const saved = [];
+          for (const f of files) saved.push(await stUpload(f));
+          const parts = [];
+          if (text) parts.push(text);
+          if (saved.length) {
+            parts.push([`[첨부 ${saved.length}개]`]
+              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
+              .join("\n"));
+          }
+          const fullText = parts.join("\n\n");
+          const box = form.querySelector("#stReorderText");
+          if (box) box.value = "";
+          stClearFiles();
+          const sentKey = stDraftKey();
+          if (sentKey && ui.drafts[sentKey]) {
+            delete ui.drafts[sentKey];
+            uiSave();
+          }
+          st.elvinChatPending = { text: fullText };
+          stRenderElvinChat(true);
+          const reply = await api("/api/v1/elvin/chat", {
+            method: "POST",
+            body: JSON.stringify({ text: fullText, project_id: projectId || null }),
+          });
+          st.elvinChatPending = null;
+          const prev = Array.isArray(st.elvinChatMessages) ? st.elvinChatMessages.slice() : [];
+          if (reply && reply.user_message) prev.push(reply.user_message);
+          if (reply && reply.reply_message) prev.push(reply.reply_message);
+          st.elvinChatMessages = prev;
+          stRenderElvinChat(true);
+          if (reply && reply.launched_task) {
+            showToast(`🚀 [${reply.launched_task.project_name}] 엘빈 단독 작업으로 바로 착수했습니다!`);
+            await stLoad();
+            stRefresh();
+            stRenderPanel(true);
+          }
+          if (box) box.focus();
+        }
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = btnText || `${stName(ST_CHIEF)}에게 말하기`;
+        }
+        st.sending = false;
+        return;
+      }
+
       if (st.demo) {
         stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", projectId, title);
         showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
@@ -5512,6 +6092,8 @@
       stRefresh();
       stRenderPanel(true);
     } catch (err) {
+      st.elvinChatPending = null;
+      if (isDirectChat) stRenderElvinChat(false);
       showToast(err.message, true);
       if (btn) {
         btn.disabled = false;

@@ -6,7 +6,8 @@
 //! - Duplicate `(chat_id, origin_message_id)` or `request_hash` never creates duplicate tasks or replies
 //! - Outbox dispatch requires explicit approval (`policy_state = approval_pending`) and receipt recording
 
-use crate::core::{append_event, hash_text, new_id, now, Ledger};
+use crate::autopilot;
+use crate::core::{append_event, hash_text, new_id, now, ElvinChatMessage, Ledger, TaskInput};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
@@ -65,6 +66,34 @@ pub struct TelegramOutboxRecord {
     pub receipt_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElvinLaunchedTask {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub autopilot: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElvinWebChatReply {
+    pub user_message: ElvinChatMessage,
+    pub reply_message: ElvinChatMessage,
+    pub launched_task: Option<ElvinLaunchedTask>,
+    pub status: String,
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+struct ElvinDirectChatCoreOut {
+    reply_text: String,
+    status: &'static str,
+    launched_project_id: Option<String>,
+    launched_task: Option<ElvinLaunchedTask>,
+    provider_id: String,
+    model_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -544,9 +573,14 @@ impl Ledger {
             }
             TelegramCommand::NaturalChat(user_text) => {
                 if enable_live_ai_chat {
-                    let (reply, chat_status) =
-                        self.answer_natural_telegram_chat(&input.chat_id, user_text);
-                    (None, reply, chat_status)
+                    let out = self.run_elvin_direct_chat_core(
+                        &format!("tg-chat|{}", input.chat_id),
+                        "telegram_chat",
+                        user_text,
+                        None,
+                        true,
+                    );
+                    (out.launched_project_id, out.reply_text, out.status)
                 } else {
                     (
                         None,
@@ -602,6 +636,18 @@ impl Ledger {
                 timestamp
             ],
         )?;
+        if matches!(parsed, TelegramCommand::NaturalChat(_)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'ceo', ?2, ?3, NULL, ?4)",
+                params![format!("tg-u:{msg_id}"), safe_summary, resolved_project_id, timestamp],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, NULL, ?4)",
+                params![format!("tg-a:{outbox_id}"), safe_reply, resolved_project_id, timestamp],
+            )?;
+        }
         append_event(
             &tx,
             "telegram_message",
@@ -767,11 +813,74 @@ impl Ledger {
             .optional()?)
     }
 
-    fn answer_natural_telegram_chat(
-        &self,
-        chat_id: &str,
+    pub fn run_elvin_web_direct_chat(
+        &mut self,
         user_text: &str,
-    ) -> (String, &'static str) {
+        selected_project_id: Option<&str>,
+    ) -> CoreResult<ElvinWebChatReply> {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidState(
+                "보낼 내용을 입력해 주세요.".to_string(),
+            ));
+        }
+        let _ = self.sync_telegram_chats_into_shared();
+        let selected_clean = selected_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let user_ts = now();
+        let out = self.run_elvin_direct_chat_core(
+            "web-chat",
+            "web_chat",
+            trimmed,
+            selected_clean,
+            false,
+        );
+        let safe_user = redact_multiline_reply(trimmed, 3800);
+        let safe_reply = redact_multiline_reply(&out.reply_text, 3800);
+        let reply_ts = now();
+        let task_id_ref = out.launched_task.as_ref().map(|t| t.id.as_str());
+        let proj_id_ref = out
+            .launched_project_id
+            .as_deref()
+            .or(selected_clean);
+        let user_message = self.append_elvin_chat_message(
+            None,
+            "web",
+            "ceo",
+            &safe_user,
+            selected_clean,
+            task_id_ref,
+            Some(&user_ts),
+        )?;
+        let reply_message = self.append_elvin_chat_message(
+            None,
+            "web",
+            "elvin",
+            &safe_reply,
+            proj_id_ref,
+            task_id_ref,
+            Some(&reply_ts),
+        )?;
+        Ok(ElvinWebChatReply {
+            user_message,
+            reply_message,
+            launched_task: out.launched_task,
+            status: out.status.to_string(),
+            provider_id: out.provider_id,
+            model_id: out.model_id,
+        })
+    }
+
+    fn run_elvin_direct_chat_core(
+        &mut self,
+        packet_scope: &str,
+        channel: &str,
+        user_text: &str,
+        selected_project_id: Option<&str>,
+        dispatch_via_http: bool,
+    ) -> ElvinDirectChatCoreOut {
+        let _ = self.sync_telegram_chats_into_shared();
         let (provider_id, model_id, effort) = self
             .get_employee("elvin")
             .ok()
@@ -794,12 +903,16 @@ impl Ledger {
         let adapter = match resolve_provider(&provider_id, &model_id) {
             Ok(p) => p,
             Err(err) => {
-                return (
-                    format!(
+                return ElvinDirectChatCoreOut {
+                    reply_text: format!(
                         "엘빈 AI 설정을 불러올 수 없습니다 ({provider_id}/{model_id}): {err}\n지휘소 웹(병단 명부)에서 엘빈 모델을 확인해 주세요."
                     ),
-                    "blocked",
-                );
+                    status: "blocked",
+                    launched_project_id: None,
+                    launched_task: None,
+                    provider_id,
+                    model_id,
+                };
             }
         };
 
@@ -835,34 +948,43 @@ impl Ledger {
             })
             .collect();
 
-        let mut history_lines = Vec::new();
-        if let Ok(mut stmt) = self.conn().prepare(
-            "SELECT m.redacted_summary, o.body_text
-             FROM telegram_messages m
-             JOIN telegram_outbox o ON o.inbound_message_id = m.id
-             WHERE m.chat_id = ?1 AND m.command_name = 'chat'
-             ORDER BY m.created_at DESC LIMIT 4",
-        ) {
-            if let Ok(rows) = stmt.query_map([chat_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                let mut pairs: Vec<(String, String)> = rows.flatten().collect();
-                pairs.reverse();
-                for (q, a) in pairs {
-                    let short_a: String = a.chars().take(240).collect();
-                    history_lines.push(format!("대표님: {q}\n엘빈: {short_a}"));
-                }
-            }
-        }
+        let history_msgs = self.list_elvin_chat_messages(8).unwrap_or_default();
+        let history_lines: Vec<String> = history_msgs
+            .iter()
+            .map(|m| {
+                let speaker = if m.role == "ceo" {
+                    "대표님"
+                } else {
+                    "엘빈"
+                };
+                let via = if m.source == "telegram" {
+                    "텔레그램"
+                } else {
+                    "웹"
+                };
+                let short_body: String = m.body_text.chars().take(260).collect();
+                format!("[{via}] {speaker}: {short_body}")
+            })
+            .collect();
 
-        let system_prompt = "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램 개인방에서 자연어로 대화 중입니다.\n\
+        let selected_hint = selected_project_id
+            .and_then(|pid| projects.iter().find(|p| p.id == pid))
+            .map(|p| {
+                format!(
+                    "\n[현재 화면에서 선택된 프로젝트]\n- {} ({})\n(대표님이 다른 프로젝트를 직접 말하지 않았고 실제 작업 요청이라면 이 프로젝트 id를 사용하세요. 단순 질문·상담·대화라면 태그를 넣지 말고 바로 친절히 답변하세요.)\n",
+                    p.name, p.id
+                )
+            })
+            .unwrap_or_default();
+
+        let system_prompt = "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램·웹 공용 직통방에서 자연어로 대화 중입니다.\n\
 규칙:\n\
 1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주 3~6줄).\n\
 2. 프로젝트, 직원, 모델 현황은 반드시 아래 제공된 실시간 V2 장부 데이터만 근거로 말하고, 장부에 없는 사실은 추측하지 마세요.\n\
 3. 복잡한 개발 용어는 비개발자인 대표님이 바로 이해할 수 있게 쉬운 일상 비유로 설명하세요.\n\
-4. 마크다운 기호를 과도하게 쓰지 말고 텔레그램에서 읽기 편한 일반 텍스트로 답하세요.\n\
+4. 마크다운 기호를 과도하게 쓰지 말고 대화창에서 읽기 편한 일반 텍스트로 답하세요.\n\
 5. 대표님이 단순 질문/현황 조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서/파일 작업 등을 직접 해달라고 요청한 경우:\n\
-   - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
+   - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 현재 화면에서 선택된 프로젝트가 있거나 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
      [[V2_ELVIN_SOLO_TASK:{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}]]\n\
    - 어느 프로젝트에 할 작업인지 애매하면 태그를 절대 넣지 말고, 등록된 프로젝트 목록을 보여주며 어느 프로젝트에 진행할지 정중히 되물으세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인에는 태그를 절대 넣지 마세요.";
@@ -871,7 +993,7 @@ impl Ledger {
             "[실시간 V2 지휘소 장부]\n\
 프로젝트 ({}):\n{}\n\n\
 병단 직원 ({}):\n{}\n\n\
-최근 대화:\n{}\n\n\
+최근 대화 (웹·텔레그램 공용):\n{}\n{}\n\
 [대표님 새 메시지]\n{}",
             projects.len(),
             if project_lines.is_empty() {
@@ -888,8 +1010,9 @@ impl Ledger {
             if history_lines.is_empty() {
                 "(첫 대화)".to_string()
             } else {
-                history_lines.join("\n---\n")
+                history_lines.join("\n")
             },
+            selected_hint,
             user_text
         );
 
@@ -898,12 +1021,12 @@ impl Ledger {
             model_id: model_id.clone(),
             system_prompt: system_prompt.to_string(),
             user_prompt,
-            frozen_packet_hash: hash_text(&format!("tg-chat|{chat_id}|{user_text}")),
+            frozen_packet_hash: hash_text(&format!("{packet_scope}|{user_text}")),
             timeout_seconds: 60,
             execution_mode: ExecutionMode::CouncilReview,
             metadata: json!({
                 "actor": "elvin",
-                "channel": "telegram_chat",
+                "channel": channel,
                 "reasoning_effort": effort,
             }),
         };
@@ -911,24 +1034,67 @@ impl Ledger {
         let resp = adapter.complete(&req);
         if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
             let (mut visible_reply, solo_intent) = extract_elvin_solo_task(resp.text.trim());
+            let mut launched_task: Option<ElvinLaunchedTask> = None;
+            let mut launched_project_id: Option<String> = None;
+
             if let Some(intent) = solo_intent {
-                let matched_project = projects.iter().find(|p| {
-                    p.id.eq_ignore_ascii_case(intent.project_id.trim())
-                        || p.name.eq_ignore_ascii_case(intent.project_id.trim())
-                });
+                let matched_project = projects
+                    .iter()
+                    .find(|p| {
+                        p.id.eq_ignore_ascii_case(intent.project_id.trim())
+                            || p.name.eq_ignore_ascii_case(intent.project_id.trim())
+                    })
+                    .or_else(|| {
+                        selected_project_id
+                            .and_then(|pid| projects.iter().find(|p| p.id == pid))
+                    });
                 if let Some(proj) = matched_project {
                     let title = if intent.title.trim().is_empty() {
-                        user_text.chars().take(60).collect::<String>()
+                        user_text.lines().next().unwrap_or(user_text).chars().take(60).collect::<String>()
                     } else {
                         intent.title.trim().chars().take(80).collect::<String>()
                     };
-                    let description = if intent.description.trim().is_empty() {
+                    let mut description = if intent.description.trim().is_empty() {
                         user_text.to_string()
                     } else {
                         intent.description.trim().to_string()
                     };
-                    match dispatch_elvin_solo_task_to_local_server(&proj.id, &title, &description) {
-                        Ok(task_id) => {
+                    if let Some(att_idx) = user_text.find("[첨부 ") {
+                        if !description.contains("[첨부 ") {
+                            description.push_str("\n\n");
+                            description.push_str(&user_text[att_idx..]);
+                        }
+                    }
+
+                    let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
+                        dispatch_elvin_solo_task_to_local_server(&proj.id, &title, &description)
+                            .map(|id| (id, "queued"))
+                    } else {
+                        self.create_task(TaskInput {
+                            project_id: proj.id.clone(),
+                            goal_version_id: None,
+                            origin: "pwa".to_string(),
+                            request_hash: None,
+                            title: title.clone(),
+                            description: description.clone(),
+                            policy_state: "auto_allowed".to_string(),
+                        })
+                        .and_then(|task| {
+                            let queued = autopilot::enqueue(
+                                self,
+                                autopilot::AutopilotJob {
+                                    task_id: task.id.clone(),
+                                    assign_to: Some("elvin".to_string()),
+                                    solo: true,
+                                },
+                            )?;
+                            Ok((task.id, if queued { "queued" } else { "off" }))
+                        })
+                        .map_err(|e| e.to_string())
+                    };
+
+                    match launch_res {
+                        Ok((task_id, auto_state)) => {
                             if visible_reply.is_empty() {
                                 visible_reply = format!(
                                     "알겠습니다, 대표님! {} 프로젝트를 바로 진행하겠습니다.",
@@ -940,29 +1106,48 @@ impl Ledger {
                                 proj.name,
                                 task_id.chars().take(8).collect::<String>()
                             ));
+                            launched_project_id = Some(proj.id.clone());
+                            launched_task = Some(ElvinLaunchedTask {
+                                id: task_id,
+                                project_id: proj.id.clone(),
+                                project_name: proj.name.clone(),
+                                title,
+                                autopilot: auto_state.to_string(),
+                            });
                         }
                         Err(err) => {
                             visible_reply.push_str(&format!(
-                                "\n\n⚠️ 로컬 V2 지휘소 서버에 작업을 접수하지 못했습니다: {err}\n서버(V2-ScoutHQ-Server)가 실행 중인지 확인해 주세요."
+                                "\n\n⚠️ 작업을 접수하지 못했습니다: {err}"
                             ));
                         }
                     }
                 }
             }
             let trimmed: String = visible_reply.trim().chars().take(3800).collect();
-            (trimmed, "processed")
+            ElvinDirectChatCoreOut {
+                reply_text: trimmed,
+                status: "processed",
+                launched_project_id,
+                launched_task,
+                provider_id,
+                model_id,
+            }
         } else {
             let reason = resp
                 .error_message
                 .as_deref()
                 .and_then(redact_diagnostic_text)
                 .unwrap_or_else(|| "모델 응답을 받지 못했습니다".to_string());
-            (
-                format!(
-                    "엘빈 AI({provider_id}/{model_id}) 호출이 일시 실패했습니다: {reason}\n지휘소 웹(병단 명부)에서 엘빈 모델을 Claude/Gemini/DeepSeek 등으로 바꾸면 즉시 반영됩니다. (/projects 등 명령어는 계속 동작합니다)"
+            ElvinDirectChatCoreOut {
+                reply_text: format!(
+                    "엘빈 AI({provider_id}/{model_id}) 호출이 일시 실패했습니다: {reason}\n상단 AI 모델 설정에서 엘빈 모델을 다른 모델로 바꾸면 즉시 반영됩니다."
                 ),
-                "blocked",
-            )
+                status: "blocked",
+                launched_project_id: None,
+                launched_task: None,
+                provider_id,
+                model_id,
+            }
         }
     }
 

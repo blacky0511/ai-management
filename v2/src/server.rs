@@ -1126,6 +1126,10 @@ fn dispatch_api(
             let merge_queue = ledger.list_merge_queue(None)?;
             let outbox = ledger.list_telegram_outbox(50)?;
             let handovers = ledger.list_handovers(None)?;
+            let acked_tasks: std::collections::HashSet<String> = ledger
+                .list_acked_task_ids()?
+                .into_iter()
+                .collect();
             let mut blocked_runs = Vec::new();
             let mut total_tasks = 0usize;
             let mut total_runs = 0usize;
@@ -1133,7 +1137,9 @@ fn dispatch_api(
                 total_tasks += ledger.list_tasks_for_project(&p.id)?.len();
                 for r in ledger.list_runs_for_project(&p.id)? {
                     total_runs += 1;
-                    if r.state == "blocked" || r.policy_state == "blocked" {
+                    if (r.state == "blocked" || r.policy_state == "blocked")
+                        && !acked_tasks.contains(&r.task_id)
+                    {
                         blocked_runs.push(r);
                     }
                 }
@@ -1163,6 +1169,17 @@ fn dispatch_api(
         }
         ("GET", ["api", "v1", "projects"]) => {
             Ok(HttpResponse::json(200, &json!(ledger.list_projects()?)))
+        }
+        ("GET", ["api", "v1", "projects", "archived"]) => {
+            Ok(HttpResponse::json(200, &json!(ledger.list_archived_projects()?)))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "archive"]) => {
+            let project = ledger.archive_project(project_id, "ceo")?;
+            Ok(HttpResponse::json(200, &json!(project)))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "restore"]) => {
+            let project = ledger.restore_project(project_id, "ceo")?;
+            Ok(HttpResponse::json(200, &json!(project)))
         }
         ("POST", ["api", "v1", "projects"]) => {
             let parsed: ProjectCreateBody = serde_json::from_slice(body)?;
@@ -1326,6 +1343,28 @@ fn dispatch_api(
                 ledger.list_acked_task_ids()?
             };
             Ok(HttpResponse::json(200, &json!({ "task_ids": ids })))
+        }
+        ("GET", ["api", "v1", "elvin", "chat"]) => {
+            let limit = query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50);
+            let _ = ledger.sync_telegram_chats_into_shared();
+            let messages = ledger.list_elvin_chat_messages(limit)?;
+            Ok(HttpResponse::json(200, &json!({ "messages": messages })))
+        }
+        ("POST", ["api", "v1", "elvin", "chat"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(default)]
+                text: String,
+                project_id: Option<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let reply = ledger.run_elvin_web_direct_chat(
+                &parsed.text,
+                parsed.project_id.as_deref(),
+            )?;
+            Ok(HttpResponse::json(200, &json!(reply)))
         }
         // Project page (D-035): rename, move folder, worker guide.
         ("POST", ["api", "v1", "projects", project_id, "update"]) => {
@@ -1647,6 +1686,17 @@ fn dispatch_api(
                 reasoning_override: parsed.reasoning_override.filter(|s| !s.trim().is_empty()),
             })?;
             Ok(HttpResponse::json(200, &json!(record)))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "assignments", "clear"]) => {
+            let cleared = ledger.clear_project_assignment(project_id, "ceo")?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "project_id": project_id, "cleared": cleared }),
+            ))
+        }
+        ("POST", ["api", "v1", "assignments", "clear-all"]) => {
+            let cleared = ledger.clear_all_project_assignments("ceo")?;
+            Ok(HttpResponse::json(200, &json!({ "cleared": cleared })))
         }
         ("GET", ["api", "v1", "projects", project_id, "runs"]) => Ok(HttpResponse::json(
             200,
@@ -3272,5 +3322,117 @@ mod tests {
         assert_eq!(get_resp.status, 200);
         let got: Value = serde_json::from_slice(&get_resp.body).expect("json");
         assert_eq!(got["task_ids"], json!(["t-2"]));
+    }
+
+    #[test]
+    fn elvin_chat_shared_sync_with_telegram() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("chat.sqlite3")).expect("ledger");
+        let token = "tok";
+
+        // 1. Ingest a Telegram natural chat (offline/non-live mode writes both inbound & outbox).
+        ledger
+            .ingest_telegram_command(TelegramIngressInput {
+                chat_id: "999".to_string(),
+                origin_message_id: "m1".to_string(),
+                actor: "ceo".to_string(),
+                text: "지금 상태 알려줘".to_string(),
+            })
+            .expect("ingest tg chat");
+
+        // 2. Append a Web chat message afterwards.
+        ledger
+            .append_elvin_chat_message(None, "web", "ceo", "웹에서 이어서 물어볼게", None, None, None)
+            .expect("web ceo msg");
+        ledger
+            .append_elvin_chat_message(None, "web", "elvin", "네, 웹에서도 바로 답변드립니다.", None, None, None)
+            .expect("web elvin msg");
+
+        // 3. GET /api/v1/elvin/chat returns both Telegram & Web messages in order without duplicates.
+        let resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/elvin/chat?limit=20", Some(token), &[]),
+            token,
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).expect("json");
+        let msgs = body["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["source"], "telegram");
+        assert_eq!(msgs[0]["role"], "ceo");
+        assert_eq!(msgs[0]["body_text"], "지금 상태 알려줘");
+        assert_eq!(msgs[1]["source"], "telegram");
+        assert_eq!(msgs[1]["role"], "elvin");
+        assert_eq!(msgs[2]["source"], "web");
+        assert_eq!(msgs[2]["role"], "ceo");
+        assert_eq!(msgs[3]["source"], "web");
+        assert_eq!(msgs[3]["role"], "elvin");
+
+        // 4. Empty POST /api/v1/elvin/chat is cleanly rejected with 400.
+        let empty_resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/chat", Some(token), br#"{"text":"   "}"#),
+            token,
+        );
+        assert_eq!(empty_resp.status, 400);
+    }
+
+    #[test]
+    fn dashboard_blocked_runs_excludes_acked_tasks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("blocked.sqlite3")).expect("ledger");
+        ledger.ensure_council_leads_seeded().expect("seed leads");
+        let token = "tok";
+        let proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("p-blk".to_string()),
+                name: "Blocked Test".to_string(),
+                base_branch: "main".to_string(),
+                repository_root: ".".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "s".to_string(),
+                objective: "o".to_string(),
+                scope: vec!["v2/".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("project");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "blocked task".to_string(),
+                description: "desc".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger.run_council(&task.id, FixtureMode::Agree).expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "elvin".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        ledger
+            .fail_or_block_run(&run.id, "blocked", "timeout")
+            .expect("block run");
+
+        // Before ack: appears in dashboard.blocked_runs
+        let dash1 = route_request(&mut ledger, &make_req("GET", "/api/v1/dashboard", Some(token), &[]), token);
+        let j1: Value = serde_json::from_slice(&dash1.body).expect("json");
+        assert_eq!(j1["blocked_runs"].as_array().unwrap().len(), 1);
+
+        // After ack: excluded from dashboard.blocked_runs
+        ledger.set_task_acked(&task.id, true).expect("ack");
+        let dash2 = route_request(&mut ledger, &make_req("GET", "/api/v1/dashboard", Some(token), &[]), token);
+        let j2: Value = serde_json::from_slice(&dash2.body).expect("json");
+        assert_eq!(j2["blocked_runs"].as_array().unwrap().len(), 0);
     }
 }
