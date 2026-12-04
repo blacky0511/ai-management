@@ -922,7 +922,7 @@ main.stage-mode {
   background-repeat: no-repeat;
   image-rendering: auto;
 }
-.st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd {
+.st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd, .st-council-av.hd {
   display: inline-block;
   flex: none;
   background-image: url("/sprites/cast.webp?v=salute-1");
@@ -1995,7 +1995,7 @@ a.st-fig { cursor: zoom-in; }
 .st-form-row .btn-brass { margin-left: auto; }
 .st-form-row select + .btn-brass { margin-left: 0; }
 
-/* 가운데 창의 번호 붙은 칸: ① 내가 시킨 일 ② 진행한 일 ③ 내 의견 적기 */
+/* 가운데 창의 번호 붙은 칸: ① 내가 시킨 일 ② 원탁 회의 · 의사결정 ③ 진행한 일 ④ 엘빈의 요청 ⑤ 내 의견 적기 */
 .st-box {
   margin-top: 1rem;
   padding: 0.95rem 1.15rem 1.1rem;
@@ -4146,5 +4146,389 @@ button, input, select, textarea, dialog { font-family: inherit; }
     background: rgba(68, 52, 22, 0.88);
     border-color: rgba(224, 186, 108, 0.48);
     color: #fae8be;
+  }
+}
+
+/* ===== ② 원탁 회의 · 의사결정 (엘빈 · 리바이 · 한지) ===== */
+.st-council-empty {
+  padding: 0.65rem 0.85rem;
+  border-radius: 8px;
+  background: rgba(90, 62, 40, 0.06);
+  border: 1px dashed rgba(90, 62, 40, 0.28);
+  color: var(--ink-muted);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+.st-council-empty p { margin: 0; }
+
+.st-council-summary {
+  padding: 0.75rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid rgba(90, 62, 40, 0.24);
+  border-left: 4px solid var(--scout-green);
+  background: #f8fbf6;
+}
+.st-council-tone-warn { border-left-color: var(--brass); background: #fffbf1; }
+.st-council-tone-need { border-left-color: #b77414; background: #fff9eb; }
+.st-council-tone-stop { border-left-color: var(--crimson); background: #fff6f3; }
+.st-council-tone-info { border-left-color: #4b6b7a; background: #f4f9fb; }
+
+.st-council-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.4rem;
+  margin: 0 0 0.55rem;
+  padding: 0;
+  list-style: none;
+}
+.st-cflow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.24rem 0.58rem;
+  border-radius: 999px;
+  border: 1px solid rgba(90, 62, 40, 0.22);
+  background: #fffdf8;
+  font-size: 0.8rem;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.st-cflow-step b { font-weight: 700; }
+.st-cflow-step span {
+  font-weight: 600;
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+}
+.st-cflow-ok { border-color: rgba(35, 92, 62, 0.38); background: #eff8f2; }
+.st-cflow-ok span { color: #1f5c3a; }
+.st-cflow-warn { border-color: rgba(182, 126, 26, 0.44); background: #fff7e2; }
+.st-cflow-warn span { color: #8c5a08; }
+.st-cflow-need { border-color: rgba(183, 116, 20, 0.48); background: #fff2d6; }
+.st-cflow-need span { color: #8c4d04; }
+.st-cflow-stop { border-color: rgba(168, 42, 42, 0.44); background: #fdeeee; }
+.st-cflow-stop span { color: var(--crimson); }
+.st-cflow-step.is-active { border-color: rgba(52, 108, 128, 0.45); background: #ebf6fa; }
+.st-cflow-step.is-active span { color: #2b5d70; }
+.st-cflow-step.is-pending { border-style: dashed; opacity: 0.8; }
+.st-cflow-arrow { color: var(--ink-muted); font-size: 0.85rem; user-select: none; }
+
+.st-council-lead {
+  margin: 0;
+  font-size: 0.94rem;
+  line-height: 1.6;
+  color: var(--ink);
+}
+.st-council-solo-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.45rem;
+}
+.st-council-solo-head > div {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.st-council-solo-head .st-cbadge { margin-left: auto; }
+
+.st-council-list {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: 0.7rem;
+}
+.st-council-card {
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid rgba(90, 62, 40, 0.22);
+  background: rgba(255, 253, 247, 0.92);
+}
+.st-council-card.is-final {
+  border-color: rgba(35, 92, 62, 0.42);
+  background: #f7fbf8;
+}
+.st-council-card.is-error {
+  border-color: rgba(168, 42, 42, 0.42);
+  background: #fff6f4;
+}
+.st-council-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.55rem;
+}
+.st-council-av {
+  flex: none;
+  width: 26px;
+  height: 34px;
+  object-fit: contain;
+  vertical-align: middle;
+}
+.st-council-who {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.st-council-who strong {
+  font-size: 0.98rem;
+  color: var(--ink);
+}
+.st-crole {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.st-council-badges {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+.st-cbadge {
+  display: inline-block;
+  padding: 0.14rem 0.56rem;
+  border-radius: 999px;
+  font-size: 0.77rem;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #fff;
+  background: #4b6b7a;
+}
+.st-cbadge-ok { background: var(--scout-green); }
+.st-cbadge-warn { background: #a86f12; }
+.st-cbadge-need { background: #b85d0b; }
+.st-cbadge-stop { background: var(--crimson); }
+.st-cbadge-info { background: #4b6b7a; }
+.st-cmeta {
+  display: inline-block;
+  padding: 0.12rem 0.48rem;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: rgba(90, 62, 40, 0.08);
+}
+.st-cmodel {
+  max-width: 18em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-council-card-body {
+  margin-top: 0.5rem;
+}
+.st-council-say {
+  margin: 0 0 0.4rem;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.st-council-pts {
+  margin: 0 0 0.45rem;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.28rem;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.st-council-pts li { margin: 0; }
+.st-council-pts b {
+  display: inline-block;
+  margin-right: 0.35em;
+  font-size: 0.8rem;
+  color: var(--leather);
+}
+.st-council-more {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.st-council-card .st-fold {
+  margin: 0.4rem 0 0;
+  background: rgba(255, 250, 240, 0.55);
+}
+.st-council-card .st-fold > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.42rem 0.7rem;
+  font-size: 0.86rem;
+}
+.st-council-card .st-fold > summary::-webkit-details-marker { display: none; }
+.st-council-card .st-fold > summary::before {
+  content: "▸";
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 0.85em;
+  color: var(--scout-green);
+  transform-origin: center;
+}
+.st-council-card .st-fold[open] > summary::before {
+  rotate: 90deg;
+}
+.st-council-card .st-fold::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+.st-council-card .st-fold:not([open])::details-content {
+  block-size: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .st-council-card .st-fold > summary::before {
+    transition: rotate 0.18s ease;
+  }
+  .st-council-card .st-fold::details-content {
+    transition: block-size 0.22s ease, content-visibility 0.22s ease;
+    transition-behavior: allow-discrete;
+  }
+}
+
+@media (max-width: 560px) {
+  .st-council-badges {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+/* 다크모드 원탁 회의 칸 */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-empty {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(224, 186, 108, 0.26);
+  color: #b7c2b9;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-summary {
+  background: #14241c;
+  border-color: rgba(126, 227, 162, 0.25);
+  border-left-color: #49a070;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-tone-warn {
+  background: #241f14;
+  border-left-color: #d6a244;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-tone-need {
+  background: #271d12;
+  border-left-color: #df8d2b;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-tone-stop {
+  background: #291616;
+  border-left-color: #d95b5b;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-tone-info {
+  background: #142129;
+  border-left-color: #5ea0bf;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-step {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(224, 186, 108, 0.26);
+  color: #edf2ee;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-ok span { color: #8be6ae; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-warn span { color: #f2c76b; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-need span { color: #f6b365; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cflow-stop span { color: #f28c8c; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-card {
+  background: rgba(18, 28, 23, 0.88);
+  border-color: rgba(224, 186, 108, 0.22);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-card.is-final {
+  background: rgba(20, 38, 29, 0.92);
+  border-color: rgba(126, 227, 162, 0.36);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-card.is-error {
+  background: rgba(42, 20, 20, 0.9);
+  border-color: rgba(224, 102, 102, 0.42);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-who strong,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-lead,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-say,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-pts {
+  color: #edf2ee;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-pts b { color: #f0cf88; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cmeta {
+  background: rgba(255, 255, 255, 0.08);
+  color: #c5d0c8;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-card .st-fold {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(224, 186, 108, 0.2);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-council-card .st-fold > summary::before {
+  color: #8be6ae;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-empty {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: rgba(224, 186, 108, 0.26);
+    color: #b7c2b9;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-summary {
+    background: #14241c;
+    border-color: rgba(126, 227, 162, 0.25);
+    border-left-color: #49a070;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-tone-warn {
+    background: #241f14;
+    border-left-color: #d6a244;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-tone-need {
+    background: #271d12;
+    border-left-color: #df8d2b;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-tone-stop {
+    background: #291616;
+    border-left-color: #d95b5b;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-tone-info {
+    background: #142129;
+    border-left-color: #5ea0bf;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-step {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(224, 186, 108, 0.26);
+    color: #edf2ee;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-ok span { color: #8be6ae; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-warn span { color: #f2c76b; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-need span { color: #f6b365; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cflow-stop span { color: #f28c8c; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-card {
+    background: rgba(18, 28, 23, 0.88);
+    border-color: rgba(224, 186, 108, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-card.is-final {
+    background: rgba(20, 38, 29, 0.92);
+    border-color: rgba(126, 227, 162, 0.36);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-card.is-error {
+    background: rgba(42, 20, 20, 0.9);
+    border-color: rgba(224, 102, 102, 0.42);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-who strong,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-lead,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-say,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-pts {
+    color: #edf2ee;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-pts b { color: #f0cf88; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cmeta {
+    background: rgba(255, 255, 255, 0.08);
+    color: #c5d0c8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-card .st-fold {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: rgba(224, 186, 108, 0.2);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-council-card .st-fold > summary::before {
+    color: #8be6ae;
   }
 }

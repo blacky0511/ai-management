@@ -1,4 +1,4 @@
-const CACHE_NAME = "v2-scout-hq-v2-projtag-26";
+const CACHE_NAME = "v2-scout-hq-v2-council-29";
 const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/usage.css", "/usage.js", "/manifest.webmanifest", "/concepts"];
 
 self.addEventListener("install", (event) => {

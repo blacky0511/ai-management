@@ -2296,6 +2296,8 @@
     panelHidden: localStorage.getItem("v2_stage_panel_hidden") === "1", // 상태창을 접어 두었는지
     demo: new URLSearchParams(location.search).has("demo"),
     demoJobs: [],
+    progressTrack: new Map(), // jobId -> { maxPct, stageKey, stageAt }
+    nextProgressAt: 0,
     followId: "",
     clock: 0,
     raf: 0,
@@ -2554,6 +2556,108 @@
     }
   }
 
+  function stIsPreDeploy(j) {
+    if (!j || j.status !== "working") return false;
+    return j.autoStage === "council" || j.autoStage === "queued" || j.autoStage === "waiting";
+  }
+
+  function stIsBattleJob(j) {
+    return !!(j && j.status === "working" && !stIsPreDeploy(j));
+  }
+
+  function stSnap5(pct) {
+    return Math.max(0, Math.min(100, Math.floor(Number(pct || 0) / 5) * 5));
+  }
+
+  function stUsToMs(us) {
+    const n = Number(us);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n > 1e14 ? n / 1000 : n;
+  }
+
+  // 구간별 5% 스텝업 진행률: 실제 단계의 바닥~천장 안에서 경과 시간에 맞춰 5%씩 올린다(완료 전 절대 100% 금지).
+  function stComputeProgress5(j, nowMs) {
+    if (!j) return 0;
+    if (j.status === "done") return 100;
+    if (j.status !== "working") return 0;
+    if (j.demo) return stSnap5(j.progress);
+
+    const now = nowMs || Date.now();
+    let floor = 5;
+    let ceil = 20;
+    let stepSec = 20;
+    let stageKey = "council";
+    let refMs = stUsToMs(j.createdAt);
+
+    if (j.autoStage === "merge" || j.hasMergeItem) {
+      floor = 95;
+      ceil = 95;
+      stepSec = 0;
+      stageKey = "merge";
+    } else if (j.hasReview) {
+      floor = 90;
+      ceil = 90;
+      stepSec = 0;
+      stageKey = "review";
+    } else if (j.hasArtifact) {
+      floor = 75;
+      ceil = 85;
+      stepSec = 10;
+      stageKey = "artifact";
+      refMs = 0;
+    } else if (j.hasToolExec) {
+      floor = 75;
+      ceil = 80;
+      stepSec = 12;
+      stageKey = "verify";
+      refMs = 0;
+    } else if (j.autoStage === "council") {
+      floor = 5;
+      ceil = 20;
+      stepSec = 20;
+      stageKey = "council";
+      refMs = stUsToMs(j.createdAt);
+    } else if (j.autoStage === "waiting") {
+      floor = 25;
+      ceil = 25;
+      stepSec = 0;
+      stageKey = "waiting";
+    } else if (j.runState === "queued" || (!j.runId && j.autoStage === "work")) {
+      floor = 25;
+      ceil = 30;
+      stepSec = 8;
+      stageKey = "prep";
+      refMs = stUsToMs(j.runCreatedAt);
+    } else {
+      floor = 30;
+      ceil = 70;
+      stepSec = 15;
+      stageKey = "running";
+      refMs = stUsToMs(j.runCreatedAt);
+    }
+
+    let rec = st.progressTrack.get(j.id);
+    if (!rec) {
+      rec = { maxPct: floor, stageKey, stageAt: refMs || now };
+      st.progressTrack.set(j.id, rec);
+    } else if (rec.stageKey !== stageKey) {
+      rec.stageKey = stageKey;
+      rec.stageAt = refMs || now;
+    } else if (refMs && (!rec.stageAt || refMs < rec.stageAt)) {
+      rec.stageAt = refMs;
+    }
+
+    let pct = floor;
+    if (stepSec > 0 && ceil > floor) {
+      const elapsedSec = Math.max(0, (now - (rec.stageAt || now)) / 1000);
+      const steps = Math.floor(elapsedSec / stepSec);
+      pct = Math.min(ceil, floor + steps * 5);
+    }
+    pct = stSnap5(pct);
+    if (pct > rec.maxPct) rec.maxPct = pct;
+    return Math.min(95, Math.max(floor, rec.maxPct));
+  }
+
   function stMakeJob(project, task, run, ownerId) {
     const job = {
       id: task.id,
@@ -2565,6 +2669,7 @@
       employeeId: (run && run.employee_id) || ownerId || "",
       runId: run ? run.id : "",
       runState: run ? run.state : "",
+      runCreatedAt: run ? run.created_at || "" : "",
       taskState: task.state,
       createdAt: task.created_at,
       status: "waiting",
@@ -2576,7 +2681,7 @@
     if (run && ST_RUN_WORKING.includes(run.state)) {
       job.status = "working";
       job.step = 2;
-      job.progress = run.state === "queued" ? 15 : 55;
+      job.progress = run.state === "queued" ? 25 : 30;
       job.stageLabel = run.state === "queued" ? "출격 준비" : "거인 대응 중";
     } else if (run && ST_RUN_DONE.includes(run.state)) {
       job.status = "done";
@@ -2654,12 +2759,12 @@
         j.stuck = false;
         if (r.stage === "council") {
           j.step = 1;
-          j.progress = Math.max(j.progress, 15);
+          j.progress = Math.max(j.progress, 5);
           j.stageLabel = "원탁 회의 중";
           j.autoStage = "council";
         } else if (r.stage === "waiting") {
           j.step = 2;
-          j.progress = Math.max(j.progress, 30);
+          j.progress = Math.max(j.progress, 25);
           j.stageLabel = "직원 차례 기다리는 중";
           j.autoStage = "waiting";
         } else if (r.stage === "merge") {
@@ -2669,7 +2774,7 @@
           j.autoStage = "merge";
         } else if (!j.runId) {
           j.step = 2;
-          j.progress = Math.max(j.progress, 40);
+          j.progress = Math.max(j.progress, 25);
           j.stageLabel = "출격 준비";
           j.autoStage = "work";
         }
@@ -2772,18 +2877,32 @@
         .map(async (j) => {
           try {
             const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
-            if ((d.reviews || []).length) {
-              j.progress = 90;
+            if (d.run && d.run.created_at && !j.runCreatedAt) j.runCreatedAt = d.run.created_at;
+            if (d.merge_queue_item) j.hasMergeItem = true;
+            if ((d.tool_executions || []).length) j.hasToolExec = true;
+            if ((d.reviews || []).length || (d.independent_review && d.independent_review.reviewed)) {
+              j.hasReview = true;
               j.step = 3;
               j.stageLabel = "검수 중";
             } else if ((d.artifacts || []).length) {
-              j.progress = 75;
+              j.hasArtifact = true;
               j.step = 3;
               j.stageLabel = "결과물 제출 · 검수 대기";
+            } else if ((d.tool_executions || []).length) {
+              j.step = 3;
+              j.stageLabel = "검증 테스트 중";
             }
           } catch (_) {}
         })
     );
+    const nowMs = Date.now();
+    jobs.forEach((j) => {
+      if (j.status === "working") {
+        j.progress = stComputeProgress5(j, nowMs);
+      } else {
+        st.progressTrack.delete(j.id);
+      }
+    });
     st.projects = projects;
     st.employees = employees || [];
     st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id)); // 마을·전장에 실제로 서는 대원
@@ -2879,7 +2998,7 @@
   function stPaintActor(a) {
     const name = stShortName(a.emp);
     const inBattle = a.loc === "battle" || a.loc === "returning";
-    const isWorking = !!a.job || inBattle || a.leaving;
+    const isWorking = stIsBattleJob(a.job) || inBattle || a.leaving;
     const isApproval = !isWorking && !!(a.flagJob || a.stuckJob);
     const dotCls = isWorking ? "dot-work" : isApproval ? "dot-wait" : "dot-idle";
     const proj = stEmpProjects(a.id, a.job);
@@ -4121,8 +4240,8 @@
       if (!j.employeeId) return;
       (byEmp[j.employeeId] = byEmp[j.employeeId] || []).push(j);
     });
-    const working = st.jobs.filter((j) => j.status === "working");
-    working.forEach((j) => {
+    const battleJobs = st.jobs.filter((j) => stIsBattleJob(j));
+    battleJobs.forEach((j) => {
       let t = st.titans.get(j.id);
       if (!t || t.dying) {
         t = stCreateTitan(j);
@@ -4133,10 +4252,10 @@
       stPaintTitan(t);
     });
     st.titans.forEach((t, id) => {
-      if (!t.dying && !working.some((j) => j.id === id)) stKillTitan(t);
+      if (!t.dying && !battleJobs.some((j) => j.id === id)) stKillTitan(t);
     });
-    // 화면을 처음 열었을 때 이미 진행 중인 일은 지시가 끝난 것으로 본다.
-    if (initial || ST_REDUCED) working.forEach((j) => st.briefed.add(j.id));
+    // 화면을 처음 열었을 때 이미 전장에 출정 중인 일만 지시가 끝난 것으로 본다 (원탁 회의 중인 일은 회의 후 지시 연출).
+    if (initial || ST_REDUCED) battleJobs.forEach((j) => st.briefed.add(j.id));
     st.cast.forEach((emp) => {
       let a = st.actors.get(emp.id);
       if (!a) {
@@ -4146,23 +4265,15 @@
       }
       a.emp = emp;
       const list = byEmp[emp.id] || [];
-      a.job = list.find((j) => stBucket(j) === "working") || null;
+      // 출정 확정된(원탁 회의 완료 후) 작업을 우선 잡고, 회의 전/중에는 마을에서 평소처럼 대기한다.
+      a.job = list.find((j) => stIsBattleJob(j)) || list.find((j) => stBucket(j) === "working") || null;
       a.flagJob = list.find((j) => stBucket(j) === "approval" && !j.stuck) || null;
       a.stuckJob = list.find((j) => stBucket(j) === "approval" && j.stuck) || null;
-      const inCouncil = !!(a.job && a.job.autoStage === "council");
-      if (a.task && (a.task.kind === "await-brief" || a.task.kind === "summon-brief") && !a.job) {
+      const want = stIsBattleJob(a.job) ? "battle" : "village";
+      if (a.task && (a.task.kind === "await-brief" || a.task.kind === "summon-brief") && want !== "battle") {
         a.task = null;
         a.hold = 0;
       }
-      // 패키지 3 (①단계): 원탁회의 중에는 전장으로 먼저 나가지 않고 원탁 정면에서 회의 결과를 기다린다.
-      if (inCouncil && a.loc === "village" && !ST_TABLE_CHAIRS.has(a.id) && !a.leaving && !a.task) {
-        if (Math.hypot((ST_WAR_FRONT.x - a.x) * 16, (ST_WAR_FRONT.y - a.y) * 9) > 34 && a.mode !== "walk") {
-          a.hurry = true;
-          a.rest = false;
-          stWalkTo(a, { x: ST_WAR_FRONT.x, y: ST_WAR_FRONT.y, n: ST_WAR_FRONT.n }, true);
-        }
-      }
-      const want = a.job && !inCouncil ? "battle" : "village";
       if (initial || ST_REDUCED || !a.loc) stPlace(a, want);
       else if (want === "battle" && a.loc === "village" && st.scene === "battle" && !a.task) stDeployNow(a);
       else stRoute(a, want);
@@ -4176,7 +4287,7 @@
       const onTheWay = a && a.missionId === j.id && (a.loc === "battle" || a.loc === "returning" || (a.task && a.task.kind === "report"));
       if (!onTheWay) st.reported.add(j.id);
     });
-    st.dom.battleEmpty.hidden = working.length > 0;
+    st.dom.battleEmpty.hidden = battleJobs.length > 0;
   }
 
   // ---------- 상태 분류 ----------
@@ -4204,7 +4315,7 @@
       else if (b === "given") c.given += 1;
       else c.closed += 1;
     });
-    c.out = new Set(st.jobs.filter((j) => j.status === "working" && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
+    c.out = new Set(st.jobs.filter((j) => stIsBattleJob(j) && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
     return c;
   }
 
@@ -4264,11 +4375,11 @@
     }
     const leadOrder = { elvin: 0, levi: 1, hange: 2 };
     const leadRole = { elvin: "총괄", levi: "원탁", hange: "원탁" };
-    const workingIds = new Set(st.jobs.filter((j) => j.status === "working" && j.employeeId).map((j) => j.employeeId));
-    const approvalIds = new Set(st.jobs.filter((j) => j.status === "approval" && j.employeeId).map((j) => j.employeeId));
+    const workingIds = new Set(st.jobs.filter((j) => stIsBattleJob(j) && j.employeeId).map((j) => j.employeeId));
+    const approvalIds = new Set(st.jobs.filter((j) => stBucket(j) === "approval" && j.employeeId).map((j) => j.employeeId));
     const workingJobByEmp = new Map();
     st.jobs.forEach((j) => {
-      if (j.status === "working" && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
+      if (stIsBattleJob(j) && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
         workingJobByEmp.set(j.employeeId, j);
       }
     });
@@ -4397,7 +4508,7 @@
     st.scene = scene;
     if (scene === "battle") {
       st.actors.forEach((a) => {
-        if (a.job && a.job.status === "working" && a.loc === "village" && !a.task) stDeployNow(a);
+        if (stIsBattleJob(a.job) && a.loc === "village" && !a.task) stDeployNow(a);
       });
     }
     if (!keepFollow) st.followId = "";
@@ -4520,7 +4631,7 @@
   }
 
   // ---------- 풀어 쓴 말 (기록의 기호·코드를 사람이 읽는 문장으로) ----------
-  const ST_PROVIDER_KO = { "gemini-cli": "Gemini", "claude-cli": "Claude", "openai-codex": "Codex(GPT)", inferhub: "DeepSeek 계열", fixture: "시험용 모형" };
+  const ST_PROVIDER_KO = { "gemini-cli": "Gemini", "claude-cli": "Claude", "openai-codex": "Codex(GPT)", "omp-cli": "OMP", inferhub: "DeepSeek 계열", fixture: "시험용 모형" };
   const ST_ERROR_KO = {
     timeout: "정해진 시간 안에 답하지 못했습니다",
     missing_configuration: "연결 설정이 빠져 있어 시작하지 못했습니다",
@@ -4541,7 +4652,7 @@
     rejected: "검수에서 반려됐습니다.",
     stale: "오래 응답이 없어 멈춘 것으로 처리됐습니다.",
   };
-  const ST_DECISION_SAY = { proceed: "그대로 진행", revise: "고쳐서 진행", reject: "반려", block: "중단", hold: "보류" };
+  const ST_DECISION_SAY = { proceed: "그대로 진행", revise: "고쳐서 진행", ask_user: "대표님 확인 필요", reject: "반려", block: "중단", stop: "중단", hold: "보류" };
   const ST_VERDICT_SAY = { pass: "통과시켰습니다", fail: "불합격으로 처리했습니다", reject: "반려했습니다", rejected: "반려했습니다" };
   const ST_MERGE_SAY = {
     queued: "병합 대기열에 올라 있습니다. 대표님이 승인하면 실제로 반영됩니다.",
@@ -5178,7 +5289,7 @@
       tag = "시연용";
       tone = "info";
       ask = "시연용 가상 작업이라 별도 컨펌이 필요하지 않습니다.";
-      options = ["실제 일을 맡기시려면 4번 칸에 원하시는 지시를 적어 보내 주세요."];
+      options = ["실제 일을 맡기시려면 5번 칸에 원하시는 지시를 적어 보내 주세요."];
       chips = [
         ["실제 작업 맡기기", "이 예시처럼 실제 프로젝트에 적용해 줘: "],
         ["조건 바꿔서 시키기", "아래 조건으로 새로 작업해 줘: "],
@@ -5191,7 +5302,7 @@
         ask = "작업하는 사이 기준 코드가 바뀌어 자동 합병이 막혔습니다. 최신 코드 기준으로 다시 작업해야 합니다.";
         options = [
           `조건 변경 없이 다시 하려면 아래 <b>[${chief}에게 새로 맡기기]</b> 버튼을 눌러 주세요.`,
-          "추가로 고치고 싶은 부분이 있으면 4번 칸에 함께 적어 보내 주세요.",
+          "추가로 고치고 싶은 부분이 있으면 5번 칸에 함께 적어 보내 주세요.",
         ];
         chips = [
           ["최신 코드로 다시 작업", "최신 코드 기준으로 충돌 없이 다시 작업해 줘."],
@@ -5204,7 +5315,7 @@
         ask = `기존 테스트·검사 ${weak.length}곳이 바뀌어 자동 합병을 멈춰 두었습니다. 의도한 변경인지 대표님 확인이 필요합니다.`;
         options = [
           "의도한 변경이라면 아래 확인 칸에 이유를 적고 <b>[합병하기]</b>를 눌러 주세요.",
-          "기존 테스트를 유지해야 한다면 4번 칸에 테스트 복구 지시를 적어 보내 주세요.",
+          "기존 테스트를 유지해야 한다면 5번 칸에 테스트 복구 지시를 적어 보내 주세요.",
         ];
         chips = [
           ["테스트 원복 후 재작업", "기존 테스트를 지우거나 약하게 만들지 말고 원래대로 유지한 채 다시 수정해 줘."],
@@ -5216,7 +5327,7 @@
         tone = "warn";
         ask = `다른 AI 독립 검수에서 "${ST_IR_SAY[ir.status] || ir.status}" 판정이 나왔습니다. 아래 지적을 보고 그대로 합칠지, 고쳐서 다시 할지 결정해 주세요.`;
         options = [
-          "지적된 내용을 고쳐야 하면 4번 칸에 수정 요청을 적어 보내 주세요.",
+          "지적된 내용을 고쳐야 하면 5번 칸에 수정 요청을 적어 보내 주세요.",
           "직접 보시기에 문제없다면 아래 <b>[합병하기]</b>를 눌러 바로 반영할 수 있습니다.",
         ];
         chips = [
@@ -5232,7 +5343,7 @@
           : "작업·테스트·검수가 모두 통과했습니다. 실제 프로젝트에 반영(합병)해도 될까요?";
         options = [
           "이대로 반영해도 좋으면 아래 <b>[합병하기]</b> 버튼을 눌러 주세요.",
-          "수정하거나 추가로 바꿀 점이 있으면 4번 칸에 적어 보내 주세요.",
+          "수정하거나 추가로 바꿀 점이 있으면 5번 칸에 적어 보내 주세요.",
         ];
         chips = [
           ["반영 후 다음 작업", "이번 결과는 좋아. 이대로 반영하고 이어서 다음 작업도 진행해 줘: "],
@@ -5245,7 +5356,7 @@
       tone = "info";
       ask = "이전 반영을 되돌려 두었습니다. 방향을 바꿔서 다시 작업할지, 이대로 종료할지 알려 주세요.";
       options = [
-        "다시 시키려면 4번 칸에 보완할 조건을 적어 보내 주세요.",
+        "다시 시키려면 5번 칸에 보완할 조건을 적어 보내 주세요.",
         "더 할 일이 없다면 아래 <b>[확인 완료]</b>를 눌러 마무리하세요.",
       ];
       chips = [
@@ -5259,7 +5370,7 @@
       ask = "요청하신 작업이 완료되어 반영까지 끝났습니다. 결과를 확인하신 뒤 마무리하거나 후속 지시를 내려 주세요.";
       options = [
         "결과가 만족스러우면 아래 <b>[확인 완료]</b>를 눌러 확인 대기에서 내려 주세요.",
-        "추가 수정이나 다음 단계 작업이 필요하면 4번 칸에 적어 보내 주세요.",
+        "추가 수정이나 다음 단계 작업이 필요하면 5번 칸에 적어 보내 주세요.",
         "반영을 취소해야 하면 아래 <b>[되돌리기]</b>로 안전하게 원복할 수 있습니다.",
       ];
       chips = [
@@ -5276,7 +5387,7 @@
       ask = `진행이 멈춘 이유: ${why}`;
       options = [
         `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
-        "작업 범위나 조건을 바꿔야 한다면 4번 칸에 새 방향을 적어 보내 주세요.",
+        "작업 범위나 조건을 바꿔야 한다면 5번 칸에 새 방향을 적어 보내 주세요.",
       ];
       chips = [
         ["범위 줄여서 재시도", "한 번에 바꾸지 말고 가장 핵심 부분부터 작게 나눠서 다시 해 줘: "],
@@ -5288,7 +5399,7 @@
       tone = "info";
       ask = "지금 자동으로 진행 중이라 당장 승인하실 내용은 없습니다. 끝나면 컨펌할 내용을 정리해서 올려 드리겠습니다.";
       options = [
-        "진행 방향을 바꾸거나 빠뜨린 조건이 있을 때만 4번 칸에 추가 의견을 적어 주세요.",
+        "진행 방향을 바꾸거나 빠뜨린 조건이 있을 때만 5번 칸에 추가 의견을 적어 주세요.",
       ];
       chips = [
         ["추가 조건 반영해 줘", "진행 중인 작업에 이 조건도 꼭 반영해 줘: "],
@@ -5298,7 +5409,7 @@
     } else {
       tag = "시작 대기";
       tone = "info";
-      ask = "지시가 접수되어 차례를 기다리고 있습니다. 빠뜨린 참고 자료나 조건이 있으면 지금 4번 칸에 덧붙여 주세요.";
+      ask = "지시가 접수되어 차례를 기다리고 있습니다. 빠뜨린 참고 자료나 조건이 있으면 지금 5번 칸에 덧붙여 주세요.";
       options = [
         "별도 추가 사항이 없다면 기다려 주시면 자동으로 원탁 회의와 작업이 시작됩니다.",
       ];
@@ -5347,6 +5458,303 @@
       ${options.length ? `<ul class="st-elvin-opts">${options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}
       ${chipHtml}
     </div>`;
+  }
+
+  // ② 원탁 회의 · 의사결정 (엘빈 · 리바이 · 한지) 렌더링 도우미
+  function stDecisionMeta(raw) {
+    const k = String(raw || "").toLowerCase();
+    const label = ST_DECISION_SAY[k] || raw || "미정";
+    if (k === "proceed") return { label, tone: "ok" };
+    if (k === "revise") return { label, tone: "warn" };
+    if (k === "ask_user") return { label, tone: "need" };
+    if (k === "block" || k === "stop" || k === "reject") return { label, tone: "stop" };
+    return { label, tone: "info" };
+  }
+
+  function stCouncilActorInfo(actor) {
+    const raw = String(actor || "").toLowerCase();
+    if (raw === "elvin") return { empId: "elvin", name: stName("elvin"), role: "1차 판단", shortRole: "1차", order: 1 };
+    if (raw === "levi") return { empId: "levi", name: stName("levi"), role: "독립 검토", shortRole: "독립 검토", order: 2 };
+    if (raw === "hange") return { empId: "hange", name: stName("hange"), role: "중재 의견", shortRole: "중재", order: 3 };
+    if (raw === "elvin_final") return { empId: "elvin", name: stName("elvin"), role: "최종 결정", shortRole: "최종", order: 4 };
+    const base = raw.replace(/_final$/, "");
+    return { empId: base || ST_CHIEF, name: stName(base || actor), role: /_final$/.test(raw) ? "최종 결정" : "참여 의견", shortRole: "의견", order: 5 };
+  }
+
+  function stCouncilModelLabel(body, attempt) {
+    const prov = (body && body.provider_id) || (attempt && attempt.provider_id) || "";
+    const mod = (body && body.requested_model_id) || (attempt && attempt.requested_model_id) || "";
+    if (!prov && !mod) return "";
+    const shortMod = mod ? stModelShortLabel(prov, mod) : "";
+    const provKo = ST_PROVIDER_KO[prov] || prov;
+    if (shortMod && provKo && shortMod.toLowerCase() !== provKo.toLowerCase()) return `${provKo} · ${shortMod}`;
+    return shortMod || provKo;
+  }
+
+  function stCouncilPreviewHtml(body) {
+    const scope = (body && body.scope) || {};
+    const include = Array.isArray(scope) ? scope : (scope.include || []);
+    const exclude = Array.isArray(scope) ? [] : (scope.exclude || []);
+    const steps = (body && body.plan_steps) || [];
+    const risks = (body && body.risks) || [];
+    const conflicts = (body && body.conflicts) || [];
+    const acc = (body && (body.acceptance || body.acceptance_checks)) || [];
+    const parts = [];
+
+    if (body && body.short_rationale) {
+      parts.push(`<p class="st-council-say">${stRich(body.short_rationale)}</p>`);
+    }
+
+    const pts = [];
+    const mainList = include.length ? include : steps;
+    if (mainList.length) {
+      const head = String(mainList[0] || "");
+      const extra = mainList.length > 1 ? ` <span class="st-council-more">외 ${mainList.length - 1}건</span>` : "";
+      pts.push(`<li><b>핵심 방향</b> ${stRich(head)}${extra}</li>`);
+    }
+    if (conflicts.length) {
+      const c0 = conflicts[0];
+      const cText = typeof c0 === "string" ? c0 : (c0 && (c0.summary || c0.statement || c0.field)) || "";
+      if (cText) {
+        const extra = conflicts.length > 1 ? ` <span class="st-council-more">외 ${conflicts.length - 1}건</span>` : "";
+        pts.push(`<li><b>갈린 쟁점</b> ${stRich(cText)}${extra}</li>`);
+      }
+    }
+    if (risks.length) {
+      const sevRank = { critical: 4, high: 3, medium: 2, low: 1 };
+      const topRisk = risks.slice().sort((a, b) => (sevRank[b && b.severity] || 0) - (sevRank[a && a.severity] || 0))[0];
+      const rText = typeof topRisk === "string" ? topRisk : (topRisk && (topRisk.statement || topRisk.code || topRisk.id)) || "";
+      const rSev = typeof topRisk === "object" && topRisk && ST_LEVEL_KO[topRisk.severity]
+        ? `<i class="st-sev st-sev-${esc(topRisk.severity)}">위험도 ${ST_LEVEL_KO[topRisk.severity]}</i> `
+        : "";
+      if (rText) {
+        const extra = risks.length > 1 ? ` <span class="st-council-more">외 ${risks.length - 1}건</span>` : "";
+        pts.push(`<li><b>주요 위험</b> ${rSev}${stRich(rText)}${extra}</li>`);
+      }
+    } else if (exclude.length) {
+      const extra = exclude.length > 1 ? ` <span class="st-council-more">외 ${exclude.length - 1}건</span>` : "";
+      pts.push(`<li><b>제외 범위</b> ${stRich(exclude[0])}${extra}</li>`);
+    }
+    if (pts.length) parts.push(`<ul class="st-council-pts">${pts.join("")}</ul>`);
+
+    const counts = [];
+    if (include.length) counts.push(`범위 ${include.length}`);
+    if (exclude.length) counts.push(`제외 ${exclude.length}`);
+    if (risks.length) counts.push(`위험 ${risks.length}`);
+    if (conflicts.length) counts.push(`쟁점 ${conflicts.length}`);
+    if (acc.length) counts.push(`완료 기준 ${acc.length}`);
+    const foldMeta = counts.length ? ` <i>${counts.join(" · ")}</i>` : "";
+    parts.push(stFold(`전체 의견 보기${foldMeta}`, stPlanHtml(body || {})));
+    return parts.join("");
+  }
+
+  function stCouncilPendingHtml(j) {
+    if (j.demo) {
+      return { note: "시연용", html: `<p class="st-hint">시연용 가상 작업이라 실제 원탁 회의 기록이 없습니다.</p>` };
+    }
+    if (j.autoStage === "council") {
+      const flow = `
+        <ol class="st-council-flow" aria-label="원탁 회의 진행 순서">
+          <li class="st-cflow-step is-active"><b>${esc(stName("elvin"))}</b><span>독립 검토 중</span></li>
+          <li class="st-cflow-arrow" aria-hidden="true">→</li>
+          <li class="st-cflow-step is-active"><b>${esc(stName("levi"))}</b><span>독립 검토 중</span></li>
+          <li class="st-cflow-arrow" aria-hidden="true">→</li>
+          <li class="st-cflow-step is-pending"><b>${esc(stName("hange"))}</b><span>불일치 시 중재</span></li>
+        </ol>`;
+      return {
+        note: "회의 중",
+        html: `<div class="st-council-summary st-council-tone-info">${flow}<p class="st-council-lead">원탁 회의가 진행 중입니다. ${esc(stName("elvin"))}과 ${esc(stName("levi"))}가 서로의 의견을 보지 않고 각자 판단하며, 의견이 갈리면 ${esc(stName("hange"))}가 중재합니다.</p></div>`,
+      };
+    }
+    return { note: "엘빈 · 리바이 · 한지", html: `<p class="st-hint">원탁 회의 기록을 불러오는 중입니다...</p>` };
+  }
+
+  function stCouncilSectionHtml(j, session) {
+    if (j.demo) return stCouncilPendingHtml(j);
+    if (!session) {
+      if (j.autoStage === "council") return stCouncilPendingHtml(j);
+      if (j.autoStage === "queued" || (!j.runId && !j.stuck && j.status !== "done")) {
+        return {
+          note: "회의 전",
+          html: `<div class="st-council-empty"><p>아직 원탁 회의를 시작하기 전입니다. ${esc(stJosa(stName("elvin"), "이", "가"))} 일을 잡으면 ${esc(stName("levi"))}와 먼저 독립 검토하고, 의견이 갈리면 ${esc(stName("hange"))}가 함께 봅니다.</p></div>`,
+        };
+      }
+      return {
+        note: "기록 없음",
+        html: `<div class="st-council-empty"><p>이 작업에는 저장된 원탁 회의 기록이 없습니다.</p></div>`,
+      };
+    }
+
+    const fin = stParse(session.final_decision_json);
+    const plan = fin.packet || fin.opinion || null;
+    const decision = fin.decision || fin.verdict || (plan && (plan.decision || plan.verdict)) || "";
+    const dMeta = stDecisionMeta(decision);
+    const attempts = Array.isArray(session.attempts) ? session.attempts : [];
+    const findAttempt = (actor) => attempts.find((a) => a && a.actor === actor) || null;
+
+    // 엘빈 단독 실행 모드
+    if (session.mode === "elvin_solo" || fin.mode === "elvin_solo") {
+      const rationale = fin.rationale ? `<p class="st-council-say">${stRich(fin.rationale)}</p>` : "";
+      return {
+        note: `${stName("elvin")} 단독 결정`,
+        html: `<div class="st-council-summary st-council-tone-${dMeta.tone}">
+          <div class="st-council-solo-head">
+            ${stAvatar("elvin", 34, 26, "st-council-av")}
+            <div><b>${esc(stName("elvin"))} 단독 결정</b><span class="st-crole">원탁 회의 생략</span></div>
+            <span class="st-cbadge st-cbadge-${dMeta.tone}">${esc(dMeta.label)}</span>
+          </div>
+          <p class="st-council-lead">대표님 요청으로 ${esc(stName("levi"))}·${esc(stName("hange"))} 회의 없이 ${esc(stJosa(stName("elvin"), "이", "가"))} 직접 진행을 결정했습니다.</p>
+          ${rationale}
+        </div>`,
+      };
+    }
+
+    const allOps = (session.opinions || [])
+      .map((o) => ({ actor: o.actor, info: stCouncilActorInfo(o.actor), body: stParse(o.opinion_json) }))
+      .sort((a, b) => a.info.order - b.info.order);
+    const byActor = {};
+    allOps.forEach((o) => { byActor[String(o.actor || "").toLowerCase()] = o; });
+    const hasElvinFinal = Boolean(byActor.elvin_final);
+    const hangeCalled = Boolean(session.hange_called || byActor.hange);
+
+    // 1) 상단 의사결정 흐름 스트립
+    const flowSteps = [];
+    const pushStep = (empId, title, badgeText, tone, active) => {
+      if (flowSteps.length) flowSteps.push(`<li class="st-cflow-arrow" aria-hidden="true">→</li>`);
+      flowSteps.push(`<li class="st-cflow-step st-cflow-${tone}${active ? " is-active" : ""}"><b>${esc(title)}</b><span>${esc(badgeText)}</span></li>`);
+    };
+
+    const elvinOp = byActor.elvin;
+    const leviOp = byActor.levi;
+    const hangeOp = byActor.hange;
+    const finalOp = byActor.elvin_final;
+    const blockedActor = String(fin.blocked_actor || "").toLowerCase();
+
+    if (elvinOp) {
+      const m = stDecisionMeta(elvinOp.body.decision || elvinOp.body.verdict);
+      pushStep("elvin", stName("elvin"), m.label, m.tone);
+    } else if (fin.error_type && blockedActor === "elvin") {
+      pushStep("elvin", stName("elvin"), "응답 멈춤", "stop");
+    }
+
+    if (leviOp) {
+      const m = stDecisionMeta(leviOp.body.decision || leviOp.body.verdict);
+      pushStep("levi", stName("levi"), m.label, m.tone);
+    } else if (fin.error_type && blockedActor === "levi") {
+      pushStep("levi", stName("levi"), "응답 멈춤", "stop");
+    } else if (!fin.error_type && elvinOp) {
+      pushStep("levi", stName("levi"), "검토 기록 없음", "info");
+    }
+
+    if (hangeCalled || blockedActor === "hange") {
+      if (hangeOp) {
+        const m = stDecisionMeta(hangeOp.body.decision || hangeOp.body.verdict);
+        pushStep("hange", `${stName("hange")} 중재`, m.label, m.tone);
+      } else if (fin.error_type && blockedActor === "hange") {
+        pushStep("hange", `${stName("hange")} 중재`, "응답 멈춤", "stop");
+      }
+    }
+
+    if (!fin.error_type && decision) {
+      if (finalOp || hangeCalled) {
+        pushStep("elvin", `${stName("elvin")} 최종`, dMeta.label, dMeta.tone);
+      } else if (elvinOp && leviOp) {
+        pushStep("elvin", "합의 완료", dMeta.label, dMeta.tone);
+      }
+    } else if (fin.error_type && blockedActor === "elvin_final") {
+      pushStep("elvin", `${stName("elvin")} 최종`, "응답 멈춤", "stop");
+    }
+
+    // 2) 상단 한 줄 결론
+    let note = "엘빈 · 리바이 · 한지";
+    let sumTone = dMeta.tone;
+    let leadHtml = "";
+    if (fin.error_type) {
+      note = "회의 멈춤";
+      sumTone = "stop";
+      leadHtml = `<p class="st-council-lead">${esc(stBlockReason(fin))}</p>` +
+        (fin.reason ? `<p class="st-fine">기록된 오류 원문: ${esc(String(fin.reason).slice(0, 320))}</p>` : "");
+    } else if (decision) {
+      const sure = plan && ST_LEVEL_KO[plan.confidence] ? ` (확신도: ${ST_LEVEL_KO[plan.confidence]})` : "";
+      if (hangeCalled) {
+        note = `${stName("hange")} 중재 · ${dMeta.label}`;
+        leadHtml = `<p class="st-council-lead">${esc(stName("elvin"))}과 ${esc(stName("levi"))}의 의견이 갈려 ${esc(stJosa(stName("hange"), "이", "가"))} 중재했고, ${esc(stJosa(stName(fin.actor || ST_CHIEF), "이", "가"))} 최종적으로 <b>${esc(dMeta.label)}</b>으로 결정했습니다.${esc(sure)}</p>`;
+      } else if (elvinOp && leviOp) {
+        note = `엘빈 · 리바이 합의`;
+        leadHtml = `<p class="st-council-lead">${esc(stName("elvin"))}과 ${esc(stName("levi"))}가 독립적으로 검토해 의견이 일치했고, <b>${esc(dMeta.label)}</b>으로 확정했습니다.${esc(sure)}</p>`;
+      } else {
+        note = `최종 · ${dMeta.label}`;
+        leadHtml = `<p class="st-council-lead">회의에서 ${esc(stName(fin.actor || ST_CHIEF))}의 결정은 <b>${esc(dMeta.label)}</b>이었습니다.${esc(sure)}</p>`;
+      }
+    } else {
+      note = "회의 기록";
+      sumTone = "info";
+      leadHtml = `<p class="st-council-lead">저장된 원탁 회의 의견을 아래에서 확인할 수 있습니다.</p>`;
+    }
+
+    const summaryHtml = `<div class="st-council-summary st-council-tone-${sumTone}">
+      ${flowSteps.length ? `<ol class="st-council-flow" aria-label="원탁 회의 의사결정 흐름">${flowSteps.join("")}</ol>` : ""}
+      ${leadHtml}
+    </div>`;
+
+    // 3) 참여자별 의견 카드
+    const cards = allOps.map((o) => {
+      const dm = stDecisionMeta(o.body.decision || o.body.verdict);
+      const conf = ST_LEVEL_KO[o.body.confidence] ? `확신 ${ST_LEVEL_KO[o.body.confidence]}` : "";
+      const ai = stCouncilModelLabel(o.body, findAttempt(o.actor));
+      const isFinal = o.actor === "elvin_final";
+      return `<article class="st-council-card${isFinal ? " is-final" : ""}">
+        <header class="st-council-card-head">
+          ${stAvatar(o.info.empId, 34, 26, "st-council-av")}
+          <div class="st-council-who">
+            <strong>${esc(o.info.name)}</strong>
+            <span class="st-crole">${esc(o.info.role)}</span>
+          </div>
+          <div class="st-council-badges">
+            <span class="st-cbadge st-cbadge-${dm.tone}">${esc(dm.label)}</span>
+            ${conf ? `<span class="st-cmeta">${esc(conf)}</span>` : ""}
+            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
+          </div>
+        </header>
+        <div class="st-council-card-body">${stCouncilPreviewHtml(o.body)}</div>
+      </article>`;
+    });
+
+    // 회의 도중 멈춘 참여자가 의견 목록에 없으면 멈춤 카드 추가
+    if (fin.error_type && blockedActor && !byActor[blockedActor]) {
+      const info = stCouncilActorInfo(blockedActor);
+      const at = (fin.provider_attempts || []).find((a) => a.actor === blockedActor) || findAttempt(blockedActor);
+      const ai = stCouncilModelLabel(null, at);
+      cards.push(`<article class="st-council-card is-error">
+        <header class="st-council-card-head">
+          ${stAvatar(info.empId, 34, 26, "st-council-av")}
+          <div class="st-council-who">
+            <strong>${esc(info.name)}</strong>
+            <span class="st-crole">${esc(info.role)}</span>
+          </div>
+          <div class="st-council-badges">
+            <span class="st-cbadge st-cbadge-stop">응답 멈춤</span>
+            ${ai ? `<span class="st-cmeta st-cmodel">${esc(ai)}</span>` : ""}
+          </div>
+        </header>
+        <div class="st-council-card-body"><p class="st-council-say">${esc(stBlockReason(fin))}</p></div>
+      </article>`);
+    }
+
+    // 최종 계획이 elvin_final 카드로 아직 표시되지 않았고, 합의안/별도 계획이 있을 때만 접이식 제공
+    const extraPlanHtml = plan && !hasElvinFinal && !allOps.length
+      ? stFold("회의에서 정한 최종 계획", stPlanHtml(plan))
+      : "";
+
+    const serialized = JSON.stringify(allOps.map((o) => o.body)) + (plan ? JSON.stringify(plan) : "");
+    const engNote = /[A-Za-z]{8,}\s+[A-Za-z]{4,}/.test(serialized)
+      ? `<p class="st-fine">일부 회의 원문에 AI가 작성한 영어가 섞여 있을 수 있습니다.</p>`
+      : "";
+
+    return {
+      note,
+      html: `${summaryHtml}${cards.length ? `<div class="st-council-list">${cards.join("")}</div>` : ""}${extraPlanHtml}${engNote}`,
+    };
   }
 
   function stRenderModal() {
@@ -5428,6 +5836,7 @@
     if (j.status === "done") ackBtn = acked ? "확인 취소 (확인 대기로 되돌리기)" : "확인 완료";
     else if (j.stuck) ackBtn = acked ? "확인 취소 (확인 대기로 되돌리기)" : "확인함 · 완료로 내리기";
     st.modalSig = stModalSig(j);
+    const councilInit = stCouncilPendingHtml(j);
     const did = `
       <p class="st-lead st-lead-${kind}" id="stModalLead">${esc(stLeadText(j, null))}</p>
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
@@ -5440,13 +5849,14 @@
       </header>
       <div class="st-modal-body">
         ${sec(1, "내가 시킨 일", "전체 내용", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
-        ${sec(2, "진행한 일", "핵심 요약", did)}
-        ${sec(3, `${esc(stName(ST_CHIEF))}의 요청 · 컨펌할 내용`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
-        ${sec(4, "내 의견 적기", "", stOpinionForm({
+        ${sec(2, "원탁 회의 · 의사결정", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
+        ${sec(3, "진행한 일", "핵심 요약", did)}
+        ${sec(4, `${esc(stName(ST_CHIEF))}의 요청 · 컨펌할 내용`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
+        ${sec(5, "내 의견 적기", "", stOpinionForm({
           projectId: j.projectId,
           pickProject: false,
           label: "내 의견",
-          placeholder: "3번 엘빈의 요청·제안을 보고 결정하신 방향이나 수정 지시를 적어 주세요.",
+          placeholder: "4번 엘빈의 요청·제안을 보고 결정하신 방향이나 수정 지시를 적어 주세요.",
           submit: `${stName(ST_CHIEF)}에게 보내기`,
         }))}
       </div>
@@ -5464,6 +5874,7 @@
 
   async function stLoadModalExtra(j) {
     let html = "";
+    let councilView = null;
     const x = { review: null, fin: null };
     try {
       const [detail, councils] = await Promise.all([
@@ -5532,44 +5943,31 @@
         if (ai) more.push(`<p class="st-fine">이 일을 한 AI: ${esc(ai)}${workspace.intended_branch ? ` · 작업 브랜치: ${esc(workspace.intended_branch)}` : ""}</p>`);
       }
 
-      // 회의 내용은 "자세히 보기" 안으로
-      const session = (councils || []).filter((s) => s.task_id === j.id).pop();
+      // ② 원탁 회의 · 의사결정 (전용 2번 칸에 표시, 원본 JSON은 3번 자세히 보기에도 유지)
+      const session = (councils || []).filter((s) => s.task_id === j.id).pop() || null;
       if (session) {
         const fin = stParse(session.final_decision_json);
         x.fin = fin;
-        const opinions = (session.opinions || []).filter((o) => !/_final$/.test(o.actor)).map((o) => ({ actor: o.actor, body: stParse(o.opinion_json) }));
         raw["원탁 회의 기록"] = Object.assign({}, session, { final_decision_json: fin, opinions: (session.opinions || []).map((o) => ({ actor: o.actor, opinion: stParse(o.opinion_json) })) });
-        const plan = fin.packet || fin.opinion || null;
-        const decision = fin.decision || fin.verdict || (plan && (plan.decision || plan.verdict)) || "";
-        const p = [];
-        if (fin.error_type) {
-          if (fin.reason) p.push(`<p class="st-fine">회의가 멈춘 이유로 기록에 남은 원문: ${esc(String(fin.reason).slice(0, 400))}</p>`);
-        } else if (decision) {
-          const sure = plan && ST_LEVEL_KO[plan.confidence] ? ` 확신하는 정도는 "${ST_LEVEL_KO[plan.confidence]}"입니다.` : "";
-          const how = session.hange_called ? ` 의견이 갈려서 ${esc(stJosa(stName("hange"), "이", "가"))} 중재했습니다.` : opinions.length > 1 ? " 의견이 서로 같았습니다." : "";
-          p.push(`<p>회의에서 ${esc(stName(fin.actor || ST_CHIEF))}의 결정은 <b>${esc(ST_DECISION_SAY[decision] || decision)}</b>이었습니다.${how}${esc(sure)}</p>`);
-        }
-        if (plan) p.push(stFold("회의에서 정한 계획", stPlanHtml(plan)));
-        opinions.forEach((o) => {
-          const d = o.body.decision || o.body.verdict || "";
-          const ai = stAiName(o.body.provider_id, o.body.requested_model_id);
-          p.push(stFold(`${esc(stName(o.actor))}의 의견${d ? ` — ${esc(ST_DECISION_SAY[d] || d)}` : ""}${ai ? ` <i>${esc(ai)}</i>` : ""}`, stPlanHtml(o.body)));
-        });
-        if (plan || opinions.length) p.push(`<p class="st-fine">회의 내용은 AI가 적은 원문 그대로라서 영어가 섞여 있습니다.</p>`);
-        if (p.length) more.push(`<h4>원탁 회의</h4>${p.join("")}`);
       }
+      councilView = stCouncilSectionHtml(j, session);
 
       if (payload && Object.keys(payload).length) more.push(stFold("결과물에 딸린 자료", stDataHtml(payload)));
       if (workspace && Object.keys(workspace).length) more.push(stFold("작업한 곳 (브랜치 · 폴더)", stDataHtml(workspace)));
       if (Object.keys(raw).length) more.push(stFold("원본 기록 그대로 (개발자용)", `<pre class="st-raw">${esc(JSON.stringify(raw, null, 2))}</pre>`));
-      if (more.length) html += stFold("자세히 보기 <i>바뀐 파일 · 테스트 · 원탁 회의 · 원본 기록</i>", more.join(""));
+      if (more.length) html += stFold("자세히 보기 <i>바뀐 파일 · 테스트 · 세부 기록 · 원본 기록</i>", more.join(""));
       if (st.openJobId !== j.id) return;
       const elvinHost = document.getElementById("stModalElvin");
       if (elvinHost) elvinHost.innerHTML = stElvinBriefHtml(j, detailObj, x);
     } catch (err) {
       html = `<p class="st-hint st-stuck">자세한 내용을 불러오지 못했습니다: ${esc(err.message)}</p>`;
+      councilView = { note: "불러오기 실패", html: `<p class="st-hint st-stuck">원탁 회의 기록을 불러오지 못했습니다: ${esc(err.message)}</p>` };
     }
     if (st.openJobId !== j.id) return;
+    const councilHost = document.getElementById("stModalCouncil");
+    if (councilHost && councilView) councilHost.innerHTML = councilView.html;
+    const councilNote = document.getElementById("stModalCouncilNote");
+    if (councilNote && councilView) councilNote.textContent = councilView.note;
     const host = document.getElementById("stModalExtra");
     if (host) host.innerHTML = html;
     const lead = document.getElementById("stModalLead");
@@ -5680,12 +6078,14 @@
       createdAt: String(Date.now() * 1000),
       status: "working",
       stuck: false,
-      progress: 8,
+      progress: 5,
+      rawProgress: 5,
       step: 1,
       autoStage: "council",
       councilLeft: 5.4,
+      councilTotal: 5.4,
       stageLabel: "원탁 회의 중",
-      rate: 100 / stRand(20, 34),
+      rate: 75 / stRand(20, 34),
     });
     st.followId = emp.id;
     stRefresh();
@@ -5699,9 +6099,17 @@
       if (j.status !== "working") return;
       if (j.autoStage === "council") {
         j.councilLeft = (j.councilLeft || 0) - dt;
+        const frac = Math.max(0, Math.min(1, 1 - j.councilLeft / (j.councilTotal || 5.4)));
+        const nextC = stSnap5(5 + frac * 15);
+        if (nextC > j.progress) {
+          j.progress = nextC;
+          moved = true;
+        }
         if (j.councilLeft <= 0) {
           j.autoStage = "work";
           j.step = 2;
+          j.progress = Math.max(j.progress, 25);
+          j.rawProgress = j.progress;
           j.stageLabel = "출격 준비";
           councilEnded = true;
         }
@@ -5709,16 +6117,18 @@
       }
       const actor = st.actors.get(j.employeeId);
       if (!actor || actor.loc !== "battle") return;
-      const before = Math.floor(j.progress);
-      j.progress = Math.min(100, j.progress + j.rate * dt);
-      j.stageLabel = j.progress < 70 ? "거인 대응 중" : "검수 중";
-      j.step = j.progress < 70 ? 2 : 3;
-      if (j.progress >= 100) {
+      const before = stSnap5(j.progress);
+      j.rawProgress = Math.min(100, (j.rawProgress ?? j.progress) + j.rate * dt);
+      j.progress = j.rawProgress >= 100 ? 100 : Math.max(25, stSnap5(j.rawProgress));
+      j.stageLabel = j.progress < 75 ? "거인 대응 중" : j.progress < 90 ? "결과물 제출 · 검수 대기" : j.progress < 95 ? "검수 중" : "합병 중";
+      j.step = j.progress < 75 ? 2 : j.progress < 95 ? 3 : 4;
+      if (j.rawProgress >= 100) {
+        j.progress = 100;
         j.status = "done";
         j.step = 4;
         j.stageLabel = "완료 (시연)";
         finished = true;
-      } else if (Math.floor(j.progress) !== before) {
+      } else if (j.progress !== before) {
         moved = true;
       }
     });
@@ -6096,9 +6506,32 @@
     }
   }
 
+  function stTickLiveProgress() {
+    if (st.clock < (st.nextProgressAt || 0)) return;
+    st.nextProgressAt = st.clock + 1.0;
+    const nowMs = Date.now();
+    let changed = false;
+    st.realJobs.forEach((j) => {
+      if (j.status !== "working") return;
+      const next = stComputeProgress5(j, nowMs);
+      if (next !== j.progress) {
+        j.progress = next;
+        changed = true;
+      }
+    });
+    if (changed) {
+      st.actors.forEach((a) => stPaintActor(a));
+      st.titans.forEach((t) => {
+        if (!t.dying) stPaintTitan(t);
+      });
+      stPatchProgress();
+    }
+  }
+
   function stStep(dt) {
     st.clock += dt;
     if (st.demo) stDemoTick(dt);
+    stTickLiveProgress();
     stTickCouncilAndBanter();
     stTickSaluteEvents();
     stTickAmbientEvents();
@@ -6150,6 +6583,7 @@
     st.nextBirdsAt = 0;
     st.nextColossalAt = 0;
     st.lastFlareAt = 0;
+    st.nextProgressAt = 0;
     if (st.ro) st.ro.disconnect();
     st.ro = null;
     document.body.style.removeProperty("--st-right");
