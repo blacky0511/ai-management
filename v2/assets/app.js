@@ -24,6 +24,16 @@
       localStorage.setItem(UI_KEY, JSON.stringify(ui));
     } catch (_) {}
   }
+  const hqSyncChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("v2_hq_sync") : null;
+  function notifyHqSync(reason) {
+    const payload = { reason: String(reason || "update"), ts: Date.now() };
+    try {
+      if (hqSyncChannel) hqSyncChannel.postMessage(payload);
+    } catch (_) {}
+    try {
+      localStorage.setItem("v2_hq_sync_ping", JSON.stringify(payload));
+    } catch (_) {}
+  }
   if (UI_VIEWS.includes(ui.view)) state.view = ui.view;
   let pendingDeepLinkJobId = "";
   try {
@@ -717,6 +727,7 @@
     }
 
     showToast(done.length ? `저장했습니다: ${done.join(", ")}` : "바뀐 내용이 없습니다.");
+    if (done.length) notifyHqSync("project-save");
     state.dashboard = await api("/api/v1/dashboard");
     await renderProjects();
   }
@@ -922,10 +933,10 @@
       api("/api/v1/assignments"),
     ]);
     const projects = (state.dashboard && state.dashboard.projects) || [];
-    // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 배정이 담당이다 (목록은 최신 순, 마을 화면과 같은 기준).
+    // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 프로젝트 배정이 담당이다 (목록은 최신 순, 프로젝트·마을 화면과 같은 기준).
     const ownerOf = {};
     assignments.forEach((x) => {
-      if (x.status === "active" && !ownerOf[x.project_id]) ownerOf[x.project_id] = x.employee_id;
+      if (x.status === "active" && !x.task_id && !ownerOf[x.project_id]) ownerOf[x.project_id] = x.employee_id;
     });
     const nameOf = {};
     emps.forEach((e) => { nameOf[e.id] = stShortName(e); });
@@ -1377,6 +1388,157 @@
         });
       } catch (_) {}
     }
+    let noiseBuf = null;
+    function getNoiseBuf(ctx) {
+      if (noiseBuf && noiseBuf.sampleRate === ctx.sampleRate) return noiseBuf;
+      const len = Math.floor(ctx.sampleRate * 0.8);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
+      noiseBuf = buf;
+      return buf;
+    }
+    function playSalute() {
+      if (!soundEnabled()) return;
+      const ctx = ensureAudio();
+      if (!ctx || ctx.state === "suspended") return;
+      try {
+        const now = ctx.currentTime;
+        // 1) 묵직한 군화 탁! (저음 북/발구름)
+        const kick = ctx.createOscillator();
+        const kGain = ctx.createGain();
+        kick.type = "sine";
+        kick.frequency.setValueAtTime(145, now);
+        kick.frequency.exponentialRampToValueAtTime(44, now + 0.12);
+        kGain.gain.setValueAtTime(0.001, now);
+        kGain.gain.linearRampToValueAtTime(0.2, now + 0.01);
+        kGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+        kick.connect(kGain);
+        kGain.connect(ctx.destination);
+        kick.start(now);
+        kick.stop(now + 0.18);
+        // 2) 조사병단 5도 호른 화음 (짧고 절제된 울림)
+        const lp = ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.setValueAtTime(1100, now);
+        lp.connect(ctx.destination);
+        [
+          { f: 220, s: 0.06, d: 0.42, v: 0.055 }, // A3
+          { f: 329.63, s: 0.09, d: 0.45, v: 0.055 }, // E4
+          { f: 440, s: 0.16, d: 0.42, v: 0.048 }, // A4
+        ].forEach(({ f, s, d, v }) => {
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = "sawtooth";
+          osc.frequency.setValueAtTime(f, now + s);
+          g.gain.setValueAtTime(0.0001, now + s);
+          g.gain.linearRampToValueAtTime(v, now + s + 0.04);
+          g.gain.exponentialRampToValueAtTime(0.0001, now + s + d);
+          osc.connect(g);
+          g.connect(lp);
+          osc.start(now + s);
+          osc.stop(now + s + d + 0.02);
+        });
+      } catch (_) {}
+    }
+    function playFlare() {
+      if (!soundEnabled()) return;
+      const ctx = ensureAudio();
+      if (!ctx || ctx.state === "suspended") return;
+      try {
+        const now = ctx.currentTime;
+        // 발사 팡!
+        const pop = ctx.createOscillator();
+        const pg = ctx.createGain();
+        pop.type = "triangle";
+        pop.frequency.setValueAtTime(280, now);
+        pop.frequency.exponentialRampToValueAtTime(75, now + 0.09);
+        pg.gain.setValueAtTime(0.14, now);
+        pg.gain.exponentialRampToValueAtTime(0.0008, now + 0.11);
+        pop.connect(pg);
+        pg.connect(ctx.destination);
+        pop.start(now);
+        pop.stop(now + 0.12);
+        // 연기 솟구치는 쉬이익-
+        const src = ctx.createBufferSource();
+        src.buffer = getNoiseBuf(ctx);
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(700, now);
+        bp.frequency.exponentialRampToValueAtTime(2200, now + 0.36);
+        bp.Q.value = 1.6;
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.001, now);
+        ng.gain.linearRampToValueAtTime(0.06, now + 0.05);
+        ng.gain.exponentialRampToValueAtTime(0.0008, now + 0.4);
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(ctx.destination);
+        src.start(now);
+        src.stop(now + 0.42);
+      } catch (_) {}
+    }
+    function playLightning() {
+      if (!soundEnabled()) return;
+      const ctx = ensureAudio();
+      if (!ctx || ctx.state === "suspended") return;
+      try {
+        const now = ctx.currentTime;
+        const src = ctx.createBufferSource();
+        src.buffer = getNoiseBuf(ctx);
+        const lp = ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.setValueAtTime(1600, now);
+        lp.frequency.exponentialRampToValueAtTime(140, now + 0.62);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.22, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.66);
+        src.connect(lp);
+        lp.connect(g);
+        g.connect(ctx.destination);
+        src.start(now);
+        src.stop(now + 0.68);
+      } catch (_) {}
+    }
+    let lastOdmAt = 0;
+    function playOdmSlash(isSpin) {
+      if (!soundEnabled()) return;
+      const ctx = ensureAudio();
+      if (!ctx || ctx.state === "suspended") return;
+      const nowMs = performance.now();
+      if (nowMs - lastOdmAt < 450) return;
+      lastOdmAt = nowMs;
+      try {
+        const now = ctx.currentTime;
+        // 입체기동 가스 치익 + 칼날 스윽
+        const src = ctx.createBufferSource();
+        src.buffer = getNoiseBuf(ctx);
+        const hp = ctx.createBiquadFilter();
+        hp.type = "highpass";
+        hp.frequency.setValueAtTime(isSpin ? 2400 : 1900, now);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(isSpin ? 0.08 : 0.05, now + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0008, now + (isSpin ? 0.28 : 0.18));
+        src.connect(hp);
+        hp.connect(g);
+        g.connect(ctx.destination);
+        src.start(now);
+        src.stop(now + 0.3);
+        const shing = ctx.createOscillator();
+        const sg = ctx.createGain();
+        shing.type = "triangle";
+        shing.frequency.setValueAtTime(isSpin ? 1760 : 1320, now);
+        shing.frequency.exponentialRampToValueAtTime(isSpin ? 3520 : 2480, now + 0.12);
+        sg.gain.setValueAtTime(0.0008, now);
+        sg.gain.linearRampToValueAtTime(isSpin ? 0.055 : 0.032, now + 0.015);
+        sg.gain.exponentialRampToValueAtTime(0.0005, now + (isSpin ? 0.2 : 0.13));
+        shing.connect(sg);
+        sg.connect(ctx.destination);
+        shing.start(now);
+        shing.stop(now + 0.22);
+      } catch (_) {}
+    }
     async function requestPermission() {
       if (typeof Notification === "undefined") return "unsupported";
       if (Notification.permission === "granted") return "granted";
@@ -1456,6 +1618,8 @@
       if (!newlyWaiting.length) return;
       ringBell();
       if (soundEnabled()) playChime();
+      const hasStuck = newlyWaiting.some((j) => j.stuck);
+      if (typeof stFireFlare === "function") stFireFlare(hasStuck ? "black" : "red");
       const first = newlyWaiting[0];
       const who = first.employeeId ? stName(first.employeeId) : "대원";
       const title = newlyWaiting.length === 1
@@ -1493,6 +1657,10 @@
       setSound,
       permLabel,
       playChime,
+      playSalute,
+      playFlare,
+      playLightning,
+      playOdmSlash,
       requestPermission,
       checkTransitions,
       syncTopbarBtn,
@@ -1701,6 +1869,7 @@
           uiSave();
           if (state.projectId === pid) state.projectId = "";
           showToast(`'${archivedProj.name}' 프로젝트를 삭제했습니다. 아래 '삭제된 프로젝트 복구'에서 되살릴 수 있습니다.`);
+          notifyHqSync("project-archive");
           state.dashboard = await api("/api/v1/dashboard");
           await renderProjects();
         } finally {
@@ -1717,6 +1886,7 @@
             body: "{}",
           });
           showToast(`'${restored.name}' 프로젝트를 복구했습니다.`);
+          notifyHqSync("project-restore");
           state.dashboard = await api("/api/v1/dashboard");
           await renderProjects();
         } finally {
@@ -1767,6 +1937,7 @@
             }),
           });
           showToast(`'${p.name}' 프로젝트를 등록했습니다. 아래에서 지켜야 할 것 등을 적어 주세요.`);
+          notifyHqSync("project-create");
           pj.open = p.id;
           state.dashboard = await api("/api/v1/dashboard");
           await renderProjects();
@@ -2035,30 +2206,30 @@
   const ST_FOCUS_BATTLE = { x0: 15, x1: 85, y0: 20, y1: 97 };
   const ST_CELL = { w: 320, h: 240 };
   // 캐릭터 아틀라스 가로 칸 순서 (ops/build-cast-atlas.py 의 POSES 와 같아야 한다)
-  const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"];
+  const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"];
   // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
   // CAST-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
   const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "hange", "historia", "jean", "levi", "miche", "mikasa", "moblit", "oluo", "petra", "reiner", "sasha", "ymir"];
   const ST_CAST_POSES = {
-    "annie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "armin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "bertholdt": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "connie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "eld": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
-    "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax"],
+    "annie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "armin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "bertholdt": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "connie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "eld": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
   };
   // CAST-ATLAS:END
   // 거인 그림 수(titans.webp 가로 칸 수). 0이면 임시 실루엣을 쓴다.
@@ -2113,6 +2284,14 @@
     briefQ: [], // 총괄이 지시하러 갈 대원 대기열
     errand: null, // 총괄이 지금 지시하러 가는 중인 건
     greeted: new Map(), // "대원|대원" → 마지막으로 인사한 시각
+    nextRallyAt: 0, // 엘빈 단장 "심장을 바쳐라!" 전원 구령 다음 시각
+    nextSoloSaluteAt: 0, // 대기 대원 랜덤 개인 경례 다음 시각
+    rallyEndAt: 0, // 진행 중인 전원 경례 종료 시각
+    elvinClickTimer: 0, // 엘빈 단일 클릭 vs 더블클릭(즉시 전원 경례) 구분 타이머
+    todMode: localStorage.getItem("v2_stage_tod_mode") || "auto", // auto | day | dusk | night
+    nextBirdsAt: 0,
+    nextColossalAt: 0,
+    lastFlareAt: 0,
     panelHidden: localStorage.getItem("v2_stage_panel_hidden") === "1", // 상태창을 접어 두었는지
     demo: new URLSearchParams(location.search).has("demo"),
     demoJobs: [],
@@ -2264,7 +2443,7 @@
   // 마주치면 인사: 쉬는 대원 둘이 가까워지면 서로 마주 보고 손을 든다 (같은 짝은 1분에 한 번).
   function stCanGreet(a) {
     // 지시·보고하러 가는 중(hurry)이거나 보고를 기다리는 중(expectT)에는 인사하느라 멈추지 않는다.
-    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.stuckJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0;
+    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.stuckJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0 && a.saluteT <= 0 && a.saluteDelay <= 0;
   }
 
   function stTryGreet(a) {
@@ -2322,6 +2501,36 @@
   }
   function stEmp(empId) {
     return st.employees.find((e) => e.id === empId) || null;
+  }
+  function stEmpProjects(empId, activeJob) {
+    const projects = st.projects || [];
+    const owner = st.owner || {};
+    const ordered = [];
+    const seen = new Set();
+    if (activeJob && (activeJob.projectId || activeJob.projectName)) {
+      const liveProj = activeJob.projectId ? projects.find((p) => p.id === activeJob.projectId) : null;
+      const activeName = (liveProj && liveProj.name) || activeJob.projectName || "";
+      if (activeName) {
+        ordered.push(activeName);
+        if (activeJob.projectId) seen.add(activeJob.projectId);
+        seen.add(activeName);
+      }
+    }
+    projects.forEach((p) => {
+      if (owner[p.id] !== empId || !p.name) return;
+      if (seen.has(p.id) || seen.has(p.name)) return;
+      seen.add(p.id);
+      seen.add(p.name);
+      ordered.push(p.name);
+    });
+    const primary = ordered[0] || "";
+    const extraCount = Math.max(0, ordered.length - 1);
+    return {
+      names: ordered,
+      primary,
+      extraCount,
+      fullText: ordered.join(", "),
+    };
   }
   function stTimeAgo(us) {
     const ms = Number(us) / 1000;
@@ -2539,7 +2748,7 @@
     renderAlerts(dash.blocked_runs || []);
     const owner = {};
     (assignments || []).forEach((a) => {
-      if (a.status === "active" && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
+      if (a.status === "active" && !a.task_id && !owner[a.project_id]) owner[a.project_id] = a.employee_id;
     });
     const jobs = [];
     projects.forEach((p, i) => {
@@ -2619,6 +2828,12 @@
       dblBlinkAt: 0,
       habit: ST_TABLE_CHAIRS.has(emp.id) || Math.random() < 0.65,
       cheerT: 0,
+      saluteT: 0, // 심장을 바쳐라 경례 남은 시간
+      saluteDelay: 0, // 엘빈 구령 뒤 경례까지 시차
+      saluteDur: 0, // 시차 후 유지할 경례 시간
+      saluteRally: false, // 엘빈 전원 구령 경례 여부
+      saluteLine: "", // 경례 시차 후 띄울 대사
+      saluteCrest: false, // 경례 시차 후 띄울 조사병단 문장 여부
       bubbleEl: el.querySelector(".bubble"),
       sayT: 0, // 말풍선 남은 시간
       hold: 0, // 제자리에 서 있을 남은 시간 (지시 듣기·보고)
@@ -2666,16 +2881,32 @@
     const isWorking = !!a.job || inBattle || a.leaving;
     const isApproval = !isWorking && !!(a.flagJob || a.stuckJob);
     const dotCls = isWorking ? "dot-work" : isApproval ? "dot-wait" : "dot-idle";
-    const sig = [a.loc, dotCls, a.job && a.job.id, a.job && Math.floor(a.job.progress), a.flagJob && a.flagJob.id, a.stuckJob && a.stuckJob.id].join("|");
+    const proj = stEmpProjects(a.id, a.job);
+    const sig = [
+      name,
+      proj.primary,
+      proj.extraCount,
+      proj.fullText,
+      a.loc,
+      dotCls,
+      a.job && a.job.id,
+      a.job && Math.floor(a.job.progress),
+      a.flagJob && a.flagJob.id,
+      a.stuckJob && a.stuckJob.id,
+    ].join("|");
     if (sig === a.sig) return;
     a.sig = sig;
     const dotHtml = `<i class="actor-dot ${dotCls}" aria-hidden="true"></i>`;
+    const projHtml = proj.primary
+      ? `<span class="actor-proj-sep" aria-hidden="true">·</span><span class="actor-proj">${esc(proj.primary)}</span>${proj.extraCount ? `<span class="actor-proj-more">+${proj.extraCount}</span>` : ""}`
+      : "";
     if (inBattle && a.job) {
       const pct = Math.floor(a.job.progress);
-      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b><i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
+      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>${projHtml}<i class="st-bar"><u style="width:${pct}%"></u></i><em>${pct}%</em>`;
     } else {
-      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>`;
+      a.tagEl.innerHTML = `${dotHtml}<b>${esc(name)}</b>${projHtml}`;
     }
+    a.tagEl.classList.toggle("has-project", !!proj.primary);
     let mark = `<span class="mk mk-zz">Zz</span>`;
     // 이 표시를 누르면 상태창에 그 일의 내용이 열린다.
     if (!inBattle && a.flagJob) mark = `<span class="mk mk-done" title="눌러서 결과 보기">✓ 완료</span>`;
@@ -2683,11 +2914,14 @@
     a.markEl.innerHTML = mark;
     a.el.classList.toggle("flagged", !inBattle && isApproval);
     a.el.classList.toggle("in-battle", inBattle);
+    const projSuffix = proj.fullText ? ` (${proj.fullText})` : "";
     const label = inBattle && a.job
-      ? `${name} 출격 중 ${Math.floor(a.job.progress)}%: ${a.job.title}`
+      ? `${name}${projSuffix} 출격 중 ${Math.floor(a.job.progress)}%: ${a.job.title}`
       : isApproval
-        ? `${name} 확인 대기: ${(a.flagJob || a.stuckJob).title}`
-        : `${name} 대기 중`;
+        ? `${name}${projSuffix} 확인 대기: ${(a.flagJob || a.stuckJob).title}`
+        : a.id === ST_CHIEF
+          ? `${name}${projSuffix} 대기 중 (더블클릭: 전원 심장을 바쳐라!)`
+          : `${name}${projSuffix} 대기 중`;
     a.el.setAttribute("aria-label", label);
     a.el.title = label;
   }
@@ -2804,6 +3038,18 @@
     setTimeout(() => fx.remove(), 1850);
   }
 
+  function stVillagePopCrest(a, force) {
+    if (ST_REDUCED || st.catchup || !st.dom.villageLayer || a.loc !== "village") return;
+    if (!force && st.clock < (st.nextPopAt || 4)) return;
+    const fx = document.createElement("i");
+    fx.className = "v-pop is-crest";
+    fx.style.left = `${a.x.toFixed(2)}%`;
+    fx.style.top = `${(a.y - 12.2).toFixed(2)}%`;
+    fx.innerHTML = `<img src="/crest.svg" alt="" aria-hidden="true">`;
+    st.dom.villageLayer.appendChild(fx);
+    setTimeout(() => fx.remove(), 1850);
+  }
+
   function stGateGuard() {
     for (const gid of ["miche", "jean", "eld"]) {
       const g = st.actors.get(gid);
@@ -2860,6 +3106,7 @@
     st.dom.battleLayer.appendChild(a.el);
     st.dom.battleLayer.appendChild(a.wire);
     stPaintActor(a);
+    stFireFlare("green");
     if (st.followId === a.id) stSetScene("battle", true);
   }
 
@@ -2901,15 +3148,44 @@
   }
 
   function stTickVillage(a, dt) {
+    if (a.saluteDelay > 0) {
+      a.saluteDelay -= dt;
+      if (a.saluteDelay <= 0) {
+        a.saluteDelay = 0;
+        if (!a.leaving && !(a.flagJob || a.stuckJob)) {
+          a.saluteT = Math.max(a.saluteT, a.saluteDur || 3.8);
+          a.rest = false;
+          if (a.saluteLine) {
+            stSay(a, "", a.saluteLine, Math.min(3.5, a.saluteT));
+          } else if (a.saluteCrest) {
+            stVillagePopCrest(a, true);
+          }
+        }
+        a.saluteLine = "";
+        a.saluteCrest = false;
+      }
+    }
+    if (a.saluteT > 0) {
+      a.saluteT -= dt;
+      if (a.saluteT <= 0) {
+        a.saluteT = 0;
+        a.saluteRally = false;
+      } else if (!a.task && !a.leaving) {
+        // 심장을 바쳐라 경례 중에는 걷기·잡동작을 잠시 멈추고 각 잡은 자세를 유지한다.
+        a.rest = false;
+        return;
+      }
+    }
     if (a.greetT > 0) {
       a.greetT -= dt; // 인사하는 동안은 걸음을 멈춘다
       return;
     }
     if (stCanGreet(a)) stTryGreet(a);
     if (a.task) stTickTask(a, dt);
-    // 패키지 3 (③단계): 출격 대원이 성문 앞을 지날 때 보초가 배웅한다.
+    // 패키지 3 (③단계): 출격 대원이 성문 앞을 지날 때 보초가 배웅하고 녹색 신호탄을 올린다.
     if (a.leaving && !a.sentOff && a.y < 46.5) {
       a.sentOff = true;
+      stFireFlare("green", 50);
       const guard = stGateGuard();
       if (guard && guard !== a) {
         guard.face = a.x < guard.x ? -1 : 1;
@@ -3140,6 +3416,10 @@
         k.phase = "talk";
         k.t = 0;
         c.hold = Math.max(c.hold, 2.1);
+        c.saluteT = Math.max(c.saluteT, 1.9);
+        c.saluteRally = false;
+        a.saluteT = Math.max(a.saluteT, 2.0);
+        a.saluteRally = false;
         stSay(c, stShortName(a.emp), `「${stPlainTitle(a.job)}」 출정을 명한다!`, 2.1);
         stSay(a, "", ST_DEPLOY_LINES[a.id] || "심장을 바쳐! 출정합니다!", 2.0);
         a.hold = 2.0;
@@ -3178,6 +3458,8 @@
       k.t = 0;
       a.hurry = false;
       c.hold = Math.max(c.hold, 2.8);
+      a.saluteT = Math.max(a.saluteT, 2.6);
+      a.saluteRally = false;
       stSay(a, stShortName(c.emp), `단장님, 「${stPlainTitle(job)}」 완수했습니다!`, 2.8);
       stSay(c, stShortName(a.emp), "수고했다. 자리에서 대표님 확인을 대기하라.", 2.6);
       a.hold = 2.8;
@@ -3308,13 +3590,72 @@
     }
   }
 
+  function stStageShake() {
+    if (ST_REDUCED || !st.dom.stage) return;
+    st.dom.stage.classList.remove("is-shake");
+    void st.dom.stage.offsetWidth;
+    st.dom.stage.classList.add("is-shake");
+    setTimeout(() => st.dom.stage && st.dom.stage.classList.remove("is-shake"), 340);
+  }
+
+  function stTitanLightning(t) {
+    if (ST_REDUCED || st.catchup || !st.dom.battleLayer) return;
+    const x = stClamp(t.x, 12, 88);
+    const bolt = document.createElement("div");
+    bolt.className = "st-lightning";
+    bolt.style.setProperty("--x", `${x.toFixed(1)}%`);
+    bolt.style.setProperty("--h", `${stClamp(t.y, 60, 96).toFixed(1)}%`);
+    bolt.innerHTML = `<svg viewBox="0 0 100 300" preserveAspectRatio="none" aria-hidden="true">
+      <polyline points="54,0 38,68 62,112 34,185 58,225 46,300" fill="none" stroke="#fffbe0" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+      <polyline points="54,0 38,68 62,112 34,185 58,225 46,300" fill="none" stroke="#ffd447" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.45"/>
+      <polyline points="38,68 18,108" fill="none" stroke="#fff2a6" stroke-width="3.5" stroke-linecap="round"/>
+      <polyline points="62,112 84,154" fill="none" stroke="#fff2a6" stroke-width="3.5" stroke-linecap="round"/>
+    </svg>`;
+    const flash = document.createElement("div");
+    flash.className = "st-lightning-flash";
+    flash.style.setProperty("--x", `${x.toFixed(1)}%`);
+    st.dom.battleLayer.appendChild(flash);
+    st.dom.battleLayer.appendChild(bolt);
+    stSteam(x, t.y - t.h * 0.35, 7, 5.2);
+    if (st.scene === "battle") {
+      stStageShake();
+      v2Notify.playLightning();
+    }
+    setTimeout(() => {
+      bolt.remove();
+      flash.remove();
+    }, 700);
+  }
+
+  function stOdmGas(a, vx, vy) {
+    if (ST_REDUCED || st.catchup || st.scene !== "battle" || !st.dom.battleLayer) return;
+    const len = Math.max(1, Math.hypot(vx, vy));
+    const dx = (-vx / len) * stRand(1.4, 2.8);
+    const dy = (-vy / len) * stRand(1.2, 2.4);
+    stFx("st-gas", a.x - (vx / len) * 1.1, a.y - 3.6 - (vy / len) * 0.6, 580, {
+      "--dx": `${dx.toFixed(2)}cqw`,
+      "--dy": `${dy.toFixed(2)}cqh`,
+      "--sz": `${stRand(1.8, 3.1).toFixed(1)}cqh`,
+    });
+  }
+
   // 대원의 칼이 목덜미를 지나갔다
-  function stHit(t, side) {
+  function stHit(t, side, attackerId) {
     t.flinch = 1;
     t.flinchSide = side;
     const p = stTitanPoint(t, 0.8);
+    const isAce = attackerId === "levi" || attackerId === "mikasa";
     stFx("slash", p.x, p.y, 380, { "--rot": `${(side * stRand(12, 38)).toFixed(0)}deg` });
-    stSteam(p.x, p.y, 3, 1.8);
+    stFx("slash", p.x, p.y, 380, { "--rot": `${(-side * stRand(20, 46)).toFixed(0)}deg` });
+    if (isAce) {
+      // 리바이 · 미카사 전용 초고속 회전 베기(스핀 슬래시)
+      stFx("spin-slash", p.x, p.y, 440);
+      stSteam(p.x, p.y, 5, 2.6);
+      if (st.scene === "battle") stStageShake();
+    } else {
+      stSteam(p.x, p.y, 3, 1.8);
+    }
+    if (st.scene === "battle") v2Notify.playOdmSlash(isAce);
     t.el.classList.add("hit");
     setTimeout(() => t.el.classList.remove("hit"), 150);
   }
@@ -3478,11 +3819,18 @@
     a.tilt += (want - a.tilt) * Math.min(1, dt * 9);
     a.x = nx;
     a.y = ny;
+    if (b.phase !== "hover" && speed > 22) {
+      a.gasT = (a.gasT || 0) - dt;
+      if (a.gasT <= 0) {
+        a.gasT = 0.085;
+        stOdmGas(a, vx, vy);
+      }
+    }
     if (done) {
       if (b.phase === "hover") {
         stBattlePhase(a, t, "swing");
       } else if (b.phase === "swing") {
-        stHit(t, b.side);
+        stHit(t, b.side, a.id);
         stBattlePhase(a, t, "retreat");
       } else {
         stBattlePhase(a, t, "hover", b.phase === "dodge" ? stRand(0.4, 0.75) : 0);
@@ -3521,13 +3869,14 @@
       if (slashing && has("slash")) return "slash";
       return has("fly") ? "fly" : "idle";
     }
+    // 손 드는 자세는 오직 확인 대기(flagJob / stuckJob) 상태일 때만 한다 (대표 요청 2026-12-03).
+    if ((a.flagJob || a.stuckJob) && has("raise")) return "raise";
+    if (a.saluteT > 0 && has("salute")) return "salute";
     if (a.mode === "walk") {
       // 걷기 그림 두 장을 번갈아 보여 준다 (0.26초마다)
       if (has("walkA") && has("walkB")) return Math.floor(st.clock / 0.26) % 2 ? "walkA" : "walkB";
       return "idle";
     }
-    // 손 드는 자세는 오직 확인 대기(flagJob / stuckJob) 상태일 때만 한다 (대표 요청 2026-12-03).
-    if ((a.flagJob || a.stuckJob) && has("raise")) return "raise";
     if ((a.rest || a.act === "sleep") && has("sleep")) return "sleep";
     const blinking = st.clock < (a.blinkEnd || 0);
     const spec = ST_HABIT_SPEC[a.id] || { a: 1.8, b: 1.4, anim: "calm" };
@@ -3603,17 +3952,29 @@
       a.pc = cheering;
       el.classList.toggle("cheering", cheering);
     }
-    const inPlaceActive = inVillage && a.mode === "idle" && !(a.flagJob || a.stuckJob) && a.greetT <= 0;
+    const saluting = inVillage && a.saluteT > 0 && !(a.flagJob || a.stuckJob);
+    if (saluting !== a.psal) {
+      a.psal = saluting;
+      el.classList.toggle("saluting", saluting);
+    }
+    const rallySalute = saluting && !!a.saluteRally;
+    if (rallySalute !== a.pral) {
+      a.pral = rallySalute;
+      el.classList.toggle("salute-rally", rallySalute);
+    }
+    const inPlaceActive = inVillage && (a.mode === "idle" || saluting) && !(a.flagJob || a.stuckJob) && a.greetT <= 0;
     const spec = ST_HABIT_SPEC[a.id];
     const actKey = !inPlaceActive
       ? ""
-      : a.rest || a.act === "sleep"
-        ? "sleep"
-        : a.hold > 0
-          ? "calm"
-          : a.act === "specialty"
-            ? (spec && spec.anim) || "calm"
-            : a.act || "calm";
+      : saluting
+        ? "salute"
+        : a.rest || a.act === "sleep"
+          ? "sleep"
+          : a.hold > 0
+            ? "calm"
+            : a.act === "specialty"
+              ? (spec && spec.anim) || "calm"
+              : a.act || "calm";
     if (actKey !== a.pact) {
       a.pact = actKey;
       if (actKey) el.dataset.act = actKey;
@@ -3634,7 +3995,7 @@
       a.po = o;
       el.style.opacity = String(o);
     }
-    const walking = inVillage && a.mode === "walk" && a.greetT <= 0;
+    const walking = inVillage && a.mode === "walk" && a.greetT <= 0 && !saluting;
     const greeting = inVillage && a.greetT > 0;
     if (greeting !== a.pg) {
       a.pg = greeting;
@@ -3644,7 +4005,7 @@
       a.pw = walking;
       el.classList.toggle("walking", walking);
     }
-    const resting = inVillage && a.mode === "idle" && (a.rest || a.act === "sleep");
+    const resting = inVillage && a.mode === "idle" && !saluting && (a.rest || a.act === "sleep");
     if (resting !== a.prs) {
       a.prs = resting;
       el.classList.toggle("resting", resting);
@@ -3765,6 +4126,7 @@
       if (!t || t.dying) {
         t = stCreateTitan(j);
         st.titans.set(j.id, t);
+        if (!initial) stTitanLightning(t);
       }
       t.job = j;
       stPaintTitan(t);
@@ -3892,19 +4254,33 @@
       return stShortName(a).localeCompare(stShortName(b), "ko");
     });
     const outCount = emps.filter((e) => workingIds.has(e.id)).length;
+    const workingJobByEmp = new Map();
+    st.jobs.forEach((j) => {
+      if (j.status === "working" && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
+        workingJobByEmp.set(j.employeeId, j);
+      }
+    });
     const rows = emps.map((e) => {
       const isWork = workingIds.has(e.id);
       const isApprove = !isWork && approvalIds.has(e.id);
       const cls = isWork ? "is-work" : isApprove ? "is-approve" : "is-idle";
       const label = isWork ? "업무 중" : isApprove ? "승인 필요" : "대기 중";
       const role = leadRole[e.id] ? `<span class="st-rd-role">${leadRole[e.id]}</span>` : "";
-      return `<li><button type="button" class="st-rd-row ${cls}" data-st="open-emp" data-emp="${esc(e.id)}" title="${esc(stShortName(e))} 정보·일 시키기 열기">
+      const proj = stEmpProjects(e.id, workingJobByEmp.get(e.id) || null);
+      const projHtml = proj.primary
+        ? `<span class="st-rd-proj">${esc(proj.primary)}${proj.extraCount ? ` +${proj.extraCount}` : ""}</span>`
+        : "";
+      const projTip = proj.fullText ? ` (${proj.fullText})` : "";
+      return `<li><button type="button" class="st-rd-row ${cls}" data-st="open-emp" data-emp="${esc(e.id)}" title="${esc(stShortName(e))}${esc(projTip)} 정보·일 시키기 열기">
         ${stAvatar(e.id, 24, 18, "st-row-av st-rd-av")}
-        <span class="st-rd-name">${esc(stShortName(e))}${role}</span>
+        <span class="st-rd-name"><span class="st-rd-emp">${esc(stShortName(e))}</span>${role}${projHtml}</span>
         <span class="st-rd-stat"><i class="st-rd-dot" aria-hidden="true"></i>${label}</span>
       </button></li>`;
     });
-    const sig = `${st.rosterCollapsed ? 1 : 0}|${outCount}|${emps.length}|${emps.map((e) => `${e.id}:${workingIds.has(e.id) ? 1 : approvalIds.has(e.id) ? 2 : 0}`).join(",")}`;
+    const sig = `${st.rosterCollapsed ? 1 : 0}|${outCount}|${emps.length}|${emps.map((e) => {
+      const p = stEmpProjects(e.id, workingJobByEmp.get(e.id) || null);
+      return `${e.id}:${workingIds.has(e.id) ? 1 : approvalIds.has(e.id) ? 2 : 0}:${p.primary}:${p.extraCount}`;
+    }).join(",")}`;
     if (!force && sig === st.rosterDockSig) return;
     st.rosterDockSig = sig;
     dock.classList.toggle("is-collapsed", Boolean(st.rosterCollapsed));
@@ -3917,7 +4293,21 @@
       <ul class="st-rd-list" ${st.rosterCollapsed ? "hidden" : ""}>${rows.join("")}</ul>`;
   }
 
-  // 위쪽 막대의 날짜·시각 (모든 화면 공통). "원정 N일째"는 첫 프로젝트를 등록한 날부터 센 날짜다.
+  function stEffectiveTod(hour) {
+    if (st.todMode === "day" || st.todMode === "dusk" || st.todMode === "night") return st.todMode;
+    if (hour >= 17 && hour <= 19) return "dusk";
+    if (hour >= 20 || hour < 6) return "night";
+    return "day";
+  }
+
+  function stApplyTod(hour) {
+    if (!st.dom || !st.dom.stage) return;
+    const h = typeof hour === "number" ? hour : new Date().getHours();
+    const tod = stEffectiveTod(h);
+    if (st.dom.stage.dataset.tod !== tod) st.dom.stage.dataset.tod = tod;
+  }
+
+  // 위쪽 막대의 날짜·시각 (모든 화면 공통). 클릭하면 낮 · 노을 · 야경 · 자동 조명을 순환한다.
   let clockSig = "";
   function renderClock() {
     if (!els.clockBox) return;
@@ -3925,15 +4315,48 @@
     const hour = now.getHours();
     const day = ["일", "월", "화", "수", "목", "금", "토"][now.getDay()];
     const clock = `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const icon = hour >= 6 && hour < 18
-      ? '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
-      : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 10.8A5.5 5.5 0 0 1 6 2.2a6 6 0 1 0 7.6 7.4 5.4 5.4 0 0 1-2.1 1.2z" fill="currentColor"/></svg>';
+    const tod = stEffectiveTod(hour);
+    const iconColor = tod === "dusk" ? "#ff9252" : tod === "night" ? "#a8c8ff" : "currentColor";
+    const icon = tod === "night"
+      ? `<svg viewBox="0 0 16 16" aria-hidden="true" style="color:${iconColor}"><path d="M11.5 10.8A5.5 5.5 0 0 1 6 2.2a6 6 0 1 0 7.6 7.4 5.4 5.4 0 0 1-2.1 1.2z" fill="currentColor"/></svg>`
+      : `<svg viewBox="0 0 16 16" aria-hidden="true" style="color:${iconColor}"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
     const html = `${icon}<b>${now.getMonth() + 1}월 ${now.getDate()}일 (${day}) · ${clock}</b>`;
     if (html !== clockSig) {
       clockSig = html;
       els.clockBox.innerHTML = html;
       els.clockBox.hidden = false;
+      els.clockBox.title = "클릭해서 마을 조명 전환 (자동 → 노을 → 야경 → 낮)";
+      els.clockBox.setAttribute("role", "button");
+      els.clockBox.setAttribute("tabindex", "0");
     }
+    stApplyTod(hour);
+  }
+
+  if (els.clockBox) {
+    const cycleTod = () => {
+      const order = ["auto", "dusk", "night", "day"];
+      const idx = order.indexOf(st.todMode);
+      st.todMode = order[(idx + 1) % order.length];
+      try {
+        localStorage.setItem("v2_stage_tod_mode", st.todMode);
+      } catch (_) {}
+      clockSig = "";
+      renderClock();
+      const labels = {
+        auto: "마을 조명: 실제 시각 자동",
+        dusk: "마을 조명: 붉은 황혼 (노을)",
+        night: "마을 조명: 등불 야경 (밤)",
+        day: "마을 조명: 맑은 낮",
+      };
+      showToast(labels[st.todMode]);
+    };
+    els.clockBox.addEventListener("click", cycleTod);
+    els.clockBox.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        cycleTod();
+      }
+    });
   }
 
   // 전장을 보고 있을 때 출정하는 대원은 마을 길을 걷지 않고 바로 전장에 나타난다 (거인만 서 있는 시간이 없게).
@@ -4919,7 +5342,7 @@
         ? `${stJosa(name, "은", "는")} 지금 전장에서 「${stPlainTitle(now)}」 일을 하고 있습니다.`
         : `${stJosa(name, "은", "는")} 지금 마을에서 쉬고 있습니다.`;
       if (isChief) lead = `${stJosa(name, "은", "는")} 대표님의 지시를 받아 대원들에게 일을 나눠 주고, 끝나면 대표님께 보고합니다.`;
-      st.modalSig = `emp|${emp.id}|${mine.map(stModalSig).join(",")}`;
+      st.modalSig = `emp|${emp.id}|${projNames.join(",")}|${mine.map(stModalSig).join(",")}`;
       const jobsHtml = `<ul class="st-rows st-rows-inline">${mine.length ? mine.map(stRowHtml).join("") : `<li class="st-empty-row">아직 맡은 일이 없습니다.</li>`}</ul>`;
       const order = isChief
         ? sec(1, `${esc(name)}에게 일 시키기`, "", stOpinionForm({
@@ -5158,6 +5581,17 @@
       const j = st.jobs.find((x) => x.id === st.openJobId);
       if (!j) stCloseModal();
       else if (stModalSig(j) !== st.modalSig) stRenderModal();
+    } else if (st.openEmpId) {
+      const emp = stEmp(st.openEmpId);
+      if (!emp) {
+        stCloseModal();
+      } else {
+        const mine = st.jobs.filter((j) => j.employeeId === emp.id).sort((a, b) => Number(b.createdAt) - Number(a.createdAt));
+        const projIds = Object.keys(st.owner).filter((pid) => st.owner[pid] === emp.id);
+        const projNames = st.projects.filter((p) => projIds.includes(p.id)).map((p) => p.name);
+        const nextSig = `emp|${emp.id}|${projNames.join(",")}|${mine.map(stModalSig).join(",")}`;
+        if (nextSig !== st.modalSig) stRenderModal();
+      }
     }
   }
 
@@ -5272,6 +5706,7 @@
       return;
     }
     // 평시 원작 단짝 케미 만담 (15~26초 간격, 쉬고 있는 대원끼리 자연스럽게 주고받기)
+    if (st.clock < (st.rallyEndAt || 0)) return;
     if (st.clock < (st.nextBanter || 8)) return;
     st.nextBanter = st.clock + stRand(15, 26);
     const skits = [
@@ -5375,10 +5810,240 @@
     });
   }
 
+  const ST_SALUTE_SOLO_LINES = {
+    elvin: "전진하라. 심장을 바쳐라.",
+    levi: "…심장을 바쳐라.",
+    hange: "심장을 바쳐라! 조사병단답게!",
+    mikasa: "심장을 바쳐라.",
+    eren: "심장을 바쳐라!!",
+    armin: "심장을 바치겠습니다!",
+    jean: "심장을 바쳐라! 각오해 두라고!",
+    sasha: "심장을 바쳐라!! (고기 몫도!)",
+    connie: "심장을 바쳐라!!",
+    petra: "심장을 바치겠습니다!",
+    oluo: "심장을 바쳐라! 본받으라고!",
+    eld: "심장을 바쳐라. 경계 이상 무.",
+    moblit: "심장을 바치겠습니다!",
+    miche: "…심장을 바쳐라.",
+    historia: "심장을 바쳐라!",
+    ymir: "흥, 심장을 바쳐라.",
+    annie: "…심장을 바쳐라.",
+    reiner: "심장을 바쳐라!!",
+    bertholdt: "심장을 바치겠습니다!",
+  };
+  const ST_RALLY_SHOUT_LINES = {
+    levi: "…심장을 바쳐라.",
+    mikasa: "심장을 바쳐라!",
+    eren: "심장을 바쳐라!!",
+    hange: "심장을 바쳐라!!",
+    armin: "예, 단장님! 심장을 바쳐라!",
+    jean: "심장을 바쳐라!!",
+    sasha: "심장을 바쳐라!!",
+    connie: "예! 심장을 바쳐라!!",
+    petra: "심장을 바치겠습니다!",
+    reiner: "심장을 바쳐라!!",
+    historia: "심장을 바쳐라!",
+    eld: "심장을 바쳐라!",
+    miche: "심장을 바쳐라!",
+  };
+
+  function stTriggerSaluteRally(manual) {
+    if (ST_REDUCED || st.catchup) return false;
+    const chief = stChiefHome();
+    if (!chief || !chief.poses.includes("salute")) return false;
+    if (!manual && (chief.task || chief.hold > 0 || st.errand || chief.flagJob || chief.stuckJob)) return false;
+    if (!manual && st.clock < (st.rallyEndAt || 0)) return false;
+
+    const chiefDur = 4.6;
+    const squadDur = 3.9;
+    st.rallyEndAt = st.clock + chiefDur + 0.6;
+    st.nextRallyAt = st.clock + stRand(120, 180);
+    st.nextSoloSaluteAt = Math.max(st.nextSoloSaluteAt || 0, st.clock + stRand(35, 60));
+
+    chief.saluteDelay = 0;
+    chief.saluteDur = chiefDur;
+    chief.saluteT = chiefDur;
+    chief.saluteRally = true;
+    chief.saluteLine = "";
+    chief.saluteCrest = false;
+    chief.rest = false;
+    stSay(chief, "", "전원, 심장을 바쳐라!!", 4.2);
+    stVillagePopCrest(chief, true);
+    stFireFlare("gold", 50);
+    v2Notify.playSalute();
+
+    const eligible = [];
+    st.actors.forEach((a) => {
+      if (a === chief || a.loc !== "village" || a.leaving || a.flagJob || a.stuckJob) return;
+      if (!a.poses.includes("salute")) return;
+      eligible.push(a);
+    });
+
+    // 화면이 말풍선으로 뒤덮이지 않게, 서로 거리가 떨어진 대원 4명만 대표로 외치고 나머지는 조사병단 문장을 띄운다.
+    const priority = ["levi", "mikasa", "eren", "hange", "armin", "sasha", "jean", "reiner", "historia", "petra", "connie"];
+    const pool = eligible.slice().sort((a, b) => {
+      const ia = priority.indexOf(a.id);
+      const ib = priority.indexOf(b.id);
+      const ra = (ia >= 0 ? ia : 40) + Math.random() * 6;
+      const rb = (ib >= 0 ? ib : 40) + Math.random() * 6;
+      return ra - rb;
+    });
+    const shouters = new Set();
+    const chosenPts = [{ x: chief.x, y: chief.y }];
+    for (const a of pool) {
+      if (shouters.size >= 4) break;
+      // 좌측 AI 직원 도크·우측 작전 상태창 가장자리에서 말풍선이 잘리지 않도록 중앙 광장권 대원에게 우선 말풍선을 배정한다.
+      if (a.x < 31 || a.x > 75) continue;
+      const farEnough = chosenPts.every((p) => Math.hypot((a.x - p.x) * 16, (a.y - p.y) * 9) > 175);
+      if (!farEnough) continue;
+      shouters.add(a.id);
+      chosenPts.push({ x: a.x, y: a.y });
+    }
+
+    eligible.forEach((a) => {
+      const dist = Math.hypot((a.x - chief.x) * 16, (a.y - chief.y) * 9);
+      a.saluteDelay = 0.25 + stClamp(dist / 950, 0, 0.35);
+      a.saluteDur = squadDur;
+      a.saluteRally = true;
+      a.saluteLine = shouters.has(a.id) ? (ST_RALLY_SHOUT_LINES[a.id] || "심장을 바쳐라!") : "";
+      a.saluteCrest = !shouters.has(a.id);
+    });
+    return true;
+  }
+
+  function stTickSaluteEvents() {
+    if (ST_REDUCED || st.catchup || st.scene !== "village") return;
+    if (!st.nextRallyAt) st.nextRallyAt = st.clock + stRand(110, 165);
+    if (!st.nextSoloSaluteAt) st.nextSoloSaluteAt = st.clock + stRand(20, 36);
+
+    if (st.clock >= st.nextRallyAt) {
+      if (!stTriggerSaluteRally(false)) {
+        st.nextRallyAt = st.clock + stRand(20, 35);
+      }
+      return;
+    }
+
+    if (st.clock >= st.nextSoloSaluteAt && st.clock >= (st.rallyEndAt || 0)) {
+      st.nextSoloSaluteAt = st.clock + stRand(42, 74);
+      const candidates = [];
+      st.actors.forEach((a) => {
+        if (a.loc !== "village" || a.leaving || a.job || a.task || a.flagJob || a.stuckJob || a.rest) return;
+        if (a.mode !== "idle" || a.hold > 0 || a.greetT > 0 || a.sayT > 0 || a.saluteT > 0 || a.saluteDelay > 0) return;
+        if (!a.poses.includes("salute")) return;
+        candidates.push(a);
+      });
+      if (candidates.length) {
+        const pick = candidates[Math.floor(Math.random() * candidates.length)];
+        const dur = stRand(2.6, 3.2);
+        pick.saluteDelay = 0;
+        pick.saluteT = dur;
+        pick.saluteRally = false;
+        pick.rest = false;
+        if (Math.random() < 0.55) {
+          stSay(pick, "", ST_SALUTE_SOLO_LINES[pick.id] || "심장을 바쳐라!", Math.min(2.6, dur));
+        } else {
+          stVillagePopCrest(pick, true);
+        }
+      }
+    }
+  }
+
+  // ---------- 진격거 배경 연출: 신호탄 · 새 떼 · 성벽 너머 초대형 거인 ----------
+  function stFireFlare(color, xPct) {
+    if (ST_REDUCED || st.catchup || !st.dom || !st.dom.villageAmbient) return;
+    if (st.clock - (st.lastFlareAt || -99) < 1.1) return;
+    st.lastFlareAt = st.clock;
+    const x = typeof xPct === "number" ? xPct : stRand(46.8, 53.2);
+    const wind = stRand(0.8, 2.0) * (Math.random() < 0.5 ? 1 : -1);
+    const wrap = document.createElement("div");
+    wrap.className = `st-flare is-${color || "green"}`;
+    wrap.style.setProperty("--x", `${x.toFixed(1)}%`);
+    wrap.style.setProperty("--wind", `${wind.toFixed(2)}cqw`);
+    let puffs = "";
+    for (let i = 0; i < 6; i += 1) {
+      const at = 22 + i * 14 + stRand(-3, 3);
+      const sz = stRand(3.2, 5.2);
+      const dx = wind * (0.35 + i * 0.16) + stRand(-0.6, 0.6);
+      const dl = (0.14 + i * 0.11).toFixed(2);
+      puffs += `<i class="st-flare-puff" style="--at:${at.toFixed(0)}%;--sz:${sz.toFixed(1)}cqh;--dx:${dx.toFixed(2)}cqw;--dl:${dl}s"></i>`;
+    }
+    wrap.innerHTML = `<i class="st-flare-beam"></i><i class="st-flare-spark"></i>${puffs}`;
+    st.dom.villageAmbient.appendChild(wrap);
+    if (st.scene === "village") v2Notify.playFlare();
+    setTimeout(() => wrap.remove(), 5700);
+  }
+
+  function stSpawnBirds() {
+    if (ST_REDUCED || st.catchup || !st.dom || !st.dom.villageAmbient) return;
+    const el = document.createElement("div");
+    el.className = "st-bird-flock";
+    el.style.setProperty("--top", `${stRand(2.4, 8.2).toFixed(1)}%`);
+    el.style.setProperty("--dur", `${stRand(16, 23).toFixed(1)}s`);
+    el.innerHTML = `<svg viewBox="0 0 120 40" aria-hidden="true">
+      <path class="wing" d="M8 20 Q14 11 20 18 Q26 11 32 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      <path class="wing" style="animation-delay:-0.25s" d="M46 12 Q51 5 56 11 Q61 5 66 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      <path class="wing" style="animation-delay:-0.5s" d="M78 24 Q82 18 86 23 Q90 18 94 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+    st.dom.villageAmbient.appendChild(el);
+    setTimeout(() => el.remove(), 24000);
+  }
+
+  function stTriggerColossal() {
+    if (ST_REDUCED || st.catchup || !st.dom || !st.dom.colossalSlot) return;
+    if (st.dom.colossalSlot.childElementCount > 0) return;
+    const titan = document.createElement("div");
+    titan.className = "st-colossal";
+    titan.innerHTML = `<svg viewBox="0 0 120 82" aria-hidden="true">
+      <path d="M22 82 C20 50 28 14 60 12 C92 14 100 50 98 82 Z" fill="#8b3428" stroke="#2c120d" stroke-width="4"/>
+      <path d="M36 22 Q60 16 84 22 M30 34 Q60 28 90 34 M28 48 Q60 44 92 48" fill="none" stroke="#c46a56" stroke-width="3" opacity="0.72"/>
+      <path d="M44 16 L46 42 M76 16 L74 42 M60 13 L60 40" fill="none" stroke="#5b1c15" stroke-width="2.5" opacity="0.7"/>
+      <ellipse cx="44" cy="48" rx="8" ry="4.5" fill="#1e0b08"/>
+      <ellipse cx="76" cy="48" rx="8" ry="4.5" fill="#1e0b08"/>
+      <circle cx="44" cy="48" r="2.4" fill="#ffe794"/>
+      <circle cx="76" cy="48" r="2.4" fill="#ffe794"/>
+      <path d="M54 58 L60 52 L66 58 Z" fill="#2c120d"/>
+      <path d="M36 69 Q60 64 84 69 L82 78 Q60 74 38 78 Z" fill="#e8dcc8" stroke="#2c120d" stroke-width="2.2"/>
+    </svg>`;
+    st.dom.colossalSlot.appendChild(titan);
+    for (let i = 0; i < 6; i += 1) {
+      const s = document.createElement("i");
+      s.className = "st-colossal-steam";
+      s.style.setProperty("--x", `${stRand(24, 76).toFixed(0)}%`);
+      s.style.setProperty("--sz", `${stRand(2.8, 4.8).toFixed(1)}cqh`);
+      s.style.setProperty("--dx", `${stRand(-1.8, 1.8).toFixed(2)}cqw`);
+      s.style.setProperty("--dl", `${(0.4 + i * 0.48).toFixed(2)}s`);
+      st.dom.colossalSlot.appendChild(s);
+    }
+    const g = stGateGuard();
+    if (g && g.sayT <= 0 && st.clock >= (st.rallyEndAt || 0)) {
+      stSay(g, "", g.id === "miche" ? "…킁?! 성벽 너머로 뜨거운 증기 냄새가…!" : "어?! 저 멀리 성벽 너머로 거인이…!", 3.2);
+    }
+    setTimeout(() => {
+      if (st.dom && st.dom.colossalSlot) st.dom.colossalSlot.innerHTML = "";
+    }, 7600);
+  }
+
+  function stTickAmbientEvents() {
+    if (ST_REDUCED || st.catchup || st.scene !== "village") return;
+    if (!st.nextBirdsAt) st.nextBirdsAt = st.clock + stRand(6, 14);
+    if (!st.nextColossalAt) st.nextColossalAt = st.clock + stRand(160, 260);
+    if (st.clock >= st.nextBirdsAt) {
+      st.nextBirdsAt = st.clock + stRand(34, 56);
+      stSpawnBirds();
+    }
+    if (st.clock >= st.nextColossalAt) {
+      const backlog = stCounts().approval;
+      st.nextColossalAt = st.clock + (backlog >= 3 ? stRand(110, 170) : stRand(220, 340));
+      stTriggerColossal();
+    }
+  }
+
   function stStep(dt) {
     st.clock += dt;
     if (st.demo) stDemoTick(dt);
     stTickCouncilAndBanter();
+    stTickSaluteEvents();
+    stTickAmbientEvents();
     stTickChief(dt);
     st.titans.forEach((t) => {
       if (!t.dying) stTickTitan(t, dt);
@@ -5419,6 +6084,14 @@
     st.mounted = false;
     cancelAnimationFrame(st.raf);
     clearInterval(st.timer);
+    clearTimeout(st.elvinClickTimer);
+    st.elvinClickTimer = 0;
+    st.nextRallyAt = 0;
+    st.nextSoloSaluteAt = 0;
+    st.rallyEndAt = 0;
+    st.nextBirdsAt = 0;
+    st.nextColossalAt = 0;
+    st.lastFlareAt = 0;
     if (st.ro) st.ro.disconnect();
     st.ro = null;
     document.body.style.removeProperty("--st-right");
@@ -5430,6 +6103,7 @@
     st.briefQ = [];
     st.errand = null;
     st.listSig = "";
+    st.rosterDockSig = "";
   }
 
   // 무대 배치. 넓은 화면: 마을 그림이 화면 전체를 채우고(16:9 를 유지한 채 넘치는 쪽을 잘라 낸다)
@@ -5525,6 +6199,65 @@
     stLayout();
   }
 
+  function stVillageAmbientHtml() {
+    const embers = (seed) =>
+      [0, 1, 2]
+        .map((i) => {
+          const dx = (((seed + i * 3) % 5) - 2) * 0.45;
+          const dur = (2.0 + ((seed + i) % 3) * 0.45).toFixed(2);
+          const dl = (-(i * 0.8 + seed * 0.3)).toFixed(2);
+          return `<i class="st-ember" style="--dx:${dx.toFixed(2)}cqw;--dur:${dur}s;--dl:${dl}s"></i>`;
+        })
+        .join("");
+    const braziers = [
+      { x: 41.7, y: 34.9, s: 1 },
+      { x: 58.3, y: 34.9, s: 4 },
+    ]
+      .map((b) => `<span class="st-brazier" style="left:${b.x}%;top:${b.y}%"><i class="st-brazier-glow"></i>${embers(b.s)}</span>`)
+      .join("");
+    const lamps = [
+      { x: 6.7, y: 63.6, w: 4.4, h: 7.4, dl: 0 },
+      { x: 76.9, y: 66.8, w: 4.4, h: 7.4, dl: -1.1 },
+      { x: 82.4, y: 57.1, w: 5.0, h: 8.0, dl: -2.2 },
+      { x: 91.2, y: 60.5, w: 5.0, h: 8.0, dl: -0.7 },
+      { x: 89.2, y: 21.0, w: 6.5, h: 9.2, dl: -1.8 },
+      { x: 95.4, y: 17.5, w: 5.8, h: 8.6, dl: -2.9 },
+    ]
+      .map((l) => `<i class="st-lamp" style="left:${l.x}%;top:${l.y}%;--w:${l.w}cqw;--h:${l.h}cqh;--dl:${l.dl}s"></i>`)
+      .join("");
+    const water = [
+      { x: 12, y: 32, w: 18, dur: 3.4, dl: 0 },
+      { x: 42, y: 56, w: 22, dur: 4.1, dl: -1.4 },
+      { x: 68, y: 38, w: 16, dur: 3.7, dl: -2.3 },
+      { x: 26, y: 74, w: 20, dur: 4.5, dl: -0.8 },
+      { x: 56, y: 78, w: 17, dur: 3.9, dl: -2.9 },
+    ]
+      .map((r) => `<i style="--x:${r.x}%;--y:${r.y}%;--w:${r.w}%;--dur:${r.dur}s;--dl:${r.dl}s"></i>`)
+      .join("");
+    return `<div class="st-colossal-slot" id="stColossalSlot"></div>${braziers}${lamps}<div class="st-river-glint">${water}</div>`;
+  }
+
+  function stBattleAmbientHtml() {
+    const rays = [
+      { x: 18, w: 11, rot: -26, dur: 6.8, dl: 0 },
+      { x: 38, w: 13, rot: -24, dur: 8.2, dl: -2.5 },
+      { x: 64, w: 12, rot: -26, dur: 7.4, dl: -4.1 },
+      { x: 82, w: 10, rot: -27, dur: 6.4, dl: -1.6 },
+    ]
+      .map((r) => `<i class="st-sunray" style="--x:${r.x}%;--w:${r.w}cqw;--rot:${r.rot}deg;--dur:${r.dur}s;--dl:${r.dl}s"></i>`)
+      .join("");
+    const leaves = [
+      { x: 12, dx: 9, dur: 10.5, dl: -1.2 },
+      { x: 31, dx: 12, dur: 12.2, dl: -5.4 },
+      { x: 52, dx: 8, dur: 9.8, dl: -3.1 },
+      { x: 69, dx: 11, dur: 11.6, dl: -7.8 },
+      { x: 86, dx: 7, dur: 13.0, dl: -2.0 },
+    ]
+      .map((l) => `<i class="st-leaf" style="--x:${l.x}%;--dx:${l.dx}cqw;--dur:${l.dur}s;--dl:${l.dl}s"></i>`)
+      .join("");
+    return rays + leaves;
+  }
+
   function stMount() {
     stUnmount();
     st.rosterDockSig = "";
@@ -5532,8 +6265,8 @@
       <div class="st-wrap" id="stRoot" aria-live="off">
         <div class="st-stage" id="stStage">
           <div class="st-world" id="stWorld">
-            <div class="st-scene st-village is-on" id="stVillage"><div class="st-layer" id="stVillageLayer"></div></div>
-            <div class="st-scene st-battle" id="stBattle"><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
+            <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
+            <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
           <div class="st-switch" id="stSwitch" role="tablist" aria-label="무대 전환"></div>
           <aside class="st-roster-dock" id="stRosterDock" aria-label="AI 직원 현황"></aside>
@@ -5550,6 +6283,9 @@
       panelTab: document.getElementById("stPanelTab"),
       village: document.getElementById("stVillage"),
       battle: document.getElementById("stBattle"),
+      villageAmbient: document.getElementById("stVillageAmbient"),
+      battleAmbient: document.getElementById("stBattleAmbient"),
+      colossalSlot: document.getElementById("stColossalSlot"),
       villageLayer: document.getElementById("stVillageLayer"),
       battleLayer: document.getElementById("stBattleLayer"),
       battleEmpty: document.getElementById("stBattleEmpty"),
@@ -5559,6 +6295,7 @@
       panel: document.getElementById("stPanel"),
       modal: document.getElementById("stModal"),
     };
+    stApplyTod();
     // 가운데 창: Esc·바깥(어두운 부분)을 누르면 닫힌다.
     st.dom.modal.addEventListener("click", (e) => {
       const pop = document.getElementById("stAiPop");
@@ -5717,6 +6454,29 @@
     if (st.mounted) uiSnap();
   }, 3000);
 
+  async function stSyncNow() {
+    if (!st.mounted || st.loading || document.hidden) return;
+    st.loading = true;
+    try {
+      await stLoad();
+      stRefresh();
+    } catch (_) {
+    } finally {
+      st.loading = false;
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && st.mounted) stSyncNow();
+  });
+  if (hqSyncChannel) {
+    hqSyncChannel.onmessage = () => {
+      if (st.mounted) stSyncNow();
+    };
+  }
+  window.addEventListener("storage", (e) => {
+    if (e.key === "v2_hq_sync_ping" && st.mounted) stSyncNow();
+  });
+
   async function renderVillage() {
     const alive = st.mounted && st.root && els.viewHost.contains(st.root);
     if (!alive) {
@@ -5729,17 +6489,7 @@
       stRenderPanel(true);
       stRestoreModal();
       st.raf = requestAnimationFrame(stTick);
-      st.timer = setInterval(async () => {
-        if (!st.mounted || st.loading || document.hidden) return;
-        st.loading = true;
-        try {
-          await stLoad();
-          stRefresh();
-        } catch (_) {
-        } finally {
-          st.loading = false;
-        }
-      }, ST_POLL_MS);
+      st.timer = setInterval(stSyncNow, ST_POLL_MS);
     } else {
       await stLoad();
       stRefresh();
@@ -5778,6 +6528,7 @@
       if (nextAcked) st.acked.add(id);
       else st.acked.delete(id);
       stSaveAcked(id, nextAcked);
+      if (nextAcked) stFireFlare("gold");
       renderAlerts(state.lastBlockedRuns || []);
       stCloseModal();
       stRefresh();
@@ -5786,8 +6537,17 @@
       const a = st.actors.get(t.dataset.emp);
       if (!a) return;
       const job = a.flagJob || a.job || a.stuckJob;
-      if (job) stOpenJob(job.id);
-      else stOpenEmp(a.id);
+      if (job) {
+        stOpenJob(job.id);
+      } else if (a.id === ST_CHIEF && st.scene === "village") {
+        clearTimeout(st.elvinClickTimer);
+        st.elvinClickTimer = setTimeout(() => {
+          st.elvinClickTimer = 0;
+          if (st.mounted) stOpenEmp(a.id);
+        }, 230);
+      } else {
+        stOpenEmp(a.id);
+      }
     } else if (act === "open-emp") {
       if (t.dataset.emp) stOpenEmp(t.dataset.emp);
     } else if (act === "roster-toggle") {
@@ -5824,6 +6584,16 @@
     } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert") {
       stAutoAction(act, t);
     }
+  });
+
+  els.viewHost.addEventListener("dblclick", (e) => {
+    const t = e.target.closest('[data-st="actor"]');
+    if (!t || !st.mounted || st.scene !== "village") return;
+    if (t.dataset.emp !== ST_CHIEF) return;
+    clearTimeout(st.elvinClickTimer);
+    st.elvinClickTimer = 0;
+    if (st.dom.modal && st.dom.modal.open) st.dom.modal.close();
+    stTriggerSaluteRally(true);
   });
 
   async function stAutoAction(act, btn) {
