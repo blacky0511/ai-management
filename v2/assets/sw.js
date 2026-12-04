@@ -1,5 +1,13 @@
-const CACHE_NAME = "v2-scout-hq-v2-cancel-36";
-const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/usage.css", "/usage.js", "/manifest.webmanifest", "/concepts"];
+const CACHE_NAME = "v2-scout-hq-v2-cancel-38";
+const SHELL_ASSETS = [
+  "/",
+  "/styles.css?v=20261205themeA",
+  "/app.js?v=20261205scoutcommand3",
+  "/usage.css?v=20261205themeA",
+  "/usage.js?v=20261205scoutcommand3",
+  "/manifest.webmanifest",
+  "/concepts",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

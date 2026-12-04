@@ -84,7 +84,7 @@
 .usage-scorecard-details {
   margin-top: 10px;
   background: rgba(13, 17, 23, 0.55);
-  border-left: 3px solid #d4a84f;
+  border: 1px solid #d4a84f;
   border-radius: 6px;
 }
 
@@ -657,5 +657,133 @@
   .usage-accordion summary::before,
   .usage-accordion details::details-content {
     transition: opacity 0.1s linear;
+  }
+}
+/* ===== 사용법: 작전 교본 ===== */
+.usage-page {
+  max-width: 1180px;
+  color: var(--ink);
+  font-family: var(--font-ui);
+}
+
+.usage-hero {
+  background: var(--surface-paper);
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.usage-hero h2,
+.usage-section h3 {
+  color: var(--expedition-navy);
+  letter-spacing: 0;
+}
+
+.usage-hero p,
+.usage-section-sub,
+.usage-tg-desc,
+.usage-accordion-body {
+  color: var(--ink-muted);
+}
+
+.usage-status-strip,
+.usage-steps-grid {
+  gap: 12px;
+}
+
+.usage-stat,
+.usage-section,
+.usage-accordion details {
+  background: var(--surface-paper);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+.usage-stat-label {
+  color: var(--ink-muted);
+}
+
+.usage-stat-value {
+  color: var(--brass);
+}
+
+.usage-toolbar {
+  background: var(--parchment-deep);
+  border: 1px solid var(--line-soft);
+  backdrop-filter: none;
+}
+
+.usage-search,
+.usage-filter-btn {
+  background: var(--surface-paper);
+  border-color: var(--line-soft);
+  color: var(--ink);
+}
+
+.usage-filter-btn[aria-selected="true"] {
+  background: rgba(194, 150, 66, 0.16);
+  border-color: var(--brass);
+  color: var(--expedition-navy);
+}
+
+.usage-filter-btn[aria-selected="true"]::after {
+  border-block-end-color: var(--brass);
+}
+
+.usage-accordion summary {
+  color: var(--ink);
+}
+
+.usage-accordion summary::before {
+  border-color: var(--brass);
+}
+
+.usage-tg-cmd {
+  color: var(--scout-green-light);
+}
+
+.usage-empty {
+  color: var(--ink-muted);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-hero,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-section,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-stat,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-accordion details {
+  background: #17271e;
+  border-color: rgba(224, 186, 108, 0.24);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-toolbar {
+  background: #1e3227;
+  border-color: rgba(224, 186, 108, 0.24);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-search,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .usage-filter-btn {
+  background: #111e16;
+  border-color: rgba(224, 186, 108, 0.24);
+  color: var(--ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-hero,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-section,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-stat,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-accordion details {
+    background: #17271e;
+    border-color: rgba(224, 186, 108, 0.24);
+    box-shadow: none;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-toolbar {
+    background: #1e3227;
+    border-color: rgba(224, 186, 108, 0.24);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-search,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .usage-filter-btn {
+    background: #111e16;
+    border-color: rgba(224, 186, 108, 0.24);
+    color: var(--ink);
   }
 }

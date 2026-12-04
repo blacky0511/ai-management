@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261205scoutcommand3", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -510,7 +510,7 @@
       <div class="pj-page">
         <article class="card pj-new">
           <div class="row-header">
-            <h2>프로젝트 등록하기</h2>
+            <h2>새 작전 등록</h2>
           </div>
           <form id="pjCreateForm" class="pj-form">
             <div class="form-field">
@@ -532,9 +532,9 @@
 
         <article class="card pj-listcard">
           <div class="row-header">
-            <h2>등록된 프로젝트 관리하기 <small id="pjCount">${projects.length}개</small></h2>
+            <h2>작전 기록 관리하기 <small id="pjCount">${projects.length}개</small></h2>
           </div>
-          <p class="card-meta" style="margin:0 0 0.6rem;">프로젝트를 누르면 상세 창에서 담당 직원과 목표·지침서를 바꿀 수 있습니다.</p>
+          <p class="card-meta" style="margin:0 0 0.6rem;">프로젝트를 누르면 담당 대원과 목표·지침서를 바꿀 수 있습니다.</p>
           <div class="pj-list" id="pjListHost">${pjListHtml(projects, owner, nameOf)}</div>
           <div id="pjArchivedHost">${pjArchivedHtml(archived)}</div>
         </article>
@@ -1074,7 +1074,7 @@
     els.viewHost.innerHTML = `
       <div class="set-page">
         <article class="card set-card">
-          <h2>확인 대기 알림 · 소리 (PC · 앱 푸시)</h2>
+          <h2>귀환 보고 알림 · 소리 (PC · 앱 푸시)</h2>
           <p class="card-meta">진행 중이던 일이 <b>확인 대기</b>로 넘어오면 바로 알림과 딩동 소리로 알려 줍니다.</p>
           <div class="set-notify-box">
             <label class="set-notify-row">
@@ -1083,7 +1083,7 @@
             </label>
             <label class="set-notify-row">
               <input type="checkbox" id="setNotifySound" ${v2Notify.soundEnabled() ? "checked" : ""}>
-              <span><strong>알림 소리 (딩동 차임벨)</strong> <small>확인 대기가 도착할 때 소리로 알려 줍니다</small></span>
+              <span><strong>알림 소리 (딩동 차임벨)</strong> <small>귀환 보고가 도착할 때 소리로 알려 줍니다</small></span>
             </label>
             <div class="set-notify-actions">
               <button type="button" class="btn btn-brass" id="setNotifyTestBtn">테스트 알림 + 소리 울려보기</button>
@@ -1097,7 +1097,7 @@
           <div class="set-leads">${leads}</div>
         </article>
         <article class="card set-card">
-          <h2>AI 연결 상태</h2>
+          <h2>AI 통신 상태</h2>
           <p class="card-meta">이 서버에서 각 AI를 부를 수 있는지입니다. 연결 안 된 AI를 쓰는 대원은 일을 받으면 멈춥니다.</p>
           <ul class="set-ais">${status}</ul>
         </article>
@@ -2123,46 +2123,46 @@
   const ST_BENCH_SITTERS = new Set(["mikasa", "sasha"]);
   // 평소에는 기본 자세(a초)를 차분히 유지하고, 가끔 짧게(b초) 포인트 동작만 보여 주어 소품이 깜빡거리지 않게 한다.
   const ST_HABIT_SPEC = {
-    sasha: { a: 5.4, b: 1.7, anim: "munch", icon: "🍖" },
-    levi: { a: 8.5, b: 1.8, anim: "calm", icon: "♨" },
-    hange: { a: 6.8, b: 1.6, anim: "calm", icon: "💡" },
-    elvin: { a: 8.8, b: 2.3, anim: "calm", icon: "📜" },
-    mikasa: { a: 8.2, b: 2.0, anim: "calm", icon: "🧣" },
-    armin: { a: 7.6, b: 1.9, anim: "calm", icon: "📘" },
-    eren: { a: 8.8, b: 2.0, anim: "calm", icon: "🔥" },
-    jean: { a: 8.0, b: 1.8, anim: "calm", icon: "📋" },
-    petra: { a: 8.2, b: 2.0, anim: "calm", icon: "♨" },
-    oluo: { a: 9.0, b: 1.4, anim: "wince", icon: "💥" },
-    eld: { a: 8.4, b: 2.3, anim: "calm", icon: "🗺" },
-    moblit: { a: 6.2, b: 1.8, anim: "scribble", icon: "💦" },
-    miche: { a: 8.6, b: 2.0, anim: "calm", icon: "👃" },
-    ymir: { a: 8.2, b: 1.8, anim: "calm", icon: "✨" },
-    historia: { a: 7.6, b: 2.1, anim: "calm", icon: "✿" },
-    annie: { a: 9.5, b: 1.7, anim: "calm", icon: "🥊" },
-    reiner: { a: 8.2, b: 1.8, anim: "calm", icon: "🍺" },
-    bertholdt: { a: 8.6, b: 1.8, anim: "calm", icon: "📦" },
-    connie: { a: 7.2, b: 2.1, anim: "calm", icon: "🔭" },
+    sasha: { a: 5.4, b: 1.7, anim: "munch" },
+    levi: { a: 8.5, b: 1.8, anim: "calm" },
+    hange: { a: 6.8, b: 1.6, anim: "calm" },
+    elvin: { a: 8.8, b: 2.3, anim: "calm" },
+    mikasa: { a: 8.2, b: 2.0, anim: "calm" },
+    armin: { a: 7.6, b: 1.9, anim: "calm" },
+    eren: { a: 8.8, b: 2.0, anim: "calm" },
+    jean: { a: 8.0, b: 1.8, anim: "calm" },
+    petra: { a: 8.2, b: 2.0, anim: "calm" },
+    oluo: { a: 9.0, b: 1.4, anim: "wince" },
+    eld: { a: 8.4, b: 2.3, anim: "calm" },
+    moblit: { a: 6.2, b: 1.8, anim: "scribble" },
+    miche: { a: 8.6, b: 2.0, anim: "calm" },
+    ymir: { a: 8.2, b: 1.8, anim: "calm" },
+    historia: { a: 7.6, b: 2.1, anim: "calm" },
+    annie: { a: 9.5, b: 1.7, anim: "calm" },
+    reiner: { a: 8.2, b: 1.8, anim: "calm" },
+    bertholdt: { a: 8.6, b: 1.8, anim: "calm" },
+    connie: { a: 7.2, b: 2.1, anim: "calm" },
   };
-  const ST_QUIRK_ICONS = {
-    sasha: "🍖",
-    levi: "♨",
-    hange: "💡",
-    elvin: "📜",
-    moblit: "💦",
-    miche: "👃",
-    historia: "✿",
-    mikasa: "🧣",
-    armin: "📘",
-    eren: "🔥",
-    jean: "📋",
-    petra: "♨",
-    oluo: "💥",
-    eld: "🗺",
-    ymir: "✨",
-    annie: "🥊",
-    reiner: "🍺",
-    bertholdt: "📦",
-    connie: "🔭",
+  const ST_QUIRK_LABELS = {
+    sasha: "보급",
+    levi: "정리",
+    hange: "연구",
+    elvin: "작전",
+    moblit: "기록",
+    miche: "감지",
+    historia: "정원",
+    mikasa: "점검",
+    armin: "지도",
+    eren: "출정",
+    jean: "순찰",
+    petra: "보급",
+    oluo: "실수",
+    eld: "지형",
+    ymir: "관찰",
+    annie: "훈련",
+    reiner: "보급",
+    bertholdt: "정리",
+    connie: "망원경",
   };
   const ST_WAR_FRONT = { x: 50.0, y: 69.2, n: 6 }; // 중앙 전략 원탁 정면 브리핑·보고 위치
   // 산책 길목을 막거나 책상·화롯불·말뚝에 겹치지 않는 실제 건물 앞·벤치·계단 생활 위치
@@ -2237,10 +2237,9 @@
   // TITAN-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
   const ST_TITAN_COUNT = 14;
   // TITAN-ATLAS:END
-  // 윈도우의 "애니메이션 효과 끄기"(브라우저의 prefers-reduced-motion)는 따르지 않는다.
-  // 이 PC처럼 그 설정이 켜져 있으면 6초마다 모든 대원을 제자리로 되돌려(순간이동) 마을·전장이 멈춘 것처럼 보였다.
-  // 마을과 전장은 움직이는 것이 목적인 화면이라 늘 움직인다 (대표 지시 2026-12-03 "둘 다 멈추면 안 돼").
-  const ST_REDUCED = false;
+  // 운영체제의 "애니메이션 효과 줄이기"를 존중한다. 일반 모드에서는 마을과 전장의
+  // 출정·귀환 연출을 유지하고, reduced-motion에서는 반복 이동과 장식 이벤트를 멈춘다.
+  const ST_REDUCED = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   const ST_DEMO_TITLES = [
     "상품 수집 파이프라인 회귀 테스트",
     "로그인 세션 만료 버그 수정",
@@ -3045,7 +3044,7 @@
       : isApproval
         ? `${name}${projSuffix} 확인 대기: ${(a.flagJob || a.stuckJob).title}`
         : a.id === ST_CHIEF
-          ? `${name}${projSuffix} 대기 중 (더블클릭: 전원 심장을 바쳐라!)`
+          ? `${name}${projSuffix} 대기 중 (더블클릭: 전원 심장을 바쳐라)`
           : `${name}${projSuffix} 대기 중`;
     a.el.setAttribute("aria-label", label);
     a.el.title = label;
@@ -3059,12 +3058,12 @@
         a.act = "specialty";
         a.habit = true;
         a.wait = stRand(8, 15);
-        if (!initial && ST_QUIRK_ICONS[a.id] && Math.random() < 0.45) stVillagePop(a, ST_QUIRK_ICONS[a.id]);
+        if (!initial && ST_QUIRK_LABELS[a.id] && Math.random() < 0.45) stVillagePop(a, ST_QUIRK_LABELS[a.id]);
       } else if (r < 0.82) {
         a.act = "relax";
         a.habit = false;
         a.wait = stRand(5.5, 10);
-        if (!initial && Math.random() < 0.3) stVillagePop(a, "💭");
+        if (!initial && Math.random() < 0.3) stVillagePop(a, "휴식");
       } else {
         a.act = "nod";
         a.habit = true;
@@ -3104,13 +3103,13 @@
     a.habit = chosen === "specialty" || chosen === "hum" || chosen === "nod";
     if (chosen === "stretch") {
       a.wait = stRand(2.1, 2.7);
-      if (!initial && Math.random() < 0.65) stVillagePop(a, "✨");
+      if (!initial && Math.random() < 0.65) stVillagePop(a, "정비");
     } else if (chosen === "specialty") {
       a.wait = stRand(8, 15);
-      if (!initial && ST_QUIRK_ICONS[a.id] && Math.random() < 0.5) stVillagePop(a, ST_QUIRK_ICONS[a.id]);
+      if (!initial && ST_QUIRK_LABELS[a.id] && Math.random() < 0.5) stVillagePop(a, ST_QUIRK_LABELS[a.id]);
     } else if (chosen === "hum") {
       a.wait = stRand(5.5, 9.5);
-      if (!initial && Math.random() < 0.65) stVillagePop(a, "♪");
+      if (!initial && Math.random() < 0.65) stVillagePop(a, "흥얼");
     } else if (chosen === "relax") {
       a.wait = stRand(5, 9);
     } else if (chosen === "scan") {
@@ -4813,10 +4812,10 @@
       done: "확인을 끝낸 일이 아직 없습니다.",
     }[st.tab];
     const guide = {
-      given: "엘빈에게 맡겼고 아직 시작하지 않은 일입니다.",
-      approval: "대표님이 확인할 일입니다. 눌러서 내용을 보고 확인해 주세요.",
-      working: "대원들이 지금 하고 있는 일입니다.",
-      done: all.length > ST_DONE_LIMIT ? `확인을 끝낸 일 ${all.length}건 중 최근 ${ST_DONE_LIMIT}건만 보여 줍니다.` : "대표님이 확인을 끝낸 일입니다.",
+      given: "작전 지시가 접수됐지만 아직 출정하지 않았습니다.",
+      approval: "귀환 보고를 확인해 주세요. 대표님 결정이 필요한 일입니다.",
+      working: "대원들이 벽외에서 작전을 수행하고 있습니다.",
+      done: all.length > ST_DONE_LIMIT ? `종료된 작전 ${all.length}건 중 최근 ${ST_DONE_LIMIT}건만 보여 줍니다.` : "대표님이 확인을 끝낸 작전입니다.",
     }[st.tab];
     st.dom.panel.innerHTML = `
       <div class="st-panel-in">
@@ -4916,9 +4915,10 @@
     if (!(code >= 0xac00 && code <= 0xd7a3)) return s + withoutFinal;
     return s + ((code - 0xac00) % 28 ? withFinal : withoutFinal);
   }
+  const ST_DISPLAY_NAMES = { elvin: "엘빈", levi: "리바이", hange: "한지" };
   function stName(empId) {
     const emp = stEmp(empId);
-    return emp ? stShortName(emp) : String(empId || "담당자");
+    return emp ? stShortName(emp) : ST_DISPLAY_NAMES[empId] || String(empId || "담당자");
   }
   function stReviewer(id) {
     return stEmp(id) ? stShortName(stEmp(id)) : `자동 검수(${id})`;
@@ -5146,7 +5146,7 @@
   // 내 의견 적기 · 엘빈에게 일 시키기 공용 입력칸. projectId 가 정해져 있으면(이어지는 의견) 프로젝트를 묻지 않는다.
   function stOpinionForm(opt) {
     const autoOpt = opt.allowAutoClassify
-      ? `<option value="__auto__" ${opt.projectId === "__auto__" ? "selected" : ""}>✨ 자동 분류 (말로 프로젝트 구분)</option>`
+      ? `<option value="__auto__" ${opt.projectId === "__auto__" ? "selected" : ""}>자동 분류 (말로 프로젝트 구분)</option>`
       : "";
     const opts = autoOpt + st.projects
       .map((p) => `<option value="${esc(p.id)}" ${p.id === opt.projectId ? "selected" : ""}>${esc(p.name)}</option>`)
@@ -5222,7 +5222,7 @@
       const srcLabel = m.source === "telegram" ? "텔레그램" : "웹";
       const timeLabel = stElvinChatTime(m.created_at);
       const taskBtn = !isCeo && m.linked_task_id
-        ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">📋 작업 상세 보기</button>`
+        ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">작업 상세 보기</button>`
         : "";
       return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
         <div class="st-chat-bubble">
@@ -6134,15 +6134,15 @@
         ${closeBtn}
       </header>
       <div class="st-modal-body">
-        ${sec(1, "내가 시킨 일", "전체 내용", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
-        ${sec(2, "원탁 회의 · 의사결정", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
-        ${sec(3, "진행한 일", "핵심 요약", did)}
-        ${sec(4, `${esc(stName(ST_CHIEF))}의 요청 · 컨펌할 내용`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
-        ${sec(5, "내 의견 적기", "", stOpinionForm({
+        ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
+        ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
+        ${sec(3, "귀환 보고", "핵심 요약", did)}
+        ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
+        ${sec(5, "대표님 의견", "", stOpinionForm({
           projectId: j.projectId,
           pickProject: false,
-          label: "내 의견",
-          placeholder: "4번 엘빈의 요청·제안을 보고 결정하신 방향이나 수정 지시를 적어 주세요.",
+          label: "작전 의견",
+          placeholder: "엘빈의 지휘와 귀환 보고를 확인한 뒤, 다음 작전 방향이나 수정 지시를 적어 주세요.",
           submit: `${stName(ST_CHIEF)}에게 보내기`,
         }))}
       </div>
@@ -6446,9 +6446,9 @@
         st.councilTurn = turn + 1;
         st.nextCouncilSay = st.clock + 2.5;
         const order = [
-          ["elvin", `「${stPlainTitle(cj)}」 작전 회의를 개시한다.`, "📜"],
-          ["levi", "실패 지점과 위험 요소부터 철저히 짚어라.", "⚔"],
-          ["hange", "좋은 돌파구가 떠올랐어! 검증 조건 넣고 가자!", "💡"],
+          ["elvin", `「${stPlainTitle(cj)}」 작전 회의를 개시한다.`, "작전"],
+          ["levi", "실패 지점과 위험 요소부터 철저히 짚어라.", "위험"],
+          ["hange", "좋은 돌파구가 떠올랐어. 검증 조건 넣고 가자.", "연구"],
         ];
         const [cid, line, icon] = order[turn];
         const actor = st.actors.get(cid);
@@ -6464,12 +6464,12 @@
     if (st.clock < (st.nextBanter || 8)) return;
     st.nextBanter = st.clock + stRand(15, 26);
     const skits = [
-      ["connie", "사샤", "야 사샤! 그 뼈다귀 고기 나도 한 입만!!", "sasha", "코니", "장교님 창고 특식이에요… 절대 안 돼요!", "🍖"],
-      ["oluo", "", "흥, 병장님처럼 우아하게 홍차를— 컥!(혀 깨묾)", "petra", "오르오", "오르오, 제발 병장님 흉내 좀 그만 내!", ""],
-      ["hange", "모블릿", "모블릿! 방금 떠오른 거인 가설 적었어?!", "moblit", "한지", "분대장님, 양피지가 다 떨어졌습니다!!", "💦"],
-      ["mikasa", "에렌", "에렌, 성문 바람 차가워. 무리하지 마.", "eren", "미카사", "괜찮아 미카사, 난 문제없어!", "🧣"],
-      ["bertholdt", "라이너", "라이너, 보급 상자 이쪽에 두면 될까…?", "reiner", "베르톨트", "오, 완벽해! 나머진 내가 옮길게!", ""],
-      ["miche", "", "…킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", "", "", "", "👃"],
+      ["connie", "사샤", "야 사샤. 그 뼈다귀 고기 나도 한 입만.", "sasha", "코니", "장교님 창고 특식이에요. 절대 안 돼요.", "보급"],
+      ["oluo", "", "흥, 병장님처럼 우아하게 홍차를. 컥(혀 깨묾)", "petra", "오르오", "오르오, 제발 병장님 흉내 좀 그만 내.", "홍차"],
+      ["hange", "모블릿", "모블릿. 방금 떠오른 거인 가설 적었어?", "moblit", "한지", "분대장님, 양피지가 다 떨어졌습니다.", "기록"],
+      ["mikasa", "에렌", "에렌, 성문 바람 차가워. 무리하지 마.", "eren", "미카사", "괜찮아 미카사. 난 문제없어.", "점검"],
+      ["bertholdt", "라이너", "라이너, 보급 상자 이쪽에 두면 될까?", "reiner", "베르톨트", "오, 완벽해. 나머진 내가 옮길게.", "보급"],
+      ["miche", "", "킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", "", "", "", "감지"],
     ];
     const pick = skits[Math.floor(Math.random() * skits.length)];
     const a1 = st.actors.get(pick[0]);
@@ -7659,7 +7659,7 @@
           st.elvinChatMessages = prev;
           stRenderElvinChat(true);
           if (reply && reply.launched_task) {
-            showToast(`🚀 [${reply.launched_task.project_name}] 엘빈 단독 작업으로 바로 착수했습니다!`);
+            showToast(`[${reply.launched_task.project_name}] 엘빈 단독 작업을 시작했습니다.`);
             await stLoad();
             stRefresh();
             stRenderPanel(true);
@@ -7714,7 +7714,7 @@
       }
 
       if (isAutoClassify) {
-        showToast("🚀 엘빈에게 바로 넘겼습니다! 뒤에서 프로젝트 분류 후 담당 직원에게 자동 배정합니다.");
+        showToast("엘빈에게 넘겼습니다. 뒤에서 프로젝트를 분류하고 담당 대원에게 배정합니다.");
         const attBlock = saved.length
           ? [`[첨부 ${saved.length}개]`]
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
@@ -7738,7 +7738,7 @@
               const msg = (autoRes && (autoRes.question_ko || autoRes.summary_ko))
                 || "어느 프로젝트에서 진행할지 프로젝트 이름을 함께 적어 주시거나 드롭다운에서 직접 골라 주세요.";
               st.lastAutoClarify = { text, question: msg };
-              showToast("⚠️ 프로젝트 확인 필요 — 엘빈을 눌러 안내를 확인해 주세요.", true);
+              showToast("프로젝트 확인 필요. 엘빈의 안내를 확인해 주세요.", true);
               if (st.openEmpId === ST_CHIEF && st.dom.modal && st.dom.modal.open) {
                 stRenderAutoClarifyBox(st.dom.modal.querySelector("#stAutoClarify"));
               }
@@ -7758,10 +7758,10 @@
       // 특정 프로젝트를 지정한 경우에도 창은 즉시 넘어가고 뒤에서 접수·갱신한다.
       showToast(
         assignTo === ST_CHIEF
-          ? `🚀 ${stName(ST_CHIEF)}에게 바로 넘겼습니다. 잠시 후 '맡긴 일'에 표시됩니다.`
+          ? `${stName(ST_CHIEF)}에게 넘겼습니다. 잠시 후 '맡긴 일'에 표시됩니다.`
           : assignTo
-            ? `🚀 ${stName(assignTo)}에게 바로 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
-            : `🚀 ${stName(ST_CHIEF)}에게 바로 전달했습니다. 뒤에서 바로 착수합니다.`
+            ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
+            : `${stName(ST_CHIEF)}에게 전달했습니다. 뒤에서 바로 착수합니다.`
       );
       const parts = [];
       if (fromJob) parts.push(`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`);

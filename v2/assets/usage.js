@@ -356,8 +356,8 @@
         hasMatch: filteredTabs.length > 0,
         html: `<section class="usage-section" aria-labelledby="usageScreenTabsTitle">
           <div class="usage-section-head">
-            <h3 id="usageScreenTabsTitle">화면 탭별 한눈에 보기 (어디서 뭘 누르나요?)</h3>
-            <span class="usage-section-sub">상단 4개 탭의 역할 정리</span>
+            <h3 id="usageScreenTabsTitle">작전실 화면 안내</h3>
+            <span class="usage-section-sub">본부의 각 기록실과 조작 위치</span>
           </div>
           ${screenTabsHtml}
         </section>`,
@@ -366,7 +366,7 @@
         hasMatch: filteredPlaybooks.length > 0,
         html: `<section class="usage-section usage-accordion" aria-labelledby="usagePlaybooksTitle">
           <div class="usage-section-head">
-            <h3 id="usagePlaybooksTitle">상황별 "이럴 땐 이렇게" (6가지)</h3>
+            <h3 id="usagePlaybooksTitle">상황별 작전 교본 (6가지)</h3>
             <span class="usage-section-sub">막힐 때 해당 상황을 눌러 순서대로 따라 하세요</span>
           </div>
           ${playbooksHtml}
@@ -376,7 +376,7 @@
         hasMatch: filteredOmp.length > 0,
         html: `<section class="usage-section" aria-labelledby="usageOmpTitle">
           <div class="usage-section-head">
-            <h3 id="usageOmpTitle">OMP 통합 하네스 사용법 (우리 PC 세팅 기준)</h3>
+            <h3 id="usageOmpTitle">OMP 통합 지휘 도구 사용법</h3>
             <span class="usage-section-sub">V2 자동 연결 · 연습장 실행 · 슈퍼킷 · 단축키 · 1초 롤백</span>
           </div>
           ${ompHtml}
@@ -387,15 +387,15 @@
         html: `<div class="usage-panel-stack">
           <section class="usage-section" aria-labelledby="usageSafetyTitle">
             <div class="usage-section-head">
-              <h3 id="usageSafetyTitle">안전선 한눈에 보기 (AI 자동 범위 vs 대표님 전용)</h3>
+              <h3 id="usageSafetyTitle">안전선 한눈에 보기</h3>
               <span class="usage-section-sub">위험한 작업은 코드와 DB 양쪽에서 차단됩니다</span>
             </div>
             ${safetyHtml}
           </section>
           <section class="usage-section" aria-labelledby="usageAiToolsTitle">
             <div class="usage-section-head">
-              <h3 id="usageAiToolsTitle">AI 3종(Antigravity · 클로드 코드 · 코덱스) 언제 뭘 쓰나요?</h3>
-              <span class="usage-section-sub">역할별 추천 도구</span>
+            <h3 id="usageAiToolsTitle">AI 도구별 역할 안내</h3>
+            <span class="usage-section-sub">역할별 추천 도구</span>
             </div>
             ${aiToolsHtml}
           </section>
@@ -580,8 +580,8 @@
       <section class="usage-hero" aria-labelledby="usageHeroTitle">
         <div class="usage-hero-top">
           <div>
-            <h2 id="usageHeroTitle">${esc(data.title_ko)}</h2>
-            <p>${esc(data.intro_metaphor_ko)}</p>
+            <h2 id="usageHeroTitle">조사병단 작전 교본</h2>
+            <p>본부의 규칙과 작전 절차를 한곳에서 확인합니다.</p>
           </div>
         </div>
         <div class="usage-status-strip">
