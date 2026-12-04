@@ -16,10 +16,11 @@
 //! git worktree, which is removed when the Run ends (the verified commit stays on its work
 //! branch for the human merge). Each stage is written to
 //! the task's event stream (`autopilot_*`) so the UI and people can see where a task is and why
-//! it stopped. A job left unfinished when the server stopped is marked `autopilot_stopped` at
-//! the next start instead of being run again on its own.
+//! it stopped. On the next start, unfinished jobs left mid-flight when the server stopped
+//! are automatically resumed (up to `MAX_AUTO_RESUME_ATTEMPTS` = 2 times) unless disabled via
+//! `V2_AUTOPILOT_AUTO_RESUME=off`.
 
-use crate::core::{append_event, EmployeeRecord, Ledger};
+use crate::core::{append_event, EmployeeRecord, Ledger, TaskInput};
 use crate::council::{run_dynamic_live_council, CouncilDecision};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
@@ -731,26 +732,227 @@ pub fn enabled_from_env() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether `serve` should automatically resume tasks interrupted mid-flight by a restart:
+/// on by default unless `V2_AUTOPILOT_AUTO_RESUME` is 0/false/off/no.
+pub fn auto_resume_enabled_from_env() -> bool {
+    std::env::var("V2_AUTOPILOT_AUTO_RESUME")
+        .map(|v| switch_is_on(&v))
+        .unwrap_or(true)
+}
+
+/// Maximum number of automatic restart resumes per task lineage (prevents infinite crash loops).
+pub const MAX_AUTO_RESUME_ATTEMPTS: usize = 2;
+
+const AUTO_RESUME_TAG_PREFIX: &str = "[재시작 자동 이어받기 #";
+
+fn parse_auto_resume_attempt(description: &str) -> usize {
+    let Some(rest) = description.trim_start().strip_prefix(AUTO_RESUME_TAG_PREFIX) else {
+        return 0;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().unwrap_or(0)
+}
+
+fn strip_auto_resume_prefix(description: &str) -> &str {
+    let trimmed = description.trim_start();
+    if trimmed.starts_with(AUTO_RESUME_TAG_PREFIX) {
+        if let Some(idx) = trimmed.find("]\n") {
+            return trimmed[idx + 2..].trim_start();
+        }
+        if let Some(idx) = trimmed.find(']') {
+            return trimmed[idx + 1..].trim_start();
+        }
+    }
+    trimmed
+}
+
+fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>, bool) {
+    let Ok(payload_json) = ledger.conn().query_row(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1 AND event_type = ?2
+         ORDER BY created_at DESC, event_id DESC
+         LIMIT 1",
+        params![task_id, EVENT_QUEUED],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return (None, false);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&payload_json) else {
+        return (None, false);
+    };
+    let detail = val.get("detail").unwrap_or(&val);
+    let assign_to = detail
+        .get("assign_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let solo = detail.get("solo").and_then(Value::as_bool).unwrap_or(false);
+    (assign_to, solo)
+}
+
+fn count_restart_stops_for_task(ledger: &Ledger, task_id: &str) -> usize {
+    let Ok(mut stmt) = ledger.conn().prepare(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1 AND event_type = ?2",
+    ) else {
+        return 0;
+    };
+    let Ok(rows) = stmt.query_map(params![task_id, EVENT_STOPPED], |row| {
+        row.get::<_, String>(0)
+    }) else {
+        return 0;
+    };
+    rows.flatten()
+        .filter(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| {
+                    let d = v.get("detail").unwrap_or(&v);
+                    d.get("stage")
+                        .and_then(Value::as_str)
+                        .map(|s| s == "restart" || s == "restart_resumed")
+                })
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Examines every task left mid-flight when the previous server process stopped and returns
+/// the list of `AutopilotJob`s that should be re-queued once the runner starts.
+///
+/// - Pre-run tasks (stopped during queue/council, zero `runs` rows): re-queued directly on
+///   the same `task_id` with original `assign_to` and `solo` preserved.
+/// - Mid-run tasks (stopped while a worker `run` was already open): closes zombie runs as
+///   `blocked`, marks and auto-acks the interrupted task so no stale alert piles up, and
+///   creates a clean continuation task preserving original instructions and assignee.
+/// - Crash-loop protection: stops automatically resuming once `MAX_AUTO_RESUME_ATTEMPTS` (2)
+///   is reached.
+pub fn prepare_startup_recovery(
+    ledger: &mut Ledger,
+    auto_resume: bool,
+) -> CoreResult<Vec<AutopilotJob>> {
+    let mut to_resume: Vec<AutopilotJob> = Vec::new();
+    for (task_id, project_id) in unfinished_tasks(ledger)? {
+        let Some(task) = ledger.get_task(&task_id)? else {
+            continue;
+        };
+        let project_active = ledger
+            .get_project(&project_id)?
+            .map(|p| p.archived_at.is_none())
+            .unwrap_or(false);
+
+        if !auto_resume || !project_active || task.policy_state != "auto_allowed" {
+            stop(
+                ledger,
+                &task_id,
+                &project_id,
+                "restart",
+                "the server stopped while this task was in progress; send it to Elvin again to restart it"
+                    .to_string(),
+            )?;
+            continue;
+        }
+
+        let (assign_to, solo) = latest_queued_job_options(ledger, &task_id);
+        let prior_attempts = parse_auto_resume_attempt(&task.description)
+            .max(count_restart_stops_for_task(ledger, &task_id));
+
+        if prior_attempts >= MAX_AUTO_RESUME_ATTEMPTS {
+            stop(
+                ledger,
+                &task_id,
+                &project_id,
+                "restart",
+                format!(
+                    "서버 재시작 자동 이어받기 한도({MAX_AUTO_RESUME_ATTEMPTS}회)에 도달해 멈췄습니다. 원인을 확인한 뒤 다시 보내 주세요."
+                ),
+            )?;
+            continue;
+        }
+
+        let runs = ledger.list_runs_for_task(&task_id)?;
+        if runs.is_empty() {
+            // Stopped before a worker run opened (in queue or during council):
+            // safe to re-queue on the exact same task_id!
+            stop(
+                ledger,
+                &task_id,
+                &project_id,
+                "restart_resumed",
+                "서버가 다시 켜져 엘빈이 멈췄던 작업을 자동으로 이어서 진행합니다.".to_string(),
+            )?;
+            to_resume.push(AutopilotJob {
+                task_id,
+                assign_to,
+                solo,
+            });
+        } else {
+            // A worker run was already open: V2 enforces one run per task, so cleanly close
+            // any non-terminal run, archive/ack the interrupted card, and spawn a fresh
+            // continuation task on a clean worktree.
+            for run in &runs {
+                if matches!(
+                    run.state.as_str(),
+                    "queued" | "created" | "running" | "in_progress" | "verifying"
+                ) {
+                    let _ = ledger.fail_or_block_run(
+                        &run.id,
+                        "blocked",
+                        "server restarted mid-run; auto-resumed in continuation task",
+                    );
+                }
+            }
+            let next_attempt = prior_attempts + 1;
+            let short_id: String = task_id.chars().take(8).collect();
+            let base_desc = strip_auto_resume_prefix(&task.description);
+            let new_desc = format!(
+                "{AUTO_RESUME_TAG_PREFIX}{next_attempt}: 서버 재시작으로 중단된 이전 작업({short_id})을 최신 코드 기준으로 자동 이어받습니다.]\n\n{base_desc}"
+            );
+            let continuation = ledger.create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: Some(task.goal_version_id.clone())
+                    .filter(|s| !s.trim().is_empty()),
+                origin: task.origin.clone(),
+                request_hash: None,
+                title: task.title.clone(),
+                description: new_desc,
+                policy_state: "auto_allowed".to_string(),
+            })?;
+            stop(
+                ledger,
+                &task_id,
+                &project_id,
+                "restart_resumed",
+                format!(
+                    "서버가 다시 켜져 새 작업({})으로 자동 이어받기했습니다.",
+                    continuation.id.chars().take(8).collect::<String>()
+                ),
+            )?;
+            let _ = ledger.set_task_acked(&task_id, true);
+            to_resume.push(AutopilotJob {
+                task_id: continuation.id,
+                assign_to,
+                solo,
+            });
+        }
+    }
+    Ok(to_resume)
+}
+
 /// Starts the runner for this process: `V2_AUTOPILOT_PARALLEL` threads (default 5) take jobs
 /// from one queue, and each employee works on at most `V2_AUTOPILOT_PER_EMPLOYEE` (default 3)
 /// at once. Every council call and every worker is its own CLI process, so each process does
-/// one thing. Unfinished jobs from a previous run are marked stopped (not run again).
+/// one thing. Unfinished jobs from a previous run are automatically resumed (up to
+/// `MAX_AUTO_RESUME_ATTEMPTS`) unless `V2_AUTOPILOT_AUTO_RESUME=off`.
 /// Calling it twice keeps the first runner.
 pub fn start(db_path: PathBuf) -> CoreResult<()> {
     if RUNNER.get().is_some() {
         return Ok(());
     }
+    let auto_resume = auto_resume_enabled_from_env();
     let mut ledger = Ledger::open(&db_path)?;
-    for (task_id, project_id) in unfinished_tasks(&ledger)? {
-        stop(
-            &mut ledger,
-            &task_id,
-            &project_id,
-            "restart",
-            "the server stopped while this task was in progress; send it to Elvin again to restart it"
-                .to_string(),
-        )?;
-    }
+    let resume_jobs = prepare_startup_recovery(&mut ledger, auto_resume)?;
     drop(ledger);
 
     let parallel = count_from(
@@ -777,6 +979,18 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
         std::thread::Builder::new()
             .name(format!("v2-autopilot-{n}"))
             .spawn(move || runner_loop(&db_path))?;
+    }
+    if !resume_jobs.is_empty() {
+        let mut ledger = Ledger::open(&db_path)?;
+        let mut resumed_count = 0usize;
+        for job in resume_jobs {
+            if enqueue(&mut ledger, job).unwrap_or(false) {
+                resumed_count += 1;
+            }
+        }
+        println!(
+            "AUTOPILOT_AUTO_RESUME=on (resumed {resumed_count} interrupted task(s) after restart)"
+        );
     }
     Ok(())
 }
@@ -923,7 +1137,7 @@ fn set_stage(task_id: &str, stage: &str, employee_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{EmployeeInput, FixtureMode, ProjectInput, TaskInput};
+    use crate::core::{EmployeeInput, FixtureMode, ProjectInput, RunInput};
     use crate::isolation::ProjectAssignmentInput;
     use std::cell::RefCell;
     use tempfile::tempdir;
@@ -1531,5 +1745,119 @@ mod tests {
             .expect("session")
             .expect("some session");
         assert_eq!(session.mode, "elvin_solo");
+    }
+
+    #[test]
+    fn startup_auto_resume_requeues_pre_run_task_directly() {
+        let (_dir, mut ledger, task_id) = setup();
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "assign_to": "jean", "solo": false }),
+        )
+        .expect("q");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_COUNCIL_STARTED,
+            json!({}),
+        )
+        .expect("c");
+
+        let resumed = prepare_startup_recovery(&mut ledger, true).expect("recover");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].task_id, task_id);
+        assert_eq!(resumed[0].assign_to.as_deref(), Some("jean"));
+        assert!(!resumed[0].solo);
+    }
+
+    #[test]
+    fn startup_auto_resume_creates_continuation_and_acks_old_when_run_already_exists() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task_id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "assign_to": "jean", "solo": false }),
+        )
+        .expect("q");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_DISPATCHED,
+            json!({ "employee_id": "jean" }),
+        )
+        .expect("d");
+
+        let resumed = prepare_startup_recovery(&mut ledger, true).expect("recover");
+        assert_eq!(resumed.len(), 1);
+        assert_ne!(resumed[0].task_id, task_id);
+        assert_eq!(resumed[0].assign_to.as_deref(), Some("jean"));
+
+        // Old run was cleanly blocked and old task was acked so no stale alert stays behind.
+        let old_runs = ledger.list_runs_for_task(&task_id).expect("runs");
+        assert_eq!(old_runs[0].id, run.id);
+        assert_eq!(old_runs[0].state, "blocked");
+        let acked = ledger.list_acked_task_ids().expect("acked");
+        assert!(acked.contains(&task_id));
+
+        // Continuation task carries attempt #1 marker and preserves original title/description.
+        let cont = ledger
+            .get_task(&resumed[0].task_id)
+            .expect("get cont")
+            .expect("cont exists");
+        assert_eq!(cont.title, "Fix the thing");
+        assert!(cont.description.contains("[재시작 자동 이어받기 #1:"));
+        assert!(cont.description.contains("details"));
+    }
+
+    #[test]
+    fn startup_auto_resume_stops_after_max_attempts_to_prevent_crash_loops() {
+        let (_dir, mut ledger, _first_task) = setup();
+        let looped = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "Crash loop task".to_string(),
+                description: "[재시작 자동 이어받기 #2: previous]\n\nOriginal request".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("looped task");
+        record(
+            &mut ledger,
+            &looped.id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "assign_to": null, "solo": false }),
+        )
+        .expect("q");
+
+        let resumed = prepare_startup_recovery(&mut ledger, true).expect("recover");
+        assert!(resumed.is_empty());
+        assert!(unfinished_tasks(&ledger).expect("u").is_empty());
     }
 }
