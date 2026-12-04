@@ -2178,8 +2178,8 @@
     oluo: { x: 28.8, y: 53.0, n: 14 }, // 서북쪽 마차 옆 돌바닥
     petra: { x: 27.8, y: 61.8, n: 4 }, // 서쪽 건물 앞 돌바닥 (도로 바깥)
     annie: { x: 23.5, y: 68.8, n: 17 }, // 서남쪽 창고 아치 기둥 옆
-    reiner: { x: 29.2, y: 79.2, n: 10 }, // 남서쪽 보급 마당 (말뚝 오른쪽)
-    bertholdt: { x: 35.8, y: 79.4, n: 10 }, // 라이너 옆 보급 상자 정리
+    reiner: { x: 28.2, y: 79.2, n: 10 }, // 남서쪽 보급 마당 (말뚝 오른쪽)
+    bertholdt: { x: 33.4, y: 80.2, n: 10 }, // 라이너 옆 보급 상자 정리 (미카사 명찰과 겹치지 않는 거리)
     mikasa: { x: 38.6, y: 73.6, n: 17 }, // 왼쪽 나무 벤치 (빨간 책 독서)
     eren: { x: 53.8, y: 79.4, n: 6 }, // 남쪽 수문 돌다리 앞 광장
     sasha: { x: 61.4, y: 73.6, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
@@ -4245,6 +4245,12 @@
     const leadRole = { elvin: "총괄", levi: "원탁", hange: "원탁" };
     const workingIds = new Set(st.jobs.filter((j) => j.status === "working" && j.employeeId).map((j) => j.employeeId));
     const approvalIds = new Set(st.jobs.filter((j) => j.status === "approval" && j.employeeId).map((j) => j.employeeId));
+    const workingJobByEmp = new Map();
+    st.jobs.forEach((j) => {
+      if (j.status === "working" && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
+        workingJobByEmp.set(j.employeeId, j);
+      }
+    });
     const emps = (st.cast || []).slice().sort((a, b) => {
       const la = a.id in leadOrder ? leadOrder[a.id] : 99;
       const lb = b.id in leadOrder ? leadOrder[b.id] : 99;
@@ -4252,15 +4258,12 @@
       const sa = workingIds.has(a.id) ? 0 : approvalIds.has(a.id) ? 1 : 2;
       const sb = workingIds.has(b.id) ? 0 : approvalIds.has(b.id) ? 1 : 2;
       if (sa !== sb) return sa - sb;
+      const pa = stEmpProjects(a.id, workingJobByEmp.get(a.id) || null).primary ? 0 : 1;
+      const pb = stEmpProjects(b.id, workingJobByEmp.get(b.id) || null).primary ? 0 : 1;
+      if (pa !== pb) return pa - pb;
       return stShortName(a).localeCompare(stShortName(b), "ko");
     });
     const outCount = emps.filter((e) => workingIds.has(e.id)).length;
-    const workingJobByEmp = new Map();
-    st.jobs.forEach((j) => {
-      if (j.status === "working" && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
-        workingJobByEmp.set(j.employeeId, j);
-      }
-    });
     const rows = emps.map((e) => {
       const isWork = workingIds.has(e.id);
       const isApprove = !isWork && approvalIds.has(e.id);
