@@ -990,8 +990,12 @@ main.stage-mode {
 }
 .actor.in-battle .actor-sprite { filter: drop-shadow(0 0 0.5cqh rgba(255, 255, 255, 0.55)); }
 .actor:is(:hover, :focus-visible) { z-index: 6500 !important; }
-.actor:is(:hover, :focus-visible) .actor-tag {
+.actor:is(:hover, :focus-visible) .actor-tag-main {
   background: rgba(56, 41, 19, 0.96);
+  border-color: var(--brass-bright);
+}
+.actor:is(:hover, :focus-visible) .actor-tag-sub {
+  background: rgba(34, 24, 13, 0.96);
   border-color: var(--brass-bright);
 }
 
@@ -1003,36 +1007,49 @@ main.stage-mode {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.22em;
   white-space: nowrap;
   line-height: 1.2;
   font-size: max(10px, 1.56cqh);
   font-weight: 700;
   color: #fff;
-  background: rgba(24, 19, 14, 0.82);
-  border: 1px solid rgba(212, 168, 79, 0.42);
-  border-radius: 999px;
-  padding: 0.22em 0.62em;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
-}
-.actor-tag.has-project {
-  background: rgba(28, 22, 16, 0.9);
-  border-color: var(--brass);
-  border-radius: 0.68em;
-  padding: 0.28em 0.64em 0.26em;
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(247, 226, 174, 0.14);
 }
 .actor-tag-main {
+  position: relative;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 0.34em;
+  background: rgba(24, 19, 14, 0.86);
+  border: 1px solid rgba(212, 168, 79, 0.45);
+  border-radius: 999px;
+  padding: 0.22em 0.62em;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.48);
+}
+.actor-tag.has-project .actor-tag-main {
+  background: rgba(28, 22, 16, 0.92);
+  border-color: var(--brass);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(247, 226, 174, 0.14);
 }
 .actor-tag-sub {
+  position: relative;
+  z-index: 1;
+  margin-top: -0.22em;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.24em;
-  max-inline-size: 100%;
+  padding: 0.34em 0.56em 0.22em;
+  background: rgba(20, 15, 10, 0.88);
+  border: 1px solid rgba(212, 168, 79, 0.64);
+  border-top: 0;
+  border-radius: 0 0 0.52em 0.52em;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+}
+.st-wrap.hide-proj-tags .actor-tag-sub { display: none; }
+.st-wrap.hide-proj-tags .actor-tag.has-project .actor-tag-main {
+  background: rgba(24, 19, 14, 0.86);
+  border-color: rgba(212, 168, 79, 0.45);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.48);
 }
 .actor-tag b { flex: none; font-weight: 700; }
 .actor-proj {
@@ -1053,8 +1070,8 @@ main.stage-mode {
   text-box: trim-both cap alphabetic;
 }
 @supports (text-box: trim-both cap alphabetic) {
-  .actor-tag { padding-block: 0.38em; }
-  .actor-tag.has-project { padding-block: 0.4em 0.36em; gap: 0.32em; }
+  .actor-tag-main { padding-block: 0.38em; }
+  .actor-tag-sub { padding-block: 0.44em 0.3em; }
 }
 .actor.in-battle .actor-proj { max-inline-size: 8.5em; }
 .actor:is(:hover, :focus-visible) .actor-proj { max-inline-size: var(--actor-proj-expanded, max-content); }
@@ -1697,7 +1714,10 @@ main.stage-mode {
 .st-plaque strong { display: block; font-size: max(13px, 2.9cqh); line-height: 1.15; }
 .st-plaque small { font-size: max(10px, 1.7cqh); color: #5a3e28; font-weight: 600; }
 
-.st-switch { position: absolute; right: 1.4cqw; top: 2cqh; z-index: 5000; display: flex; gap: 0.6cqw; }
+.st-switch { position: absolute; right: 1.4cqw; top: 2cqh; z-index: 5000; display: flex; align-items: center; gap: 0.6cqw; }
+.st-switch-tabs { display: inline-flex; align-items: center; gap: inherit; }
+.st-pill-proj[aria-pressed="false"] { border-color: rgba(212, 168, 79, 0.45); color: rgba(246, 236, 212, 0.78); }
+.st-pill-proj[aria-pressed="false"] b { color: #a9b2bf; }
 .st-hud {
   position: absolute;
   left: 1.4cqw;
@@ -4097,5 +4117,25 @@ button, input, select, textarea, dialog { font-family: inherit; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-chat-src.is-tg {
     background: rgba(84, 179, 255, 0.16);
     color: #95d2ff;
+  }
+}
+
+.st-clarify-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(196, 138, 42, 0.45);
+  background: rgba(255, 246, 224, 0.92);
+  color: #4a3108;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.st-clarify-box[hidden] { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-clarify-box {
+    background: rgba(68, 52, 22, 0.88);
+    border-color: rgba(224, 186, 108, 0.48);
+    color: #fae8be;
   }
 }

@@ -7,7 +7,9 @@
 //! - Outbox dispatch requires explicit approval (`policy_state = approval_pending`) and receipt recording
 
 use crate::autopilot;
-use crate::core::{append_event, hash_text, new_id, now, ElvinChatMessage, Ledger, TaskInput};
+use crate::core::{
+    append_event, hash_text, new_id, now, ElvinChatMessage, Ledger, ProjectRecord, TaskInput,
+};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
@@ -1151,6 +1153,293 @@ impl Ledger {
         }
     }
 
+    /// Natural-language multi-project auto-classifier & dispatcher ("✨ 자동 분류").
+    /// Uses Elvin's configured model/effort to split a single natural-language instruction
+    /// into one or more per-project tasks and enqueue them on each project's normal autopilot
+    /// pipeline (council -> assigned employees -> review -> merge). Never guesses a demo
+    /// project when the request is ambiguous.
+    pub fn run_elvin_auto_dispatch(
+        &mut self,
+        text: &str,
+        origin: &str,
+        assign_to: Option<&str>,
+        attachments_block: Option<&str>,
+        run_autopilot: bool,
+        dry_run: bool,
+    ) -> CoreResult<ElvinAutoDispatchResult> {
+        let cleaned = text.trim();
+        let att_block = attachments_block
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cleaned.is_empty() && att_block.is_none() {
+            return Err(CoreError::InvalidState(
+                "지시 내용을 입력해 주세요.".to_string(),
+            ));
+        }
+
+        let projects = self.list_projects()?;
+        if projects.is_empty() {
+            return Ok(ElvinAutoDispatchResult {
+                status: "clarify".to_string(),
+                tasks: Vec::new(),
+                summary_ko: "등록된 프로젝트가 없습니다.".to_string(),
+                question_ko: Some(
+                    "등록된 프로젝트가 아직 없습니다. [프로젝트]에서 먼저 프로젝트를 등록해 주세요."
+                        .to_string(),
+                ),
+                provider_id: String::new(),
+                model_id: String::new(),
+            });
+        }
+
+        let (provider_id, model_id, effort) = self
+            .get_employee("elvin")
+            .ok()
+            .flatten()
+            .map(|e| {
+                (
+                    e.default_provider,
+                    e.default_model_id,
+                    e.default_reasoning_effort,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "inferhub".to_string(),
+                    "combo/ds1017".to_string(),
+                    "max".to_string(),
+                )
+            });
+
+        let project_directory: Vec<String> = projects
+            .iter()
+            .take(30)
+            .map(|p| {
+                let goal = self
+                    .get_active_goal(&p.id)
+                    .ok()
+                    .map(|g| g.objective)
+                    .unwrap_or_default();
+                let folder = std::path::Path::new(&p.repository_root)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                format!(
+                    "- id: \"{}\" | 이름: \"{}\" | 폴더: \"{}\" | 요약: \"{}\" | 목표: \"{}\"",
+                    p.id,
+                    p.name,
+                    folder,
+                    p.summary.chars().take(120).collect::<String>(),
+                    goal.chars().take(140).collect::<String>()
+                )
+            })
+            .collect();
+
+        let system_prompt = "\
+당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 프로젝트 자동 분류기입니다.\n\
+대표님의 자연어 지시문을 읽고, 아래 [등록된 프로젝트 목록] 중 어느 프로젝트(들)에 맡길지 정확히 분류하고 작업별로 쪼개세요.\n\
+규칙:\n\
+1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
+2. 지시문에 2개 이상의 프로젝트가 언급되면(예: '해비실은 ~하고, 국비실은 ~해줘'), 프로젝트별로 별도 task 항목으로 정확히 나누세요.\n\
+3. 프로젝트 이름이 직접 없더라도 도메인/폴더/목표로 단 하나의 프로젝트가 명확히 특정되면(예: '오퍼월'->리워드 오퍼월, '조사병단/지휘소'->AI 총괄 관리) 그 프로젝트 id를 고르세요.\n\
+4. 어느 프로젝트의 일인지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
+5. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰세요.\n\
+6. 각 task의 title은 50자 이내 구체적 한국어 제목, description은 해당 프로젝트 담당 직원이 바로 작업할 수 있는 구체적 지시문으로 쓰세요.\n\
+출력 JSON 스키마:\n\
+{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\"}],\"question_ko\":\"...\"}";
+
+        let user_prompt = format!(
+            "[등록된 프로젝트 목록]\n{}\n\n[대표님 지시문]\n{}",
+            project_directory.join("\n"),
+            cleaned
+        );
+
+        let parsed_plan = match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort)) {
+            Ok(adapter) => {
+                let req = ModelRequest {
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    system_prompt: system_prompt.to_string(),
+                    user_prompt,
+                    frozen_packet_hash: hash_text(&format!("elvin-auto-dispatch|{cleaned}")),
+                    timeout_seconds: 60,
+                    execution_mode: ExecutionMode::CouncilReview,
+                    metadata: json!({
+                        "actor": "elvin",
+                        "channel": "auto_dispatch",
+                        "reasoning_effort": effort,
+                    }),
+                };
+                let resp = adapter.complete(&req);
+                if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
+                    parse_auto_dispatch_plan(resp.text.trim(), &projects)
+                } else {
+                    fallback_auto_dispatch_plan(cleaned, &projects)
+                }
+            }
+            Err(_) => fallback_auto_dispatch_plan(cleaned, &projects),
+        };
+
+        let mut planned_items = parsed_plan.tasks;
+        // Safety fallback: if LLM returned clarify/empty even though the user literally named
+        // registered project(s) verbatim, recover cleanly using deterministic name matching.
+        if planned_items.is_empty() && !cleaned.is_empty() {
+            let det = match_projects_deterministically(cleaned, &projects);
+            if !det.is_empty() {
+                let fallback_title: String = cleaned
+                    .lines()
+                    .next()
+                    .unwrap_or(cleaned)
+                    .chars()
+                    .take(60)
+                    .collect();
+                for proj in det {
+                    planned_items.push(PlannedAutoDispatchItem {
+                        project_id: proj.id,
+                        project_name: proj.name,
+                        title: fallback_title.clone(),
+                        description: cleaned.to_string(),
+                    });
+                }
+            }
+        }
+
+        if planned_items.is_empty() {
+            let names: Vec<String> = projects
+                .iter()
+                .filter(|p| !p.name.eq_ignore_ascii_case("V2 Core Demo"))
+                .take(10)
+                .map(|p| p.name.clone())
+                .collect();
+            let default_q = format!(
+                "어느 프로젝트에서 진행할 일인지 알려 주세요! (예: \"해비실 ... 해줘\" 또는 드롭다운에서 직접 선택)\n등록된 프로젝트: {}",
+                if names.is_empty() {
+                    projects
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    names.join(", ")
+                }
+            );
+            let question = parsed_plan
+                .question_ko
+                .filter(|q| !q.trim().is_empty())
+                .unwrap_or(default_q);
+            return Ok(ElvinAutoDispatchResult {
+                status: "clarify".to_string(),
+                tasks: Vec::new(),
+                summary_ko: question.clone(),
+                question_ko: Some(question),
+                provider_id,
+                model_id,
+            });
+        }
+
+        if dry_run {
+            let items: Vec<ElvinAutoDispatchTaskItem> = planned_items
+                .into_iter()
+                .map(|it| ElvinAutoDispatchTaskItem {
+                    id: String::new(),
+                    project_id: it.project_id,
+                    project_name: it.project_name,
+                    title: it.title,
+                    description: it.description,
+                    autopilot: "dry_run".to_string(),
+                })
+                .collect();
+            let labels: Vec<String> = items
+                .iter()
+                .map(|t| format!("[{}] {}", t.project_name, t.title))
+                .collect();
+            return Ok(ElvinAutoDispatchResult {
+                status: "dry_run".to_string(),
+                summary_ko: format!(
+                    "{}개 프로젝트로 자동 분류 예정: {}",
+                    items.len(),
+                    labels.join(" · ")
+                ),
+                tasks: items,
+                question_ko: None,
+                provider_id,
+                model_id,
+            });
+        }
+
+        let clean_origin = if origin.trim().is_empty() {
+            "pwa"
+        } else {
+            origin.trim()
+        };
+        let clean_assign = assign_to
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut created: Vec<ElvinAutoDispatchTaskItem> = Vec::new();
+        for item in planned_items {
+            let mut full_desc = item.description.clone();
+            if let Some(att) = att_block {
+                if !full_desc.contains("[첨부 ") {
+                    if !full_desc.is_empty() {
+                        full_desc.push_str("\n\n");
+                    }
+                    full_desc.push_str(att);
+                }
+            }
+            let task = self.create_task(TaskInput {
+                project_id: item.project_id.clone(),
+                goal_version_id: None,
+                origin: clean_origin.to_string(),
+                request_hash: None,
+                title: item.title.clone(),
+                description: full_desc.clone(),
+                policy_state: "auto_allowed".to_string(),
+            })?;
+            let queued = run_autopilot
+                && autopilot::enqueue(
+                    self,
+                    autopilot::AutopilotJob {
+                        task_id: task.id.clone(),
+                        assign_to: clean_assign.clone(),
+                        solo: false,
+                    },
+                )?;
+            created.push(ElvinAutoDispatchTaskItem {
+                id: task.id,
+                project_id: item.project_id,
+                project_name: item.project_name,
+                title: item.title,
+                description: full_desc,
+                autopilot: if queued {
+                    "queued".to_string()
+                } else {
+                    "off".to_string()
+                },
+            });
+        }
+
+        let labels: Vec<String> = created
+            .iter()
+            .map(|t| format!("[{}] {}", t.project_name, t.title))
+            .collect();
+        let summary_ko = format!(
+            "✨ {}건 자동 분류 완료: {}",
+            created.len(),
+            labels.join(" · ")
+        );
+
+        Ok(ElvinAutoDispatchResult {
+            status: "dispatched".to_string(),
+            tasks: created,
+            summary_ko,
+            question_ko: None,
+            provider_id,
+            model_id,
+        })
+    }
+
     fn get_telegram_outbox_by_inbound(
         &self,
         inbound_id: &str,
@@ -2182,6 +2471,228 @@ fn extract_elvin_solo_task(raw: &str) -> (String, Option<ElvinSoloTaskIntent>) {
     (cleaned.trim().to_string(), parsed)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ElvinAutoDispatchTaskItem {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub description: String,
+    pub autopilot: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElvinAutoDispatchResult {
+    pub status: String,
+    pub tasks: Vec<ElvinAutoDispatchTaskItem>,
+    pub summary_ko: String,
+    pub question_ko: Option<String>,
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlannedAutoDispatchItem {
+    project_id: String,
+    project_name: String,
+    title: String,
+    description: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AutoDispatchParsedPlan {
+    tasks: Vec<PlannedAutoDispatchItem>,
+    question_ko: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RawAutoDispatchTask {
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RawAutoDispatchResponse {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    tasks: Vec<RawAutoDispatchTask>,
+    #[serde(default)]
+    question_ko: Option<String>,
+}
+
+fn normalize_project_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn resolve_project_ref<'a>(
+    raw_ref: &str,
+    projects: &'a [ProjectRecord],
+) -> Option<&'a ProjectRecord> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(p) = projects
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(p);
+    }
+    if let Some(p) = projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(p);
+    }
+    let norm = normalize_project_key(trimmed);
+    if norm.chars().count() < 2 {
+        return None;
+    }
+    if let Some(p) = projects
+        .iter()
+        .find(|p| normalize_project_key(&p.name) == norm || normalize_project_key(&p.id) == norm)
+    {
+        return Some(p);
+    }
+    let partial: Vec<&ProjectRecord> = projects
+        .iter()
+        .filter(|p| {
+            let pn = normalize_project_key(&p.name);
+            pn.len() >= 2 && (pn.contains(&norm) || norm.contains(&pn))
+        })
+        .collect();
+    if partial.len() == 1 {
+        Some(partial[0])
+    } else {
+        None
+    }
+}
+
+fn extract_json_object_slice(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        Some(&trimmed[start..=end])
+    } else {
+        None
+    }
+}
+
+fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoDispatchParsedPlan {
+    let Some(json_str) = extract_json_object_slice(raw_text) else {
+        return AutoDispatchParsedPlan::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<RawAutoDispatchResponse>(json_str) else {
+        return AutoDispatchParsedPlan::default();
+    };
+    let question_ko = parsed
+        .question_ko
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty());
+
+    if parsed.status.trim().eq_ignore_ascii_case("clarify") {
+        return AutoDispatchParsedPlan {
+            tasks: Vec::new(),
+            question_ko,
+        };
+    }
+
+    let mut tasks = Vec::new();
+    for item in parsed.tasks.into_iter().take(10) {
+        let Some(proj) = resolve_project_ref(&item.project_id, projects) else {
+            continue;
+        };
+        let title: String = item.title.trim().chars().take(80).collect();
+        let description = item.description.trim().to_string();
+        if title.is_empty() && description.is_empty() {
+            continue;
+        }
+        let final_title = if title.is_empty() {
+            description
+                .lines()
+                .next()
+                .unwrap_or(&proj.name)
+                .chars()
+                .take(60)
+                .collect()
+        } else {
+            title
+        };
+        let final_desc = if description.is_empty() {
+            final_title.clone()
+        } else {
+            description
+        };
+        tasks.push(PlannedAutoDispatchItem {
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            title: final_title,
+            description: final_desc,
+        });
+    }
+
+    AutoDispatchParsedPlan { tasks, question_ko }
+}
+
+fn match_projects_deterministically(text: &str, projects: &[ProjectRecord]) -> Vec<ProjectRecord> {
+    let norm_text = normalize_project_key(text);
+    if norm_text.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for proj in projects {
+        let norm_name = normalize_project_key(&proj.name);
+        if norm_name.chars().count() < 2 {
+            continue;
+        }
+        // Never accidentally trigger on the demo project unless explicitly typed
+        if proj.name.eq_ignore_ascii_case("V2 Core Demo") && !norm_text.contains("v2coredemo") {
+            continue;
+        }
+        if norm_text.contains(&norm_name) {
+            matched.push(proj.clone());
+        }
+    }
+    matched
+}
+
+fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDispatchParsedPlan {
+    let matched = match_projects_deterministically(text, projects);
+    if matched.is_empty() {
+        return AutoDispatchParsedPlan::default();
+    }
+    let title: String = text
+        .lines()
+        .next()
+        .unwrap_or(text)
+        .trim()
+        .chars()
+        .take(60)
+        .collect();
+    let tasks = matched
+        .into_iter()
+        .map(|proj| PlannedAutoDispatchItem {
+            project_id: proj.id,
+            project_name: proj.name,
+            title: title.clone(),
+            description: text.trim().to_string(),
+        })
+        .collect();
+    AutoDispatchParsedPlan {
+        tasks,
+        question_ko: None,
+    }
+}
+
 fn dispatch_elvin_solo_task_to_local_server(
     project_id: &str,
     title: &str,
@@ -2721,5 +3232,91 @@ mod tests {
         assert_eq!(intent.project_id, "v2-demo");
         assert_eq!(intent.title, "로그인 버튼 색상 수정");
         assert_eq!(intent.description, "버튼을 황금색으로 변경");
+    }
+
+    fn sample_projects_for_auto_dispatch() -> Vec<ProjectRecord> {
+        vec![
+            ProjectRecord {
+                id: "proj-demo".to_string(),
+                name: "V2 Core Demo".to_string(),
+                repository_root: "C:/workspace/demo".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "main".to_string(),
+                summary: "demo".to_string(),
+                active_goal_version_id: None,
+                created_at: "1".to_string(),
+                archived_at: None,
+            },
+            ProjectRecord {
+                id: "proj-haebisil".to_string(),
+                name: "해비실".to_string(),
+                repository_root: "C:/workspace/haebisil".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "main".to_string(),
+                summary: "해비실 서비스".to_string(),
+                active_goal_version_id: None,
+                created_at: "2".to_string(),
+                archived_at: None,
+            },
+            ProjectRecord {
+                id: "proj-gukbisil".to_string(),
+                name: "국비실".to_string(),
+                repository_root: "C:/workspace/gukbisil".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "main".to_string(),
+                summary: "국비실 서비스".to_string(),
+                active_goal_version_id: None,
+                created_at: "3".to_string(),
+                archived_at: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn auto_dispatch_parser_splits_multiple_projects_and_validates_ids() {
+        let projects = sample_projects_for_auto_dispatch();
+        let llm_json = r#"```json
+        {
+          "status": "dispatch",
+          "tasks": [
+            {"project_id": "proj-haebisil", "title": "해비실 로그인 버그 수정", "description": "로그인 세션 유지 오류 수정"},
+            {"project_id": "국비실", "title": "국비실 메인 디자인 개편", "description": "메인 화면 AI 티 제거 및 리디자인"},
+            {"project_id": "nonexistent-proj", "title": "무시돼야 함", "description": "유효하지 않은 프로젝트"}
+          ]
+        }
+        ```"#;
+        let plan = parse_auto_dispatch_plan(llm_json, &projects);
+        assert_eq!(plan.tasks.len(), 2);
+        assert_eq!(plan.tasks[0].project_id, "proj-haebisil");
+        assert_eq!(plan.tasks[0].project_name, "해비실");
+        assert_eq!(plan.tasks[1].project_id, "proj-gukbisil");
+        assert_eq!(plan.tasks[1].project_name, "국비실");
+    }
+
+    #[test]
+    fn auto_dispatch_parser_requests_clarification_when_ambiguous_never_guesses_demo() {
+        let projects = sample_projects_for_auto_dispatch();
+        let llm_clarify = r#"{"status":"clarify","tasks":[],"question_ko":"해비실과 국비실 중 어느 프로젝트인지 알려 주세요."}"#;
+        let plan = parse_auto_dispatch_plan(llm_clarify, &projects);
+        assert!(plan.tasks.is_empty());
+        assert!(plan
+            .question_ko
+            .as_deref()
+            .unwrap_or("")
+            .contains("어느 프로젝트"));
+
+        let det = match_projects_deterministically("버튼 색깔 좀 예쁘게 바꿔줘", &projects);
+        assert!(det.is_empty());
+    }
+
+    #[test]
+    fn deterministic_project_matcher_finds_multiple_projects_and_ignores_unrelated_text() {
+        let projects = sample_projects_for_auto_dispatch();
+        let matched = match_projects_deterministically(
+            "해비실은 로그인 고치고 국비실은 디자인 바꿔줘",
+            &projects,
+        );
+        let ids: Vec<&str> = matched.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["proj-haebisil", "proj-gukbisil"]);
     }
 }

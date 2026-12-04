@@ -4208,12 +4208,33 @@
     return c;
   }
 
+  function stReadShowProjects() {
+    if (st.showProjects === undefined) {
+      try {
+        st.showProjects = localStorage.getItem("v2_stage_show_projects") !== "0";
+      } catch (_) {
+        st.showProjects = true;
+      }
+    }
+    return st.showProjects;
+  }
+
+  function stApplyShowProjects() {
+    const on = stReadShowProjects();
+    if (st.root) st.root.classList.toggle("hide-proj-tags", !on);
+  }
+
   function stRenderHud() {
     const c = stCounts();
     const total = st.cast.length;
+    const showProj = stReadShowProjects();
+    stApplyShowProjects();
     st.dom.sw.innerHTML = `
-      <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
-      <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>`;
+      <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 프로젝트명 표시 켜기/끄기">프로젝트명 <b>${showProj ? "ON" : "OFF"}</b></button>
+      <span class="st-switch-tabs" role="tablist" aria-label="무대 전환">
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>
+      </span>`;
     st.dom.hud.innerHTML = `
       <span class="st-pill st-pill-static">AI 직원 <b>${c.out}</b> / ${total} 출격</span>
       <button type="button" class="st-pill" data-st="tab" data-tab="given">맡긴 일 <b>${c.given}</b></button>
@@ -4789,7 +4810,10 @@
 
   // 내 의견 적기 · 엘빈에게 일 시키기 공용 입력칸. projectId 가 정해져 있으면(이어지는 의견) 프로젝트를 묻지 않는다.
   function stOpinionForm(opt) {
-    const opts = st.projects
+    const autoOpt = opt.allowAutoClassify
+      ? `<option value="__auto__" ${opt.projectId === "__auto__" ? "selected" : ""}>✨ 자동 분류 (말로 프로젝트 구분)</option>`
+      : "";
+    const opts = autoOpt + st.projects
       .map((p) => `<option value="${esc(p.id)}" ${p.id === opt.projectId ? "selected" : ""}>${esc(p.name)}</option>`)
       .join("");
     const project = opt.pickProject
@@ -4830,6 +4854,7 @@
         ${project}
         <button type="submit" class="btn btn-brass" data-default-submit="${esc(opt.submit)}">${esc(directOn ? `${stName(opt.allowDirectChief)}에게 말하기` : opt.submit)}</button>
       </div>
+      <div class="st-clarify-box" id="stAutoClarify" role="status" hidden></div>
       <p class="st-hint" id="stReorderHint" data-default-hint="${esc(defaultHint)}">${directOn ? directHint : defaultHint}</p>
     </form>`;
   }
@@ -5351,11 +5376,12 @@
       const jobsHtml = `<ul class="st-rows st-rows-inline">${mine.length ? mine.map(stRowHtml).join("") : `<li class="st-empty-row">아직 맡은 일이 없습니다.</li>`}</ul>`;
       const order = isChief
         ? sec(1, `${esc(name)}에게 일 시키기`, "", stOpinionForm({
-            projectId: state.projectId || (st.projects[0] && st.projects[0].id) || "",
+            projectId: "__auto__",
             pickProject: true,
+            allowAutoClassify: true,
             allowDirectChief: emp.id,
             label: "시킬 일",
-            placeholder: "시킬 일을 적어 주세요. 첫 줄이 제목이 됩니다.",
+            placeholder: "예) 해비실은 로그인 고치고, 국비실은 디자인 바꿔줘 (프로젝트 선택 없이 말로 적으면 엘빈이 알아서 분배합니다)",
             submit: `${name}에게 보내기`,
           }))
         : "";
@@ -6273,7 +6299,7 @@
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
             <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
-          <div class="st-switch" id="stSwitch" role="tablist" aria-label="무대 전환"></div>
+          <div class="st-switch" id="stSwitch" aria-label="화면 전환 및 표시 설정"></div>
           <aside class="st-roster-dock" id="stRosterDock" aria-label="AI 직원 현황"></aside>
           <div class="st-hud" id="stHud"></div>
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
@@ -6507,6 +6533,13 @@
     const act = t.dataset.st;
     if (act === "scene") {
       stSetScene(t.dataset.scene);
+    } else if (act === "proj-toggle") {
+      st.showProjects = !stReadShowProjects();
+      try {
+        localStorage.setItem("v2_stage_show_projects", st.showProjects ? "1" : "0");
+      } catch (_) {}
+      stApplyShowProjects();
+      stRenderHud();
     } else if (act === "panel-toggle") {
       st.panelHidden = !st.panelHidden;
       try {
@@ -6760,10 +6793,18 @@
     const fromJob = st.jobs.find((x) => x.id === st.openJobId);
     const btn = form.querySelector('button[type="submit"]');
     const btnText = btn ? btn.textContent : "";
+    const isAutoClassify = !isDirectChat && projectId === "__auto__";
+    const clarifyBox = form.querySelector("#stAutoClarify");
+    if (clarifyBox) {
+      clarifyBox.hidden = true;
+      clarifyBox.textContent = "";
+    }
     st.sending = true;
     if (btn) {
       btn.disabled = true;
-      btn.textContent = files.length ? "파일 올리는 중..." : (isDirectChat ? "생각 중..." : "보내는 중...");
+      btn.textContent = files.length
+        ? "파일 올리는 중..."
+        : (isDirectChat ? "생각 중..." : (isAutoClassify ? "프로젝트 분류 중..." : "보내는 중..."));
     }
     try {
       if (isDirectChat) {
@@ -6799,7 +6840,7 @@
           stRenderElvinChat(true);
           const reply = await api("/api/v1/elvin/chat", {
             method: "POST",
-            body: JSON.stringify({ text: fullText, project_id: projectId || null }),
+            body: JSON.stringify({ text: fullText, project_id: projectId === "__auto__" ? null : (projectId || null) }),
           });
           st.elvinChatPending = null;
           const prev = Array.isArray(st.elvinChatMessages) ? st.elvinChatMessages.slice() : [];
@@ -6824,8 +6865,48 @@
       }
 
       if (st.demo) {
-        stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", projectId, title);
+        const demoPid = projectId === "__auto__"
+          ? ((st.projects.find((p) => text.includes(p.name)) || st.projects[0] || {}).id || "")
+          : projectId;
+        stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", demoPid, title);
         showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
+      } else if (isAutoClassify) {
+        const saved = [];
+        for (const f of files) saved.push(await stUpload(f));
+        const attBlock = saved.length
+          ? [`[첨부 ${saved.length}개]`]
+              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
+              .join("\n")
+          : null;
+        const autoRes = await api("/api/v1/elvin/auto-dispatch", {
+          method: "POST",
+          body: JSON.stringify({
+            text,
+            origin: "pwa",
+            assign_to: assignTo || null,
+            attachments_block: attBlock,
+            autopilot: true,
+          }),
+        });
+        if (!autoRes || autoRes.status === "clarify") {
+          const msg = (autoRes && (autoRes.question_ko || autoRes.summary_ko))
+            || "어느 프로젝트에서 진행할지 프로젝트 이름을 함께 적어 주시거나 드롭다운에서 직접 골라 주세요.";
+          if (clarifyBox) {
+            clarifyBox.textContent = msg;
+            clarifyBox.hidden = false;
+          }
+          showToast("프로젝트를 한 번만 확인해 주세요.", true);
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = btnText || `${stName(ST_CHIEF)}에게 보내기`;
+          }
+          st.sending = false;
+          const box = form.querySelector("#stReorderText");
+          if (box) box.focus();
+          return;
+        }
+        showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 프로젝트별로 자동 분류해 맡겼습니다.`);
+        await stLoad();
       } else {
         // 파일을 먼저 올리고, 지시문에 주소와 PC 저장 위치를 적는다 (작업하는 AI가 그 위치의 파일을 읽을 수 있게).
         const saved = [];

@@ -1366,6 +1366,38 @@ fn dispatch_api(
             )?;
             Ok(HttpResponse::json(200, &json!(reply)))
         }
+        ("POST", ["api", "v1", "elvin", "auto-dispatch"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(default)]
+                text: String,
+                #[serde(default)]
+                origin: String,
+                assign_to: Option<String>,
+                attachments_block: Option<String>,
+                #[serde(default = "default_true_flag")]
+                autopilot: bool,
+                #[serde(default)]
+                dry_run: bool,
+            }
+            fn default_true_flag() -> bool {
+                true
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let result = ledger.run_elvin_auto_dispatch(
+                &parsed.text,
+                if parsed.origin.trim().is_empty() {
+                    "pwa"
+                } else {
+                    parsed.origin.trim()
+                },
+                parsed.assign_to.as_deref(),
+                parsed.attachments_block.as_deref(),
+                parsed.autopilot,
+                parsed.dry_run,
+            )?;
+            Ok(HttpResponse::json(200, &json!(result)))
+        }
         // Project page (D-035): rename, move folder, worker guide.
         ("POST", ["api", "v1", "projects", project_id, "update"]) => {
             #[derive(Deserialize)]
