@@ -19,13 +19,24 @@ internal static class Program
     {
         bool checkOnly = false;
         bool noBrowser = false;
+#if RESTART_MODE
+        bool forceRestart = true;
+#else
+        bool forceRestart = false;
+#endif
         foreach (string a in args)
         {
             if (string.Equals(a, "--check-only", StringComparison.OrdinalIgnoreCase)) checkOnly = true;
             if (string.Equals(a, "--no-browser", StringComparison.OrdinalIgnoreCase)) noBrowser = true;
+            if (string.Equals(a, "--restart", StringComparison.OrdinalIgnoreCase)) forceRestart = true;
         }
 
-        if (IsPortOpen(Host, Port, 350))
+        if (forceRestart && !checkOnly)
+        {
+            StopExistingServer();
+            WaitForPortClosed(Host, Port, 3500);
+        }
+        else if (IsPortOpen(Host, Port, 350))
         {
             if (!checkOnly && !noBrowser) OpenBrowser(Url);
             return 0;
@@ -119,6 +130,45 @@ internal static class Program
             Thread.Sleep(250);
         }
         return IsPortOpen(host, port, 300);
+    }
+
+    private static void WaitForPortClosed(string host, int port, int totalMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < totalMs)
+        {
+            if (!IsPortOpen(host, port, 250)) return;
+            Thread.Sleep(200);
+        }
+    }
+
+    private static void StopExistingServer()
+    {
+        RunHidden("schtasks.exe", "/end /tn \"" + ServerTaskName + "\"", 3000);
+        RunHidden("schtasks.exe", "/end /tn \"V2-ScoutHQ-Telegram\"", 2000);
+        try
+        {
+            foreach (Process p in Process.GetProcessesByName("v2-core"))
+            {
+                try
+                {
+                    p.Kill();
+                    p.WaitForExit(2000);
+                }
+                catch
+                {
+                    // Ignore already-exited or inaccessible processes.
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            // Ignore process enumeration errors.
+        }
     }
 
     private static void RunHidden(string fileName, string arguments, int waitMs)

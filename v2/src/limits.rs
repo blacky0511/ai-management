@@ -36,6 +36,10 @@ pub struct LimitSources {
     pub claude_command: Option<PathBuf>,
     /// Antigravity CLI(`agy`) 실행 파일. `gemini` CLI 에는 `usage` 명령이 없어서 대신 쓰지 않는다.
     pub agy_command: Option<PathBuf>,
+    /// Oh My Pi (`omp`) 실행 파일 (코덱스를 OMP로 돌릴 때 실시간 주간 한도 조회용).
+    pub omp_command: Option<PathBuf>,
+    /// OMP 설정/인증 홈 (`V2_OMP_HOME` / `PI_CODING_AGENT_DIR`).
+    pub omp_home: Option<PathBuf>,
 }
 
 impl LimitSources {
@@ -59,6 +63,14 @@ impl LimitSources {
                 .or_else(|| {
                     find_executable_in_path(&["agy.exe", "agy.cmd", "agy"]).map(PathBuf::from)
                 }),
+            omp_command: env("V2_OMP_COMMAND")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| discover_cli_command(SubscriptionCliKind::Omp).map(PathBuf::from)),
+            omp_home: env("V2_OMP_HOME")
+                .or_else(|| env("PI_CODING_AGENT_DIR"))
+                .or_else(|| env("OMP_HOME"))
+                .map(PathBuf::from),
         }
     }
 }
@@ -93,8 +105,8 @@ fn extract_remaining_pct(v: &Value) -> Option<i64> {
     v.get("remaining_percent").and_then(Value::as_i64)
 }
 
-/// Non-blocking (<1ms) reader for routing decisions: reads already-warm Claude/Gemini caches
-/// (never stalls 25s on subprocesses) plus local Codex rollout files.
+/// Non-blocking (<1ms) reader for routing decisions: reads already-warm Claude/Gemini/Codex(OMP)
+/// caches (never stalls 25s on subprocesses) with local Codex rollout fallback.
 pub fn cached_remaining_percents(sources: &LimitSources, now: i64) -> ProviderRemainingQuota {
     let claude = read_cached_only(&CLAUDE_CACHE, now)
         .map(|(at, text)| claude_from_output(&text, at, now))
@@ -102,7 +114,10 @@ pub fn cached_remaining_percents(sources: &LimitSources, now: i64) -> ProviderRe
     let gemini = read_cached_only(&GEMINI_CACHE, now)
         .map(|(at, text)| gemini_from_output(&text, at, now))
         .and_then(|v| extract_remaining_pct(&v));
-    let codex = extract_remaining_pct(&codex_limit(sources.codex_home.as_deref(), now));
+    let codex = read_cached_only(&CODEX_OMP_CACHE, now)
+        .and_then(|(at, text)| codex_from_omp_output(&text, at, now))
+        .and_then(|v| extract_remaining_pct(&v))
+        .or_else(|| extract_remaining_pct(&codex_limit(sources.codex_home.as_deref(), now)));
     ProviderRemainingQuota {
         claude,
         gemini,
@@ -112,9 +127,10 @@ pub fn cached_remaining_percents(sources: &LimitSources, now: i64) -> ProviderRe
 
 /// 화면에 내줄 한도 현황. 순서는 클로드 · 제미나이 · 코덱스.
 pub fn snapshot(sources: &LimitSources, now: i64) -> Value {
-    // 클로드와 제미나이는 명령을 실행해야 해서 동시에 물어본다.
-    let (claude, gemini) = std::thread::scope(|scope| {
+    // 클로드 · 제미나이 · 코덱스(OMP)를 동시에 물어본다.
+    let (claude, gemini, codex) = std::thread::scope(|scope| {
         let claude = scope.spawn(|| claude_limit(sources.claude_command.as_deref(), now));
+        let codex = scope.spawn(|| codex_limit_live(sources, now));
         let gemini = gemini_limit(sources.agy_command.as_deref(), now);
         let claude = claude.join().unwrap_or_else(|_| {
             unknown(
@@ -123,11 +139,14 @@ pub fn snapshot(sources: &LimitSources, now: i64) -> Value {
                 "한도를 확인하다가 문제가 생겼습니다.",
             )
         });
-        (claude, gemini)
+        let codex = codex
+            .join()
+            .unwrap_or_else(|_| codex_limit(sources.codex_home.as_deref(), now));
+        (claude, gemini, codex)
     });
     json!({
         "checked_at": now,
-        "providers": [claude, gemini, codex_limit(sources.codex_home.as_deref(), now)],
+        "providers": [claude, gemini, codex],
     })
 }
 
@@ -193,6 +212,15 @@ fn cached(
 
 /// 명령을 실행해 표준 출력을 글로 돌려준다. 제때 끝나지 않으면 멈추게 한다.
 fn run_for_output(program: &Path, args: &[&str], label: &str) -> Result<String, String> {
+    run_for_output_with_env(program, args, &[], label)
+}
+
+fn run_for_output_with_env(
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &Path)],
+    label: &str,
+) -> Result<String, String> {
     let is_script = program
         .extension()
         .and_then(|e| e.to_str())
@@ -210,6 +238,9 @@ fn run_for_output(program: &Path, args: &[&str], label: &str) -> Result<String, 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -460,6 +491,109 @@ fn gemini_from_output(text: &str, observed_at: i64, now: i64) -> Value {
 
 // ---------- 코덱스 ----------
 
+const CODEX_ID: &str = "codex";
+const CODEX_NAME: &str = "코덱스";
+static CODEX_OMP_CACHE: Cached = Mutex::new(None);
+
+fn codex_limit_live(sources: &LimitSources, now: i64) -> Value {
+    if let Some(omp_cmd) = sources.omp_command.as_deref() {
+        let omp_home = sources.omp_home.as_deref();
+        let (observed_at, result) = cached(&CODEX_OMP_CACHE, now, || {
+            let mut env_vars: Vec<(&str, &Path)> = Vec::new();
+            if let Some(home) = omp_home {
+                env_vars.push(("PI_CODING_AGENT_DIR", home));
+                env_vars.push(("OMP_HOME", home));
+            }
+            run_for_output_with_env(
+                omp_cmd,
+                &["usage", "--provider", "openai-codex", "--json", "--no-extensions"],
+                &env_vars,
+                "OMP(코덱스)",
+            )
+        });
+        if let Ok(text) = result {
+            if let Some(val) = codex_from_omp_output(&text, observed_at, now) {
+                return val;
+            }
+        }
+    }
+    codex_limit(sources.codex_home.as_deref(), now)
+}
+
+fn codex_from_omp_output(output: &str, observed_at: i64, now: i64) -> Option<Value> {
+    let start = output.find('{')?;
+    let root: Value = serde_json::from_str(&output[start..]).ok()?;
+    let reports = root.get("reports")?.as_array()?;
+    let mut best: Option<(i64, f64, Option<i64>, i64)> = None;
+
+    for report in reports {
+        let prov = report
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !prov.eq_ignore_ascii_case("openai-codex") {
+            continue;
+        }
+        let fetched = report
+            .get("fetchedAt")
+            .and_then(as_seconds)
+            .unwrap_or(observed_at);
+        let Some(limits) = report.get("limits").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in limits {
+            let Some(amount) = item.get("amount").and_then(Value::as_object) else {
+                continue;
+            };
+            let used_pct = amount
+                .get("used")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    amount
+                        .get("usedFraction")
+                        .and_then(Value::as_f64)
+                        .map(|f| f * 100.0)
+                })
+                .or_else(|| {
+                    amount
+                        .get("remaining")
+                        .and_then(Value::as_f64)
+                        .map(|r| 100.0 - r)
+                });
+            let Some(used) = used_pct else {
+                continue;
+            };
+            let win = item.get("window").and_then(Value::as_object);
+            let minutes = win
+                .and_then(|w| w.get("durationMs").and_then(Value::as_i64))
+                .map(|ms| ms / 60_000)
+                .unwrap_or_else(|| {
+                    let wid = win
+                        .and_then(|w| w.get("id").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if wid.eq_ignore_ascii_case("7d") {
+                        WEEK_MINUTES
+                    } else {
+                        0
+                    }
+                });
+            let resets = win.and_then(|w| w.get("resetsAt")).and_then(as_seconds);
+            let better = match best {
+                None => true,
+                Some((cur_min, _, _, _)) => {
+                    cur_min != WEEK_MINUTES && (minutes == WEEK_MINUTES || minutes > cur_min)
+                }
+            };
+            if better {
+                best = Some((minutes, used, resets, fetched));
+            }
+        }
+    }
+
+    let (minutes, used, resets, fetched) = best?;
+    Some(known(CODEX_ID, CODEX_NAME, used, minutes, resets, fetched, now))
+}
+
 fn modified_seconds(path: &Path) -> i64 {
     fs::metadata(path)
         .and_then(|m| m.modified())
@@ -606,7 +740,33 @@ mod tests {
             codex_home: Some(home.to_path_buf()),
             claude_command: None,
             agy_command: None,
+            omp_command: None,
+            omp_home: None,
         }
+    }
+
+    #[test]
+    fn codex_weekly_limit_is_read_from_omp_usage_json() {
+        let output = r#"{
+            "generatedAt": 1796400418313,
+            "reports": [{
+                "provider": "openai-codex",
+                "fetchedAt": 1796400417369,
+                "limits": [{
+                    "id": "openai-codex:primary",
+                    "window": { "id": "7d", "durationMs": 604800000, "resetsAt": 1796887857000 },
+                    "amount": { "used": 14, "limit": 100, "remaining": 86, "usedFraction": 0.14 }
+                }]
+            }]
+        }"#;
+        let parsed = codex_from_omp_output(output, 1_796_400_400, 1_796_400_500)
+            .expect("codex omp usage");
+        assert_eq!(parsed["known"], true);
+        assert_eq!(parsed["weekly"], true);
+        assert_eq!(parsed["used_percent"], 14);
+        assert_eq!(parsed["remaining_percent"], 86);
+        assert_eq!(parsed["resets_at"], 1_796_887_857_i64);
+        assert_eq!(parsed["observed_at"], 1_796_400_417_i64);
     }
 
     #[test]
