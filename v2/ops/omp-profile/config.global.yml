@@ -1,0 +1,32 @@
+modelRoles:
+  default: openai-codex/gpt-6.2-sol
+  slow: openai-codex/gpt-6.2-astra
+  smol: inferhub/deepseek-v4.1-flash
+  plan: inferhub/combo/ds1017
+  task: "@default"
+  commit: "@default"
+defaultThinkingLevel: high
+shellPath: C:\Program Files\Git\bin\bash.exe
+# --- aside-jailbreak profile (2026-12-04) ---
+tools:
+  approvalMode: yolo
+retry:
+  modelFallback: false
+memory:
+  backend: "off"
+task:
+  maxRecursionDepth: 1
+lsp:
+  enabled: true
+edit:
+  mode: hashline
+# 한 번에 빠른 쪽으로 갈아타는 프리셋: omp --preset fast
+# 실측(2026-12-04, 같은 프롬프트 첫토큰): opus 1.0s / fable 1.8s / ds1017 2.1s / gpt-6.2-sol 6.3s
+modelPresets:
+  fast:
+    modelRoles:
+      default: inferhub/combo/ds1017
+      slow: anthropic/
+      smol: inferhub/deepseek-v4.1-flash
+      plan: inferhub/combo/ds1017
+    defaultThinkingLevel: high

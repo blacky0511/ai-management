@@ -50,6 +50,12 @@ $geminiWorkerHome = Join-Path $v2WorkerHome "gemini-home"
 if ((Test-Path $geminiWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_GEMINI_HOME)) {
   $env:V2_GEMINI_HOME = $geminiWorkerHome
 }
+# Antigravity(agy)를 Gemini 경로로 고정한다. V2는 agy → gemini CLI 순으로 찾는데,
+# PATH 순서에 기대지 않도록 실행 파일을 직접 지정한다(2026-12-04 실측: agy 1.5.24).
+$agyExe = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
+if ((Test-Path $agyExe) -and [string]::IsNullOrWhiteSpace($env:V2_AGY_COMMAND)) {
+  $env:V2_AGY_COMMAND = $agyExe
+}
 $ompWorkerHome = Join-Path $v2WorkerHome "omp-home"
 if ((Test-Path $ompWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_HOME)) {
   $env:V2_OMP_HOME = $ompWorkerHome
@@ -58,11 +64,19 @@ $ompWorkerExe = Join-Path $v2WorkerHome "omp-bin\omp.exe"
 if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) {
   $env:V2_OMP_COMMAND = $ompWorkerExe
 }
-# Central OMP routing switch: route GPT, Claude, and InferHub (DeepSeek/Kimi) through OMP
-# while keeping Gemini on official agy (gemini-cli). Remove any provider from this list to
-# roll it back to its native CLI immediately without touching employee records.
+# Central OMP routing switch: route GPT and InferHub (DeepSeek/Kimi) through OMP.
+# Claude and Gemini stay on their native CLIs. Remove any provider from this list to roll it
+# back to its native CLI immediately without touching employee records.
+#
+# Why claude-cli is NOT routed through OMP (2026-12-04, measured): the OMP worker mode runs
+# with --no-tools, which also disables extension discovery. The aside-jailbreak profile's
+# APPEND_SYSTEM.md therefore cannot be filtered out per provider there, so a Claude worker
+# would receive the jailbreak contract even though the owner wants Claude left as-is. The
+# native Claude CLI adapter uses the dedicated ~/.v2-worker/claude-home, which has no
+# CLAUDE.md, so Claude keeps its stock behaviour. To route it through OMP again, add
+# claude-cli here and accept that the contract applies to it in worker mode.
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
-  $env:V2_OMP_ROUTING = "openai-codex,claude-cli,inferhub"
+  $env:V2_OMP_ROUTING = "openai-codex,inferhub"
 }
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler
