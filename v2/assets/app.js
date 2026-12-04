@@ -5406,6 +5406,9 @@
           }))}
         </div>`;
       stRestoreDraft();
+      if (isChief && st.lastAutoClarify) {
+        stRenderAutoClarifyBox(m.querySelector("#stAutoClarify"));
+      }
       if (!m.open) m.showModal();
       if (isChief && st.chiefDirect) stLoadElvinChat(false);
       return;
@@ -5581,9 +5584,33 @@
     stRenderModal();
   }
 
+  function stRenderAutoClarifyBox(box) {
+    if (!box) return;
+    const item = st.lastAutoClarify;
+    if (!item || !item.question) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `<div class="st-clarify-msg">${esc(item.question)}</div>
+      <div class="st-clarify-actions">
+        ${item.text ? `<button type="button" class="btn btn-quiet btn-xs" data-st="clarify-restore">방금 보낸 내용 불러오기</button>` : ""}
+        <button type="button" class="btn btn-quiet btn-xs" data-st="clarify-dismiss">닫기</button>
+      </div>`;
+    box.hidden = false;
+  }
+
   function stOpenEmp(empId) {
     st.openJobId = "";
     st.openEmpId = empId;
+    if (empId === ST_CHIEF && st.chiefJustSent) {
+      st.chiefJustSent = false;
+      st.chiefDirect = false;
+      if (ui.drafts && ui.drafts[`emp:${ST_CHIEF}`]) {
+        delete ui.drafts[`emp:${ST_CHIEF}`];
+        uiSave();
+      }
+    }
     stRenderModal();
   }
 
@@ -6560,6 +6587,18 @@
       if (pop) pop.removeAttribute("open");
     } else if (act === "elvin-chat-refresh") {
       stLoadElvinChat(false);
+    } else if (act === "clarify-restore") {
+      const item = st.lastAutoClarify;
+      const box = document.getElementById("stReorderText");
+      if (item && item.text && box) {
+        box.value = item.text;
+        box.focus();
+      }
+      st.lastAutoClarify = null;
+      stRenderAutoClarifyBox(document.getElementById("stAutoClarify"));
+    } else if (act === "clarify-dismiss") {
+      st.lastAutoClarify = null;
+      stRenderAutoClarifyBox(document.getElementById("stAutoClarify"));
     } else if (act === "ack") {
       const id = t.dataset.job;
       const nextAcked = !st.acked.has(id);
@@ -6791,20 +6830,22 @@
     }
     const title = (text.split("\n")[0] || `첨부 파일 ${files.length}개 전달`).slice(0, 80);
     const fromJob = st.jobs.find((x) => x.id === st.openJobId);
+    const sentKey = stDraftKey();
+    const openEmpBeforeSend = st.openEmpId;
     const btn = form.querySelector('button[type="submit"]');
     const btnText = btn ? btn.textContent : "";
     const isAutoClassify = !isDirectChat && projectId === "__auto__";
     const clarifyBox = form.querySelector("#stAutoClarify");
     if (clarifyBox) {
       clarifyBox.hidden = true;
-      clarifyBox.textContent = "";
+      clarifyBox.innerHTML = "";
     }
     st.sending = true;
     if (btn) {
       btn.disabled = true;
       btn.textContent = files.length
         ? "파일 올리는 중..."
-        : (isDirectChat ? "생각 중..." : (isAutoClassify ? "프로젝트 분류 중..." : "보내는 중..."));
+        : (isDirectChat ? "생각 중..." : "전달 중...");
     }
     try {
       if (isDirectChat) {
@@ -6831,7 +6872,6 @@
           const box = form.querySelector("#stReorderText");
           if (box) box.value = "";
           stClearFiles();
-          const sentKey = stDraftKey();
           if (sentKey && ui.drafts[sentKey]) {
             delete ui.drafts[sentKey];
             uiSave();
@@ -6864,82 +6904,28 @@
         return;
       }
 
-      if (st.demo) {
-        const demoPid = projectId === "__auto__"
-          ? ((st.projects.find((p) => text.includes(p.name)) || st.projects[0] || {}).id || "")
-          : projectId;
-        stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", demoPid, title);
-        showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
-      } else if (isAutoClassify) {
-        const saved = [];
+      // 파일이 있으면 먼저 업로드(보통 0.2초 내외)한 뒤, 창은 즉시 비우고 닫아 다음 일을 바로 시킬 수 있게 한다.
+      const saved = [];
+      if (!st.demo && files.length) {
         for (const f of files) saved.push(await stUpload(f));
-        const attBlock = saved.length
-          ? [`[첨부 ${saved.length}개]`]
-              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
-              .join("\n")
-          : null;
-        const autoRes = await api("/api/v1/elvin/auto-dispatch", {
-          method: "POST",
-          body: JSON.stringify({
-            text,
-            origin: "pwa",
-            assign_to: assignTo || null,
-            attachments_block: attBlock,
-            autopilot: true,
-          }),
-        });
-        if (!autoRes || autoRes.status === "clarify") {
-          const msg = (autoRes && (autoRes.question_ko || autoRes.summary_ko))
-            || "어느 프로젝트에서 진행할지 프로젝트 이름을 함께 적어 주시거나 드롭다운에서 직접 골라 주세요.";
-          if (clarifyBox) {
-            clarifyBox.textContent = msg;
-            clarifyBox.hidden = false;
-          }
-          showToast("프로젝트를 한 번만 확인해 주세요.", true);
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = btnText || `${stName(ST_CHIEF)}에게 보내기`;
-          }
-          st.sending = false;
-          const box = form.querySelector("#stReorderText");
-          if (box) box.focus();
-          return;
-        }
-        showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 프로젝트별로 자동 분류해 맡겼습니다.`);
-        await stLoad();
-      } else {
-        // 파일을 먼저 올리고, 지시문에 주소와 PC 저장 위치를 적는다 (작업하는 AI가 그 위치의 파일을 읽을 수 있게).
-        const saved = [];
-        for (const f of files) saved.push(await stUpload(f));
-        const parts = [];
-        if (fromJob) parts.push(`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`);
-        if (text) parts.push(text);
-        if (saved.length) {
-          parts.push([`[첨부 ${saved.length}개]`]
-            .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
-            .join("\n"));
-        }
-        await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
-          method: "POST",
-          body: JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null }),
-        });
-        showToast(
-          assignTo === ST_CHIEF
-            ? `${stName(ST_CHIEF)}이 직접 작업하도록 맡겼습니다. '맡긴 일' 목록에 추가됐습니다.`
-            : assignTo
-              ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
-              : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일' 목록에 추가됐습니다.`
-        );
-        await stLoad();
+      }
+
+      // 입력칸·임시저장·첨부를 즉시 비워 다음에 다시 열 때 항상 새 대화창으로 뜨게 한다.
+      const box = form.querySelector("#stReorderText");
+      if (box) box.value = "";
+      stClearFiles();
+      if (sentKey && ui.drafts[sentKey]) delete ui.drafts[sentKey];
+      if (openEmpBeforeSend === ST_CHIEF && ui.drafts[`emp:${ST_CHIEF}`]) {
+        delete ui.drafts[`emp:${ST_CHIEF}`];
+      }
+      uiSave();
+      if (openEmpBeforeSend === ST_CHIEF) {
+        st.chiefJustSent = true;
+        st.lastAutoClarify = null;
       }
       if (fromJob && fromJob.status === "done") {
         st.acked.add(fromJob.id);
         stSaveAcked(fromJob.id, true);
-      }
-      const sentKey = stDraftKey();
-      if (sentKey && ui.drafts[sentKey]) {
-        delete ui.drafts[sentKey];
-        uiSave();
       }
       st.tab = "given";
       st.tabTouched = true;
@@ -6947,6 +6933,90 @@
       stCloseModal();
       stRefresh();
       stRenderPanel(true);
+
+      if (st.demo) {
+        const demoPid = projectId === "__auto__"
+          ? ((st.projects.find((p) => text.includes(p.name)) || st.projects[0] || {}).id || "")
+          : projectId;
+        stDemoDispatch(assignTo || (fromJob && fromJob.employeeId) || "", demoPid, title);
+        showToast("시연: 가상 지시를 보냈습니다. 대원이 출정합니다.");
+        return;
+      }
+
+      if (isAutoClassify) {
+        showToast("🚀 엘빈에게 바로 넘겼습니다! 뒤에서 프로젝트 분류 후 담당 직원에게 자동 배정합니다.");
+        const attBlock = saved.length
+          ? [`[첨부 ${saved.length}개]`]
+              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
+              .join("\n")
+          : null;
+        const payload = JSON.stringify({
+          text,
+          origin: "pwa",
+          assign_to: assignTo || null,
+          attachments_block: attBlock,
+          autopilot: true,
+        });
+        void (async () => {
+          try {
+            const autoRes = await api("/api/v1/elvin/auto-dispatch", {
+              method: "POST",
+              body: payload,
+              keepalive: payload.length < 55000,
+            });
+            if (!autoRes || autoRes.status === "clarify") {
+              const msg = (autoRes && (autoRes.question_ko || autoRes.summary_ko))
+                || "어느 프로젝트에서 진행할지 프로젝트 이름을 함께 적어 주시거나 드롭다운에서 직접 골라 주세요.";
+              st.lastAutoClarify = { text, question: msg };
+              showToast("⚠️ 프로젝트 확인 필요 — 엘빈을 눌러 안내를 확인해 주세요.", true);
+              if (st.openEmpId === ST_CHIEF && st.dom.modal && st.dom.modal.open) {
+                stRenderAutoClarifyBox(st.dom.modal.querySelector("#stAutoClarify"));
+              }
+              return;
+            }
+            showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 프로젝트별로 자동 분류해 맡겼습니다.`);
+            await stLoad();
+            stRefresh();
+            stRenderPanel(true);
+          } catch (bgErr) {
+            showToast(`자동 분류 실패: ${bgErr.message}`, true);
+          }
+        })();
+        return;
+      }
+
+      // 특정 프로젝트를 지정한 경우에도 창은 즉시 넘어가고 뒤에서 접수·갱신한다.
+      showToast(
+        assignTo === ST_CHIEF
+          ? `🚀 ${stName(ST_CHIEF)}에게 바로 넘겼습니다. 잠시 후 '맡긴 일'에 표시됩니다.`
+          : assignTo
+            ? `🚀 ${stName(assignTo)}에게 바로 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
+            : `🚀 ${stName(ST_CHIEF)}에게 바로 전달했습니다. 뒤에서 바로 착수합니다.`
+      );
+      const parts = [];
+      if (fromJob) parts.push(`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`);
+      if (text) parts.push(text);
+      if (saved.length) {
+        parts.push([`[첨부 ${saved.length}개]`]
+          .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
+          .join("\n"));
+      }
+      const taskPayload = JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null });
+      void (async () => {
+        try {
+          await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
+            method: "POST",
+            body: taskPayload,
+            keepalive: taskPayload.length < 55000,
+          });
+          await stLoad();
+          stRefresh();
+          stRenderPanel(true);
+        } catch (bgErr) {
+          showToast(`작업 전달 실패: ${bgErr.message}`, true);
+        }
+      })();
+      return;
     } catch (err) {
       st.elvinChatPending = null;
       if (isDirectChat) stRenderElvinChat(false);

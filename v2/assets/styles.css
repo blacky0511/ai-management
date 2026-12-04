@@ -4132,6 +4132,15 @@ button, input, select, textarea, dialog { font-family: inherit; }
   white-space: pre-wrap;
 }
 .st-clarify-box[hidden] { display: none; }
+.st-clarify-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.st-clarify-actions .btn-xs {
+  padding: 4px 10px;
+  font-size: 0.78rem;
+}
 @media (prefers-color-scheme: dark) {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-clarify-box {
     background: rgba(68, 52, 22, 0.88);
