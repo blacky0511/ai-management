@@ -6237,6 +6237,148 @@
     }
   }
 
+  // 대표님용 마크다운 보고서 렌더러 (XSS-safe: 먼저 esc 후 제한된 마크다운 문법만 변환)
+  function stMdInline(line) {
+    let s = esc(line);
+    s = s.replace(/`([^`]+)`/g, '<code class="st-md-ic">$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    return s;
+  }
+
+  function stMarkdownHtml(raw) {
+    const src = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!src) return `<p class="st-hint">보고 내용이 비어 있습니다.</p>`;
+    const lines = src.split("\n");
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trim = line.trim();
+      if (!trim) {
+        i += 1;
+        continue;
+      }
+      // 1) Fenced code block ```
+      if (trim.startsWith("```")) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        out.push(`<pre class="st-md-code"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+      // 2) Horizontal rule ---
+      if (/^[-*_]{3,}$/.test(trim)) {
+        out.push(`<hr class="st-md-hr">`);
+        i += 1;
+        continue;
+      }
+      // 3) Headings #, ##, ###
+      const hm = trim.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) {
+        const lvl = Math.min(4, hm[1].length);
+        out.push(`<h${lvl + 1} class="st-md-h st-md-h${lvl}">${stMdInline(hm[2])}</h${lvl + 1}>`);
+        i += 1;
+        continue;
+      }
+      // 4) Markdown table
+      if (
+        trim.includes("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())
+      ) {
+        const splitCells = (row) =>
+          row
+            .trim()
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => c.trim());
+        const headers = splitCells(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          bodyRows.push(splitCells(lines[i]));
+          i += 1;
+        }
+        const th = headers.map((h) => `<th>${stMdInline(h)}</th>`).join("");
+        const tb = bodyRows
+          .map((r) => `<tr>${headers.map((_, ci) => `<td>${stMdInline(r[ci] || "")}</td>`).join("")}</tr>`)
+          .join("");
+        out.push(`<div class="st-md-table-wrap"><table class="st-md-table"><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`);
+        continue;
+      }
+      // 5) Blockquote >
+      if (trim.startsWith(">")) {
+        const q = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          q.push(stMdInline(lines[i].trim().replace(/^>\s?/, "")));
+          i += 1;
+        }
+        out.push(`<blockquote class="st-md-quote">${q.join("<br>")}</blockquote>`);
+        continue;
+      }
+      // 6) Unordered list
+      if (/^[-*•]\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+          items.push(`<li>${stMdInline(lines[i].trim().replace(/^[-*•]\s+/, ""))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul class="st-md-ul">${items.join("")}</ul>`);
+        continue;
+      }
+      // 7) Ordered list
+      if (/^\d+\.\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(`<li>${stMdInline(lines[i].trim().replace(/^\d+\.\s+/, ""))}</li>`);
+          i += 1;
+        }
+        out.push(`<ol class="st-md-ol">${items.join("")}</ol>`);
+        continue;
+      }
+      // 8) Paragraph
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith("```") &&
+        !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+        !/^[-*_]{3,}$/.test(lines[i].trim()) &&
+        !lines[i].trim().startsWith(">") &&
+        !/^[-*•]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim())
+      ) {
+        para.push(stMdInline(lines[i].trim()));
+        i += 1;
+      }
+      out.push(`<p class="st-md-p">${para.join("<br>")}</p>`);
+    }
+    return out.join("");
+  }
+
+  function stBuildLegacyConsultMd(fin) {
+    if (!fin || typeof fin !== "object") return "";
+    const pkt = fin.packet || fin;
+    const parts = [];
+    if (pkt.short_rationale) {
+      parts.push(`### 쉬운 요약\n${String(pkt.short_rationale).trim()}`);
+    }
+    const inc = (pkt.scope && Array.isArray(pkt.scope.include) ? pkt.scope.include : pkt.proposed_scope) || [];
+    if (inc.length) {
+      parts.push(`### 핵심 항목 · 체크리스트\n${inc.map((s, idx) => `${idx + 1}. ${String(s).trim()}`).join("\n")}`);
+    }
+    const risks = Array.isArray(pkt.risks) ? pkt.risks : [];
+    if (risks.length) {
+      parts.push(`### 주의할 점\n${risks.map((r) => `- ${String((r && r.statement) || r).trim()}`).join("\n")}`);
+    }
+    return parts.join("\n\n");
+  }
+
   function stRenderModal() {
     const m = st.dom.modal;
     if (!m) return;
@@ -6320,14 +6462,40 @@
       <p class="st-lead st-lead-${kind}" id="stModalLead">${esc(stLeadText(j, null))}</p>
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
       <div id="stModalExtra">${j.demo ? "" : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
-    m.innerHTML = `
-      <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
-        <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
-          <p>${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일</p></div>
-        ${emp ? stAiForm(emp) : ""}
-        ${closeBtn}
-      </header>
-      <div class="st-modal-body">
+    const isConsultCard = Boolean(j.consultCompleted && !j.runId);
+    const consultQuickChips = [
+      ["이 계획 1단계 바로 진행해 줘", "방금 정리해 준 계획의 1단계부터 실제 코드 구현을 진행해 줘."],
+      ["계획 전체 구현해 줘", "방금 정리해 준 계획 전체를 실제 코드로 구현해 줘."],
+      ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
+    ]
+      .map(([lbl, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(lbl)}</button>`)
+      .join("");
+    const modalBodyHtml = isConsultCard
+      ? `
+        ${sec(
+          1,
+          `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
+          "읽기 전용 확인 · 파일 수정 없음",
+          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(j.consultReport || "보고 내용을 불러오는 중입니다...")}</div>`
+        )}
+        ${sec(
+          2,
+          "이어서 말하기 · 바로 실행",
+          "Enter 전송 · Shift+Enter 줄바꿈",
+          `<div class="st-quick-chips st-consult-chips">${consultQuickChips}</div>${stOpinionForm({
+            projectId: j.projectId,
+            pickProject: false,
+            label: "이어서 말하기",
+            placeholder: "더 궁금한 점을 물어보시거나, \"이대로 1단계 진행해 줘\"라고 적고 Enter를 누르세요.",
+            submit: `${stName(ST_CHIEF)}에게 보내기`,
+          })}`
+        )}
+        ${stFold(
+          "내가 보낸 질문 원문 · 세부 기록 보기",
+          `${stDescHtml(j.description, { collapsible: false, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`}<div id="stModalExtra"></div><div id="stModalCouncil"></div>`
+        )}
+      `
+      : `
         ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
         ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
         ${sec(3, "귀환 보고", "핵심 요약", did)}
@@ -6339,6 +6507,16 @@
           placeholder: "엘빈의 지휘와 귀환 보고를 확인한 뒤, 다음 작전 방향이나 수정 지시를 적어 주세요.",
           submit: `${stName(ST_CHIEF)}에게 보내기`,
         }))}
+      `;
+    m.innerHTML = `
+      <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
+        <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
+          <p>${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일</p></div>
+        ${emp ? stAiForm(emp) : ""}
+        ${closeBtn}
+      </header>
+      <div class="st-modal-body">
+        ${modalBodyHtml}
       </div>
       <footer class="st-modal-foot">
         ${stAutoActions(j)}
@@ -6447,6 +6625,19 @@
       councilView = { note: "불러오기 실패", html: `<p class="st-hint st-stuck">원탁 회의 기록을 불러오지 못했습니다: ${esc(err.message)}</p>` };
     }
     if (st.openJobId !== j.id) return;
+    const consultBody = document.getElementById("stModalConsultBody");
+    if (consultBody && j.consultCompleted) {
+      const cur = String(j.consultReport || "").trim();
+      const isOldPlaceholder =
+        !cur || cur.startsWith("원탁 회의가 요청하신 기획·체크리스트 내용을 정리했습니다");
+      if (isOldPlaceholder && x.fin) {
+        const legacyMd = stBuildLegacyConsultMd(x.fin);
+        if (legacyMd) {
+          j.consultReport = legacyMd;
+          consultBody.innerHTML = stMarkdownHtml(legacyMd);
+        }
+      }
+    }
     const councilHost = document.getElementById("stModalCouncil");
     if (councilHost && councilView) councilHost.innerHTML = councilView.html;
     const councilNote = document.getElementById("stModalCouncilNote");

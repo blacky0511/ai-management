@@ -635,6 +635,9 @@ pub fn redact_secrets_in_text(raw: &str) -> Option<String> {
         "V2_INFERHUB_API_KEY",
         "INFERHUB_API_KEY",
         "DSH_INFERHUB_API_KEY",
+        "V2_GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
     ] {
         if let Ok(secret) = std::env::var(secret_env) {
             let secret = secret.trim();
@@ -661,6 +664,52 @@ pub fn redact_secrets_in_text(raw: &str) -> Option<String> {
     } else {
         Some(collapsed)
     }
+}
+
+/// Redacts secrets from multi-line Markdown/text content while preserving line breaks,
+/// indentation, and full length (no 200-character clip, no `" | "` flattening).
+pub fn redact_secrets_preserving_newlines(raw: &str) -> String {
+    let stripped = strip_leaked_tool_markup(raw);
+    let mut sanitized = redact_private_key_blocks(&stripped);
+    for secret_env in [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "V2_INFERHUB_API_KEY",
+        "INFERHUB_API_KEY",
+        "DSH_INFERHUB_API_KEY",
+        "V2_GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
+        if let Ok(secret) = std::env::var(secret_env) {
+            let secret = secret.trim();
+            if !secret.is_empty() {
+                sanitized = sanitized.replace(secret, "[REDACTED]");
+            }
+        }
+    }
+
+    let mut out_lines = Vec::new();
+    for line in sanitized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        if is_reasoning_json_line(trimmed) {
+            continue;
+        }
+        let mut s = redact_header_values(line, "authorization");
+        s = redact_header_values(&s, "cookie");
+        s = redact_header_values(&s, "set-cookie");
+        s = redact_bearer_tokens(&s);
+        s = redact_key_value_secrets(&s);
+        s = redact_named_secret_assignments(&s);
+        s = redact_embedded_secret_prefixes(&s);
+        s = redact_url_credentials(&s);
+        out_lines.push(s);
+    }
+    out_lines.join("\n").trim().to_string()
 }
 
 fn is_reasoning_json_line(line: &str) -> bool {
@@ -859,6 +908,7 @@ fn redact_secret_prefixes(input: &str) -> String {
             let looks_secret = (trimmed.starts_with("sk-") && trimmed.len() > 8)
                 || (trimmed.starts_with("ghp_") && trimmed.len() > 8)
                 || (trimmed.starts_with("xoxb-") && trimmed.len() > 8)
+                || (trimmed.starts_with("AQ.") && trimmed.len() > 14)
                 || (trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2);
             if looks_secret {
                 "[REDACTED]".to_string()
@@ -961,7 +1011,7 @@ fn redact_named_secret_assignments(input: &str) -> String {
 /// Masks a token that starts with a known credential prefix wherever a word can start, not only
 /// after whitespace: inside backticks, after `=` or `:`, in a URL query.
 fn redact_embedded_secret_prefixes(input: &str) -> String {
-    const PREFIXES: [&str; 9] = [
+    const PREFIXES: [&str; 10] = [
         "sk-",
         "ghp_",
         "ghs_",
@@ -971,6 +1021,7 @@ fn redact_embedded_secret_prefixes(input: &str) -> String {
         "xoxp-",
         "AKIA",
         "AIza",
+        "AQ.",
     ];
     let is_token_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
     let mut output = String::with_capacity(input.len());
@@ -984,11 +1035,12 @@ fn redact_embedded_secret_prefixes(input: &str) -> String {
             None
         };
         if let Some(prefix) = matched {
-            let token_len: usize = rest
+            let tail_len: usize = rest[prefix.len()..]
                 .chars()
                 .take_while(|ch| is_token_char(*ch))
                 .map(char::len_utf8)
                 .sum();
+            let token_len = prefix.len() + tail_len;
             let token = &rest[..token_len];
             // A real key is long and carries digits; `sk-learn` and `AKIA` alone are words.
             if token_len >= prefix.len() + 12 && token.chars().any(|ch| ch.is_ascii_digit()) {
@@ -2157,5 +2209,19 @@ mod tests {
         assert_eq!(with_think.status, ModelResponseStatus::Succeeded);
         assert_eq!(with_think.text, "{\"decision\":\"proceed\"}");
         assert!(with_think.structured_json.is_some());
+    }
+
+    #[test]
+    fn redact_secrets_preserving_newlines_keeps_long_markdown_and_masks_aq_keys() {
+        let fake_aq = "AQ.FakeSample1234567890_abcDEF-987654";
+        let md = format!(
+            "## 1. 쉬운 비유\n{}\n\n- 키 예시: `{fake_aq}`\n- 정상 텍스트 유지",
+            "가나다라마바사아자차카타파하 ".repeat(30)
+        );
+        let cleaned = redact_secrets_preserving_newlines(&md);
+        assert!(cleaned.len() > 300, "should not clip at 200 chars");
+        assert!(cleaned.contains("## 1. 쉬운 비유\n"));
+        assert!(cleaned.contains("\n\n- 키 예시: `[REDACTED]`\n- 정상 텍스트 유지"));
+        assert!(!cleaned.contains("FakeSample1234567890"));
     }
 }

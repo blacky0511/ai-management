@@ -85,6 +85,14 @@ if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_COUNCIL_TIMEOUT_SECONDS)) {
   $env:V2_COUNCIL_TIMEOUT_SECONDS = "300"
 }
+# Switch to another provider only when remaining quota is actually 0% (not while 1-5% remains).
+if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
+  $env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT = "0"
+}
+# Keep running Codex (GPT) even when subscription remaining quota hits 0%, since overage credits are available.
+if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
+  $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
+}
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler
 $extraPaths = @(
@@ -174,6 +182,12 @@ public static class V2WinCred {
     $sessSecret = [V2WinCred]::ReadGeneric("ScoutOffice/V2SessionSecret")
     if (-not [string]::IsNullOrWhiteSpace($sessSecret)) {
       $env:V2_SESSION_SECRET = $sessSecret.Trim()
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($env:V2_GEMINI_API_KEY)) {
+    $gemKey = [V2WinCred]::ReadGeneric("ScoutOffice/Gemini/ApiKey")
+    if (-not [string]::IsNullOrWhiteSpace($gemKey)) {
+      $env:V2_GEMINI_API_KEY = $gemKey.Trim()
     }
   }
   if ([string]::IsNullOrWhiteSpace($env:V2_CLOUDFLARE_TUNNEL_TOKEN)) {

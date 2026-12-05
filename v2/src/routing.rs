@@ -20,8 +20,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-pub const DEFAULT_QUOTA_MIN_REMAINING_PCT: i64 = 5;
+pub const DEFAULT_QUOTA_MIN_REMAINING_PCT: i64 = 0;
 pub const QUOTA_COOLDOWN_SECONDS: i64 = 15 * 60;
+const GEMINI_API_KEY_COOLDOWN_KEY: &str = "gemini-api-key";
 
 pub const DESIGN_PROVIDER: &str = "openai-codex";
 pub const DESIGN_MODEL: &str = "gpt-6.2-astra";
@@ -144,6 +145,26 @@ pub fn is_provider_in_cooldown(provider_id: &str, now: i64) -> bool {
         .unwrap_or(false)
 }
 
+pub fn mark_gemini_api_key_quota_exhausted(reason: &str) {
+    let until = now_seconds() + QUOTA_COOLDOWN_SECONDS;
+    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        GEMINI_API_KEY_COOLDOWN_KEY.to_string(),
+        CooldownEntry {
+            until_unix: until,
+            reason: reason.chars().take(200).collect(),
+        },
+    );
+}
+
+pub fn is_gemini_api_key_in_cooldown(now: i64) -> bool {
+    let guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(GEMINI_API_KEY_COOLDOWN_KEY)
+        .map(|entry| entry.until_unix > now)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 pub fn clear_all_cooldowns_for_test() {
     let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -158,6 +179,19 @@ pub fn quota_min_remaining_pct() -> i64 {
         .unwrap_or(DEFAULT_QUOTA_MIN_REMAINING_PCT)
 }
 
+/// When enabled (default `true`), Codex (`openai-codex`) continues executing using paid/overage
+/// credits even when subscription remaining quota reports `0%`, and only falls back if Codex
+/// actually fails at runtime with a hard quota/credit error.
+pub fn codex_keep_running_with_credits() -> bool {
+    match std::env::var("V2_CODEX_KEEP_RUNNING_WITH_CREDITS") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
 /// Detects clear quota / rate-limit / credit exhaustion errors so runtime fallback triggers
 /// ONLY for real quota walls (never for ordinary code/syntax/test failures).
 pub fn is_quota_error(message: &str) -> bool {
@@ -170,6 +204,7 @@ pub fn is_quota_error(message: &str) -> bool {
         "too many requests",
         "quota exceeded",
         "quota exhausted",
+        "resource_exhausted",
         "insufficient_quota",
         "usage limit",
         "weekly limit",
@@ -565,6 +600,7 @@ fn is_provider_exhausted(
 /// Picks the best available cross-provider fallback candidate when the primary provider is
 /// exhausted (pre-dispatch quota check or runtime 429 error). Never picks a model from the
 /// same billing pool as `failed_provider`.
+#[allow(dead_code)]
 pub fn pick_cross_provider_fallback(
     failed_provider: &str,
     desired_effort: &str,
@@ -573,6 +609,29 @@ pub fn pick_cross_provider_fallback(
     min_remaining_pct: i64,
     now: i64,
     exclude_families: &[&str],
+) -> Option<(String, String, String)> {
+    pick_cross_provider_fallback_with_options(
+        failed_provider,
+        desired_effort,
+        design_tier,
+        quota,
+        min_remaining_pct,
+        now,
+        exclude_families,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_cross_provider_fallback_with_options(
+    failed_provider: &str,
+    desired_effort: &str,
+    design_tier: DesignTier,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+    exclude_families: &[&str],
+    codex_keep_running_with_credits: bool,
 ) -> Option<(String, String, String)> {
     let failed_fam = normalize_provider_family(failed_provider);
     let is_design = design_tier.is_design_override();
@@ -609,7 +668,12 @@ pub fn pick_cross_provider_fallback(
         if prov == failed_fam || exclude_families.contains(&prov) {
             continue;
         }
-        if is_provider_exhausted(prov, quota, min_remaining_pct, now).is_some() {
+        let allow_codex_credits = prov == "openai-codex"
+            && codex_keep_running_with_credits
+            && !is_provider_in_cooldown("openai-codex", now);
+        if !allow_codex_credits
+            && is_provider_exhausted(prov, quota, min_remaining_pct, now).is_some()
+        {
             continue;
         }
         // Sort score: highest known remaining % first; unknown defaults to 50% so healthy
@@ -658,8 +722,8 @@ fn desired_effort_static(eff: &str) -> &'static str {
     }
 }
 
-/// Pure, unit-testable worker route resolver.
-#[allow(clippy::too_many_arguments)]
+/// Pure, unit-testable worker route resolver (without Gemini API key backup).
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn resolve_worker_route_pure(
     base_provider: &str,
     base_model: &str,
@@ -671,6 +735,43 @@ pub fn resolve_worker_route_pure(
     quota: &ProviderRemainingQuota,
     min_remaining_pct: i64,
     now: i64,
+) -> ResolvedWorkerRoute {
+    resolve_worker_route_with_options(
+        base_provider,
+        base_model,
+        base_effort,
+        title,
+        description,
+        target_files,
+        prior_failures,
+        quota,
+        min_remaining_pct,
+        now,
+        false,
+        false,
+    )
+}
+
+/// Pure worker route resolver with explicit backup/credit flags.
+/// - When `gemini_api_key_available` is true and Gemini subscription quota is exhausted (and the
+///   Gemini API key itself is not in cooldown), Gemini stays on its exact assigned model/effort.
+/// - When `codex_keep_running_with_credits` is true and Codex subscription quota is exhausted
+///   (and Codex is not in runtime cooldown), Codex stays on its exact assigned model/effort using
+///   paid/overage credits.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_worker_route_with_options(
+    base_provider: &str,
+    base_model: &str,
+    base_effort: &str,
+    title: &str,
+    description: &str,
+    target_files: &[String],
+    prior_failures: usize,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+    gemini_api_key_available: bool,
+    codex_keep_running_with_credits: bool,
 ) -> ResolvedWorkerRoute {
     let design_tier = classify_design_work(title, description, target_files);
     let mut provider = base_provider.trim().to_string();
@@ -736,26 +837,43 @@ pub fn resolve_worker_route_pure(
         if let Some(exhaust_reason) =
             is_provider_exhausted(&provider, quota, min_remaining_pct, now)
         {
-            let prev = provider.clone();
-            if let Some((fb_prov, fb_model, fb_eff)) = pick_cross_provider_fallback(
-                &provider,
-                &effort,
-                design_tier,
-                quota,
-                min_remaining_pct,
-                now,
-                &[],
-            ) {
-                quota_fallback_from = Some(prev);
-                provider = fb_prov;
-                model = fb_model;
-                effort = fb_eff;
+            if normalize_provider_family(&provider) == "gemini-cli"
+                && gemini_api_key_available
+                && !is_gemini_api_key_in_cooldown(now)
+            {
                 reasons_ko.push(format!(
-                    "{exhaust_reason} → {} {} ({}) 자동 전환",
-                    provider_label_ko(&provider),
-                    model,
-                    effort_label_ko(&effort)
+                    "{exhaust_reason} → 동일 모델({model}) 제미나이 API 키 자동 전환"
                 ));
+            } else if normalize_provider_family(&provider) == "openai-codex"
+                && codex_keep_running_with_credits
+                && !is_provider_in_cooldown("openai-codex", now)
+            {
+                reasons_ko.push(format!(
+                    "{exhaust_reason} → 코덱스 보유 크레딧으로 계속 실행"
+                ));
+            } else {
+                let prev = provider.clone();
+                if let Some((fb_prov, fb_model, fb_eff)) = pick_cross_provider_fallback_with_options(
+                    &provider,
+                    &effort,
+                    design_tier,
+                    quota,
+                    min_remaining_pct,
+                    now,
+                    &[],
+                    codex_keep_running_with_credits,
+                ) {
+                    quota_fallback_from = Some(prev);
+                    provider = fb_prov;
+                    model = fb_model;
+                    effort = fb_eff;
+                    reasons_ko.push(format!(
+                        "{exhaust_reason} → {} {} ({}) 자동 전환",
+                        provider_label_ko(&provider),
+                        model,
+                        effort_label_ko(&effort)
+                    ));
+                }
             }
         }
     }
@@ -876,7 +994,10 @@ pub fn resolve_worker_route_from_ledger(
     } else {
         cached_remaining_percents(&LimitSources::from_env(), now)
     };
-    resolve_worker_route_pure(
+    let gemini_api_key_available =
+        !cfg!(test) && crate::providers::cli_agents::has_gemini_api_key_in_env();
+    let codex_credits = !cfg!(test) && codex_keep_running_with_credits();
+    resolve_worker_route_with_options(
         &base_provider,
         &base_model,
         &base_effort,
@@ -887,6 +1008,8 @@ pub fn resolve_worker_route_from_ledger(
         &quota,
         quota_min_remaining_pct(),
         now,
+        gemini_api_key_available,
+        codex_credits,
     )
 }
 
@@ -900,7 +1023,7 @@ pub fn resolve_runtime_quota_fallback(
     mark_provider_quota_exhausted(failed_provider, error_message);
     let now = now_seconds();
     let quota = cached_remaining_percents(&LimitSources::from_env(), now);
-    let (prov, model, eff) = pick_cross_provider_fallback(
+    let (prov, model, eff) = pick_cross_provider_fallback_with_options(
         failed_provider,
         desired_effort,
         design_tier,
@@ -908,6 +1031,7 @@ pub fn resolve_runtime_quota_fallback(
         quota_min_remaining_pct(),
         now,
         &[],
+        !cfg!(test) && codex_keep_running_with_credits(),
     )?;
     let note = format!(
         "{} 한도 오류 감지 → {} {} ({}) 자동 롤백",
@@ -1170,5 +1294,179 @@ mod tests {
             "cargo test failed: assertion left != right"
         ));
         assert!(!is_quota_error("timeout after 900s"));
+    }
+
+    #[test]
+    fn zero_threshold_keeps_primary_while_quota_remains_and_switches_at_zero() {
+        clear_all_cooldowns_for_test();
+        let q_one_pct = ProviderRemainingQuota {
+            claude: Some(70),
+            gemini: Some(40),
+            codex: Some(1),
+        };
+        let keep = resolve_worker_route_pure(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "백엔드 정산 로직 수정",
+            "배치 처리 수정",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &q_one_pct,
+            0,
+            1_000,
+        );
+        assert_eq!(keep.provider_id, "openai-codex");
+        assert_eq!(keep.model_id, "gpt-6.2-sol");
+        assert_eq!(keep.quota_fallback_from, None);
+
+        let q_zero = ProviderRemainingQuota {
+            claude: Some(70),
+            gemini: Some(40),
+            codex: Some(0),
+        };
+        let switched = resolve_worker_route_pure(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "백엔드 정산 로직 수정",
+            "배치 처리 수정",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &q_zero,
+            0,
+            1_000,
+        );
+        assert_eq!(switched.provider_id, "claude-cli");
+        assert_eq!(
+            switched.quota_fallback_from.as_deref(),
+            Some("openai-codex")
+        );
+    }
+
+    #[test]
+    fn gemini_api_key_keeps_same_model_when_subscription_is_zero() {
+        clear_all_cooldowns_for_test();
+        let q_gemini_zero = ProviderRemainingQuota {
+            claude: Some(80),
+            gemini: Some(0),
+            codex: Some(90),
+        };
+        let kept = resolve_worker_route_with_options(
+            "gemini-cli",
+            "gemini-4-carbon",
+            "high",
+            "배치 스케줄러 점검",
+            "백엔드 상태 확인",
+            &["v2/src/autopilot.rs".to_string()],
+            0,
+            &q_gemini_zero,
+            0,
+            1_000,
+            true,
+            false,
+        );
+        assert_eq!(kept.provider_id, "gemini-cli");
+        assert_eq!(kept.model_id, "gemini-4-carbon");
+        assert_eq!(kept.effort, "high");
+        assert_eq!(kept.quota_fallback_from, None);
+        assert!(kept
+            .reasons_ko
+            .iter()
+            .any(|r| r.contains("제미나이 API 키")));
+
+        // Once the Gemini API key itself is in cooldown, fall back to another provider.
+        mark_gemini_api_key_quota_exhausted("429 quota exceeded on gemini api");
+        let after_api_exhausted = resolve_worker_route_with_options(
+            "gemini-cli",
+            "gemini-4-carbon",
+            "high",
+            "배치 스케줄러 점검",
+            "백엔드 상태 확인",
+            &["v2/src/autopilot.rs".to_string()],
+            0,
+            &q_gemini_zero,
+            0,
+            now_seconds(),
+            true,
+            false,
+        );
+        assert_eq!(after_api_exhausted.provider_id, "openai-codex");
+        assert_eq!(
+            after_api_exhausted.quota_fallback_from.as_deref(),
+            Some("gemini-cli")
+        );
+        clear_all_cooldowns_for_test();
+    }
+
+    #[test]
+    fn codex_with_credits_keeps_running_at_zero_quota_until_runtime_cooldown() {
+        clear_all_cooldowns_for_test();
+        let q_codex_zero = ProviderRemainingQuota {
+            claude: Some(90),
+            gemini: Some(80),
+            codex: Some(0),
+        };
+        let kept = resolve_worker_route_with_options(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "정산 배치 오류 수정",
+            "백엔드 정산 로직 수정",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &q_codex_zero,
+            0,
+            1_000,
+            false,
+            true,
+        );
+        assert_eq!(kept.provider_id, "openai-codex");
+        assert_eq!(kept.model_id, "gpt-6.2-sol");
+        assert_eq!(kept.effort, "high");
+        assert_eq!(kept.quota_fallback_from, None);
+        assert!(kept.reasons_ko.iter().any(|r| r.contains("크레딧")));
+
+        // Design override (Astra) also stays on Codex when subscription is 0%.
+        let kept_design = resolve_worker_route_with_options(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "모달 레이아웃 디자인 개선",
+            "CSS 정리",
+            &["v2/assets/styles.css".to_string()],
+            0,
+            &q_codex_zero,
+            0,
+            1_000,
+            false,
+            true,
+        );
+        assert_eq!(kept_design.provider_id, "openai-codex");
+        assert_eq!(kept_design.model_id, "gpt-6.2-astra");
+        assert_eq!(kept_design.quota_fallback_from, None);
+
+        // If Codex actually fails at runtime (e.g. credits genuinely out), cooldown switches safely.
+        mark_provider_quota_exhausted("openai-codex", "out of credits");
+        let after_runtime_fail = resolve_worker_route_with_options(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "정산 배치 오류 수정",
+            "백엔드 정산 로직 수정",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &q_codex_zero,
+            0,
+            now_seconds(),
+            false,
+            true,
+        );
+        assert_eq!(after_runtime_fail.provider_id, "claude-cli");
+        assert_eq!(
+            after_runtime_fail.quota_fallback_from.as_deref(),
+            Some("openai-codex")
+        );
+        clear_all_cooldowns_for_test();
     }
 }

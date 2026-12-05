@@ -20,11 +20,15 @@
 //! are automatically resumed (up to `MAX_AUTO_RESUME_ATTEMPTS` = 2 times) unless disabled via
 //! `V2_AUTOPILOT_AUTO_RESUME=off`.
 
-use crate::core::{append_event, EmployeeRecord, Ledger, RunRecord, TaskInput};
+use crate::core::{append_event, hash_text, EmployeeRecord, Ledger, RunRecord, TaskInput};
 use crate::council::{run_dynamic_live_council, CouncilDecision};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
-use crate::providers::resolve_provider_with_effort;
+use crate::providers::cli_agents::READ_ONLY_REPO_DIR_METADATA_KEY;
+use crate::providers::{
+    redact_secrets_preserving_newlines, resolve_provider_with_effort, strip_leaked_tool_markup,
+    ExecutionMode, ModelRequest, ModelResponseStatus,
+};
 use crate::worker::{execute_single_worker_run, ProviderWorkerExecutor, WorkerRunRequest};
 use rusqlite::params;
 use serde::Serialize;
@@ -117,6 +121,13 @@ pub trait AutopilotSteps {
         _task_id: &str,
         _job: &AutopilotJob,
     ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+    /// Consult / plan / checklist mode (`plan_only`): runs Elvin directly with read-only
+    /// repository inspection tools and returns a plain-Korean CEO report in Markdown.
+    /// Returns `Ok(None)` in unit tests that do not override this step so they fall through
+    /// to the council fixture.
+    fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
@@ -284,6 +295,104 @@ impl AutopilotSteps for LiveSteps {
             return Ok(None);
         }
         check_task_preflight(ledger, task_id, job.assign_to.as_deref())
+    }
+
+    fn consult(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
+        let task = ledger
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let project = ledger
+            .get_project(&task.project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+        let goal = ledger.get_active_goal(&project.id).ok();
+        let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
+        let elvin_emp = ledger.get_employee("elvin")?.ok_or_else(|| {
+            CoreError::InvalidState("elvin employee record is missing".to_string())
+        })?;
+        let adapter = resolve_provider_with_effort(
+            &elvin_emp.default_provider,
+            &elvin_emp.default_model_id,
+            Some(&elvin_emp.default_reasoning_effort),
+        )
+        .map_err(CoreError::InvalidState)?;
+
+        let system_prompt = "\
+당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.\n\
+\n\
+## 반드시 지켜야 할 작성 규칙 (초등학생 5학년 눈높이 + 비유 필수)\n\
+1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), 토큰·비밀번호가 든 파일은 절대 열지도, 출력하지도 마세요.\n\
+2. **맨 위 `### 쉬운 비유로 먼저 이해하기` (3~5줄)**: 개발 용어를 최소화하고, 가게·주방·일상 비유로 핵심 결론을 3~5줄 안에 먼저 설명하세요.\n\
+3. **개발 용어 = 반드시 `개발용어 (일상 비유)` 세트**: 처음 나오는 개발 용어나 영어 약어마다 바로 옆에 초등학생 5학년도 이해할 비유를 괄호로 붙이세요.\n\
+4. **짧은 문단 + 뛰어난 가독성**: 한 문단은 3줄 이하로 쓰고, 소제목(`###`), 번호 매긴 단계(`1. 2. 3.`), 불릿(`-`), 마크다운 표(`| 항목 | 설명 |`), 실제 실행 명령 코드블록(```)을 적극 활용해 1초 만에 읽히게 정리하세요.\n\
+5. **체크리스트·계획·질문에는 알맹이 바로 제공**:\n\
+   - 체크리스트/테스트 순서를 물으면: 실제 파일 경로·실행 명령·확인 기준까지 빠짐없이 번호 매겨 바로 써 주세요.\n\
+   - 선택이 필요하면: **추천 결론 1줄 → 5초 비교표(장점 / 단점 / 추천)** 순서로 보여 주세요.\n\
+   - 맨 마지막에 `### 지금 바로 하실 일` 섹션으로 대표님이 다음에 할 행동 1~3가지를 깔끔하게 적어 주세요.\n\
+6. **절대 금지**: JSON 심사표(`{\"decision\":...}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문만 출력하세요.";
+
+        let clean_desc = task
+            .description
+            .trim()
+            .strip_prefix("[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고, 대표님 눈높이의 쉬운 한국어로 질문 답변·체크리스트·단계별 실행 계획·위험 요소를 정리해 보고하세요]")
+            .map(str::trim)
+            .unwrap_or(task.description.trim());
+
+        let mut user_parts = vec![
+            format!("프로젝트: {} (id: {})", project.name, project.id),
+            format!("프로젝트 폴더: {}", project.repository_root),
+        ];
+        if let Some(g) = goal {
+            if !g.objective.trim().is_empty() {
+                user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
+            }
+        }
+        if let Some(gd) = guide {
+            let clipped: String = gd.guide_text.chars().take(2000).collect();
+            if !clipped.trim().is_empty() {
+                user_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
+            }
+        }
+        user_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
+        user_parts.push(format!("[대표님 요청 내용]\n{clean_desc}"));
+        let user_prompt = user_parts.join("\n\n");
+
+        let timeout_seconds = std::env::var("V2_COUNCIL_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 60)
+            .unwrap_or(300);
+
+        let req = ModelRequest {
+            provider_id: elvin_emp.default_provider.clone(),
+            model_id: elvin_emp.default_model_id.clone(),
+            system_prompt: system_prompt.to_string(),
+            user_prompt,
+            frozen_packet_hash: hash_text(&format!("elvin-consult|{}|{}", task.id, task.title)),
+            timeout_seconds,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "actor": "elvin",
+                "channel": "consult_report",
+                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                "reasoning_effort": elvin_emp.default_reasoning_effort,
+            }),
+        };
+
+        let resp = adapter.complete(&req);
+        if resp.status != ModelResponseStatus::Succeeded {
+            let err_msg = resp
+                .error_message
+                .unwrap_or_else(|| format!("엘빈 응답 실패 ({:?})", resp.status));
+            return Err(CoreError::InvalidState(err_msg));
+        }
+        let cleaned = strip_leaked_tool_markup(&resp.text);
+        let safe = redact_secrets_preserving_newlines(cleaned.trim());
+        if safe.is_empty() {
+            return Err(CoreError::InvalidState(
+                "엘빈이 빈 응답을 반환했습니다.".to_string(),
+            ));
+        }
+        Ok(Some(safe))
     }
 
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
@@ -528,15 +637,85 @@ pub fn run_job(
                     "proceed": true
                 }),
             )?;
-        } else {
-            on_stage("council", if job.plan_only { Some("elvin") } else { None });
+        } else if job.plan_only {
+            on_stage("council", Some("elvin"));
             record(
                 ledger,
                 task_id,
                 project_id,
                 None,
                 EVENT_COUNCIL_STARTED,
-                json!({ "plan_only": job.plan_only }),
+                json!({ "plan_only": true }),
+            )?;
+            let consult_opt = match steps.consult(ledger, task_id) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    if is_task_cancelled(task_id) {
+                        return Ok(EVENT_STOPPED);
+                    }
+                    return stop(ledger, task_id, project_id, "council", err.to_string());
+                }
+            };
+            if is_task_cancelled(task_id) {
+                return Ok(EVENT_STOPPED);
+            }
+            let (session_id, decision, report_ko) = if let Some(report) = consult_opt {
+                (None, "consult".to_string(), report)
+            } else {
+                let step = match steps.council(ledger, task_id) {
+                    Ok(step) => step,
+                    Err(err) => {
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                    }
+                };
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                let report = extract_consult_report_ko(ledger, task_id);
+                (step.session_id, step.decision, report)
+            };
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_FINISHED,
+                json!({
+                    "session_id": session_id,
+                    "decision": decision,
+                    "proceed": true,
+                    "plan_only": true
+                }),
+            )?;
+            let _ = ledger.complete_consult_task(task_id, &report_ko)?;
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_FINISHED,
+                json!({
+                    "employee_id": "elvin",
+                    "final_state": "consult_completed",
+                    "plan_only": true,
+                    "session_id": session_id,
+                    "decision": decision,
+                    "report_ko": report_ko
+                }),
+            )?;
+            return Ok(EVENT_FINISHED);
+        } else {
+            on_stage("council", None);
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_STARTED,
+                json!({ "plan_only": false }),
             )?;
             let step = match steps.council(ledger, task_id) {
                 Ok(step) => step,
@@ -560,29 +739,9 @@ pub fn run_job(
                     "session_id": step.session_id,
                     "decision": step.decision,
                     "proceed": step.proceed,
-                    "plan_only": job.plan_only
+                    "plan_only": false
                 }),
             )?;
-            if job.plan_only {
-                let report_ko = extract_consult_report_ko(ledger, task_id);
-                let _ = ledger.complete_consult_task(task_id, &report_ko)?;
-                record(
-                    ledger,
-                    task_id,
-                    project_id,
-                    None,
-                    EVENT_FINISHED,
-                    json!({
-                        "employee_id": "elvin",
-                        "final_state": "consult_completed",
-                        "plan_only": true,
-                        "session_id": step.session_id,
-                        "decision": step.decision,
-                        "report_ko": report_ko
-                    }),
-                )?;
-                return Ok(EVENT_FINISHED);
-            }
             if !step.proceed {
                 let reason = step
                     .reason
@@ -1232,31 +1391,54 @@ fn extract_consult_report_ko(ledger: &Ledger, task_id: &str) -> String {
     if let Some(s) = session {
         if let Some(raw) = s.final_decision_json.as_deref() {
             if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                let rationale = v
+                let pkt = v.get("packet").unwrap_or(&v);
+                let rationale = pkt
                     .get("short_rationale")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("");
-                let scope: Vec<String> = v
+                let scope_arr = pkt
                     .get("proposed_scope")
                     .and_then(Value::as_array)
+                    .or_else(|| {
+                        pkt.get("scope")
+                            .and_then(|sc| sc.get("include"))
+                            .and_then(Value::as_array)
+                    });
+                let scope: Vec<String> = scope_arr
                     .map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .take(6)
+                            .take(10)
+                            .map(|s| format!("- {s}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let risks: Vec<String> = pkt
+                    .get("risks")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.get("statement").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(5)
                             .map(|s| format!("- {s}"))
                             .collect()
                     })
                     .unwrap_or_default();
                 let mut parts = Vec::new();
                 if !rationale.is_empty() {
-                    parts.push(rationale.to_string());
+                    parts.push(format!("### 쉬운 요약\n{rationale}"));
                 }
                 if !scope.is_empty() {
-                    parts.push(format!("핵심 항목:\n{}", scope.join("\n")));
+                    parts.push(format!("### 핵심 항목 · 체크리스트\n{}", scope.join("\n")));
+                }
+                if !risks.is_empty() {
+                    parts.push(format!("### 주의할 점\n{}", risks.join("\n")));
                 }
                 if !parts.is_empty() {
                     return parts.join("\n\n");
@@ -1264,7 +1446,7 @@ fn extract_consult_report_ko(ledger: &Ledger, task_id: &str) -> String {
             }
         }
     }
-    "원탁 회의가 요청하신 기획·체크리스트 내용을 정리했습니다. 아래 원탁 판단 카드를 확인해 주세요."
+    "요청하신 내용을 정리했습니다. 추가 질문이나 실행 지시가 있으면 아래에 적어 보내 주세요."
         .to_string()
 }
 

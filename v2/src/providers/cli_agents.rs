@@ -525,6 +525,36 @@ fn place_evidence_file(dir: &Path, file: &Value) -> Result<(), String> {
         .map_err(|_| "failed to write the evidence file into the isolated directory".to_string())
 }
 
+/// Metadata key to run a read-only consultation/planning call directly inside a project's
+/// repository root with read-only file inspection tools (`Read/Grep/Glob` or `read,grep,glob`),
+/// never enabling write/edit/shell tools.
+pub const READ_ONLY_REPO_DIR_METADATA_KEY: &str = "read_only_repo_dir";
+
+/// Enables read-only repository inspection tools (file read, grep, glob — never write/edit/shell)
+/// for consultation, planning, and checklist generation inside a project directory.
+fn allow_read_only_repo_inspection(kind: SubscriptionCliKind, args: &mut Vec<String>) {
+    match kind {
+        SubscriptionCliKind::Claude => {
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "Read,Grep,Glob".to_string();
+                }
+            }
+        }
+        SubscriptionCliKind::Omp => {
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "read,grep,glob".to_string();
+                }
+            } else if let Some(p_idx) = args.iter().position(|arg| arg == "-p") {
+                args.insert(p_idx, "read,grep,glob".to_string());
+                args.insert(p_idx, "--tools".to_string());
+            }
+        }
+        SubscriptionCliKind::Gemini => {}
+    }
+}
+
 /// A review that reads its evidence from a file needs the read tool and nothing else. Claude
 /// runs reviews with no tools at all, so the read tool is switched on for this call (reads
 /// outside the working directory stay refused: measured 2026-12-03, claude 2.1.285). agy reads
@@ -760,6 +790,202 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         }
         env
     }
+
+    fn build_base_environment() -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        for key in CLI_ENV_ALLOWLIST {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    env.insert((*key).to_string(), value);
+                }
+            }
+        }
+        env
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_gemini_api_key_fallback(
+        &self,
+        request: &ModelRequest,
+        requested_model_id: &str,
+        prompt: &str,
+        reasoning_effort: Option<&str>,
+        working_dir: Option<&Path>,
+        read_only_repo_mode: bool,
+        evidence_file_placed: bool,
+        timeout_secs: u64,
+        started: Instant,
+    ) -> Option<ModelResponse> {
+        let api_key = first_env(&[GEMINI_API_KEY_ENV])?;
+        let omp_command = discover_cli_command(SubscriptionCliKind::Omp)?;
+        if self.config.verify_command_exists && !command_exists_on_host(&omp_command) {
+            return None;
+        }
+        let google_home = prepare_omp_google_api_home()?;
+        let omp_model = normalize_gemini_api_omp_model(requested_model_id);
+        let bare_model = omp_model.strip_prefix("google/").unwrap_or(&omp_model);
+        let clamped_effort = reasoning_effort
+            .map(|eff| crate::routing::clamp_effort_for_model(GEMINI_PROVIDER_ID, bare_model, eff));
+        let mut args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            &omp_command,
+            &omp_model,
+            prompt,
+            request.execution_mode,
+            clamped_effort.as_deref(),
+        );
+        if read_only_repo_mode {
+            allow_read_only_repo_inspection(SubscriptionCliKind::Omp, &mut args);
+        } else if evidence_file_placed {
+            allow_reading_the_evidence_file(SubscriptionCliKind::Omp, &mut args);
+        }
+        let command_line_units = windows_command_line_units(&omp_command, &args);
+        if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
+            let msg = format!(
+                "the prompt does not fit in one Windows command line: it needs up to {command_line_units} UTF-16 units and the limit is {WINDOWS_COMMAND_LINE_MAX_UNITS}; shorten the task text (quotes, backslashes and emoji count double)"
+            );
+            return Some(failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::ProviderError,
+                &msg,
+                started.elapsed().as_millis(),
+            ));
+        }
+
+        let mut env = Self::build_base_environment();
+        env.insert(
+            "PI_CODING_AGENT_DIR".to_string(),
+            google_home.to_string_lossy().into_owned(),
+        );
+        env.insert("GEMINI_API_KEY".to_string(), api_key.clone());
+        env.insert("GOOGLE_API_KEY".to_string(), api_key);
+
+        let result = match self.runner.run(
+            &omp_command,
+            &args,
+            &env,
+            working_dir,
+            Duration::from_secs(timeout_secs.max(1)),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                return Some(failed_response(
+                    self.provider_id(),
+                    requested_model_id,
+                    err,
+                    "Gemini API key (OMP) subprocess launch failed",
+                    started.elapsed().as_millis(),
+                ));
+            }
+        };
+
+        let diag = SubprocessDiagnostic {
+            command_basename: command_basename(&omp_command),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            stderr_summary: redact_diagnostic_text(&result.stderr),
+            stdout_summary: redact_diagnostic_text(&result.stdout),
+        };
+
+        if result.timed_out {
+            let msg = format!("Gemini API key (OMP) timed out after {}s", timeout_secs);
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::Timeout,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return Some(resp);
+        }
+
+        if !result.exit_success {
+            let msg = extract_cli_failure_message(
+                SubscriptionCliKind::Omp,
+                &result.stderr,
+                &result.stdout,
+                result.exit_code,
+                &diag,
+            );
+            if crate::routing::is_quota_error(&msg) {
+                crate::routing::mark_gemini_api_key_quota_exhausted(&msg);
+            }
+            let lower = format!("{}\n{}", result.stderr, result.stdout).to_ascii_lowercase();
+            let err = if lower.contains("unauthorized")
+                || lower.contains("api key not valid")
+                || lower.contains("authentication")
+            {
+                ProviderError::AuthenticationFailed
+            } else if lower.contains("model") && lower.contains("not found") {
+                ProviderError::ModelNotFound
+            } else {
+                ProviderError::ProviderError
+            };
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                err,
+                &msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return Some(resp);
+        }
+
+        let trimmed = result.stdout.trim();
+        if trimmed.is_empty() {
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::InvalidResponse,
+                "Gemini API key (OMP) returned empty stdout",
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return Some(resp);
+        }
+
+        let (output_text, observed_model_id, request_id, usage) =
+            parse_cli_output(SubscriptionCliKind::Omp, trimmed);
+        if output_text.trim().is_empty() {
+            let err_msg = extract_cli_failure_message(
+                SubscriptionCliKind::Omp,
+                &result.stderr,
+                &result.stdout,
+                result.exit_code,
+                &diag,
+            );
+            if crate::routing::is_quota_error(&err_msg) {
+                crate::routing::mark_gemini_api_key_quota_exhausted(&err_msg);
+            }
+            let mut resp = failed_response(
+                self.provider_id(),
+                requested_model_id,
+                ProviderError::InvalidResponse,
+                &err_msg,
+                started.elapsed().as_millis(),
+            );
+            resp.diagnostic = Some(diag);
+            return Some(resp);
+        }
+
+        let cleaned_for_json = strip_leaked_tool_markup(&output_text);
+        let structured_json = extract_embedded_json(&cleaned_for_json);
+        let mut resp = success_response(
+            self.provider_id(),
+            requested_model_id,
+            observed_model_id,
+            output_text,
+            structured_json,
+            request_id,
+            usage,
+            started.elapsed().as_millis(),
+        );
+        resp.diagnostic = Some(diag);
+        Some(resp)
+    }
 }
 
 /// agy (and the Gemini CLI) read their settings, GEMINI.md, MCP servers and plugins from
@@ -771,6 +997,88 @@ pub const GEMINI_HOME_ENV: &str = "V2_GEMINI_HOME";
 /// Dedicated isolated OMP agent directory for V2 (`PI_CODING_AGENT_DIR` override). Keeps
 /// V2 worker credentials, config locks, and caches separate from personal `~/.omp` or sandbox.
 pub const OMP_HOME_ENV: &str = "V2_OMP_HOME";
+
+/// Google AI Studio API key fallback for Gemini (`gemini-cli`) when subscription quota reaches 0%.
+/// Loaded into process memory from Windows Credential Manager (`ScoutOffice/Gemini/ApiKey`) by
+/// `v2/ops/load-v2-env.ps1`. Never logged, serialized, or written to disk.
+pub const GEMINI_API_KEY_ENV: &str = "V2_GEMINI_API_KEY";
+
+pub fn has_gemini_api_key_in_env() -> bool {
+    first_env(&[GEMINI_API_KEY_ENV]).is_some()
+}
+
+/// Converts any Gemini model ID (bare, provider-prefixed, or agy effort-suffixed) into the
+/// exact OMP `google/<bare_model_id>` catalog ID so Gemini API fallback preserves the exact
+/// same model family (e.g. `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`).
+pub fn normalize_gemini_api_omp_model(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    let without_provider = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    let base = if without_provider.is_empty() {
+        DEFAULT_GEMINI_MODEL_ID
+    } else {
+        without_provider
+    };
+    let bare = if base.starts_with("gemini-") {
+        base.strip_suffix("-xhigh")
+            .or_else(|| base.strip_suffix("-high"))
+            .or_else(|| base.strip_suffix("-medium"))
+            .or_else(|| base.strip_suffix("-low"))
+            .unwrap_or(base)
+    } else {
+        base
+    };
+    format!("google/{bare}")
+}
+
+/// Prepares a clean `PI_CODING_AGENT_DIR` dedicated to Gemini API-key calls (copying only
+/// `config.yml` from `V2_OMP_HOME`, NEVER `agent.db` which may hold stale Google credentials
+/// that override `GEMINI_API_KEY`).
+fn prepare_omp_google_api_home() -> Option<PathBuf> {
+    let omp_home = first_env(&[OMP_HOME_ENV]).map(PathBuf::from);
+    let target_dir = match &omp_home {
+        Some(base) => {
+            let mut os = base.as_os_str().to_os_string();
+            os.push("-google-api");
+            PathBuf::from(os)
+        }
+        None => std::env::temp_dir().join("v2-omp-google-api"),
+    };
+    if fs::create_dir_all(&target_dir).is_err() {
+        return None;
+    }
+    if let Some(base) = &omp_home {
+        let src_cfg = base.join("config.yml");
+        let dst_cfg = target_dir.join("config.yml");
+        if src_cfg.is_file() {
+            let needs_copy = match (fs::metadata(&src_cfg), fs::metadata(&dst_cfg)) {
+                (Ok(s), Ok(d)) => s.modified().ok() != d.modified().ok() || s.len() != d.len(),
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            if needs_copy {
+                let _ = fs::copy(&src_cfg, &dst_cfg);
+            }
+        }
+    }
+    Some(target_dir)
+}
+
+fn should_preempt_gemini_to_api_key() -> bool {
+    if cfg!(test) || !has_gemini_api_key_in_env() {
+        return false;
+    }
+    let now = crate::limits::now_seconds();
+    if crate::routing::is_gemini_api_key_in_cooldown(now) {
+        return false;
+    }
+    if crate::routing::is_provider_in_cooldown(GEMINI_PROVIDER_ID, now) {
+        return true;
+    }
+    let quota =
+        crate::limits::cached_remaining_percents(&crate::limits::LimitSources::from_env(), now);
+    let min_pct = crate::routing::quota_min_remaining_pct();
+    quota.gemini.is_some_and(|rem| rem <= min_pct)
+}
 
 fn apply_gemini_home_override(env: &mut HashMap<String, String>, home: Option<&str>) {
     if let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) {
@@ -934,40 +1242,55 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         let _isolated_dir: Option<IsolatedTempDir>;
         let working_dir_buf: Option<PathBuf>;
         let mut evidence_file_placed = false;
+        let mut read_only_repo_mode = false;
         match request.execution_mode {
             ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => {
-                match IsolatedTempDir::create(self.provider_id()) {
-                    Ok(dir) => {
-                        // A review's evidence can be far longer than one command line. It is
-                        // put into the otherwise empty directory the model runs in, and the
-                        // prompt only says to read it (D-036).
-                        if let Some(file) = request.metadata.get(EVIDENCE_FILE_METADATA_KEY) {
-                            if let Err(msg) = place_evidence_file(&dir.path, file) {
-                                return failed_response(
-                                    self.provider_id(),
-                                    requested_model_id,
-                                    ProviderError::ProviderError,
-                                    &msg,
-                                    started.elapsed().as_millis(),
-                                );
+                let read_only_dir = request
+                    .metadata
+                    .get(READ_ONLY_REPO_DIR_METADATA_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+                if let Some(repo_dir) = read_only_dir {
+                    working_dir_buf = Some(long_form_of(&repo_dir));
+                    _isolated_dir = None;
+                    read_only_repo_mode = true;
+                } else {
+                    match IsolatedTempDir::create(self.provider_id()) {
+                        Ok(dir) => {
+                            // A review's evidence can be far longer than one command line. It is
+                            // put into the otherwise empty directory the model runs in, and the
+                            // prompt only says to read it (D-036).
+                            if let Some(file) = request.metadata.get(EVIDENCE_FILE_METADATA_KEY) {
+                                if let Err(msg) = place_evidence_file(&dir.path, file) {
+                                    return failed_response(
+                                        self.provider_id(),
+                                        requested_model_id,
+                                        ProviderError::ProviderError,
+                                        &msg,
+                                        started.elapsed().as_millis(),
+                                    );
+                                }
+                                evidence_file_placed = true;
                             }
-                            evidence_file_placed = true;
+                            working_dir_buf = Some(if evidence_file_placed {
+                                long_form_of(&dir.path)
+                            } else {
+                                dir.path.clone()
+                            });
+                            _isolated_dir = Some(dir);
                         }
-                        working_dir_buf = Some(if evidence_file_placed {
-                            long_form_of(&dir.path)
-                        } else {
-                            dir.path.clone()
-                        });
-                        _isolated_dir = Some(dir);
-                    }
-                    Err(_) => {
-                        return failed_response(
-                            self.provider_id(),
-                            requested_model_id,
-                            ProviderError::ProviderError,
-                            "failed to allocate isolated temporary directory",
-                            started.elapsed().as_millis(),
-                        );
+                        Err(_) => {
+                            return failed_response(
+                                self.provider_id(),
+                                requested_model_id,
+                                ProviderError::ProviderError,
+                                "failed to allocate isolated temporary directory",
+                                started.elapsed().as_millis(),
+                            );
+                        }
                     }
                 }
             }
@@ -996,7 +1319,9 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
-        if evidence_file_placed {
+        if read_only_repo_mode {
+            allow_read_only_repo_inspection(self.config.kind, &mut args);
+        } else if evidence_file_placed {
             allow_reading_the_evidence_file(self.config.kind, &mut args);
         }
         // Windows refuses a longer command line with an error that reads like a missing
@@ -1020,6 +1345,26 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         } else {
             self.config.timeout_seconds
         };
+
+        // When Gemini subscription quota is already at 0% (or in cooldown) and a Gemini API key
+        // is configured, go straight to OMP with `google/<same_model>` + the API key so the exact
+        // same Gemini model & reasoning effort continue without a wasted failed agy call.
+        if self.config.kind == SubscriptionCliKind::Gemini && should_preempt_gemini_to_api_key() {
+            if let Some(resp) = self.try_gemini_api_key_fallback(
+                request,
+                requested_model_id,
+                &prompt,
+                reasoning_effort,
+                working_dir_buf.as_deref(),
+                read_only_repo_mode,
+                evidence_file_placed,
+                timeout_secs,
+                started,
+            ) {
+                return resp;
+            }
+        }
+
         let env = self.build_environment();
         let result = match self.runner.run(
             command,
@@ -1090,6 +1435,29 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 result.exit_code,
                 &diag,
             );
+            // If Gemini subscription (`agy`) hits a live quota / 429 wall, record cooldown and
+            // immediately retry the exact same model & effort via the configured Gemini API key.
+            if self.config.kind == SubscriptionCliKind::Gemini
+                && !cfg!(test)
+                && has_gemini_api_key_in_env()
+                && !crate::routing::is_gemini_api_key_in_cooldown(crate::limits::now_seconds())
+                && (crate::routing::is_quota_error(&msg) || crate::routing::is_quota_error(&lower))
+            {
+                crate::routing::mark_provider_quota_exhausted(GEMINI_PROVIDER_ID, &msg);
+                if let Some(resp) = self.try_gemini_api_key_fallback(
+                    request,
+                    requested_model_id,
+                    &prompt,
+                    reasoning_effort,
+                    working_dir_buf.as_deref(),
+                    read_only_repo_mode,
+                    evidence_file_placed,
+                    timeout_secs,
+                    started,
+                ) {
+                    return resp;
+                }
+            }
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -1187,6 +1555,11 @@ fn extract_cli_failure_message(
                     .or_else(|| e.get("message").and_then(Value::as_str))
             })
             .or_else(|| val.get("errorMessage").and_then(Value::as_str))
+            .or_else(|| {
+                val.get("message")
+                    .and_then(|m| m.get("errorMessage"))
+                    .and_then(Value::as_str)
+            })
             .or_else(|| {
                 if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                     val.get("result")
@@ -2009,5 +2382,57 @@ mod tests {
                 "missing --thinking {level} in {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn gemini_api_omp_model_normalization_preserves_same_model_and_strips_agy_effort_suffix() {
+        assert_eq!(
+            normalize_gemini_api_omp_model("gemini-4-neon"),
+            "google/gemini-4-neon"
+        );
+        assert_eq!(
+            normalize_gemini_api_omp_model("gemini-4-carbon-high"),
+            "google/gemini-4-carbon"
+        );
+        assert_eq!(
+            normalize_gemini_api_omp_model("gemini-cli/gemini-4-hydrogen-xhigh"),
+            "google/gemini-4-hydrogen"
+        );
+        assert_eq!(
+            normalize_gemini_api_omp_model("google/gemini-4-argon"),
+            "google/gemini-4-argon"
+        );
+    }
+
+    #[test]
+    fn read_only_repo_inspection_enables_read_grep_glob_without_write_or_shell() {
+        let mut claude_args = build_cli_args_for_command(
+            SubscriptionCliKind::Claude,
+            "claude",
+            "claude-opus-5-5",
+            "Analyze repo",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        allow_read_only_repo_inspection(SubscriptionCliKind::Claude, &mut claude_args);
+        assert!(claude_args
+            .windows(2)
+            .any(|w| w == ["--tools", "Read,Grep,Glob"]));
+
+        let mut omp_args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            "google/gemini-4-carbon",
+            "Analyze repo",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        allow_read_only_repo_inspection(SubscriptionCliKind::Omp, &mut omp_args);
+        assert!(omp_args
+            .windows(2)
+            .any(|w| w == ["--tools", "read,grep,glob"]));
+        assert!(!omp_args
+            .iter()
+            .any(|a| a.contains("write") || a.contains("edit") || a.contains("bash")));
     }
 }
