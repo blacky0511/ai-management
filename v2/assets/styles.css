@@ -2128,6 +2128,9 @@ a.st-fig { cursor: zoom-in; }
 .st-more-btn:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
 .st-more-chev { width: 15px; height: 15px; transition: transform 0.18s ease; }
 .st-desc-wrap.is-open .st-more-chev { transform: rotate(180deg); }
+.st-council-ceo-box { margin: 0.45rem 0 0.75rem; padding: 0.72rem 0.92rem; background: rgba(47, 111, 79, 0.08); border: 1px solid rgba(47, 111, 79, 0.28); border-radius: 10px; }
+.st-council-ceo-head { font-size: 0.78rem; font-weight: 700; color: #24573d; margin-bottom: 0.28rem; }
+.st-council-ceo-box .st-council-say { margin: 0; font-size: 0.98rem; line-height: 1.65; color: var(--ink); word-break: keep-all; }
 .st-box .st-form { margin-top: 0; }
 .st-box .st-lead + .st-progress { margin-top: 0.6rem; }
 .st-box #stModalExtra > :first-child { margin-top: 0.7rem; }

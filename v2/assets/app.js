@@ -5851,6 +5851,12 @@
     return shortMod || provKo;
   }
 
+  function stHumanizeCouncilText(raw) {
+    return String(raw || "")
+      .replace(/\bproposal_a\b/gi, "첫 번째 의견")
+      .replace(/\bproposal_b\b/gi, "두 번째 의견");
+  }
+
   function stCouncilPreviewHtml(body) {
     const scope = (body && body.scope) || {};
     const include = Array.isArray(scope) ? scope : (scope.include || []);
@@ -5861,20 +5867,25 @@
     const acc = (body && (body.acceptance || body.acceptance_checks)) || [];
     const parts = [];
 
-    if (body && body.short_rationale) {
-      parts.push(`<p class="st-council-say">${stRich(body.short_rationale)}</p>`);
+    const summaryText = body && (body.short_rationale || body.ceo_summary_ko);
+    if (summaryText) {
+      parts.push(
+        `<div class="st-council-ceo-box"><div class="st-council-ceo-head">대표님용 쉬운 요약</div><p class="st-council-say">${stRich(stHumanizeCouncilText(summaryText))}</p></div>`
+      );
     }
 
     const pts = [];
     const mainList = include.length ? include : steps;
     if (mainList.length) {
-      const head = String(mainList[0] || "");
+      const head = stHumanizeCouncilText(mainList[0] || "");
       const extra = mainList.length > 1 ? ` <span class="st-council-more">외 ${mainList.length - 1}건</span>` : "";
       pts.push(`<li><b>핵심 방향</b> ${stRich(head)}${extra}</li>`);
     }
     if (conflicts.length) {
       const c0 = conflicts[0];
-      const cText = typeof c0 === "string" ? c0 : (c0 && (c0.summary || c0.statement || c0.field)) || "";
+      const cText = stHumanizeCouncilText(
+        typeof c0 === "string" ? c0 : (c0 && (c0.summary || c0.statement || c0.field)) || ""
+      );
       if (cText) {
         const extra = conflicts.length > 1 ? ` <span class="st-council-more">외 ${conflicts.length - 1}건</span>` : "";
         pts.push(`<li><b>갈린 쟁점</b> ${stRich(cText)}${extra}</li>`);
@@ -5883,7 +5894,9 @@
     if (risks.length) {
       const sevRank = { critical: 4, high: 3, medium: 2, low: 1 };
       const topRisk = risks.slice().sort((a, b) => (sevRank[b && b.severity] || 0) - (sevRank[a && a.severity] || 0))[0];
-      const rText = typeof topRisk === "string" ? topRisk : (topRisk && (topRisk.statement || topRisk.code || topRisk.id)) || "";
+      const rText = stHumanizeCouncilText(
+        typeof topRisk === "string" ? topRisk : (topRisk && (topRisk.statement || topRisk.code || topRisk.id)) || ""
+      );
       const rSev = typeof topRisk === "object" && topRisk && ST_LEVEL_KO[topRisk.severity]
         ? `<i class="st-sev st-sev-${esc(topRisk.severity)}">위험도 ${ST_LEVEL_KO[topRisk.severity]}</i> `
         : "";
@@ -5893,7 +5906,7 @@
       }
     } else if (exclude.length) {
       const extra = exclude.length > 1 ? ` <span class="st-council-more">외 ${exclude.length - 1}건</span>` : "";
-      pts.push(`<li><b>제외 범위</b> ${stRich(exclude[0])}${extra}</li>`);
+      pts.push(`<li><b>제외 범위</b> ${stRich(stHumanizeCouncilText(exclude[0]))}${extra}</li>`);
     }
     if (pts.length) parts.push(`<ul class="st-council-pts">${pts.join("")}</ul>`);
 
@@ -5904,7 +5917,7 @@
     if (conflicts.length) counts.push(`쟁점 ${conflicts.length}`);
     if (acc.length) counts.push(`완료 기준 ${acc.length}`);
     const foldMeta = counts.length ? ` <i>${counts.join(" · ")}</i>` : "";
-    parts.push(stFold(`전체 의견 보기${foldMeta}`, stPlanHtml(body || {})));
+    parts.push(stFold(`개발 상세 · 전체 의견 보기${foldMeta}`, stPlanHtml(body || {})));
     return parts.join("");
   }
 
