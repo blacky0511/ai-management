@@ -93,9 +93,12 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
-# Single-orchestrator (Elvin Neon) fast-track for simple tasks.
+# Single-orchestrator (Elvin Neon) fast-track + 1-shot read-only work-order briefing.
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_FAST_TRACK)) {
   $env:V2_ELVIN_FAST_TRACK = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_SOLO_BRIEFING)) {
+  $env:V2_ELVIN_SOLO_BRIEFING = "on"
 }
 # Honor the CEO's UI-selected employee models strictly (disable silent model overrides).
 if ([string]::IsNullOrWhiteSpace($env:V2_SPECIALIST_ROUTING)) {

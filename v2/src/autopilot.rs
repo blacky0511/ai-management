@@ -130,6 +130,13 @@ pub trait AutopilotSteps {
     fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
+    /// Single-orchestrator (Elvin) read-only work-order briefing for fast-track tasks: inspects
+    /// the repository and writes grounded direction, target files, guardrails, and verification
+    /// criteria for the assigned employee before coding starts.
+    /// Returns `Ok(None)` in unit tests that do not override this step.
+    fn solo_briefing(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
     fn work(
         &self,
@@ -396,6 +403,125 @@ impl AutopilotSteps for LiveSteps {
         Ok(Some(safe))
     }
 
+    fn solo_briefing(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
+        let task = ledger
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let project = ledger
+            .get_project(&task.project_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+        let goal = ledger.get_active_goal(&project.id).ok();
+        let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
+        let worker_settings = ledger
+            .get_project_worker_settings(&project.id)
+            .ok()
+            .flatten();
+        let assignment = ledger
+            .get_active_assignment(&project.id, Some(task_id))
+            .ok()
+            .flatten();
+        let assigned_employee = assignment
+            .as_ref()
+            .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
+        let elvin_emp = ledger.get_employee("elvin")?.ok_or_else(|| {
+            CoreError::InvalidState("elvin employee record is missing".to_string())
+        })?;
+        let adapter = resolve_provider_with_effort(
+            &elvin_emp.default_provider,
+            &elvin_emp.default_model_id,
+            Some(&elvin_emp.default_reasoning_effort),
+        )
+        .map_err(CoreError::InvalidState)?;
+
+        let system_prompt = "\
+You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to turn the CEO's request into a high-precision, ready-to-execute engineering prompt addressed directly to the assigned coding Worker AI.\n\
+\n\
+## Rules for Writing an Effective AI-to-AI Execution Prompt\n\
+1. **Inspect the real codebase first (Read-Only)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt. Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
+2. **Do NOT compress into a vague summary**: Your reader is a coding AI, not a non-technical human. Skip pleasantries, analogies, and filler. Write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly).\n\
+3. **Include everything the Worker needs to execute accurately**:\n\
+   - **Objective & Expected Behavior**: Exact target behavior (before vs after) and user-visible or API contract requirements.\n\
+   - **Verified Code Map / Root Cause**: Exact file paths, functions/types, call sites, and verified root cause (for debugging/analysis) or exact integration points (for new features).\n\
+   - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
+   - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
+   - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
+4. **Output format**: Output ONLY the clean Markdown execution prompt addressed directly to the Worker AI (imperative, concrete, ready to paste into the Worker's Instruction block). Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup.";
+
+        let mut user_parts = vec![
+            format!("프로젝트: {} (id: {})", project.name, project.id),
+            format!("프로젝트 폴더: {}", project.repository_root),
+        ];
+        if let Some(emp) = assigned_employee {
+            user_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
+        }
+        if let Some(ws) = worker_settings {
+            if !ws.allowed_paths.is_empty() {
+                user_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
+            }
+            if !ws.verification_commands.is_empty() {
+                let cmds: Vec<String> = ws
+                    .verification_commands
+                    .iter()
+                    .map(|c| c.join(" "))
+                    .collect();
+                user_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
+            }
+        }
+        if let Some(g) = goal {
+            if !g.objective.trim().is_empty() {
+                user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
+            }
+        }
+        if let Some(gd) = guide {
+            let clipped: String = gd.guide_text.chars().take(1500).collect();
+            if !clipped.trim().is_empty() {
+                user_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
+            }
+        }
+        user_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
+        user_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
+        let user_prompt = user_parts.join("\n\n");
+
+        let timeout_seconds = std::env::var("V2_ELVIN_BRIEFING_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 30)
+            .unwrap_or(120);
+
+        let req = ModelRequest {
+            provider_id: elvin_emp.default_provider.clone(),
+            model_id: elvin_emp.default_model_id.clone(),
+            system_prompt: system_prompt.to_string(),
+            user_prompt,
+            frozen_packet_hash: hash_text(&format!("elvin-briefing|{}|{}", task.id, task.title)),
+            timeout_seconds,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "actor": "elvin",
+                "channel": "solo_briefing",
+                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                "reasoning_effort": elvin_emp.default_reasoning_effort,
+            }),
+        };
+
+        let resp = adapter.complete(&req);
+        if resp.status != ModelResponseStatus::Succeeded {
+            let err_msg = resp
+                .error_message
+                .unwrap_or_else(|| format!("엘빈 방향 지시 생성 실패 ({:?})", resp.status));
+            return Err(CoreError::InvalidState(err_msg));
+        }
+        let cleaned = strip_leaked_tool_markup(&resp.text);
+        let safe = redact_secrets_preserving_newlines(cleaned.trim());
+        if safe.is_empty() {
+            return Err(CoreError::InvalidState(
+                "엘빈이 빈 작업 지시서를 반환했습니다.".to_string(),
+            ));
+        }
+        let clipped: String = safe.chars().take(5_800).collect();
+        Ok(Some(clipped))
+    }
+
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
         let (elvin, levi, hange) = crate::server::resolve_council_providers_from_ledger(ledger)?;
         let report = run_dynamic_live_council(
@@ -594,6 +720,18 @@ pub fn elvin_fast_track_enabled_from_env() -> bool {
     }
 }
 
+/// Enables Elvin (Neon) 1-shot read-only work-order briefing on fast-track tasks so Elvin
+/// inspects the codebase and writes grounded direction for the assigned employee before coding.
+pub fn elvin_solo_briefing_enabled_from_env() -> bool {
+    match std::env::var("V2_ELVIN_SOLO_BRIEFING") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => !cfg!(test),
+    }
+}
+
 /// Returns `true` when a task is small/clear enough for Elvin (Neon) to approve solo and dispatch
 /// immediately without waiting on a 3-way council. High-risk, architectural, destructive, or long
 /// ambiguous tasks return `false` so Levi and Hange are consulted first.
@@ -645,6 +783,26 @@ pub fn run_job(
     slots: &dyn EmployeeSlots,
     on_stage: &dyn Fn(&str, Option<&str>),
 ) -> CoreResult<&'static str> {
+    run_job_with_elvin_flags(
+        ledger,
+        job,
+        steps,
+        slots,
+        on_stage,
+        elvin_fast_track_enabled_from_env(),
+        elvin_solo_briefing_enabled_from_env(),
+    )
+}
+
+fn run_job_with_elvin_flags(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    on_stage: &dyn Fn(&str, Option<&str>),
+    fast_track_enabled: bool,
+    solo_briefing_enabled: bool,
+) -> CoreResult<&'static str> {
     let task = ledger
         .get_task(&job.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
@@ -670,14 +828,16 @@ pub fn run_job(
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
-    // When `job.solo` is true OR single-orchestrator fast-track qualifies, Elvin approves solo
-    // without calling Levi or Hange and proceeds straight into isolated worker execution.
+    // - `job.solo`: explicit CEO solo bypass (e.g. already briefed in Elvin direct chat).
+    // - `auto_fast_track`: Elvin inspects read-only and writes a grounded AI-to-AI work order
+    //   (`solo_briefing`) before dispatching to the assigned employee, skipping 3-way council.
+    // - High-risk / long tasks: full 3-way council with Levi and Hange.
     if task.state != "ready" {
         let auto_fast_track = !job.solo
             && !job.plan_only
-            && elvin_fast_track_enabled_from_env()
+            && fast_track_enabled
             && should_fast_track_elvin_solo(&task.title, &task.description);
-        if job.solo || auto_fast_track {
+        if job.solo {
             let session = match ledger.record_elvin_solo_approval(task_id) {
                 Ok(session) => session,
                 Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
@@ -691,8 +851,60 @@ pub fn run_job(
                 json!({
                     "session_id": session.id,
                     "decision": "proceed",
-                    "mode": if auto_fast_track { "elvin_solo_fast_track" } else { "elvin_solo" },
-                    "fast_track": auto_fast_track,
+                    "mode": "elvin_solo",
+                    "fast_track": false,
+                    "briefing": false,
+                    "proceed": true
+                }),
+            )?;
+        } else if auto_fast_track {
+            let briefing_opt = if solo_briefing_enabled {
+                on_stage("council", Some("elvin"));
+                record(
+                    ledger,
+                    task_id,
+                    project_id,
+                    None,
+                    EVENT_COUNCIL_STARTED,
+                    json!({ "plan_only": false, "mode": "elvin_solo_briefing" }),
+                )?;
+                let result = match steps.solo_briefing(ledger, task_id) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                    }
+                };
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                result
+            } else {
+                None
+            };
+            let has_briefing = briefing_opt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let session = match ledger
+                .record_elvin_solo_approval_with_briefing(task_id, briefing_opt.as_deref())
+            {
+                Ok(session) => session,
+                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+            };
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_FINISHED,
+                json!({
+                    "session_id": session.id,
+                    "decision": "proceed",
+                    "mode": if has_briefing { "elvin_solo_briefing" } else { "elvin_solo_fast_track" },
+                    "fast_track": true,
+                    "briefing": has_briefing,
                     "proceed": true
                 }),
             )?;
@@ -2931,5 +3143,183 @@ mod tests {
         assert_eq!(parse_parallel_limit(Some("none".to_string()), 5), 0);
         assert_eq!(parse_parallel_limit(Some("5".to_string()), 5), 5);
         assert_eq!(parse_parallel_limit(None, 5), 5);
+    }
+
+    struct BriefingSteps {
+        inner: FakeSteps,
+        briefing: Result<Option<String>, String>,
+        briefing_calls: RefCell<usize>,
+        council_calls: RefCell<usize>,
+    }
+
+    impl AutopilotSteps for BriefingSteps {
+        fn solo_briefing(
+            &self,
+            _ledger: &mut Ledger,
+            _task_id: &str,
+        ) -> CoreResult<Option<String>> {
+            *self.briefing_calls.borrow_mut() += 1;
+            match &self.briefing {
+                Ok(v) => Ok(v.clone()),
+                Err(msg) => Err(CoreError::InvalidState(msg.clone())),
+            }
+        }
+
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            *self.council_calls.borrow_mut() += 1;
+            self.inner.council(ledger, task_id)
+        }
+
+        fn work(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            self.inner.work(ledger, task_id, employee, assignment)
+        }
+
+        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            self.inner.merge(ledger, run_id)
+        }
+    }
+
+    #[test]
+    fn fast_track_with_solo_briefing_records_elvin_work_order_and_dispatches_worker() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Ok(Some(
+                "1. 핵심 목표: 로그인 버튼 오류 수정\n2. 확인한 파일: src/auth.rs".to_string(),
+            )),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let stages = RefCell::new(Vec::<(String, Option<String>)>::new());
+        let job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|stage, emp| {
+                stages
+                    .borrow_mut()
+                    .push((stage.to_string(), emp.map(str::to_string)));
+            },
+            true,
+            true,
+        )
+        .expect("fast-track briefing job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.briefing_calls.borrow(), 1);
+        assert_eq!(*steps.council_calls.borrow(), 0);
+        assert_eq!(
+            stages.borrow().first().cloned(),
+            Some(("council".to_string(), Some("elvin".to_string())))
+        );
+        assert_eq!(
+            *steps.inner.worked.borrow(),
+            vec![("jean".to_string(), "claude-cli".to_string())]
+        );
+        let session = ledger
+            .get_latest_council_session_for_task(&task_id)
+            .expect("session")
+            .expect("some session");
+        assert_eq!(session.mode, "elvin_solo");
+        let fin: Value =
+            serde_json::from_str(session.final_decision_json.as_deref().unwrap_or("{}"))
+                .expect("json");
+        assert_eq!(fin["briefing_mode"], "elvin_solo_briefing");
+        assert!(fin["briefing"]
+            .as_str()
+            .unwrap_or("")
+            .contains("src/auth.rs"));
+    }
+
+    #[test]
+    fn fast_track_high_risk_task_still_runs_full_council_instead_of_solo_briefing() {
+        let (_dir, mut ledger, _task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let risky = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 로직 수정".to_string(),
+                description: "결제 실패 시 환불 처리 보강".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("risky task");
+        let steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Ok(Some("should not run".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job = AutopilotJob {
+            task_id: risky.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("risky job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.briefing_calls.borrow(), 0);
+        assert_eq!(*steps.council_calls.borrow(), 1);
+    }
+
+    #[test]
+    fn solo_briefing_error_stops_cleanly_at_council_stage() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Err("gemini timeout".to_string()),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("stopped job");
+        assert_eq!(last, EVENT_STOPPED);
+        assert_eq!(*steps.briefing_calls.borrow(), 1);
+        assert!(steps.inner.worked.borrow().is_empty());
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["stage"], "council");
+        assert!(detail["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("gemini timeout"));
     }
 }

@@ -6080,8 +6080,23 @@
     const attempts = Array.isArray(session.attempts) ? session.attempts : [];
     const findAttempt = (actor) => attempts.find((a) => a && a.actor === actor) || null;
 
-    // 엘빈 단독 실행 모드
+    // 엘빈 단독 실행 / 단독 작업 지시서 모드
     if (session.mode === "elvin_solo" || fin.mode === "elvin_solo") {
+      const hasBriefing = Boolean(fin.briefing && String(fin.briefing).trim());
+      if (hasBriefing) {
+        return {
+          note: `${stName("elvin")} 실행 프롬프트`,
+          html: `<div class="st-council-summary st-council-tone-${dMeta.tone}">
+            <div class="st-council-solo-head">
+              ${stAvatar("elvin", 34, 26, "st-council-av")}
+              <div><b>${esc(stName("elvin"))} 실행 프롬프트</b><span class="st-crole">사전 코드 점검 · 직원 AI용 프롬프트</span></div>
+              <span class="st-cbadge st-cbadge-${dMeta.tone}">${esc(dMeta.label)}</span>
+            </div>
+            <p class="st-council-lead">${esc(stJosa(stName("elvin"), "이", "가"))} 코드를 먼저 확인하고 담당 직원 AI가 정확히 실행할 수 있는 작업 프롬프트를 작성했습니다.</p>
+            <div class="st-council-say">${stRich(fin.briefing)}</div>
+          </div>`,
+        };
+      }
       const rationale = fin.rationale ? `<p class="st-council-say">${stRich(fin.rationale)}</p>` : "";
       return {
         note: `${stName("elvin")} 단독 결정`,

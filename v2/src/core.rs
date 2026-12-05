@@ -2203,11 +2203,24 @@ impl Ledger {
         &mut self,
         task_id: &str,
     ) -> CoreResult<CouncilSessionRecord> {
+        self.record_elvin_solo_approval_with_briefing(task_id, None)
+    }
+
+    /// Records a solo Elvin approval, optionally embedding Elvin's read-only AI-to-AI work order
+    /// (`briefing`) into `final_decision_json` so the assigned employee receives grounded direction
+    /// and scope guidance automatically.
+    pub fn record_elvin_solo_approval_with_briefing(
+        &mut self,
+        task_id: &str,
+        briefing: Option<&str>,
+    ) -> CoreResult<CouncilSessionRecord> {
         let task = self
             .get_task(task_id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let trimmed_briefing = briefing.map(str::trim).filter(|s| !s.is_empty());
         let packet = json!({
             "mode": "elvin_solo",
+            "briefing_mode": if trimmed_briefing.is_some() { "elvin_solo_briefing" } else { "elvin_solo" },
             "task_id": task.id,
             "project_id": task.project_id,
             "goal_version_id": task.goal_version_id,
@@ -2216,14 +2229,27 @@ impl Ledger {
         });
         let packet_json = packet.to_string();
         let packet_hash = hash_text(&packet_json);
-        let final_decision_json = json!({
-            "decision": "proceed",
-            "mode": "elvin_solo",
-            "owner": "elvin",
-            "rationale": "CEO requested Elvin solo execution directly without Levi/Hange council.",
-            "title": task.title
-        })
-        .to_string();
+        let final_decision_json = if let Some(work_order) = trimmed_briefing {
+            json!({
+                "decision": "proceed",
+                "mode": "elvin_solo",
+                "briefing_mode": "elvin_solo_briefing",
+                "owner": "elvin",
+                "rationale": "엘빈 단장이 프로젝트를 사전 점검하고 담당 직원용 작업 지시서를 작성했습니다.",
+                "briefing": work_order,
+                "title": task.title
+            })
+            .to_string()
+        } else {
+            json!({
+                "decision": "proceed",
+                "mode": "elvin_solo",
+                "owner": "elvin",
+                "rationale": "CEO requested Elvin solo execution directly without Levi/Hange council.",
+                "title": task.title
+            })
+            .to_string()
+        };
         self.record_external_council_session(ExternalCouncilSessionInput {
             task_id: task.id,
             packet_json,

@@ -135,7 +135,7 @@ const PROMPT_TITLE_MAX_CHARS: usize = 200;
 const PROMPT_OBJECTIVE_MAX_CHARS: usize = 1_000;
 const PROMPT_LIST_MAX_ITEMS: usize = 20;
 const PROMPT_LIST_ITEM_MAX_CHARS: usize = 300;
-const PROMPT_INSTRUCTION_MAX_CHARS: usize = 4_000;
+const PROMPT_INSTRUCTION_MAX_CHARS: usize = 6_000;
 /// Hard cap for the whole Worker prompt. Prompts are passed to the CLIs as one argument and
 /// Windows refuses command lines longer than 32,767 characters.
 const PROMPT_TOTAL_MAX_CHARS: usize = 20_000;
@@ -445,15 +445,17 @@ pub fn build_worker_prompts_with_design(
     } else {
         clip_chars(&context.task_description, PROMPT_DESCRIPTION_MAX_CHARS)
     };
-    let decision = context
-        .council_decision_json
-        .as_deref()
-        .map(|raw| clip_chars(raw, PROMPT_DECISION_MAX_CHARS))
-        .unwrap_or_else(|| "(no council decision recorded)".to_string());
-    let instruction = if instruction.trim().is_empty() {
+    // When Elvin wrote an AI-to-AI execution prompt (`briefing_mode == "elvin_solo_briefing"`),
+    // promote it verbatim (unescaped Markdown) into the high-attention `Instruction:` slot and
+    // keep a compact metadata stub in the Council JSON block so we never duplicate prompt budget.
+    let (decision, effective_instruction) = extract_solo_briefing_for_worker_prompt(
+        context.council_decision_json.as_deref(),
+        instruction,
+    );
+    let instruction = if effective_instruction.trim().is_empty() {
         "Complete the approved task described above.".to_string()
     } else {
-        clip_chars(instruction, PROMPT_INSTRUCTION_MAX_CHARS)
+        clip_chars(&effective_instruction, PROMPT_INSTRUCTION_MAX_CHARS)
     };
     let prefix = format!(
         "Project: {}\nGoal Version: {}\nTask: {}\nRun: {}\n\n\
@@ -499,6 +501,52 @@ pub fn build_worker_prompts_with_design(
     (
         system_prompt,
         clip_chars(&user_prompt, PROMPT_TOTAL_MAX_CHARS),
+    )
+}
+
+fn extract_solo_briefing_for_worker_prompt(
+    council_decision_json: Option<&str>,
+    explicit_instruction: &str,
+) -> (String, String) {
+    let Some(raw) = council_decision_json else {
+        return (
+            "(no council decision recorded)".to_string(),
+            explicit_instruction.to_string(),
+        );
+    };
+    if explicit_instruction.trim().is_empty() {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            let is_briefing = parsed
+                .get("briefing_mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m == "elvin_solo_briefing");
+            let briefing = parsed
+                .get("briefing")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if is_briefing {
+                if let Some(work_prompt) = briefing {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert(
+                            "briefing".to_string(),
+                            serde_json::Value::String(
+                                "(delivered verbatim in Instruction below)".to_string(),
+                            ),
+                        );
+                    }
+                    return (
+                        clip_chars(&parsed.to_string(), PROMPT_DECISION_MAX_CHARS),
+                        work_prompt,
+                    );
+                }
+            }
+        }
+    }
+    (
+        clip_chars(raw, PROMPT_DECISION_MAX_CHARS),
+        explicit_instruction.to_string(),
     )
 }
 
@@ -5955,5 +6003,32 @@ mod tests {
         assert!(!sys_std.contains("Major redesign scope"));
         assert!(sys_major.contains("Avoid vertical card sprawl"));
         assert!(sys_major.contains("Major redesign scope"));
+    }
+
+    #[test]
+    fn build_worker_prompts_promotes_elvin_solo_briefing_verbatim_into_instruction_without_duplication(
+    ) {
+        let mut ctx = guide_prompt_context(None);
+        let work_prompt =
+            "## Objective\nFix timeout race in `src/net.rs:42`.\n\n## Tests\nAdd retry test.";
+        ctx.council_decision_json = Some(
+            serde_json::json!({
+                "decision": "proceed",
+                "mode": "elvin_solo",
+                "briefing_mode": "elvin_solo_briefing",
+                "owner": "elvin",
+                "briefing": work_prompt,
+            })
+            .to_string(),
+        );
+        let (_sys, user) = build_worker_prompts(&ctx, "");
+        assert!(user.contains("(delivered verbatim in Instruction below)"));
+        let instr_pos = user.find("\n\nInstruction:\n").expect("instruction header");
+        let after_instr = &user[instr_pos..];
+        assert!(after_instr.contains("## Objective\nFix timeout race in `src/net.rs:42`."));
+        assert_eq!(
+            user.matches("Fix timeout race in `src/net.rs:42`.").count(),
+            1
+        );
     }
 }
