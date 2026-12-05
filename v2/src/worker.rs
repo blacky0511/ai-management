@@ -1299,13 +1299,15 @@ fn execute_run_with_gate_and_review(
 
     let changed_files = collect_changed_files(&worktree_path)?;
     if changed_files.is_empty() {
-        stop_run!(
-            "failed",
-            "worker produced no file changes inside worktree".to_string(),
-            changed_files,
-            None,
-            Vec::new()
-        );
+        let worker_note = single_line(exec_output.summary.trim(), 240);
+        let reason = if worker_note.is_empty() {
+            "worker produced no file changes inside worktree".to_string()
+        } else {
+            format!(
+                "worker produced no file changes inside worktree (직원 메모/질문: {worker_note})"
+            )
+        };
+        stop_run!("failed", reason, changed_files, None, Vec::new());
     }
 
     // With `-uall` every file is listed on its own. An entry that still ends in `/` is a

@@ -374,9 +374,85 @@ pub fn run_dynamic_live_council(
     let policy = TimeoutPolicy::from_env();
     let overrides = TimeoutOverrides::from_env();
     let limits = CouncilContextLimits::default();
+    let snapshot = build_lightweight_repo_snapshot(ledger, task_id);
     run_live_council_internal(
-        ledger, task_id, elvin, levi, hange, &policy, &overrides, None, &limits, false,
+        ledger,
+        task_id,
+        elvin,
+        levi,
+        hange,
+        &policy,
+        &overrides,
+        snapshot.as_deref(),
+        &limits,
+        false,
     )
+}
+
+/// Builds a fast, zero-AI-call repository overview (top-level entries, recent commits,
+/// and configured worker scope/commands) so live Council participants see real project facts.
+fn build_lightweight_repo_snapshot(ledger: &Ledger, task_id: &str) -> Option<String> {
+    let task = ledger.get_task(task_id).ok().flatten()?;
+    let project = ledger.get_project(&task.project_id).ok().flatten()?;
+    let repo_root = std::path::PathBuf::from(&project.repository_root);
+    if !repo_root.is_dir() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&repo_root) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == ".git" || name == "node_modules" || name == "target" {
+                    return None;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                Some(if is_dir { format!("{name}/") } else { name })
+            })
+            .collect();
+        names.sort();
+        names.truncate(24);
+        if !names.is_empty() {
+            parts.push(format!("top-level: {}", names.join(", ")));
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["log", "-n", "3", "--oneline"])
+        .output()
+    {
+        if out.status.success() {
+            let commits: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| l.chars().take(80).collect())
+                .collect();
+            if !commits.is_empty() {
+                parts.push(format!("recent commits: {}", commits.join(" | ")));
+            }
+        }
+    }
+    if let Ok(Some(ws)) = ledger.get_project_worker_settings(&project.id) {
+        if !ws.allowed_paths.is_empty() {
+            parts.push(format!("allowed paths: {}", ws.allowed_paths.join(", ")));
+        }
+        if !ws.verification_commands.is_empty() {
+            let cmds: Vec<String> = ws
+                .verification_commands
+                .iter()
+                .map(|c| c.join(" "))
+                .collect();
+            parts.push(format!("verification: {}", cmds.join(" ; ")));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,8 +633,42 @@ fn run_live_council_internal(
             "truncated": context_diagnostics.truncated
         }),
     };
-    external_provider_calls += 1;
-    let elvin_response = elvin.complete(&elvin_request);
+    let levi_request = ModelRequest {
+        provider_id: levi_provider_id.to_string(),
+        model_id: levi_model_id.to_string(),
+        system_prompt: independent_system.to_string(),
+        user_prompt: independent_user.clone(),
+        frozen_packet_hash: packet_hash.clone(),
+        timeout_seconds: levi_timeout,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "levi",
+            "stage": "initial",
+            "dry_run": true,
+            "execution_mode": ExecutionMode::CouncilReview.as_str(),
+            "packet_bytes": context_diagnostics.packet_bytes,
+            "evidence_bytes": context_diagnostics.evidence_bytes,
+            "prompt_bytes": independent_system.len() + independent_user.len(),
+            "truncated": context_diagnostics.truncated
+        }),
+    };
+
+    // In live dynamic mode, run Elvin and Levi in parallel to cut council wait time nearly in half.
+    // Strict Gate B-2.1 frozen mode stays sequential so Elvin-first timeout contracts remain exact.
+    let (elvin_response, precomputed_levi_response) = if strict_frozen_contract {
+        external_provider_calls += 1;
+        (elvin.complete(&elvin_request), None)
+    } else {
+        external_provider_calls += 2;
+        std::thread::scope(|s| {
+            let levi_handle = s.spawn(|| levi.complete(&levi_request));
+            let elvin_res = elvin.complete(&elvin_request);
+            let levi_res = levi_handle
+                .join()
+                .unwrap_or_else(|_| levi.complete(&levi_request));
+            (elvin_res, Some(levi_res))
+        })
+    };
     let elvin_packet = match response_to_council_packet(&elvin_response) {
         Ok(packet) => {
             provider_attempts.push(build_attempt_audit(
@@ -609,27 +719,13 @@ fn run_live_council_internal(
         opinion_json: serde_json::to_string(&elvin_packet)?,
     });
 
-    let levi_request = ModelRequest {
-        provider_id: levi_provider_id.to_string(),
-        model_id: levi_model_id.to_string(),
-        system_prompt: independent_system.to_string(),
-        user_prompt: independent_user.clone(),
-        frozen_packet_hash: packet_hash.clone(),
-        timeout_seconds: levi_timeout,
-        execution_mode: ExecutionMode::CouncilReview,
-        metadata: json!({
-            "actor": "levi",
-            "stage": "initial",
-            "dry_run": true,
-            "execution_mode": ExecutionMode::CouncilReview.as_str(),
-            "packet_bytes": context_diagnostics.packet_bytes,
-            "evidence_bytes": context_diagnostics.evidence_bytes,
-            "prompt_bytes": independent_system.len() + independent_user.len(),
-            "truncated": context_diagnostics.truncated
-        }),
+    let levi_response = match precomputed_levi_response {
+        Some(res) => res,
+        None => {
+            external_provider_calls += 1;
+            levi.complete(&levi_request)
+        }
     };
-    external_provider_calls += 1;
-    let levi_response = levi.complete(&levi_request);
     let levi_packet = match response_to_council_packet(&levi_response) {
         Ok(packet) => {
             provider_attempts.push(build_attempt_audit(
@@ -681,7 +777,14 @@ fn run_live_council_internal(
     });
 
     // 3. Compare Elvin and Levi on structured decision, scope, risks, and acceptance.
-    let material_agreement = packets_materially_agree(&elvin_packet, &levi_packet);
+    // Live dynamic mode uses practical agreement (same decision + no low confidence +
+    // no direct include/exclude clash + no one-sided high/critical risk) so minor wording
+    // differences in acceptance sentences do not trigger unnecessary Hange mediation.
+    let material_agreement = if strict_frozen_contract {
+        packets_materially_agree(&elvin_packet, &levi_packet)
+    } else {
+        compare_council_packets_practical(&elvin_packet, &levi_packet).agreed
+    };
     if material_agreement {
         let final_decision = CouncilFinalDecision {
             actor: "elvin".to_string(),
@@ -1703,6 +1806,60 @@ fn sanitize_input_text(input: &str) -> String {
 
 pub fn packets_materially_agree(elvin: &LiveCouncilPacket, levi: &LiveCouncilPacket) -> bool {
     compare_council_packets(elvin, levi).agreed
+}
+
+/// Practical agreement check for live operational councils:
+/// agrees when Elvin and Levi share the same decision, neither has low confidence,
+/// their include/exclude scopes do not directly contradict each other, and neither
+/// raises an unshared high/critical risk.
+pub fn compare_council_packets_practical(
+    elvin: &LiveCouncilPacket,
+    levi: &LiveCouncilPacket,
+) -> MaterialComparison {
+    let mut conflict_reasons = Vec::new();
+    if elvin.confidence == CouncilConfidence::Low || levi.confidence == CouncilConfidence::Low {
+        conflict_reasons.push("low_confidence".to_string());
+    }
+    if elvin.decision != levi.decision {
+        conflict_reasons.push("decision_mismatch".to_string());
+    }
+    let elvin_include = normalized_scope_set(&elvin.scope.include);
+    let levi_include = normalized_scope_set(&levi.scope.include);
+    let elvin_exclude = normalized_scope_set(&elvin.scope.exclude);
+    let levi_exclude = normalized_scope_set(&levi.scope.exclude);
+    if !elvin_include.is_disjoint(&elvin_exclude)
+        || !levi_include.is_disjoint(&levi_exclude)
+        || !elvin_include.is_disjoint(&levi_exclude)
+        || !levi_include.is_disjoint(&elvin_exclude)
+    {
+        conflict_reasons.push("scope_include_exclude_conflict".to_string());
+    }
+    let elvin_risks = normalized_risk_map(&elvin.risks);
+    let levi_risks = normalized_risk_map(&levi.risks);
+    for (code, elvin_sev) in &elvin_risks {
+        match levi_risks.get(code) {
+            Some(levi_sev)
+                if elvin_sev != levi_sev
+                    && (elvin_sev.is_material_if_one_sided()
+                        || levi_sev.is_material_if_one_sided()) =>
+            {
+                conflict_reasons.push(format!("risk_severity_mismatch:{code}"));
+            }
+            None if elvin_sev.is_material_if_one_sided() => {
+                conflict_reasons.push(format!("one_sided_high_risk:elvin:{code}"));
+            }
+            _ => {}
+        }
+    }
+    for (code, levi_sev) in &levi_risks {
+        if !elvin_risks.contains_key(code) && levi_sev.is_material_if_one_sided() {
+            conflict_reasons.push(format!("one_sided_high_risk:levi:{code}"));
+        }
+    }
+    MaterialComparison {
+        agreed: conflict_reasons.is_empty(),
+        conflict_reasons,
+    }
 }
 
 pub fn compare_council_packets(
@@ -3584,5 +3741,50 @@ mod tests {
             hange_packet.short_rationale.as_deref(),
             Some("Prefer revise until timeout risk is bounded.")
         );
+    }
+
+    #[test]
+    fn practical_agreement_ignores_minor_wording_but_catches_high_risk_or_decision_mismatch() {
+        let elvin_pkt = response_to_council_packet(&ok_response(
+            ELVIN_PROVIDER_ID,
+            ELVIN_MODEL_ID,
+            Some("gpt-6.1-sol"),
+            "req-p1",
+            100,
+            base_structured_payload(),
+        ))
+        .expect("elvin");
+
+        let mut levi_wording = base_structured_payload();
+        levi_wording["acceptance"] = json!([
+            { "id": "AC-9", "condition": "all unit tests succeed cleanly" }
+        ]);
+        levi_wording["scope"]["include"] = json!(["v2 council wording variant"]);
+        let levi_pkt = response_to_council_packet(&ok_response(
+            LEVI_PROVIDER_ID,
+            LEVI_MODEL_ID,
+            Some("cb/deepseek-v4.1-flash"),
+            "req-p2",
+            100,
+            levi_wording,
+        ))
+        .expect("levi");
+
+        assert!(compare_council_packets_practical(&elvin_pkt, &levi_pkt).agreed);
+
+        let mut levi_risk = base_structured_payload();
+        levi_risk["risks"] = json!([
+            { "code": "DATA_LOSS", "severity": "high", "statement": "could drop table" }
+        ]);
+        let levi_risk_pkt = response_to_council_packet(&ok_response(
+            LEVI_PROVIDER_ID,
+            LEVI_MODEL_ID,
+            Some("cb/deepseek-v4.1-flash"),
+            "req-p3",
+            100,
+            levi_risk,
+        ))
+        .expect("levi risk");
+        assert!(!compare_council_packets_practical(&elvin_pkt, &levi_risk_pkt).agreed);
     }
 }

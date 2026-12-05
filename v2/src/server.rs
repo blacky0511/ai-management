@@ -21,7 +21,8 @@ use crate::providers::{
     cli_agents::{ClaudeCliAdapter, GeminiCliAdapter},
     codex::CodexExecAdapter,
     inferhub::InferHubAdapter,
-    provider_catalog, resolve_provider, resolve_provider_with_effort, ModelProvider, TimeoutPolicy,
+    provider_catalog, resolve_provider, resolve_provider_with_effort, strip_leaked_tool_markup,
+    ModelProvider, TimeoutPolicy,
 };
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -41,6 +42,8 @@ const ASSET_STYLES_CSS: &str = include_str!("../assets/styles.css");
 const ASSET_APP_JS: &str = include_str!("../assets/app.js");
 const ASSET_USAGE_CSS: &str = include_str!("../assets/usage.css");
 const ASSET_USAGE_JS: &str = include_str!("../assets/usage.js");
+const ASSET_ROUTINES_CSS: &str = include_str!("../assets/routines.css");
+const ASSET_ROUTINES_JS: &str = include_str!("../assets/routines.js");
 const ASSET_MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
 const ASSET_SW_JS: &str = include_str!("../assets/sw.js");
 const ASSET_CREST_SVG: &str = include_str!("../assets/crest.svg");
@@ -222,6 +225,7 @@ impl HttpResponse {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            429 => "Too Many Requests",
             _ => "Internal Server Error",
         }
     }
@@ -286,6 +290,55 @@ struct RememberBody {
 
 fn default_scope() -> String {
     "global".to_string()
+}
+
+fn inspect_live_worktree_progress(run: &crate::core::RunRecord) -> Option<Value> {
+    if !matches!(
+        run.state.as_str(),
+        "queued" | "running" | "in_progress" | "verifying"
+    ) {
+        return None;
+    }
+    let meta: Value = serde_json::from_str(&run.workspace_metadata_json).ok()?;
+    let wt_path = meta
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let path = std::path::Path::new(wt_path);
+    if !path.is_dir() {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_end();
+            if trimmed.len() < 4 {
+                return None;
+            }
+            let file = trimmed[3..].trim();
+            if file.is_empty() {
+                None
+            } else {
+                Some(file.to_string())
+            }
+        })
+        .collect();
+    let count = files.len();
+    files.truncate(3);
+    Some(json!({
+        "changed_files_count": count,
+        "changed_files_sample": files,
+    }))
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -586,7 +639,7 @@ fn default_probe_only() -> String {
 pub fn run_server(config: ServerConfig) -> CoreResult<()> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     println!("v2-core PWA & API listening on http://{}", config.bind_addr);
-    println!("V2_API_TOKEN={}", config.api_token);
+    println!("V2_API_TOKEN configured (value hidden)");
     if config.local_auto_auth {
         println!(
             "LOCAL_AUTO_AUTH=enabled (127.0.0.1/::1 auto-authenticated; external requests require Bearer token)"
@@ -597,6 +650,10 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
         println!("AUTOPILOT=on (tasks go to the council and the assigned employee by themselves)");
     } else {
         println!("AUTOPILOT=off (V2_AUTOPILOT)");
+    }
+    if crate::routines::scheduler_enabled_from_env() {
+        crate::routines::start_scheduler(config.db_path.clone());
+        println!("ROUTINES_SCHEDULER=on (KST scheduled analysis & reporting routines active)");
     }
     for stream in listener.incoming().flatten() {
         let cfg = config.clone();
@@ -733,6 +790,15 @@ pub fn route_request_with_config(
             return HttpResponse::ok_static(
                 "application/javascript; charset=utf-8",
                 ASSET_USAGE_JS,
+            );
+        }
+        ("GET", "/routines.css") => {
+            return HttpResponse::ok_static("text/css; charset=utf-8", ASSET_ROUTINES_CSS);
+        }
+        ("GET", "/routines.js") => {
+            return HttpResponse::ok_static(
+                "application/javascript; charset=utf-8",
+                ASSET_ROUTINES_JS,
             );
         }
         ("GET", "/manifest.webmanifest") => {
@@ -1003,6 +1069,62 @@ fn is_proxied_or_remote_host(req: &HttpRequest) -> bool {
     false
 }
 
+const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+
+fn login_rate_limit_table() -> &'static std::sync::Mutex<HashMap<String, Vec<u64>>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<u64>>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn login_client_key(req: &HttpRequest) -> String {
+    for header in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+        if let Some(raw) = req.headers.get(header) {
+            if let Some(first) = raw
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return first.to_string();
+            }
+        }
+    }
+    "direct".to_string()
+}
+
+fn check_login_rate_limited(client_key: &str, now_secs: u64) -> Option<u64> {
+    let mut guard = login_rate_limit_table().lock().ok()?;
+    let entries = guard.entry(client_key.to_string()).or_default();
+    let cutoff = now_secs.saturating_sub(LOGIN_RATE_LIMIT_WINDOW_SECS);
+    entries.retain(|ts| *ts >= cutoff);
+    if entries.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES {
+        let oldest = entries.first().copied().unwrap_or(now_secs);
+        let retry_after = oldest
+            .saturating_add(LOGIN_RATE_LIMIT_WINDOW_SECS)
+            .saturating_sub(now_secs)
+            .max(1);
+        return Some(retry_after);
+    }
+    None
+}
+
+fn record_login_failure(client_key: &str, now_secs: u64) {
+    if let Ok(mut guard) = login_rate_limit_table().lock() {
+        let cutoff = now_secs.saturating_sub(LOGIN_RATE_LIMIT_WINDOW_SECS);
+        let entries = guard.entry(client_key.to_string()).or_default();
+        entries.retain(|ts| *ts >= cutoff);
+        entries.push(now_secs);
+    }
+}
+
+fn clear_login_failures(client_key: &str) {
+    if let Ok(mut guard) = login_rate_limit_table().lock() {
+        guard.remove(client_key);
+    }
+}
+
 fn handle_auth_routes(
     req: &HttpRequest,
     path: &str,
@@ -1040,6 +1162,19 @@ fn handle_auth_routes(
                     "어드민 비밀번호가 아직 설정되지 않았습니다.",
                 ));
             };
+            let client_key = login_client_key(req);
+            let now_secs = now_unix_secs();
+            if let Some(retry_after) = check_login_rate_limited(&client_key, now_secs) {
+                return Some(
+                    HttpResponse::error(
+                        429,
+                        format!(
+                            "로그인 시도가 너무 많습니다. {retry_after}초 뒤에 다시 시도해 주세요."
+                        ),
+                    )
+                    .with_header("Retry-After", retry_after.to_string()),
+                );
+            }
             let body: LoginBody = match serde_json::from_slice(&req.body) {
                 Ok(parsed) => parsed,
                 Err(_) => return Some(HttpResponse::error(400, "잘못된 로그인 요청입니다.")),
@@ -1049,12 +1184,14 @@ fn handle_auth_routes(
             let pass_hash = sha256_bytes(body.password.as_bytes());
             let pass_ok = constant_time_eq(&pass_hash, expected_hash);
             if !(user_ok && pass_ok) {
+                record_login_failure(&client_key, now_secs);
                 return Some(HttpResponse::error(
                     401,
                     "아이디 또는 비밀번호가 올바르지 않습니다.",
                 ));
             }
-            let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS);
+            clear_login_failures(&client_key);
+            let exp_unix = now_secs.saturating_add(SESSION_TTL_SECS);
             let session_val = sign_session_value(&config.session_secret, expected_user, exp_unix);
             let secure_attr = if is_https_request(req) {
                 "; Secure"
@@ -1126,10 +1263,8 @@ fn dispatch_api(
             let merge_queue = ledger.list_merge_queue(None)?;
             let outbox = ledger.list_telegram_outbox(50)?;
             let handovers = ledger.list_handovers(None)?;
-            let acked_tasks: std::collections::HashSet<String> = ledger
-                .list_acked_task_ids()?
-                .into_iter()
-                .collect();
+            let acked_tasks: std::collections::HashSet<String> =
+                ledger.list_acked_task_ids()?.into_iter().collect();
             let mut blocked_runs = Vec::new();
             let mut total_tasks = 0usize;
             let mut total_runs = 0usize;
@@ -1170,9 +1305,10 @@ fn dispatch_api(
         ("GET", ["api", "v1", "projects"]) => {
             Ok(HttpResponse::json(200, &json!(ledger.list_projects()?)))
         }
-        ("GET", ["api", "v1", "projects", "archived"]) => {
-            Ok(HttpResponse::json(200, &json!(ledger.list_archived_projects()?)))
-        }
+        ("GET", ["api", "v1", "projects", "archived"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_archived_projects()?),
+        )),
         ("POST", ["api", "v1", "projects", project_id, "archive"]) => {
             let project = ledger.archive_project(project_id, "ceo")?;
             Ok(HttpResponse::json(200, &json!(project)))
@@ -1362,7 +1498,20 @@ fn dispatch_api(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(50);
             let _ = ledger.sync_telegram_chats_into_shared();
-            let messages = ledger.list_elvin_chat_messages(limit)?;
+            let mut messages = ledger.list_elvin_chat_messages(limit)?;
+            for msg in &mut messages {
+                if msg.role != "ceo" {
+                    let had_text = !msg.body_text.trim().is_empty();
+                    let cleaned = strip_leaked_tool_markup(&msg.body_text);
+                    if cleaned.is_empty() && had_text {
+                        msg.body_text =
+                            "(이전 모델 응답의 내부 도구 호출 태그를 숨겼습니다. 다시 질문해 주세요.)"
+                                .to_string();
+                    } else {
+                        msg.body_text = cleaned;
+                    }
+                }
+            }
             Ok(HttpResponse::json(200, &json!({ "messages": messages })))
         }
         ("POST", ["api", "v1", "elvin", "chat"]) => {
@@ -1373,10 +1522,8 @@ fn dispatch_api(
                 project_id: Option<String>,
             }
             let parsed: Body = serde_json::from_slice(body)?;
-            let reply = ledger.run_elvin_web_direct_chat(
-                &parsed.text,
-                parsed.project_id.as_deref(),
-            )?;
+            let reply =
+                ledger.run_elvin_web_direct_chat(&parsed.text, parsed.project_id.as_deref())?;
             Ok(HttpResponse::json(200, &json!(reply)))
         }
         ("POST", ["api", "v1", "elvin", "auto-dispatch"]) => {
@@ -1497,6 +1644,109 @@ fn dispatch_api(
         ("GET", ["api", "v1", "guide", "overview"]) => {
             let overview = ledger.build_guide_overview()?;
             Ok(HttpResponse::json(200, &json!(overview)))
+        }
+        ("GET", ["api", "v1", "routines"]) => {
+            let routines = ledger.list_routines()?;
+            let runs = ledger.list_recent_routine_runs(30)?;
+            let elvin_rules = ledger.list_elvin_dispatch_rules()?;
+            let employees = ledger.list_employees()?;
+            let projects = ledger.list_projects()?;
+            let kst_now = crate::routines::kst_now_parts().slot_key;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "routines": routines,
+                    "runs": runs,
+                    "elvin_rules": elvin_rules,
+                    "employees": employees,
+                    "projects": projects,
+                    "kst_now": kst_now,
+                }),
+            ))
+        }
+        ("GET", ["api", "v1", "elvin", "rules"]) => {
+            let rules = ledger.list_elvin_dispatch_rules()?;
+            Ok(HttpResponse::json(200, &json!({ "rules": rules })))
+        }
+        ("POST", ["api", "v1", "elvin", "rules"]) => {
+            let input: crate::routines::ElvinRuleCreateInput = serde_json::from_slice(body)?;
+            let created = ledger.create_elvin_dispatch_rule(input)?;
+            Ok(HttpResponse::json(201, &json!(created)))
+        }
+        ("PATCH", ["api", "v1", "elvin", "rules", rule_id]) => {
+            let input: crate::routines::ElvinRuleUpdateInput = serde_json::from_slice(body)?;
+            let updated = ledger.update_elvin_dispatch_rule(rule_id, input)?;
+            Ok(HttpResponse::json(200, &json!(updated)))
+        }
+        ("DELETE", ["api", "v1", "elvin", "rules", rule_id]) => {
+            let deleted = ledger.delete_elvin_dispatch_rule(rule_id)?;
+            if !deleted {
+                return Err(CoreError::NotFound(format!(
+                    "elvin_dispatch_rule {rule_id}"
+                )));
+            }
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "deleted": true, "id": rule_id }),
+            ))
+        }
+        ("POST", ["api", "v1", "routines"]) => {
+            let input: crate::routines::RoutineCreateInput = serde_json::from_slice(body)?;
+            let created = ledger.create_routine(input)?;
+            Ok(HttpResponse::json(201, &json!(created)))
+        }
+        ("PATCH", ["api", "v1", "routines", routine_id]) => {
+            let val: Value = serde_json::from_slice(body)?;
+            let project_id = if val
+                .as_object()
+                .is_some_and(|m| m.contains_key("project_id"))
+            {
+                Some(
+                    val.get("project_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            } else {
+                None
+            };
+            let input = crate::routines::RoutineUpdateInput {
+                title: val.get("title").and_then(Value::as_str).map(str::to_string),
+                employee_id: val
+                    .get("employee_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                project_id,
+                prompt: val
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                schedule_time: val
+                    .get("schedule_time")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                schedule_days: val
+                    .get("schedule_days")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                notify_telegram: val.get("notify_telegram").and_then(Value::as_bool),
+                enabled: val.get("enabled").and_then(Value::as_bool),
+            };
+            let updated = ledger.update_routine(routine_id, input)?;
+            Ok(HttpResponse::json(200, &json!(updated)))
+        }
+        ("DELETE", ["api", "v1", "routines", routine_id]) => {
+            let deleted = ledger.delete_routine(routine_id)?;
+            if !deleted {
+                return Err(CoreError::NotFound(format!("routine {routine_id}")));
+            }
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "deleted": true, "id": routine_id }),
+            ))
+        }
+        ("POST", ["api", "v1", "routines", routine_id, "run"]) => {
+            let run = ledger.execute_routine(routine_id, "manual")?;
+            Ok(HttpResponse::json(200, &json!(run)))
         }
         ("GET", ["api", "v1", "evolve", "analyze"]) => {
             let project_id = query_param(query, "project_id");
@@ -1831,6 +2081,7 @@ fn dispatch_api(
             let check_weakenings = ledger.check_weakening_status(run_id)?;
             let independent_review = ledger.independent_review_status(run_id)?;
             let receipt = ledger.build_run_receipt(run_id)?;
+            let live_worktree = inspect_live_worktree_progress(&run);
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -1842,7 +2093,8 @@ fn dispatch_api(
                     "merge_queue_item": merge_item,
                     "check_weakenings": check_weakenings,
                     "independent_review": independent_review,
-                    "receipt": receipt
+                    "receipt": receipt,
+                    "live_worktree": live_worktree
                 }),
             ))
         }
@@ -3387,10 +3639,26 @@ mod tests {
 
         // 2. Append a Web chat message afterwards.
         ledger
-            .append_elvin_chat_message(None, "web", "ceo", "웹에서 이어서 물어볼게", None, None, None)
+            .append_elvin_chat_message(
+                None,
+                "web",
+                "ceo",
+                "웹에서 이어서 물어볼게",
+                None,
+                None,
+                None,
+            )
             .expect("web ceo msg");
         ledger
-            .append_elvin_chat_message(None, "web", "elvin", "네, 웹에서도 바로 답변드립니다.", None, None, None)
+            .append_elvin_chat_message(
+                None,
+                "web",
+                "elvin",
+                "네, 웹에서도 바로 답변드립니다.",
+                None,
+                None,
+                None,
+            )
             .expect("web elvin msg");
 
         // 3. GET /api/v1/elvin/chat returns both Telegram & Web messages in order without duplicates.
@@ -3416,7 +3684,12 @@ mod tests {
         // 4. Empty POST /api/v1/elvin/chat is cleanly rejected with 400.
         let empty_resp = route_request(
             &mut ledger,
-            &make_req("POST", "/api/v1/elvin/chat", Some(token), br#"{"text":"   "}"#),
+            &make_req(
+                "POST",
+                "/api/v1/elvin/chat",
+                Some(token),
+                br#"{"text":"   "}"#,
+            ),
             token,
         );
         assert_eq!(empty_resp.status, 400);
@@ -3454,7 +3727,9 @@ mod tests {
                 policy_state: "auto_allowed".to_string(),
             })
             .expect("task");
-        ledger.run_council(&task.id, FixtureMode::Agree).expect("council");
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
         let run = ledger
             .create_run(RunInput {
                 task_id: task.id.clone(),
@@ -3470,14 +3745,226 @@ mod tests {
             .expect("block run");
 
         // Before ack: appears in dashboard.blocked_runs
-        let dash1 = route_request(&mut ledger, &make_req("GET", "/api/v1/dashboard", Some(token), &[]), token);
+        let dash1 = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/dashboard", Some(token), &[]),
+            token,
+        );
         let j1: Value = serde_json::from_slice(&dash1.body).expect("json");
         assert_eq!(j1["blocked_runs"].as_array().unwrap().len(), 1);
 
         // After ack: excluded from dashboard.blocked_runs
         ledger.set_task_acked(&task.id, true).expect("ack");
-        let dash2 = route_request(&mut ledger, &make_req("GET", "/api/v1/dashboard", Some(token), &[]), token);
+        let dash2 = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/dashboard", Some(token), &[]),
+            token,
+        );
         let j2: Value = serde_json::from_slice(&dash2.body).expect("json");
         assert_eq!(j2["blocked_runs"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn elvin_chat_hides_historical_dsml_markup_from_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("dsml.sqlite3")).expect("ledger");
+        let token = "tok";
+        ledger
+            .append_elvin_chat_message(
+                None,
+                "web",
+                "elvin",
+                "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">ls</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>",
+                None,
+                None,
+                None,
+            )
+            .expect("append dsml");
+
+        let resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/elvin/chat?limit=10", Some(token), &[]),
+            token,
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).expect("json");
+        let msg = body["messages"][0]["body_text"]
+            .as_str()
+            .expect("body_text");
+        assert!(!msg.contains("DSML"));
+        assert!(msg.contains("숨겼습니다"));
+    }
+
+    #[test]
+    fn login_rate_limit_blocks_repeated_failures_per_client() {
+        let cfg = ServerConfig::for_test("tok").with_admin_credentials("admin", "secret-pass");
+        let bad_body = br#"{"username":"admin","password":"wrong"}"#;
+        let good_body = br#"{"username":"admin","password":"secret-pass"}"#;
+        let client_a = "203.0.113.77";
+        let client_b = "203.0.113.88";
+
+        let make_login = |ip: &str, payload: &[u8]| {
+            let mut req = make_req("POST", "/api/v1/auth/login", None, payload);
+            req.headers
+                .insert("x-forwarded-for".to_string(), ip.to_string());
+            req
+        };
+
+        for _ in 0..LOGIN_RATE_LIMIT_MAX_FAILURES {
+            let resp = handle_auth_routes(
+                &make_login(client_a, bad_body),
+                "/api/v1/auth/login",
+                &cfg,
+                false,
+            )
+            .expect("login resp");
+            assert_eq!(resp.status, 401);
+        }
+        // Next attempt from the same IP is rate-limited with 429
+        let blocked = handle_auth_routes(
+            &make_login(client_a, good_body),
+            "/api/v1/auth/login",
+            &cfg,
+            false,
+        )
+        .expect("blocked resp");
+        assert_eq!(blocked.status, 429);
+
+        // Another IP can still log in cleanly
+        let ok = handle_auth_routes(
+            &make_login(client_b, good_body),
+            "/api/v1/auth/login",
+            &cfg,
+            false,
+        )
+        .expect("ok resp");
+        assert_eq!(ok.status, 200);
+        clear_login_failures(client_a);
+    }
+
+    #[test]
+    fn routines_assets_and_crud_api_work_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("routines-api.sqlite3")).expect("ledger");
+        let token = "tok";
+        ledger
+            .seed_employee(crate::core::EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "엘빈 단장".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "standard".to_string(),
+                capabilities: vec!["analysis".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed");
+
+        assert_eq!(
+            route_request(
+                &mut ledger,
+                &make_req("GET", "/routines.css", None, &[]),
+                token
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            route_request(
+                &mut ledger,
+                &make_req("GET", "/routines.js", None, &[]),
+                token
+            )
+            .status,
+            200
+        );
+
+        let create_body = r#"{"title":"매일 아침 보고","employee_id":"elvin","project_id":null,"prompt":"현황 요약","schedule_time":"09:00","schedule_days":"daily","notify_telegram":true}"#.as_bytes();
+        let created = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/routines", Some(token), create_body),
+            token,
+        );
+        assert_eq!(created.status, 201);
+        let created_json: Value = serde_json::from_slice(&created.body).expect("json");
+        let rid = created_json["id"].as_str().expect("id");
+
+        let listed = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/routines", Some(token), &[]),
+            token,
+        );
+        assert_eq!(listed.status, 200);
+        let listed_json: Value = serde_json::from_slice(&listed.body).expect("json");
+        assert_eq!(listed_json["routines"].as_array().unwrap().len(), 1);
+
+        let patched = route_request(
+            &mut ledger,
+            &make_req(
+                "PATCH",
+                &format!("/api/v1/routines/{rid}"),
+                Some(token),
+                br#"{"enabled":false,"schedule_time":"08:30"}"#,
+            ),
+            token,
+        );
+        assert_eq!(patched.status, 200);
+        let patched_json: Value = serde_json::from_slice(&patched.body).expect("json");
+        assert_eq!(patched_json["enabled"], false);
+        assert_eq!(patched_json["schedule_time"], "08:30");
+
+        let deleted = route_request(
+            &mut ledger,
+            &make_req(
+                "DELETE",
+                &format!("/api/v1/routines/{rid}"),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(deleted.status, 200);
+
+        // Elvin permanent dispatch rules CRUD API
+        let rule_body = r#"{"title":"플레이스 세팅 분담","rule_text":"리워드는 셀프마케팅연구소, 블로그는 셀프배포 담당자가 맡는다."}"#.as_bytes();
+        let r_created = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/rules", Some(token), rule_body),
+            token,
+        );
+        assert_eq!(r_created.status, 201);
+        let r_json: Value = serde_json::from_slice(&r_created.body).expect("json");
+        let rule_id = r_json["id"].as_str().expect("rule id");
+
+        let r_list = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/elvin/rules", Some(token), &[]),
+            token,
+        );
+        assert_eq!(r_list.status, 200);
+        let r_list_json: Value = serde_json::from_slice(&r_list.body).expect("json");
+        assert_eq!(r_list_json["rules"].as_array().unwrap().len(), 1);
+
+        let r_patch = route_request(
+            &mut ledger,
+            &make_req(
+                "PATCH",
+                &format!("/api/v1/elvin/rules/{rule_id}"),
+                Some(token),
+                br#"{"enabled":false}"#,
+            ),
+            token,
+        );
+        assert_eq!(r_patch.status, 200);
+        let r_del = route_request(
+            &mut ledger,
+            &make_req(
+                "DELETE",
+                &format!("/api/v1/elvin/rules/{rule_id}"),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(r_del.status, 200);
     }
 }

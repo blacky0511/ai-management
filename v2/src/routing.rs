@@ -681,8 +681,17 @@ pub fn resolve_worker_route_pure(
 
     // 1. Determine target effort (auto 5-tier vs manual pin + escalation).
     let mut effort = if auto_effort_used {
-        let picked = resolve_auto_effort(title, description, target_files, design_tier, prior_failures);
-        reasons_ko.push(format!("자동 사고 판단 → {}({picked})", effort_label_ko(picked)));
+        let picked = resolve_auto_effort(
+            title,
+            description,
+            target_files,
+            design_tier,
+            prior_failures,
+        );
+        reasons_ko.push(format!(
+            "자동 사고 판단 → {}({picked})",
+            effort_label_ko(picked)
+        ));
         picked.to_string()
     } else if prior_failures > 0 {
         let escalated = escalate_effort(&base_effort_clean, prior_failures);
@@ -724,7 +733,8 @@ pub fn resolve_worker_route_pure(
     // 3. Pre-dispatch cross-provider quota fallback (only for real providers).
     let mut quota_fallback_from: Option<String> = None;
     if is_real_provider {
-        if let Some(exhaust_reason) = is_provider_exhausted(&provider, quota, min_remaining_pct, now)
+        if let Some(exhaust_reason) =
+            is_provider_exhausted(&provider, quota, min_remaining_pct, now)
         {
             let prev = provider.clone();
             if let Some((fb_prov, fb_model, fb_eff)) = pick_cross_provider_fallback(
@@ -926,15 +936,27 @@ mod tests {
     #[test]
     fn ui_design_tiers_split_minor_standard_and_major_redesign() {
         assert_eq!(
-            classify_design_work("버튼 문구 수정", "확인 버튼 글자만 바꿔줘", &["v2/assets/app.js".to_string()]),
+            classify_design_work(
+                "버튼 문구 수정",
+                "확인 버튼 글자만 바꿔줘",
+                &["v2/assets/app.js".to_string()]
+            ),
             DesignTier::MinorUiTweak
         );
         assert_eq!(
-            classify_design_work("모달 다크모드 레이아웃 개선", "모바일 반응형 간격 다듬기", &["v2/assets/styles.css".to_string()]),
+            classify_design_work(
+                "모달 다크모드 레이아웃 개선",
+                "모바일 반응형 간격 다듬기",
+                &["v2/assets/styles.css".to_string()]
+            ),
             DesignTier::StandardDesign
         );
         assert_eq!(
-            classify_design_work("홈페이지 전면 리디자인", "AI 티 빼고 랜딩페이지 새로 디자인해줘", &[]),
+            classify_design_work(
+                "홈페이지 전면 리디자인",
+                "AI 티 빼고 랜딩페이지 새로 디자인해줘",
+                &[]
+            ),
             DesignTier::MajorRedesign
         );
     }
@@ -983,14 +1005,59 @@ mod tests {
     #[test]
     fn auto_effort_covers_all_five_tiers_and_escalates_on_retry() {
         clear_all_cooldowns_for_test();
-        assert_eq!(resolve_auto_effort("오타 수정", "문구 수정해줘", &[], DesignTier::None, 0), "low");
-        assert_eq!(resolve_auto_effort("검색 필터 추가", "목록에 날짜 필터 1개 추가", &[], DesignTier::None, 0), "medium");
-        assert_eq!(resolve_auto_effort("로그인 인증 버그 수정", "원인 찾아 고쳐줘", &[], DesignTier::None, 0), "high");
-        assert_eq!(resolve_auto_effort("새 아키텍처 엔진 교체", "전체 구조 개편", &[], DesignTier::None, 0), "xhigh");
-        assert_eq!(resolve_auto_effort("ultrathink 난제 해결", "깊게 분석", &[], DesignTier::None, 0), "max");
+        assert_eq!(
+            resolve_auto_effort("오타 수정", "문구 수정해줘", &[], DesignTier::None, 0),
+            "low"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "검색 필터 추가",
+                "목록에 날짜 필터 1개 추가",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "medium"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "로그인 인증 버그 수정",
+                "원인 찾아 고쳐줘",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "high"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "새 아키텍처 엔진 교체",
+                "전체 구조 개편",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "xhigh"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "ultrathink 난제 해결",
+                "깊게 분석",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "max"
+        );
         // Retry escalation: medium + 1 failure -> high, + 2 failures -> xhigh
-        assert_eq!(resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 1), "high");
-        assert_eq!(resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 2), "xhigh");
+        assert_eq!(
+            resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 1),
+            "high"
+        );
+        assert_eq!(
+            resolve_auto_effort("검색 필터 추가", "날짜 필터 추가", &[], DesignTier::None, 2),
+            "xhigh"
+        );
     }
 
     #[test]
@@ -1066,20 +1133,42 @@ mod tests {
 
     #[test]
     fn effort_clamping_respects_each_models_supported_ceiling() {
-        assert_eq!(clamp_effort_for_model("openai-codex", "gpt-6.2-astra", "max"), "max");
-        assert_eq!(clamp_effort_for_model("claude-cli", "claude-opus-5-5", "max"), "max");
-        assert_eq!(clamp_effort_for_model("gemini-cli", "gemini-4-neon", "max"), "xhigh");
-        assert_eq!(clamp_effort_for_model("gemini-cli", "gemini-4-carbon", "xhigh"), "high");
-        assert_eq!(clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "medium"), "high");
-        assert_eq!(clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "max"), "max");
+        assert_eq!(
+            clamp_effort_for_model("openai-codex", "gpt-6.2-astra", "max"),
+            "max"
+        );
+        assert_eq!(
+            clamp_effort_for_model("claude-cli", "claude-opus-5-5", "max"),
+            "max"
+        );
+        assert_eq!(
+            clamp_effort_for_model("gemini-cli", "gemini-4-neon", "max"),
+            "xhigh"
+        );
+        assert_eq!(
+            clamp_effort_for_model("gemini-cli", "gemini-4-carbon", "xhigh"),
+            "high"
+        );
+        assert_eq!(
+            clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "medium"),
+            "high"
+        );
+        assert_eq!(
+            clamp_effort_for_model("inferhub", "deepseek-v4.1-flash", "max"),
+            "max"
+        );
     }
 
     #[test]
     fn quota_error_detector_catches_429_and_ignores_ordinary_bugs() {
-        assert!(is_quota_error("HTTP 429 Too Many Requests: weekly limit reached"));
+        assert!(is_quota_error(
+            "HTTP 429 Too Many Requests: weekly limit reached"
+        ));
         assert!(is_quota_error("insufficient_quota on openai-codex"));
         assert!(is_quota_error("사용량 한도 초과"));
-        assert!(!is_quota_error("cargo test failed: assertion left != right"));
+        assert!(!is_quota_error(
+            "cargo test failed: assertion left != right"
+        ));
         assert!(!is_quota_error("timeout after 900s"));
     }
 }

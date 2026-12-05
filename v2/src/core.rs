@@ -348,6 +348,7 @@ pub struct RunRecord {
     pub resolved_model_id: String,
     pub resolved_reasoning_effort: String,
     pub workspace_metadata_json: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1371,6 +1372,59 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS idx_elvin_chat_created
                 ON elvin_chat_messages(created_at, seq);
 
+            -- Scheduled read-only analysis & daily reporting routines (KST schedule).
+            CREATE TABLE IF NOT EXISTS routines (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                employee_id TEXT NOT NULL,
+                project_id TEXT,
+                prompt TEXT NOT NULL,
+                schedule_time TEXT NOT NULL,
+                schedule_days TEXT NOT NULL DEFAULT 'daily',
+                notify_telegram INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_slot TEXT,
+                last_run_at TEXT,
+                last_status TEXT,
+                last_report TEXT,
+                created_by TEXT NOT NULL DEFAULT 'ceo',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_routines_enabled
+                ON routines(enabled, schedule_time);
+
+            CREATE TABLE IF NOT EXISTS routine_runs (
+                id TEXT PRIMARY KEY,
+                routine_id TEXT NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+                employee_id TEXT NOT NULL,
+                project_id TEXT,
+                trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('schedule', 'manual')),
+                status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+                report_text TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_routine
+                ON routine_runs(routine_id, finished_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_recent
+                ON routine_runs(finished_at DESC);
+
+            -- Permanent CEO dispatch & workflow rules remembered by Elvin.
+            CREATE TABLE IF NOT EXISTS elvin_dispatch_rules (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                rule_text TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_by TEXT NOT NULL DEFAULT 'ceo',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_elvin_rules_enabled
+                ON elvin_dispatch_rules(enabled, created_at DESC);
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project
@@ -1722,14 +1776,23 @@ impl Ledger {
             Some(value) => value,
             None => self.get_active_goal(&input.project_id)?.id,
         };
-        let request_hash = input.request_hash.clone().unwrap_or_else(|| {
+        let explicit_request_hash = input.request_hash.is_some();
+        let mut request_hash = input.request_hash.clone().unwrap_or_else(|| {
             hash_text(&format!(
                 "{}|{}|{}",
                 input.origin, input.title, input.description
             ))
         });
         if let Some(existing) = self.get_task_by_request_hash(&request_hash)? {
-            return Ok(existing);
+            let existing_terminal = matches!(
+                existing.state.as_str(),
+                "completed" | "failed" | "blocked" | "cancelled"
+            );
+            let existing_has_runs = !self.list_runs_for_task(&existing.id)?.is_empty();
+            if explicit_request_hash || (!existing_terminal && !existing_has_runs) {
+                return Ok(existing);
+            }
+            request_hash = hash_text(&format!("{request_hash}|retry|{}", new_id()));
         }
         let id = new_id();
         let timestamp = now();
@@ -2641,6 +2704,10 @@ impl Ledger {
             "UPDATE runs SET state = ?, policy_state = ?, updated_at = ? WHERE id = ?",
             params![terminal_state, policy_state, timestamp, run.id],
         )?;
+        tx.execute(
+            "UPDATE tasks SET state = ?, updated_at = ? WHERE id = ? AND state NOT IN ('completed', 'cancelled')",
+            params![terminal_state, timestamp, run.task_id],
+        )?;
         append_event(
             &tx,
             "run",
@@ -2753,7 +2820,7 @@ impl Ledger {
 
     pub fn list_runs_for_task(&self, task_id: &str) -> CoreResult<Vec<RunRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE task_id = ? ORDER BY created_at, id",
+            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at FROM runs WHERE task_id = ? ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([task_id], |row| {
             Ok(RunRecord {
@@ -2768,6 +2835,7 @@ impl Ledger {
                 resolved_model_id: row.get(8)?,
                 resolved_reasoning_effort: row.get(9)?,
                 workspace_metadata_json: row.get(10)?,
+                created_at: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -2896,11 +2964,7 @@ impl Ledger {
             .optional()?)
     }
 
-    pub fn archive_project(
-        &mut self,
-        project_id: &str,
-        actor: &str,
-    ) -> CoreResult<ProjectRecord> {
+    pub fn archive_project(&mut self, project_id: &str, actor: &str) -> CoreResult<ProjectRecord> {
         let project = self
             .get_project(project_id)?
             .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
@@ -2970,11 +3034,7 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))
     }
 
-    pub fn restore_project(
-        &mut self,
-        project_id: &str,
-        actor: &str,
-    ) -> CoreResult<ProjectRecord> {
+    pub fn restore_project(&mut self, project_id: &str, actor: &str) -> CoreResult<ProjectRecord> {
         let project = self
             .get_project(project_id)?
             .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
@@ -3325,6 +3385,101 @@ impl Ledger {
             .optional()?)
     }
 
+    /// Appends one line to a project's 3-section guide (`keep` / `remember` / `avoid`), using the
+    /// exact same `## 지켜야 할 것 / ## 기억해야 할 것 / ## 하지 말아야 할 것` layout as the PWA modal,
+    /// and syncs `constraints` / `prohibited_scope` on the active goal so the Council sees it too.
+    pub fn append_project_memory_item(
+        &mut self,
+        project_id: &str,
+        section: &str,
+        item: &str,
+        actor: &str,
+    ) -> CoreResult<ProjectWorkerGuide> {
+        let cleaned_item = item
+            .trim()
+            .trim_start_matches(['-', '•', '*'])
+            .trim()
+            .replace(['\r', '\n'], " ");
+        if cleaned_item.is_empty() {
+            return Err(CoreError::InvalidState(
+                "추가할 기억/규칙 내용을 입력해 주세요.".to_string(),
+            ));
+        }
+        let sec = match section.trim().to_ascii_lowercase().as_str() {
+            "keep" | "지켜야 할 것" | "규칙" => "keep",
+            "avoid" | "하지 말아야 할 것" | "금지" => "avoid",
+            _ => "remember",
+        };
+        let existing_text = self
+            .get_project_worker_guide(project_id)?
+            .map(|g| g.guide_text)
+            .unwrap_or_default();
+
+        let (mut keep_lines, mut remember_lines, mut avoid_lines) =
+            split_project_guide_sections(&existing_text);
+
+        // If the project has existing goal prohibitions (e.g. `main auto-merge`) and no avoid lines yet,
+        // preserve them so appending does not accidentally hide goal prohibitions in the UI.
+        if avoid_lines.is_empty() {
+            if let Ok(goal) = self.get_active_goal(project_id) {
+                for p in goal.prohibited_scope {
+                    let trimmed = p.trim().to_string();
+                    if !trimmed.is_empty() && !avoid_lines.contains(&trimmed) {
+                        avoid_lines.push(trimmed);
+                    }
+                }
+            }
+        }
+
+        let target_vec = match sec {
+            "keep" => &mut keep_lines,
+            "avoid" => &mut avoid_lines,
+            _ => &mut remember_lines,
+        };
+        if !target_vec
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cleaned_item))
+        {
+            target_vec.push(cleaned_item);
+        }
+
+        let joined = join_project_guide_sections(&keep_lines, &remember_lines, &avoid_lines);
+        let saved = self.set_project_worker_guide(project_id, &joined, actor)?;
+
+        // Sync active goal constraints / prohibited_scope for Council visibility (same logic as PWA).
+        if self.get_active_goal(project_id).is_ok() {
+            let mut constraints: Vec<String> = keep_lines
+                .iter()
+                .filter(|s| !s.starts_with('#'))
+                .cloned()
+                .collect();
+            for r in &remember_lines {
+                constraints.push(format!("기억: {r}"));
+            }
+            constraints.truncate(30);
+            let prohibited = if avoid_lines.is_empty() {
+                None
+            } else {
+                Some(avoid_lines)
+            };
+            let _ = self.revise_goal(GoalRevisionInput {
+                project_id: project_id.to_string(),
+                change_type: GoalChangeKind::Superseding,
+                objective: None,
+                scope: None,
+                prohibited_scope: prohibited,
+                constraints: if constraints.is_empty() {
+                    None
+                } else {
+                    Some(constraints)
+                },
+                acceptance: None,
+            });
+        }
+
+        Ok(saved)
+    }
+
     /// Records on the Run which project guide was handed to its Worker (D-029).
     pub fn record_worker_guide_supplied(
         &mut self,
@@ -3647,7 +3802,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE id = ?",
+                "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at FROM runs WHERE id = ?",
                 [id],
                 |row| {
                     Ok(RunRecord {
@@ -3662,6 +3817,7 @@ impl Ledger {
                         resolved_model_id: row.get(8)?,
                         resolved_reasoning_effort: row.get(9)?,
                         workspace_metadata_json: row.get(10)?,
+                        created_at: row.get(11)?,
                     })
                 },
             )
@@ -3841,7 +3997,7 @@ impl Ledger {
 
     pub fn list_runs_for_project(&self, project_id: &str) -> CoreResult<Vec<RunRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT r.id, r.task_id, r.goal_version_id, r.employee_id, r.parent_run_id, r.state, r.policy_state, r.resolved_provider, r.resolved_model_id, r.resolved_reasoning_effort, r.workspace_metadata_json FROM runs r INNER JOIN tasks t ON r.task_id = t.id WHERE t.project_id = ? ORDER BY r.created_at, r.id",
+            "SELECT r.id, r.task_id, r.goal_version_id, r.employee_id, r.parent_run_id, r.state, r.policy_state, r.resolved_provider, r.resolved_model_id, r.resolved_reasoning_effort, r.workspace_metadata_json, r.created_at FROM runs r INNER JOIN tasks t ON r.task_id = t.id WHERE t.project_id = ? ORDER BY r.created_at, r.id",
         )?;
         let rows = statement.query_map([project_id], |row| {
             Ok(RunRecord {
@@ -3856,6 +4012,7 @@ impl Ledger {
                 resolved_model_id: row.get(8)?,
                 resolved_reasoning_effort: row.get(9)?,
                 workspace_metadata_json: row.get(10)?,
+                created_at: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -3863,7 +4020,7 @@ impl Ledger {
 
     pub fn list_runs_for_employee(&self, employee_id: &str) -> CoreResult<Vec<RunRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json FROM runs WHERE employee_id = ? ORDER BY created_at, id",
+            "SELECT id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at FROM runs WHERE employee_id = ? ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([employee_id], |row| {
             Ok(RunRecord {
@@ -3878,6 +4035,7 @@ impl Ledger {
                 resolved_model_id: row.get(8)?,
                 resolved_reasoning_effort: row.get(9)?,
                 workspace_metadata_json: row.get(10)?,
+                created_at: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -4246,6 +4404,56 @@ pub(crate) fn now_micros() -> i64 {
         .unwrap_or_default()
         .as_micros();
     i64::try_from(micros).unwrap_or(i64::MAX)
+}
+
+fn split_project_guide_sections(raw: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut keep = Vec::new();
+    let mut remember = Vec::new();
+    let mut avoid = Vec::new();
+    let has_headers = raw.contains("## 지켜야 할 것")
+        || raw.contains("## 기억해야 할 것")
+        || raw.contains("## 하지 말아야 할 것");
+    let mut cur = if has_headers { "" } else { "keep" };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## 지켜야 할 것" {
+            cur = "keep";
+            continue;
+        }
+        if trimmed == "## 기억해야 할 것" {
+            cur = "remember";
+            continue;
+        }
+        if trimmed == "## 하지 말아야 할 것" {
+            cur = "avoid";
+            continue;
+        }
+        let clean = trimmed.trim_start_matches(['-', '•', '*']).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        match cur {
+            "keep" => keep.push(clean.to_string()),
+            "remember" => remember.push(clean.to_string()),
+            "avoid" => avoid.push(clean.to_string()),
+            _ => {}
+        }
+    }
+    (keep, remember, avoid)
+}
+
+fn join_project_guide_sections(keep: &[String], remember: &[String], avoid: &[String]) -> String {
+    let mut blocks = Vec::new();
+    if !keep.is_empty() {
+        blocks.push(format!("## 지켜야 할 것\n{}", keep.join("\n")));
+    }
+    if !remember.is_empty() {
+        blocks.push(format!("## 기억해야 할 것\n{}", remember.join("\n")));
+    }
+    if !avoid.is_empty() {
+        blocks.push(format!("## 하지 말아야 할 것\n{}", avoid.join("\n")));
+    }
+    blocks.join("\n\n")
 }
 
 #[cfg(test)]
@@ -4800,18 +5008,136 @@ mod tests {
         // Finish run so archive can proceed
         ledger
             .conn
-            .execute("UPDATE runs SET state = 'completed' WHERE id = ?", [&run.id])
+            .execute(
+                "UPDATE runs SET state = 'completed' WHERE id = ?",
+                [&run.id],
+            )
             .expect("complete run");
         let archived = ledger.archive_project(&proj.id, "ceo").expect("archive");
         assert!(archived.archived_at.is_some());
         assert!(ledger.list_projects().unwrap().is_empty());
         assert_eq!(ledger.list_archived_projects().unwrap().len(), 1);
-        assert!(ledger.get_active_assignment(&proj.id, None).unwrap().is_none());
+        assert!(ledger
+            .get_active_assignment(&proj.id, None)
+            .unwrap()
+            .is_none());
 
         // Restore brings it back
         let restored = ledger.restore_project(&proj.id, "ceo").expect("restore");
         assert!(restored.archived_at.is_none());
         assert_eq!(ledger.list_projects().unwrap().len(), 1);
         assert!(ledger.list_archived_projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fail_or_block_run_syncs_task_state_and_allows_repeating_same_text() {
+        let (_directory, mut ledger) = test_ledger();
+        let proj = project(&mut ledger);
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "unassigned-dev".to_string(),
+                display_name: "미배정 개발 직원".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "standard".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed employee");
+        let first = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "repeat me".to_string(),
+                description: "same text".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("first task");
+        ledger
+            .run_council(&first.id, FixtureMode::Agree)
+            .expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: first.id.clone(),
+                employee_id: "unassigned-dev".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        ledger
+            .fail_or_block_run(&run.id, "blocked", "timeout after 900s")
+            .expect("block");
+        let updated_first = ledger.get_task(&first.id).expect("get").expect("exists");
+        assert_eq!(updated_first.state, "blocked");
+
+        // Sending the exact same text again creates a fresh task instead of reusing the failed one.
+        let second = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "repeat me".to_string(),
+                description: "same text".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("second task");
+        assert_ne!(first.id, second.id);
+        assert_eq!(second.state, "received");
+    }
+
+    #[test]
+    fn append_project_memory_item_updates_guide_sections_and_goal_constraints() {
+        let (_directory, mut ledger) = test_ledger();
+        let proj = project(&mut ledger);
+
+        let g1 = ledger
+            .append_project_memory_item(
+                &proj.id,
+                "remember",
+                "운영 서버는 매일 새벽 3시에 재시작된다",
+                "elvin",
+            )
+            .expect("append remember");
+        assert!(g1.guide_text.contains("## 기억해야 할 것"));
+        assert!(g1
+            .guide_text
+            .contains("운영 서버는 매일 새벽 3시에 재시작된다"));
+
+        let g2 = ledger
+            .append_project_memory_item(
+                &proj.id,
+                "avoid",
+                "기존 로그인 API는 건드리지 않는다",
+                "elvin",
+            )
+            .expect("append avoid");
+        assert!(g2.guide_text.contains("## 하지 말아야 할 것"));
+        assert!(g2.guide_text.contains("기존 로그인 API는 건드리지 않는다"));
+
+        // Duplicate item should not be added twice.
+        let g3 = ledger
+            .append_project_memory_item(
+                &proj.id,
+                "avoid",
+                "기존 로그인 API는 건드리지 않는다",
+                "elvin",
+            )
+            .expect("dedup avoid");
+        assert_eq!(g2.guide_text, g3.guide_text);
+
+        let goal = ledger.get_active_goal(&proj.id).expect("goal");
+        assert!(goal
+            .constraints
+            .iter()
+            .any(|c| c.contains("운영 서버는 매일 새벽 3시에 재시작된다")));
+        assert!(goal
+            .prohibited_scope
+            .iter()
+            .any(|p| p.contains("기존 로그인 API는 건드리지 않는다")));
     }
 }

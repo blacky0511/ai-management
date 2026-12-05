@@ -10,9 +10,10 @@
 
 use super::{
     blocked_readiness, blocked_response, command_basename, failed_response, first_env,
-    ready_readiness, redact_diagnostic_text, resolve_timeout_from_env, success_response,
-    ExecutionMode, ModelProvider, ModelRequest, ModelResponse, ProviderCapability, ProviderError,
-    Readiness, SubprocessDiagnostic, TimeoutOverrides, TimeoutPolicy, Usage,
+    ready_readiness, redact_diagnostic_text, resolve_timeout_from_env, strip_leaked_tool_markup,
+    success_response, ExecutionMode, ModelProvider, ModelRequest, ModelResponse,
+    ProviderCapability, ProviderError, Readiness, SubprocessDiagnostic, TimeoutOverrides,
+    TimeoutPolicy, Usage,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1082,13 +1083,13 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             } else {
                 ProviderError::ProviderError
             };
-            let msg = diag
-                .stderr_summary
-                .clone()
-                .or_else(|| diag.stdout_summary.clone())
-                .unwrap_or_else(|| {
-                    format!("{} exited with failure", self.config.kind.display_name())
-                });
+            let msg = extract_cli_failure_message(
+                self.config.kind,
+                &result.stderr,
+                &result.stdout,
+                result.exit_code,
+                &diag,
+            );
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -1140,7 +1141,8 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             return resp;
         }
 
-        let structured_json = extract_embedded_json(&output_text);
+        let cleaned_for_json = strip_leaked_tool_markup(&output_text);
+        let structured_json = extract_embedded_json(&cleaned_for_json);
         let mut resp = success_response(
             self.provider_id(),
             requested_model_id,
@@ -1153,6 +1155,73 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         );
         resp.diagnostic = Some(diag);
         resp
+    }
+}
+
+fn extract_cli_failure_message(
+    kind: SubscriptionCliKind,
+    stderr: &str,
+    stdout: &str,
+    exit_code: Option<i32>,
+    diag: &SubprocessDiagnostic,
+) -> String {
+    if let Some(stderr_msg) = diag
+        .stderr_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return stderr_msg.to_string();
+    }
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let found = val
+            .get("error")
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
+            .or_else(|| val.get("errorMessage").and_then(Value::as_str))
+            .or_else(|| {
+                if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    val.get("result")
+                        .and_then(Value::as_str)
+                        .or_else(|| val.get("message").and_then(Value::as_str))
+                } else {
+                    None
+                }
+            });
+        if let Some(raw_err) = found.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(clean) = redact_diagnostic_text(raw_err) {
+                return clean;
+            }
+        }
+    }
+    let looks_like_jsonl_stream = stdout.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("{\"type\":\"session\"") || t.starts_with("{\"type\":\"turn.")
+    });
+    if !looks_like_jsonl_stream {
+        if let Some(stdout_msg) = diag
+            .stdout_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return stdout_msg.to_string();
+        }
+    }
+    let _ = stderr;
+    match exit_code {
+        Some(code) => format!(
+            "{} exited with code {code} (no readable error message in output)",
+            kind.display_name()
+        ),
+        None => format!("{} exited with failure", kind.display_name()),
     }
 }
 

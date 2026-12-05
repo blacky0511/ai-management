@@ -94,7 +94,10 @@ fn format_files_brief(files: &[String]) -> String {
 fn run_failure_reason(ledger: &Ledger, run_id: &str) -> Option<String> {
     let events = ledger.list_events(Some(run_id), 50).ok()?;
     for ev in events.iter().rev() {
-        if ev.event_type == "run_failed_or_blocked" || ev.event_type == "run_recovered" {
+        if matches!(
+            ev.event_type.as_str(),
+            "run_failed" | "run_blocked" | "run_failed_or_blocked" | "run_recovered"
+        ) {
             let payload: Value = serde_json::from_str(&ev.payload_json).unwrap_or(Value::Null);
             if let Some(reason) = payload
                 .get("reason")
@@ -106,6 +109,20 @@ fn run_failure_reason(ledger: &Ledger, run_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn blocked_stop_label_ko(reason: Option<&str>) -> &'static str {
+    let lower = reason.unwrap_or_default().to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("시간 초과") {
+        "시간 초과로 종료"
+    } else if lower.contains("server restarted")
+        || lower.contains("orphaned")
+        || lower.contains("재시작")
+    {
+        "서버 재시작으로 중단"
+    } else {
+        "규칙 차단으로 종료"
+    }
 }
 
 fn parse_verification_checks(payload: &Value) -> Vec<(String, i64, bool)> {
@@ -199,6 +216,11 @@ impl Ledger {
             .map(|r| r.summary_ko.trim())
             .filter(|s| !s.is_empty())
             .map(|s| clean_single_line(s, 140));
+        let failure_reason = if matches!(run.state.as_str(), "failed" | "blocked") {
+            run_failure_reason(self, run_id)
+        } else {
+            None
+        };
         let files_brief = format_files_brief(&changed_files);
         let what_body = match (ir_summary, files_brief.is_empty()) {
             (Some(summary), false) => format!("{summary} ({files_brief})"),
@@ -206,7 +228,10 @@ impl Ledger {
             (None, false) => format!("{files_brief}를 수정했습니다."),
             (None, true) => match run.state.as_str() {
                 "failed" => "바꾼 파일이 없습니다 (작업 실패로 종료).".to_string(),
-                "blocked" => "바꾼 파일이 없습니다 (규칙 차단으로 종료).".to_string(),
+                "blocked" => format!(
+                    "바꾼 파일이 없습니다 ({}).",
+                    blocked_stop_label_ko(failure_reason.as_deref())
+                ),
                 "queued" | "running" => {
                     "아직 제출된 변경 파일이 없습니다 (작업 진행 중).".to_string()
                 }
@@ -310,15 +335,15 @@ impl Ledger {
         }
 
         if matches!(run.state.as_str(), "failed" | "blocked") {
-            let label = if run.state == "failed" {
-                "작업 실패"
+            let (label, ended_phrase) = if run.state == "failed" {
+                ("작업 실패", "작업 실패로 끝나 반영되지 않았습니다")
             } else {
-                "작업 차단"
+                ("작업 차단", "작업 차단으로 끝나 반영되지 않았습니다")
             };
-            if let Some(reason) = run_failure_reason(self, run_id) {
+            if let Some(reason) = failure_reason {
                 risks.push(format!("{label}: {reason}"));
             } else {
-                risks.push(format!("{label}로 끝나 반영되지 않았습니다"));
+                risks.push(ended_phrase.to_string());
             }
         } else if verify_skipped {
             risks.push("실제 검증 없이 끝난 작업이라 병합할 수 없습니다".to_string());
@@ -615,6 +640,31 @@ mod tests {
         assert!(r.line2_verified.contains("검증"));
         assert!(!r.text.contains("sk-secret-9999999999"));
         assert!(r.line3_risk.contains("실패"));
+        assert!(r.line3_risk.contains("endpoint rejected"));
+    }
+
+    #[test]
+    fn receipt_distinguishes_timeout_and_fixes_korean_particle() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let (_pid, _tid, rid) = seed_run(&mut ledger);
+        ledger
+            .fail_or_block_run(
+                &rid,
+                "blocked",
+                "timeout after 900s: Oh My Pi CLI timed out",
+            )
+            .unwrap();
+        let r = ledger.build_run_receipt(&rid).unwrap();
+        assert!(r.line1_what.contains("시간 초과로 종료"));
+        assert!(!r.line1_what.contains("규칙 차단"));
+        assert!(r.line3_risk.contains("timeout after 900s"));
+        assert!(!r.text.contains("작업 차단로"));
+
+        let (_pid2, _tid2, rid2) = seed_run(&mut ledger);
+        ledger.fail_or_block_run(&rid2, "blocked", "").unwrap();
+        let r2 = ledger.build_run_receipt(&rid2).unwrap();
+        assert!(r2.line3_risk.contains("작업 차단으로 끝나"));
+        assert!(!r2.line3_risk.contains("작업 차단로"));
     }
 
     #[test]

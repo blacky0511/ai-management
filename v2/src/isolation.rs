@@ -547,11 +547,7 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn clear_project_assignment(
-        &mut self,
-        project_id: &str,
-        actor: &str,
-    ) -> CoreResult<usize> {
+    pub fn clear_project_assignment(&mut self, project_id: &str, actor: &str) -> CoreResult<usize> {
         let _project = self
             .get_project(project_id)?
             .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
@@ -592,8 +588,7 @@ impl Ledger {
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, employee_id FROM project_assignments WHERE task_id IS NULL AND status = 'active'",
             )?;
-            let mapped =
-                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         let cleared = tx.execute(
@@ -1854,7 +1849,11 @@ mod tests {
             })
             .expect("reassign");
         assert_eq!(
-            ledger.get_active_assignment("p-iso", None).unwrap().unwrap().employee_id,
+            ledger
+                .get_active_assignment("p-iso", None)
+                .unwrap()
+                .unwrap()
+                .employee_id,
             "emp-b"
         );
         let active_p1: Vec<_> = ledger
@@ -1869,13 +1868,22 @@ mod tests {
             .clear_project_assignment("p-iso", "ceo")
             .expect("clear p-iso");
         assert_eq!(cleared_one, 1);
-        assert!(ledger.get_active_assignment("p-iso", None).unwrap().is_none());
-        assert!(ledger.get_active_assignment("p-iso-2", None).unwrap().is_some());
+        assert!(ledger
+            .get_active_assignment("p-iso", None)
+            .unwrap()
+            .is_none());
+        assert!(ledger
+            .get_active_assignment("p-iso-2", None)
+            .unwrap()
+            .is_some());
 
         let cleared_all = ledger
             .clear_all_project_assignments("ceo")
             .expect("clear all");
         assert_eq!(cleared_all, 1);
-        assert!(ledger.get_active_assignment("p-iso-2", None).unwrap().is_none());
+        assert!(ledger
+            .get_active_assignment("p-iso-2", None)
+            .unwrap()
+            .is_none());
     }
 }

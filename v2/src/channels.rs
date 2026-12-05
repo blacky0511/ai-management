@@ -14,14 +14,17 @@ use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverCreateInput, ProjectAssignmentInput};
 use crate::providers::{
     codex::CodexExecAdapter, inferhub::InferHubAdapter, redact_diagnostic_text,
-    redact_secrets_in_text, resolve_provider_with_effort, ExecutionMode, ModelProvider,
-    ModelRequest, ModelResponseStatus,
+    redact_secrets_in_text, resolve_provider_with_effort, strip_leaked_tool_markup, ExecutionMode,
+    ModelProvider, ModelRequest, ModelResponseStatus, RAW_TOOL_MARKUP_ONLY_ERROR,
 };
 use reqwest::blocking::Client;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -639,10 +642,16 @@ impl Ledger {
             ],
         )?;
         if matches!(parsed, TelegramCommand::NaturalChat(_)) {
+            let full_ceo_body = redact_multiline_reply(&input.text, 2000);
+            let ceo_body = if full_ceo_body.trim().is_empty() {
+                safe_summary.as_str()
+            } else {
+                full_ceo_body.as_str()
+            };
             tx.execute(
                 "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
                  VALUES (?1, 'telegram', 'ceo', ?2, ?3, NULL, ?4)",
-                params![format!("tg-u:{msg_id}"), safe_summary, resolved_project_id, timestamp],
+                params![format!("tg-u:{msg_id}"), ceo_body, resolved_project_id, timestamp],
             )?;
             tx.execute(
                 "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
@@ -827,25 +836,15 @@ impl Ledger {
             ));
         }
         let _ = self.sync_telegram_chats_into_shared();
-        let selected_clean = selected_project_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let selected_clean = selected_project_id.map(str::trim).filter(|s| !s.is_empty());
         let user_ts = now();
-        let out = self.run_elvin_direct_chat_core(
-            "web-chat",
-            "web_chat",
-            trimmed,
-            selected_clean,
-            false,
-        );
+        let out =
+            self.run_elvin_direct_chat_core("web-chat", "web_chat", trimmed, selected_clean, false);
         let safe_user = redact_multiline_reply(trimmed, 3800);
         let safe_reply = redact_multiline_reply(&out.reply_text, 3800);
         let reply_ts = now();
         let task_id_ref = out.launched_task.as_ref().map(|t| t.id.as_str());
-        let proj_id_ref = out
-            .launched_project_id
-            .as_deref()
-            .or(selected_clean);
+        let proj_id_ref = out.launched_project_id.as_deref().or(selected_clean);
         let user_message = self.append_elvin_chat_message(
             None,
             "web",
@@ -950,6 +949,27 @@ impl Ledger {
             })
             .collect();
 
+        let task_status_lines = self.collect_recent_task_status_lines_for_elvin(&projects, 8);
+        let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
+        let project_guides_block: Vec<String> = projects
+            .iter()
+            .take(15)
+            .filter_map(|p| {
+                let g = self.get_project_worker_guide(&p.id).ok().flatten()?;
+                let trimmed = g.guide_text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let cap = if selected_project_id == Some(p.id.as_str()) {
+                    1500
+                } else {
+                    350
+                };
+                let short: String = trimmed.chars().take(cap).collect();
+                Some(format!("- {} ({}):\n{}", p.name, p.id, short))
+            })
+            .collect();
+
         let history_msgs = self.list_elvin_chat_messages(8).unwrap_or_default();
         let history_lines: Vec<String> = history_msgs
             .iter()
@@ -964,7 +984,7 @@ impl Ledger {
                 } else {
                     "웹"
                 };
-                let short_body: String = m.body_text.chars().take(260).collect();
+                let short_body: String = m.body_text.chars().take(520).collect();
                 format!("[{via}] {speaker}: {short_body}")
             })
             .collect();
@@ -981,22 +1001,58 @@ impl Ledger {
 
         let system_prompt = "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램·웹 공용 직통방에서 자연어로 대화 중입니다.\n\
 규칙:\n\
-1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주 3~6줄).\n\
-2. 프로젝트, 직원, 모델 현황은 반드시 아래 제공된 실시간 V2 장부 데이터만 근거로 말하고, 장부에 없는 사실은 추측하지 마세요.\n\
+1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주, 비개발자 눈높이로 쉽게).\n\
+2. 프로젝트, 직원, 모델, 파일 현황은 반드시 아래 제공된 [실시간 V2 지휘소 장부] 및 [실시간 프로젝트 파일 점검 결과]·[V2 코어 안전 읽기 결과]만 근거로 말하고, 없는 사실은 절대 추측하지 마세요.\n\
 3. 복잡한 개발 용어는 비개발자인 대표님이 바로 이해할 수 있게 쉬운 일상 비유로 설명하세요.\n\
 4. 마크다운 기호를 과도하게 쓰지 말고 대화창에서 읽기 편한 일반 텍스트로 답하세요.\n\
-5. 대표님이 단순 질문/현황 조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서/파일 작업 등을 직접 해달라고 요청한 경우:\n\
+5. 절대 `<｜DSML｜...>`, `<tool_call>`, `<function_calls>`, `<think>` 같은 내부 도구 호출 태그나 가짜 bash/shell 명령어 원문을 출력하지 마세요.\n\
+6. 대표님이 프로젝트 파일·폴더·문서·코드 내용을 확인/조회/점검해 달라고 요청한 경우:\n\
+   - 아래 [실시간 프로젝트 파일 점검 결과]에 이미 충분한 정보가 있으면 그 수치를 바탕으로 즉시 보고하세요.\n\
+   - 추가 파일 확인이 필요하면 다른 말을 길게 쓰지 말고 맨 마지막 줄에 V2 코어 안전 읽기 태그 한 줄만 출력하세요 (코어가 등록된 프로젝트 폴더 안에서 읽기 전용으로 즉시 확인해 결과를 돌려줍니다):\n\
+     * 파일 찾기: [[V2_ELVIN_READ:{\"action\":\"find\",\"project_id\":\"프로젝트id 또는 all\",\"pattern\":\"파일명일부\"}]]\n\
+     * 폴더 목록: [[V2_ELVIN_READ:{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}]]\n\
+     * 파일 읽기: [[V2_ELVIN_READ:{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}]]\n\
+7. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
    - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 현재 화면에서 선택된 프로젝트가 있거나 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
      [[V2_ELVIN_SOLO_TASK:{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}]]\n\
    - 어느 프로젝트에 할 작업인지 애매하면 태그를 절대 넣지 말고, 등록된 프로젝트 목록을 보여주며 어느 프로젝트에 진행할지 정중히 되물으세요.\n\
-   - 단순 질문, 인사, 상담, 상태 확인에는 태그를 절대 넣지 마세요.";
+   - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
+8. 대표님이 매일·매주 정해진 시간에 반복해서 분석·점검·보고하는 '루틴(정기 업무)'을 만들어 달라고 요청한 경우:\n\
+   - 등록할 시간(HH:MM, 24시간 KST), 반복 요일(daily|weekdays|weekends|mon,tue,...), 담당 직원 id(지정 없으면 프로젝트 담당자 또는 elvin), 대상 프로젝트 id(지휘소 전체면 null), 할 일 요청을 정리해 짧은 확인 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
+     [[V2_ELVIN_ROUTINE:{\"title\":\"루틴이름\",\"employee_id\":\"직원id\",\"project_id\":null,\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"정기적으로 분석·보고할 내용\",\"notify_telegram\":true}]]\n\
+   - 루틴 등록 요청에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
+9. 대표님이 앞으로 계속 기억해야 할 규칙을 알려 주며 '기억해 둬 / 이건 이렇게 하면 안 돼 / 지켜야 해'라고 요청한 경우:\n\
+   - 여러 프로젝트에 걸친 총괄 분배·운영 규칙이면 확인 답변 뒤 맨 마지막 줄에 추가:\n\
+     [[V2_ELVIN_REMEMBER:{\"title\":\"규칙제목\",\"rule_text\":\"앞으로 적용할 구체적 분배·업무 규칙\"}]]\n\
+   - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 원탁회의 규칙에 자동 반영됩니다):\n\
+     [[V2_PROJECT_MEMORY:{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}]]\n\
+10. 대표님이 여러 프로젝트 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나(예: 플레이스 세팅에서 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 프로젝트로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
+   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (프로젝트별 담당 직원에게 각각 과제를 접수하고 자동 착수합니다):\n\
+     [[V2_ELVIN_DISPATCH_MULTI:{\"tasks\":[{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 프로젝트 담당 직원이 수행할 구체적 지시문\",\"assign_to\":null}]}]]\n\
+   - V2_ELVIN_DISPATCH_MULTI를 쓸 때는 V2_ELVIN_SOLO_TASK를 함께 넣지 마세요.";
 
-        let user_prompt = format!(
-            "[실시간 V2 지휘소 장부]\n\
+        let pre_scan_context =
+            collect_direct_chat_file_context(&projects, selected_project_id, user_text);
+        let pre_scan_block = pre_scan_context
+            .as_deref()
+            .map(|ctx| format!("\n\n{ctx}"))
+            .unwrap_or_default();
+
+        let mut working_user_prompt = format!(
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n\
+[프로젝트별 지켜야 할 것 · 기억해야 할 것 · 하지 말아야 할 것]\n{}\n\n\
+[실시간 V2 지휘소 장부]\n\
 프로젝트 ({}):\n{}\n\n\
 병단 직원 ({}):\n{}\n\n\
-최근 대화 (웹·텔레그램 공용):\n{}\n{}\n\
+최근 진행 중·막힌 과제 현황:\n{}\n\n\
+최근 대화 (웹·텔레그램 공용):\n{}\n{}{}\n\n\
 [대표님 새 메시지]\n{}",
+            elvin_rules_block,
+            if project_guides_block.is_empty() {
+                "(등록된 프로젝트 지침 없음)".to_string()
+            } else {
+                project_guides_block.join("\n")
+            },
             projects.len(),
             if project_lines.is_empty() {
                 "(없음)".to_string()
@@ -1009,35 +1065,387 @@ impl Ledger {
             } else {
                 emp_lines.join("\n")
             },
+            if task_status_lines.is_empty() {
+                "(없음)".to_string()
+            } else {
+                task_status_lines.join("\n")
+            },
             if history_lines.is_empty() {
                 "(첫 대화)".to_string()
             } else {
                 history_lines.join("\n")
             },
             selected_hint,
+            pre_scan_block,
             user_text
         );
 
-        let req = ModelRequest {
-            provider_id: provider_id.clone(),
-            model_id: model_id.clone(),
-            system_prompt: system_prompt.to_string(),
-            user_prompt,
-            frozen_packet_hash: hash_text(&format!("{packet_scope}|{user_text}")),
-            timeout_seconds: 60,
-            execution_mode: ExecutionMode::CouncilReview,
-            metadata: json!({
-                "actor": "elvin",
-                "channel": channel,
-                "reasoning_effort": effort,
-            }),
+        let mut read_rounds = 0usize;
+        let mut markup_retried = false;
+        let mut final_resp = None;
+
+        for attempt in 0..4usize {
+            let req = ModelRequest {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                system_prompt: system_prompt.to_string(),
+                user_prompt: working_user_prompt.clone(),
+                frozen_packet_hash: hash_text(&format!("{packet_scope}|{attempt}|{user_text}")),
+                timeout_seconds: 60,
+                execution_mode: ExecutionMode::CouncilReview,
+                metadata: json!({
+                    "actor": "elvin",
+                    "channel": channel,
+                    "reasoning_effort": effort,
+                }),
+            };
+            let resp = adapter.complete(&req);
+
+            if resp.status != ModelResponseStatus::Succeeded {
+                let is_markup_only = resp
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(RAW_TOOL_MARKUP_ONLY_ERROR));
+                if is_markup_only && !markup_retried {
+                    markup_retried = true;
+                    working_user_prompt.push_str(
+                        "\n\n[시스템 경고] 직전 응답에 허용되지 않은 내부 도구 호출 태그(<｜DSML｜...>, <tool_call> 등)만 포함되어 차단되었습니다. 도구 호출 태그나 bash 명령어를 절대 쓰지 말고, 위 장부·파일 점검 결과를 바탕으로 일반 한국어 텍스트로 답하거나 추가 파일 조회가 꼭 필요하면 [[V2_ELVIN_READ:{...}]] 한 줄만 출력하세요.",
+                    );
+                    continue;
+                }
+                final_resp = Some(resp);
+                break;
+            }
+
+            let cleaned_text = strip_leaked_tool_markup(resp.text.trim());
+            let (without_read_tag, read_req) = extract_elvin_read_request(&cleaned_text);
+            if let Some(read_req) = read_req {
+                if read_rounds < 2 {
+                    read_rounds += 1;
+                    let read_result = execute_elvin_readonly_inspection(
+                        &projects,
+                        selected_project_id,
+                        &read_req,
+                    );
+                    working_user_prompt.push_str(&format!(
+                        "\n\n[V2 코어 안전 읽기 결과 #{read_rounds}]\n{read_result}\n\n위 실제 확인 결과를 바탕으로 이제 대표님께 깔끔한 한국어로 바로 답변해 주세요. (추가 확인이 꼭 필요하면 한 번 더 [[V2_ELVIN_READ:...]]를 쓸 수 있습니다.)"
+                    ));
+                    continue;
+                }
+            }
+
+            let mut sanitized_resp = resp;
+            sanitized_resp.text = without_read_tag;
+            final_resp = Some(sanitized_resp);
+            break;
+        }
+
+        let Some(resp) = final_resp else {
+            return ElvinDirectChatCoreOut {
+                reply_text: "엘빈 AI 응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요."
+                    .to_string(),
+                status: "blocked",
+                launched_project_id: None,
+                launched_task: None,
+                provider_id,
+                model_id,
+            };
         };
 
-        let resp = adapter.complete(&req);
         if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
-            let (mut visible_reply, solo_intent) = extract_elvin_solo_task(resp.text.trim());
+            let (after_proj_mem_reply, proj_mem_intent) =
+                extract_project_memory_intent(resp.text.trim());
+            let (after_remember_reply, remember_intent) =
+                extract_elvin_remember_intent(&after_proj_mem_reply);
+            let (after_multi_reply, multi_intent) =
+                extract_elvin_multi_dispatch_intent(&after_remember_reply);
+            let (after_routine_reply, routine_intent) =
+                extract_elvin_routine_intent(&after_multi_reply);
+            let (mut visible_reply, solo_intent) = extract_elvin_solo_task(&after_routine_reply);
+            visible_reply = strip_leaked_tool_markup(&visible_reply);
             let mut launched_task: Option<ElvinLaunchedTask> = None;
             let mut launched_project_id: Option<String> = None;
+
+            if let Some(pm) = proj_mem_intent {
+                let matched_project = projects
+                    .iter()
+                    .find(|p| {
+                        p.id.eq_ignore_ascii_case(pm.project_id.trim())
+                            || p.name.eq_ignore_ascii_case(pm.project_id.trim())
+                    })
+                    .or_else(|| {
+                        selected_project_id.and_then(|pid| projects.iter().find(|p| p.id == pid))
+                    });
+                if let Some(proj) = matched_project {
+                    let section_ko = match pm.section.trim().to_ascii_lowercase().as_str() {
+                        "keep" | "지켜야 할 것" | "규칙" => "지켜야 할 것",
+                        "avoid" | "하지 말아야 할 것" | "금지" => "하지 말아야 할 것",
+                        _ => "기억해야 할 것",
+                    };
+                    match self.append_project_memory_item(&proj.id, &pm.section, &pm.item, "elvin")
+                    {
+                        Ok(_) => {
+                            if visible_reply.is_empty() {
+                                visible_reply = format!(
+                                    "알겠습니다, 대표님! '{}' 프로젝트의 [{}] 칸에 기록했습니다.",
+                                    proj.name, section_ko
+                                );
+                            }
+                            visible_reply.push_str(&format!(
+                                "\n\n📌 [{} · {} 반영 완료] {}\n이제 이 프로젝트 담당 직원, 원탁회의, 루틴 보고, 엘빈 대화에 모두 자동 반영됩니다.",
+                                proj.name, section_ko, pm.item.trim()
+                            ));
+                        }
+                        Err(err) => {
+                            visible_reply.push_str(&format!(
+                                "\n\n⚠️ 프로젝트 기억을 저장하지 못했습니다: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(rem) = remember_intent {
+                let title = if rem.title.trim().is_empty() {
+                    "대표님 업무 분배 규칙".to_string()
+                } else {
+                    rem.title.trim().to_string()
+                };
+                let rule_text = if rem.rule_text.trim().is_empty() {
+                    user_text.to_string()
+                } else {
+                    rem.rule_text.trim().to_string()
+                };
+                match self.create_elvin_dispatch_rule(crate::routines::ElvinRuleCreateInput {
+                    title,
+                    rule_text,
+                    enabled: true,
+                    created_by: "elvin".to_string(),
+                }) {
+                    Ok(saved) => {
+                        if visible_reply.is_empty() {
+                            visible_reply = format!(
+                                "알겠습니다, 대표님! '{}' 규칙을 영구 수첩에 적어 두었습니다.",
+                                saved.title
+                            );
+                        }
+                        visible_reply.push_str(&format!(
+                            "\n\n📝 [엘빈 영구 수첩 저장 완료] {}\n상단 '루틴' 탭의 '엘빈 업무 분배 수첩'에서 언제든 확인·수정·삭제할 수 있습니다.",
+                            saved.title
+                        ));
+                    }
+                    Err(err) => {
+                        visible_reply
+                            .push_str(&format!("\n\n⚠️ 규칙을 저장하지 못했습니다: {err}"));
+                    }
+                }
+            }
+
+            if let Some(multi) = multi_intent {
+                let mut dispatched_lines: Vec<String> = Vec::new();
+                for item in multi.tasks {
+                    let Some(proj) = projects.iter().find(|p| {
+                        p.id.eq_ignore_ascii_case(item.project_id.trim())
+                            || p.name.eq_ignore_ascii_case(item.project_id.trim())
+                    }) else {
+                        continue;
+                    };
+                    let title = if item.title.trim().is_empty() {
+                        user_text
+                            .lines()
+                            .next()
+                            .unwrap_or(user_text)
+                            .chars()
+                            .take(60)
+                            .collect::<String>()
+                    } else {
+                        item.title.trim().chars().take(80).collect::<String>()
+                    };
+                    let mut description = if item.description.trim().is_empty() {
+                        user_text.to_string()
+                    } else {
+                        item.description.trim().to_string()
+                    };
+                    if !description.contains(user_text.trim())
+                        && !description.contains("[대표님 원문]")
+                    {
+                        description.push_str("\n\n[대표님 원문]\n");
+                        description.push_str(user_text.trim());
+                    }
+                    let assign_emp = item.assign_to.as_deref().and_then(|raw| {
+                        let q = raw.trim();
+                        if q.is_empty() {
+                            return None;
+                        }
+                        employees
+                            .iter()
+                            .find(|e| {
+                                e.id.eq_ignore_ascii_case(q)
+                                    || e.display_name.eq_ignore_ascii_case(q)
+                                    || e.display_name.contains(q)
+                            })
+                            .map(|e| e.id.clone())
+                    });
+                    let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
+                        dispatch_task_to_local_server(
+                            &proj.id,
+                            &title,
+                            &description,
+                            assign_emp.as_deref(),
+                            false,
+                        )
+                        .map(|id| (id, "queued"))
+                    } else {
+                        self.create_task(TaskInput {
+                            project_id: proj.id.clone(),
+                            goal_version_id: None,
+                            origin: "pwa".to_string(),
+                            request_hash: None,
+                            title: title.clone(),
+                            description: description.clone(),
+                            policy_state: "auto_allowed".to_string(),
+                        })
+                        .and_then(|task| {
+                            let queued = autopilot::enqueue(
+                                self,
+                                autopilot::AutopilotJob {
+                                    task_id: task.id.clone(),
+                                    assign_to: assign_emp.clone(),
+                                    solo: false,
+                                },
+                            )?;
+                            Ok((task.id, if queued { "queued" } else { "off" }))
+                        })
+                        .map_err(|e| e.to_string())
+                    };
+                    match launch_res {
+                        Ok((task_id, auto_state)) => {
+                            let short_id: String = task_id.chars().take(8).collect();
+                            dispatched_lines
+                                .push(format!("- [{}] {} (ID: {})", proj.name, title, short_id));
+                            if launched_task.is_none() {
+                                launched_project_id = Some(proj.id.clone());
+                                launched_task = Some(ElvinLaunchedTask {
+                                    id: task_id,
+                                    project_id: proj.id.clone(),
+                                    project_name: proj.name.clone(),
+                                    title,
+                                    autopilot: auto_state.to_string(),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            dispatched_lines.push(format!("- [{}] 접수 실패: {err}", proj.name));
+                        }
+                    }
+                }
+                if !dispatched_lines.is_empty() {
+                    if visible_reply.is_empty() {
+                        visible_reply =
+                            "알겠습니다, 대표님! 프로젝트별 담당 직원에게 나눠 맡겼습니다."
+                                .to_string();
+                    }
+                    visible_reply.push_str(&format!(
+                        "\n\n🚀 [프로젝트별 자동 분배 완료 ({}건)]\n{}",
+                        dispatched_lines.len(),
+                        dispatched_lines.join("\n")
+                    ));
+                }
+            }
+
+            if let Some(r_intent) = routine_intent {
+                let matched_project = r_intent.project_id.as_deref().and_then(|raw| {
+                    let q = raw.trim();
+                    if q.is_empty() || q.eq_ignore_ascii_case("all") {
+                        return None;
+                    }
+                    projects
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(q) || p.name.eq_ignore_ascii_case(q))
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                });
+                let resolved_emp = employees
+                    .iter()
+                    .find(|e| {
+                        let q = r_intent.employee_id.trim();
+                        !q.is_empty()
+                            && (e.id.eq_ignore_ascii_case(q)
+                                || e.display_name.eq_ignore_ascii_case(q)
+                                || e.display_name.contains(q))
+                    })
+                    .map(|e| (e.id.clone(), e.display_name.clone()))
+                    .or_else(|| {
+                        matched_project
+                            .as_ref()
+                            .and_then(|(pid, _)| {
+                                self.get_active_assignment(pid, None).ok().flatten()
+                            })
+                            .and_then(|a| {
+                                employees
+                                    .iter()
+                                    .find(|e| e.id == a.employee_id)
+                                    .map(|e| (e.id.clone(), e.display_name.clone()))
+                            })
+                    })
+                    .unwrap_or_else(|| ("elvin".to_string(), "엘빈 단장".to_string()));
+                let r_title = if r_intent.title.trim().is_empty() {
+                    user_text
+                        .lines()
+                        .next()
+                        .unwrap_or("정기 분석 보고 루틴")
+                        .chars()
+                        .take(50)
+                        .collect::<String>()
+                } else {
+                    r_intent.title.trim().to_string()
+                };
+                let r_prompt = if r_intent.prompt.trim().is_empty() {
+                    user_text.to_string()
+                } else {
+                    r_intent.prompt.trim().to_string()
+                };
+                match self.create_routine(crate::routines::RoutineCreateInput {
+                    title: r_title,
+                    employee_id: resolved_emp.0.clone(),
+                    project_id: matched_project.as_ref().map(|(pid, _)| pid.clone()),
+                    prompt: r_prompt,
+                    schedule_time: if r_intent.schedule_time.trim().is_empty() {
+                        "09:00".to_string()
+                    } else {
+                        r_intent.schedule_time.trim().to_string()
+                    },
+                    schedule_days: if r_intent.schedule_days.trim().is_empty() {
+                        "daily".to_string()
+                    } else {
+                        r_intent.schedule_days.trim().to_string()
+                    },
+                    notify_telegram: r_intent.notify_telegram,
+                    enabled: true,
+                    created_by: "elvin".to_string(),
+                }) {
+                    Ok(saved) => {
+                        let proj_label = matched_project
+                            .as_ref()
+                            .map(|(_, name)| name.as_str())
+                            .unwrap_or("지휘소 전체");
+                        let days_ko = crate::routines::schedule_days_label_ko(&saved.schedule_days);
+                        if visible_reply.is_empty() {
+                            visible_reply = format!(
+                                "알겠습니다, 대표님! '{}' 루틴을 등록했습니다.",
+                                saved.title
+                            );
+                        }
+                        visible_reply.push_str(&format!(
+                            "\n\n⏰ [루틴 등록 완료] {days_ko} {} · 담당: {} · 대상: {proj_label}\n상단 '루틴' 탭에서 언제든 시간·직원·내용을 수정하거나 켜고 끌 수 있습니다.",
+                            saved.schedule_time, resolved_emp.1
+                        ));
+                    }
+                    Err(err) => {
+                        visible_reply
+                            .push_str(&format!("\n\n⚠️ 루틴을 등록하지 못했습니다: {err}"));
+                    }
+                }
+            }
 
             if let Some(intent) = solo_intent {
                 let matched_project = projects
@@ -1047,12 +1455,17 @@ impl Ledger {
                             || p.name.eq_ignore_ascii_case(intent.project_id.trim())
                     })
                     .or_else(|| {
-                        selected_project_id
-                            .and_then(|pid| projects.iter().find(|p| p.id == pid))
+                        selected_project_id.and_then(|pid| projects.iter().find(|p| p.id == pid))
                     });
                 if let Some(proj) = matched_project {
                     let title = if intent.title.trim().is_empty() {
-                        user_text.lines().next().unwrap_or(user_text).chars().take(60).collect::<String>()
+                        user_text
+                            .lines()
+                            .next()
+                            .unwrap_or(user_text)
+                            .chars()
+                            .take(60)
+                            .collect::<String>()
                     } else {
                         intent.title.trim().chars().take(80).collect::<String>()
                     };
@@ -1118,9 +1531,8 @@ impl Ledger {
                             });
                         }
                         Err(err) => {
-                            visible_reply.push_str(&format!(
-                                "\n\n⚠️ 작업을 접수하지 못했습니다: {err}"
-                            ));
+                            visible_reply
+                                .push_str(&format!("\n\n⚠️ 작업을 접수하지 못했습니다: {err}"));
                         }
                     }
                 }
@@ -1135,6 +1547,22 @@ impl Ledger {
                 model_id,
             }
         } else {
+            if let Some(ctx) = pre_scan_context {
+                let fallback: String = format!(
+                    "엘빈 AI 모델 응답이 일시 불안정해 V2 코어가 직접 프로젝트 파일을 확인한 결과를 바로 보여드립니다.\n\n{ctx}"
+                )
+                .chars()
+                .take(3800)
+                .collect();
+                return ElvinDirectChatCoreOut {
+                    reply_text: fallback,
+                    status: "processed",
+                    launched_project_id: None,
+                    launched_task: None,
+                    provider_id,
+                    model_id,
+                };
+            }
             let reason = resp
                 .error_message
                 .as_deref()
@@ -1168,9 +1596,7 @@ impl Ledger {
         dry_run: bool,
     ) -> CoreResult<ElvinAutoDispatchResult> {
         let cleaned = text.trim();
-        let att_block = attachments_block
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let att_block = attachments_block.map(str::trim).filter(|s| !s.is_empty());
         if cleaned.is_empty() && att_block.is_none() {
             return Err(CoreError::InvalidState(
                 "지시 내용을 입력해 주세요.".to_string(),
@@ -1235,26 +1661,30 @@ impl Ledger {
             })
             .collect();
 
+        let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
         let system_prompt = "\
 당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 프로젝트 자동 분류기입니다.\n\
-대표님의 자연어 지시문을 읽고, 아래 [등록된 프로젝트 목록] 중 어느 프로젝트(들)에 맡길지 정확히 분류하고 작업별로 쪼개세요.\n\
+대표님의 자연어 지시문을 읽고, 아래 [대표님 영구 업무 분배 수첩]과 [등록된 프로젝트 목록]을 참고해 어느 프로젝트(들)에 맡길지 정확히 분류하고 작업별로 쪼개세요.\n\
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
-2. 지시문에 2개 이상의 프로젝트가 언급되면(예: '해비실은 ~하고, 국비실은 ~해줘'), 프로젝트별로 별도 task 항목으로 정확히 나누세요.\n\
-3. 프로젝트 이름이 직접 없더라도 도메인/폴더/목표로 단 하나의 프로젝트가 명확히 특정되면(예: '오퍼월'->리워드 오퍼월, '조사병단/지휘소'->AI 총괄 관리) 그 프로젝트 id를 고르세요.\n\
-4. 어느 프로젝트의 일인지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
-5. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰세요.\n\
-6. 각 task의 title은 50자 이내 구체적 한국어 제목, description은 해당 프로젝트 담당 직원이 바로 작업할 수 있는 구체적 지시문으로 쓰세요.\n\
+2. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트 규칙이 적혀 있으면, 단순 단어 일치보다 수첩 규칙을 최우선으로 따르세요.\n\
+3. 지시문에 2개 이상의 프로젝트가 언급되거나 수첩 규칙상 여러 프로젝트로 나눠야 하면(예: 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 프로젝트별로 별도 task 항목으로 정확히 나누세요.\n\
+4. 프로젝트 이름이 직접 없더라도 수첩·도메인·폴더·목표로 단 하나의 프로젝트가 명확히 특정되면 그 프로젝트 id를 고르세요.\n\
+5. 어느 프로젝트의 일인지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
+6. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰세요.\n\
+7. 각 task의 title은 50자 이내 구체적 한국어 제목, description은 해당 프로젝트 담당 직원이 바로 작업할 수 있는 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
 {\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\"}],\"question_ko\":\"...\"}";
 
         let user_prompt = format!(
-            "[등록된 프로젝트 목록]\n{}\n\n[대표님 지시문]\n{}",
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[등록된 프로젝트 목록]\n{}\n\n[대표님 지시문]\n{}",
+            elvin_rules_block,
             project_directory.join("\n"),
             cleaned
         );
 
-        let parsed_plan = match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort)) {
+        let parsed_plan = match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
+        {
             Ok(adapter) => {
                 let req = ModelRequest {
                     provider_id: provider_id.clone(),
@@ -1380,6 +1810,17 @@ impl Ledger {
         let mut created: Vec<ElvinAutoDispatchTaskItem> = Vec::new();
         for item in planned_items {
             let mut full_desc = item.description.clone();
+            if !cleaned.is_empty()
+                && full_desc.trim() != cleaned
+                && !full_desc.contains(cleaned)
+                && !full_desc.contains("[대표님 원문]")
+            {
+                if !full_desc.is_empty() {
+                    full_desc.push_str("\n\n");
+                }
+                full_desc.push_str("[대표님 원문]\n");
+                full_desc.push_str(cleaned);
+            }
             if let Some(att) = att_block {
                 if !full_desc.contains("[첨부 ") {
                     if !full_desc.is_empty() {
@@ -1564,6 +2005,17 @@ impl Ledger {
                     timestamp
                 ],
             )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, ?4, ?5)",
+                params![
+                    format!("tg-receipt:{outbox_id}"),
+                    safe_body,
+                    receipt.project_id,
+                    receipt.task_id,
+                    timestamp
+                ],
+            )?;
             append_event(
                 &tx,
                 "telegram_outbox",
@@ -1585,6 +2037,319 @@ impl Ledger {
             }
         }
         Ok(created)
+    }
+
+    /// Enqueues a Telegram notification (and records it in Elvin's shared chat log) when a task
+    /// stops before a worker run begins (e.g., preflight failure, council stop, or missing assignee).
+    pub fn enqueue_autopilot_stop_notifications(
+        &mut self,
+        task_id: &str,
+        stage: &str,
+        reason: &str,
+        chat_ids: &[String],
+    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(Vec::new());
+        };
+        let project_name = self
+            .get_project(&task.project_id)?
+            .map(|p| p.name)
+            .unwrap_or_else(|| task.project_id.clone());
+        let stage_ko = match stage {
+            "preflight" => "시작 전 사전 점검",
+            "council" => "원탁회의",
+            "dispatch" => "담당 배정",
+            "policy" => "승인 정책 확인",
+            "work" => "직원 작업 준비",
+            _ => stage,
+        };
+        let clean_reason = redact_diagnostic_text(reason).unwrap_or_else(|| "원인 미상".into());
+        let header = format!("[{project_name}] 작업이 {stage_ko} 단계에서 멈췄습니다");
+        let report_body = format!(
+            "대표님, 맡기신 일이 시작 전에 멈췄습니다.\n\n\
+프로젝트: {project_name}\n\
+작업: {}\n\
+멈춘 단계: {stage_ko}\n\
+이유: {clean_reason}\n\n\
+필요한 설정이나 답을 알려주시면 바로 이어서 진행하겠습니다.",
+            task.title
+        );
+        let safe_body = redact_multiline_reply(&report_body, 3800);
+        let body_hash = hash_text(&safe_body);
+        let origin_message_id = format!("autopilot-stop:{}:{stage}", task.id);
+
+        let mut created = Vec::new();
+        for raw_chat in chat_ids {
+            let chat_id = raw_chat.trim();
+            if chat_id.is_empty() {
+                continue;
+            }
+            let request_hash = hash_text(&format!(
+                "telegram-autopilot-stop|{chat_id}|{}|{stage}|{body_hash}",
+                task.id
+            ));
+            if self
+                .find_telegram_message(chat_id, &origin_message_id, &request_hash)?
+                .is_some()
+            {
+                continue;
+            }
+            let msg_id = new_id();
+            let outbox_id = new_id();
+            let timestamp = now();
+            let summary =
+                redact_diagnostic_text(&header).unwrap_or_else(|| "autopilot_stopped".into());
+            let tx = self.immediate_transaction()?;
+            tx.execute(
+                "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, NULL, 'v2-core', ?, 'autopilot_stopped', ?, ?, ?, ?, 'processed', ?)",
+                params![
+                    msg_id,
+                    chat_id,
+                    origin_message_id,
+                    task.project_id,
+                    body_hash,
+                    summary,
+                    request_hash,
+                    task.id,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+                params![
+                    outbox_id,
+                    msg_id,
+                    chat_id,
+                    task.project_id,
+                    safe_body,
+                    body_hash,
+                    timestamp,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, ?4, ?5)",
+                params![
+                    format!("tg-stop:{outbox_id}"),
+                    safe_body,
+                    task.project_id,
+                    task.id,
+                    timestamp
+                ],
+            )?;
+            append_event(
+                &tx,
+                "telegram_outbox",
+                &outbox_id,
+                Some(&task.id),
+                None,
+                "telegram_autopilot_stop_enqueued",
+                "v2-core",
+                json!({
+                    "chat_id": chat_id,
+                    "stage": stage,
+                    "outbox_id": outbox_id,
+                    "policy_state": "approval_pending"
+                }),
+            )?;
+            tx.commit()?;
+            if let Some(rec) = self.get_telegram_outbox(&outbox_id)? {
+                created.push(rec);
+            }
+        }
+        Ok(created)
+    }
+
+    /// Enqueues a Telegram report (and syncs to shared Elvin chat) when a scheduled or manual
+    /// read-only analysis routine finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_routine_report_notifications(
+        &mut self,
+        routine: &crate::routines::RoutineRecord,
+        employee_name: &str,
+        project_label: &str,
+        routine_run_id: &str,
+        status: &str,
+        report_text: &str,
+        chat_ids: &[String],
+    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let status_label = if status == "succeeded" {
+            "정기 보고"
+        } else {
+            "정기 보고 실패"
+        };
+        let header = format!(
+            "[{status_label}] {} ({employee_name} · {project_label})",
+            routine.title
+        );
+        let full_body = format!(
+            "{header}\n\n{report_text}\n\n(상단 '루틴' 탭에서 이 루틴을 수정하거나 켤/끌 수 있습니다)"
+        );
+        let safe_body = redact_multiline_reply(&full_body, 3800);
+        let body_hash = hash_text(&safe_body);
+        let origin_message_id = format!("routine-run:{routine_run_id}");
+
+        let mut created = Vec::new();
+        for raw_chat in chat_ids {
+            let chat_id = raw_chat.trim();
+            if chat_id.is_empty() {
+                continue;
+            }
+            let request_hash = hash_text(&format!("telegram-routine|{chat_id}|{routine_run_id}"));
+            if self
+                .find_telegram_message(chat_id, &origin_message_id, &request_hash)?
+                .is_some()
+            {
+                continue;
+            }
+            let msg_id = new_id();
+            let outbox_id = new_id();
+            let timestamp = now();
+            let summary =
+                redact_diagnostic_text(&header).unwrap_or_else(|| "routine_report".into());
+            let tx = self.immediate_transaction()?;
+            tx.execute(
+                "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, NULL, 'v2-core', ?, 'routine_report', ?, ?, ?, NULL, 'processed', ?)",
+                params![
+                    msg_id,
+                    chat_id,
+                    origin_message_id,
+                    routine.project_id,
+                    body_hash,
+                    summary,
+                    request_hash,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+                params![
+                    outbox_id,
+                    msg_id,
+                    chat_id,
+                    routine.project_id,
+                    safe_body,
+                    body_hash,
+                    timestamp,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, NULL, ?4)",
+                params![
+                    format!("tg-routine:{outbox_id}"),
+                    safe_body,
+                    routine.project_id,
+                    timestamp
+                ],
+            )?;
+            append_event(
+                &tx,
+                "telegram_outbox",
+                &outbox_id,
+                None,
+                None,
+                "telegram_routine_report_enqueued",
+                "v2-core",
+                json!({
+                    "chat_id": chat_id,
+                    "routine_id": routine.id,
+                    "routine_run_id": routine_run_id,
+                    "outbox_id": outbox_id,
+                    "policy_state": "approval_pending"
+                }),
+            )?;
+            tx.commit()?;
+            if let Some(rec) = self.get_telegram_outbox(&outbox_id)? {
+                created.push(rec);
+            }
+        }
+        Ok(created)
+    }
+
+    fn collect_recent_task_status_lines_for_elvin(
+        &self,
+        projects: &[crate::core::ProjectRecord],
+        limit: usize,
+    ) -> Vec<String> {
+        let project_names: std::collections::HashMap<&str, &str> = projects
+            .iter()
+            .map(|p| (p.id.as_str(), p.name.as_str()))
+            .collect();
+        let autopilot_map: std::collections::HashMap<String, autopilot::TaskProgress> =
+            autopilot::latest_by_task(self)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.task_id.clone(), p))
+                .collect();
+        let Ok(mut stmt) = self.conn().prepare(
+            "SELECT id, project_id, title, state
+             FROM tasks
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for row in rows.flatten() {
+            let (task_id, project_id, title, state) = row;
+            let pname = project_names
+                .get(project_id.as_str())
+                .copied()
+                .unwrap_or(project_id.as_str());
+            let mut reason: Option<String> = None;
+            if let Some(ap) = autopilot_map.get(&task_id) {
+                if let Some(r) = ap
+                    .detail
+                    .get("reason")
+                    .or_else(|| ap.detail.get("failure_reason"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let stage = ap
+                        .detail
+                        .get("stage")
+                        .and_then(Value::as_str)
+                        .unwrap_or(ap.event_type.as_str());
+                    let clean = redact_diagnostic_text(r).unwrap_or_else(|| r.to_string());
+                    let short: String = clean.chars().take(160).collect();
+                    reason = Some(format!("{stage}: {short}"));
+                }
+            }
+            if reason.is_none() {
+                if let Ok(runs) = self.list_runs_for_task(&task_id) {
+                    if let Some(last_run) = runs.last() {
+                        if matches!(last_run.state.as_str(), "failed" | "blocked") {
+                            if let Ok(receipt) = self.build_run_receipt(&last_run.id) {
+                                let short: String = receipt.line3_risk.chars().take(160).collect();
+                                reason = Some(short);
+                            }
+                        }
+                    }
+                }
+            }
+            let short_title: String = title.chars().take(60).collect();
+            if let Some(why) = reason {
+                lines.push(format!(
+                    "- [{pname}] {short_title} (상태: {state}) -> 사유: {why}"
+                ));
+            } else {
+                lines.push(format!("- [{pname}] {short_title} (상태: {state})"));
+            }
+        }
+        lines
     }
 
     fn format_telegram_run_report(
@@ -1938,10 +2703,15 @@ pub fn telegram_run_receipt_enabled_from_env() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) fn redact_multiline_reply_pub(raw: &str, max_chars: usize) -> String {
+    redact_multiline_reply(raw, max_chars)
+}
+
 fn redact_multiline_reply(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_leaked_tool_markup(raw);
     let mut lines: Vec<String> = Vec::new();
     let mut prev_blank = true;
-    for line in raw.lines() {
+    for line in stripped.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if !prev_blank {
@@ -2436,6 +3206,793 @@ fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TelegramOutboxRe
 
 const ELVIN_SOLO_TAG_PREFIX: &str = "[[V2_ELVIN_SOLO_TASK:";
 const ELVIN_SOLO_TAG_SUFFIX: &str = "]]";
+const ELVIN_READ_TAG_PREFIX: &str = "[[V2_ELVIN_READ:";
+const ELVIN_READ_TAG_SUFFIX: &str = "]]";
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinReadRequest {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    pattern: String,
+    #[serde(default = "default_read_start_line")]
+    start_line: usize,
+    #[serde(default = "default_read_max_lines")]
+    max_lines: usize,
+}
+
+fn default_read_start_line() -> usize {
+    1
+}
+
+fn default_read_max_lines() -> usize {
+    100
+}
+
+fn extract_elvin_read_request(raw: &str) -> (String, Option<ElvinReadRequest>) {
+    let Some(start) = raw.find(ELVIN_READ_TAG_PREFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let after_prefix = &raw[start + ELVIN_READ_TAG_PREFIX.len()..];
+    let Some(rel_end) = after_prefix.find(ELVIN_READ_TAG_SUFFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let json_slice = after_prefix[..rel_end].trim();
+    let end = start + ELVIN_READ_TAG_PREFIX.len() + rel_end + ELVIN_READ_TAG_SUFFIX.len();
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(raw[..start].trim_end());
+    let tail = raw[end..].trim();
+    if !tail.is_empty() {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(tail);
+    }
+    let parsed = serde_json::from_str::<ElvinReadRequest>(json_slice)
+        .ok()
+        .filter(|req| !req.action.trim().is_empty());
+    (cleaned.trim().to_string(), parsed)
+}
+
+fn is_sensitive_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
+        return true;
+    }
+    for ext in [
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".sqlite", ".sqlite3", ".db", ".db-wal",
+        ".db-shm",
+    ] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    for bad in [
+        "id_rsa",
+        "id_ed25519",
+        "credential",
+        "secret",
+        "private_key",
+        "apikey",
+        "api_key",
+    ] {
+        if lower.contains(bad) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_skipped_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "bin"
+            | ".next"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".cache"
+            | ".idea"
+            | ".vscode"
+            | ".worktrees"
+    ) || lower.starts_with("db-backup-")
+}
+
+fn extract_mentioned_filenames(user_text: &str) -> Vec<String> {
+    const SAFE_EXTS: [&str; 24] = [
+        ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".rs", ".js", ".ts", ".tsx", ".jsx",
+        ".py", ".html", ".css", ".sql", ".sh", ".ps1", ".cs", ".xml", ".ini", ".cfg", ".conf",
+        ".lock", ".csv",
+    ];
+    const EXACT_NAMES: [&str; 4] = ["dockerfile", "makefile", "license", "procfile"];
+    const KOREAN_SUFFIXES: [&str; 17] = [
+        "파일들",
+        "파일은",
+        "파일이",
+        "파일을",
+        "파일의",
+        "파일에",
+        "파일",
+        "들은",
+        "들이",
+        "들을",
+        "들",
+        "은",
+        "는",
+        "이",
+        "가",
+        "을",
+        "를",
+    ];
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for raw_tok in user_text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '?' | '!'
+            )
+    }) {
+        let mut tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '/'));
+        if tok.is_empty() || tok.contains("://") {
+            continue;
+        }
+        // Strip trailing Korean particles attached directly to a filename (e.g. `AGENTS.md가`).
+        for suffix in KOREAN_SUFFIXES {
+            if let Some(stripped) = tok.strip_suffix(suffix) {
+                if !stripped.is_empty() {
+                    tok = stripped;
+                    break;
+                }
+            }
+        }
+        if let Some(stripped) = tok.strip_suffix(['의', '에', '도', '만', '로']) {
+            if !stripped.is_empty() {
+                tok = stripped;
+            }
+        }
+        let candidate = tok
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tok)
+            .trim_matches('.');
+        if candidate.is_empty() || candidate.len() > 80 || is_sensitive_filename(candidate) {
+            continue;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        let is_valid = EXACT_NAMES.contains(&lower.as_str())
+            || SAFE_EXTS.iter().any(|ext| {
+                lower.ends_with(ext)
+                    && lower.len() > ext.len()
+                    && candidate
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            });
+        if is_valid && seen.insert(lower) {
+            out.push(candidate.to_string());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_demo_project_record(p: &ProjectRecord) -> bool {
+    let id_l = p.id.to_ascii_lowercase();
+    let name_l = p.name.to_ascii_lowercase();
+    id_l == "demo-project"
+        || id_l.starts_with("proj-demo")
+        || name_l.contains("v2 core demo")
+        || p.repository_root.trim() == "."
+}
+
+fn select_inspection_projects<'a>(
+    projects: &'a [ProjectRecord],
+    selected_project_id: Option<&str>,
+    user_text: &str,
+) -> Vec<&'a ProjectRecord> {
+    let lower_text = user_text.to_ascii_lowercase();
+    let asks_all = [
+        "전반적",
+        "전체",
+        "모든",
+        "전부",
+        "우리 프로젝트",
+        "각 프로젝트",
+        "프로젝트들",
+        "다 길게",
+        "다 있",
+    ]
+    .iter()
+    .any(|kw| user_text.contains(kw));
+
+    let existing: Vec<(&'a ProjectRecord, PathBuf)> = projects
+        .iter()
+        .filter_map(|p| {
+            let root = Path::new(p.repository_root.trim());
+            if !root.is_dir() {
+                return None;
+            }
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            Some((p, canon))
+        })
+        .collect();
+
+    if !asks_all {
+        if let Some(sel_id) = selected_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((p, _)) = existing
+                .iter()
+                .find(|(p, _)| p.id.eq_ignore_ascii_case(sel_id))
+            {
+                return vec![*p];
+            }
+        }
+        let explicitly_named: Vec<&'a ProjectRecord> = existing
+            .iter()
+            .filter(|(p, _)| {
+                let name_hit = p.name.chars().count() >= 2
+                    && lower_text.contains(&p.name.to_ascii_lowercase());
+                let id_hit = p.id.len() >= 3 && lower_text.contains(&p.id.to_ascii_lowercase());
+                name_hit || id_hit
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        if !explicitly_named.is_empty() {
+            return explicitly_named;
+        }
+    }
+
+    let non_demo: Vec<(&'a ProjectRecord, PathBuf)> = existing
+        .iter()
+        .filter(|(p, _)| !is_demo_project_record(p))
+        .cloned()
+        .collect();
+    let pool = if non_demo.is_empty() {
+        existing
+    } else {
+        non_demo
+    };
+
+    // Exclude umbrella parent directories (e.g. `workspace` root containing multiple child projects)
+    // when scanning across all projects so each project is reported cleanly once.
+    pool.iter()
+        .filter(|(p, canon)| {
+            let child_count = pool
+                .iter()
+                .filter(|(other, other_canon)| {
+                    other.id != p.id && other_canon != canon && other_canon.starts_with(canon)
+                })
+                .count();
+            child_count < 2
+        })
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+fn walk_matching_files(
+    root: &Path,
+    pattern_lower: &str,
+    exact_name: bool,
+    max_depth: usize,
+    max_hits: usize,
+) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if hits.len() >= max_hits || visited >= 1500 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut child_dirs = Vec::new();
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited >= 1500 || hits.len() >= max_hits {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth < max_depth && !is_skipped_dir_name(&name) {
+                    child_dirs.push((path, depth + 1));
+                }
+            } else if ft.is_file() && !is_sensitive_filename(&name) {
+                let lower = name.to_ascii_lowercase();
+                let matched = if exact_name {
+                    lower == pattern_lower
+                } else {
+                    lower.contains(pattern_lower)
+                };
+                if matched {
+                    hits.push(path);
+                }
+            }
+        }
+        child_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        stack.extend(child_dirs);
+    }
+    hits.sort();
+    hits
+}
+
+fn summarize_text_file(path: &Path) -> Option<(usize, usize, String)> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > 256 * 1024 {
+        return Some((0, meta.len() as usize, "256KB 초과 대용량 파일".to_string()));
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let line_count = text.lines().count();
+    let char_count = text.chars().count();
+    let headings: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('#'))
+        .take(4)
+        .collect();
+    let preview_raw = if !headings.is_empty() {
+        headings.join(" / ")
+    } else {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let preview = redact_secrets_in_text(&preview_raw)
+        .unwrap_or_default()
+        .chars()
+        .take(150)
+        .collect::<String>();
+    Some((line_count, char_count, preview))
+}
+
+pub(crate) fn collect_direct_chat_file_context_pub(
+    projects: &[ProjectRecord],
+    selected_project_id: Option<&str>,
+    user_text: &str,
+) -> Option<String> {
+    collect_direct_chat_file_context(projects, selected_project_id, user_text)
+}
+
+fn collect_direct_chat_file_context(
+    projects: &[ProjectRecord],
+    selected_project_id: Option<&str>,
+    user_text: &str,
+) -> Option<String> {
+    let filenames = extract_mentioned_filenames(user_text);
+    let targets = select_inspection_projects(projects, selected_project_id, user_text);
+    if targets.is_empty() {
+        return None;
+    }
+
+    if !filenames.is_empty() {
+        let mut lines = vec![
+            "[실시간 프로젝트 파일 점검 결과 (V2 코어가 디스크에서 읽기 전용으로 직접 확인함)]"
+                .to_string(),
+            format!("검색 파일명: {}", filenames.join(", ")),
+        ];
+        for proj in targets.iter().take(20) {
+            let root = Path::new(proj.repository_root.trim());
+            let mut found_for_proj = Vec::new();
+            for fname in &filenames {
+                let hits = walk_matching_files(root, &fname.to_ascii_lowercase(), true, 3, 6);
+                for hit in hits {
+                    let rel = hit
+                        .strip_prefix(root)
+                        .unwrap_or(&hit)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if let Some((lc, cc, preview)) = summarize_text_file(&hit) {
+                        let summary_part = if preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | 요약: {preview}")
+                        };
+                        found_for_proj.push(format!("  * {rel} — {lc}줄 ({cc}자){summary_part}"));
+                    }
+                }
+            }
+            if found_for_proj.is_empty() {
+                lines.push(format!("- {} ({}): 해당 파일 없음", proj.name, proj.id));
+            } else {
+                lines.push(format!("- {} ({}):", proj.name, proj.id));
+                lines.extend(found_for_proj);
+            }
+        }
+        let joined = lines.join("\n");
+        return Some(joined.chars().take(6000).collect());
+    }
+
+    let asks_inspect = [
+        "파일",
+        "폴더",
+        "디렉토리",
+        "구조",
+        "트리",
+        "확인",
+        "조회",
+        "점검",
+        "읽어",
+        "살펴",
+    ]
+    .iter()
+    .any(|kw| user_text.contains(kw));
+    if asks_inspect && targets.len() <= 3 {
+        let mut lines = vec!["[실시간 프로젝트 최상위 구조 (V2 코어 읽기 전용 확인)]".to_string()];
+        for proj in &targets {
+            let root = Path::new(proj.repository_root.trim());
+            let listing = list_directory_entries_summary(root, 30);
+            lines.push(format!("- {} ({}): {}", proj.name, proj.id, listing));
+        }
+        return Some(lines.join("\n").chars().take(4000).collect());
+    }
+    None
+}
+
+fn list_directory_entries_summary(dir: &Path, max_items: usize) -> String {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return "(읽기 불가)".to_string();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ft.is_dir() {
+            if !is_skipped_dir_name(&name) {
+                items.push(format!("{name}/"));
+            }
+        } else if ft.is_file() && !is_sensitive_filename(&name) {
+            items.push(name);
+        }
+    }
+    items.sort();
+    let total = items.len();
+    if total == 0 {
+        return "(비어 있음)".to_string();
+    }
+    let shown: Vec<String> = items.into_iter().take(max_items).collect();
+    if total > max_items {
+        format!("{} ... 외 {}개", shown.join(", "), total - max_items)
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn resolve_safe_project_subpath(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let canon_root =
+        fs::canonicalize(root).map_err(|_| "프로젝트 경로를 찾을 수 없습니다".to_string())?;
+    let trimmed = rel.trim().trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(canon_root);
+    }
+    if trimmed.contains("..") {
+        return Err("상위 경로(..) 접근은 허용되지 않습니다".to_string());
+    }
+    let candidate = canon_root.join(trimmed);
+    let canon_target =
+        fs::canonicalize(&candidate).map_err(|_| format!("경로를 찾을 수 없습니다: {trimmed}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("등록된 프로젝트 폴더 밖은 조회할 수 없습니다".to_string());
+    }
+    if let Some(name) = canon_target.file_name().and_then(|n| n.to_str()) {
+        if canon_target.is_file() && is_sensitive_filename(name) {
+            return Err("보안상 비밀/인증/DB 파일은 읽을 수 없습니다".to_string());
+        }
+    }
+    Ok(canon_target)
+}
+
+fn execute_elvin_readonly_inspection(
+    projects: &[ProjectRecord],
+    selected_project_id: Option<&str>,
+    req: &ElvinReadRequest,
+) -> String {
+    let action = req.action.trim().to_ascii_lowercase();
+    let proj_ref = req.project_id.trim();
+    let resolve_single = || -> Option<&ProjectRecord> {
+        if !proj_ref.is_empty() && !proj_ref.eq_ignore_ascii_case("all") {
+            resolve_project_ref(proj_ref, projects)
+        } else {
+            selected_project_id.and_then(|pid| projects.iter().find(|p| p.id == pid))
+        }
+    };
+
+    match action.as_str() {
+        "find" => {
+            let pattern = req.pattern.trim();
+            if pattern.is_empty() {
+                return "find 요청에 pattern이 비어 있습니다.".to_string();
+            }
+            if is_sensitive_filename(pattern) {
+                return "보안상 비밀/인증/DB 파일은 검색할 수 없습니다.".to_string();
+            }
+            let targets: Vec<&ProjectRecord> =
+                if proj_ref.is_empty() || proj_ref.eq_ignore_ascii_case("all") {
+                    select_inspection_projects(projects, None, "전체 프로젝트")
+                } else if let Some(p) = resolve_project_ref(proj_ref, projects) {
+                    vec![p]
+                } else {
+                    return format!("프로젝트를 찾을 수 없습니다: {proj_ref}");
+                };
+            let mut lines = vec![format!("검색 결과 (pattern: {pattern}):")];
+            let pat_lower = pattern.to_ascii_lowercase();
+            for proj in targets.iter().take(20) {
+                let root = Path::new(proj.repository_root.trim());
+                let hits = walk_matching_files(root, &pat_lower, false, 3, 8);
+                if hits.is_empty() {
+                    lines.push(format!("- {} ({}): 없음", proj.name, proj.id));
+                } else {
+                    lines.push(format!("- {} ({}):", proj.name, proj.id));
+                    for hit in hits {
+                        let rel = hit
+                            .strip_prefix(root)
+                            .unwrap_or(&hit)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if let Some((lc, cc, preview)) = summarize_text_file(&hit) {
+                            let summary_part = if preview.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" | 요약: {preview}")
+                            };
+                            lines.push(format!("  * {rel} — {lc}줄 ({cc}자){summary_part}"));
+                        }
+                    }
+                }
+            }
+            lines.join("\n").chars().take(4500).collect()
+        }
+        "list" => {
+            let Some(proj) = resolve_single() else {
+                return format!("목록을 볼 프로젝트를 특정하지 못했습니다: {proj_ref}");
+            };
+            let root = Path::new(proj.repository_root.trim());
+            match resolve_safe_project_subpath(root, &req.path) {
+                Ok(dir) if dir.is_dir() => format!(
+                    "{} ({}) / {}:\n{}",
+                    proj.name,
+                    proj.id,
+                    if req.path.trim().is_empty() {
+                        "."
+                    } else {
+                        req.path.trim()
+                    },
+                    list_directory_entries_summary(&dir, 50)
+                ),
+                Ok(_) => "요청한 경로는 폴더가 아니라 파일입니다.".to_string(),
+                Err(err) => err,
+            }
+        }
+        "read" => {
+            let Some(proj) = resolve_single() else {
+                return format!("파일을 읽을 프로젝트를 특정하지 못했습니다: {proj_ref}");
+            };
+            if req.path.trim().is_empty() {
+                return "read 요청에 path가 비어 있습니다.".to_string();
+            }
+            let root = Path::new(proj.repository_root.trim());
+            let target = match resolve_safe_project_subpath(root, &req.path) {
+                Ok(p) => p,
+                Err(err) => return err,
+            };
+            if !target.is_file() {
+                return format!("파일이 아닙니다: {}", req.path.trim());
+            }
+            let Ok(meta) = fs::metadata(&target) else {
+                return "파일 정보를 읽지 못했습니다.".to_string();
+            };
+            if meta.len() > 256 * 1024 {
+                return format!("파일 크기가 256KB를 초과합니다 ({} bytes).", meta.len());
+            }
+            let Ok(bytes) = fs::read(&target) else {
+                return "파일을 읽지 못했습니다.".to_string();
+            };
+            if bytes.contains(&0) {
+                return "바이너리 파일은 텍스트로 읽을 수 없습니다.".to_string();
+            }
+            let content = String::from_utf8_lossy(&bytes);
+            let all_lines: Vec<&str> = content.lines().collect();
+            let total_lines = all_lines.len();
+            let start = req.start_line.max(1).saturating_sub(1);
+            let count = req.max_lines.clamp(1, 120);
+            let slice_lines: Vec<String> = all_lines
+                .iter()
+                .skip(start)
+                .take(count)
+                .enumerate()
+                .map(|(idx, line)| {
+                    let safe_line = redact_secrets_in_text(line).unwrap_or_default();
+                    format!("{}: {}", start + idx + 1, safe_line)
+                })
+                .collect();
+            let body = format!(
+                "{} ({}) — {} (전체 {}줄 중 {}~{}줄):\n{}",
+                proj.name,
+                proj.id,
+                req.path.trim(),
+                total_lines,
+                start + 1,
+                (start + slice_lines.len()).max(start + 1),
+                slice_lines.join("\n")
+            );
+            body.chars().take(4500).collect()
+        }
+        other => format!("지원하지 않는 읽기 action입니다: {other}"),
+    }
+}
+
+const ELVIN_PROJECT_MEMORY_TAG_PREFIX: &str = "[[V2_PROJECT_MEMORY:";
+const ELVIN_REMEMBER_TAG_PREFIX: &str = "[[V2_ELVIN_REMEMBER:";
+const ELVIN_MULTI_TAG_PREFIX: &str = "[[V2_ELVIN_DISPATCH_MULTI:";
+const ELVIN_ROUTINE_TAG_PREFIX: &str = "[[V2_ELVIN_ROUTINE:";
+const ELVIN_ROUTINE_TAG_SUFFIX: &str = "]]";
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinProjectMemoryIntent {
+    #[serde(default)]
+    project_id: String,
+    #[serde(default = "default_pm_section")]
+    section: String,
+    #[serde(default)]
+    item: String,
+}
+
+fn default_pm_section() -> String {
+    "remember".to_string()
+}
+
+fn extract_project_memory_intent(raw: &str) -> (String, Option<ElvinProjectMemoryIntent>) {
+    let (cleaned, parsed) = extract_tagged_json::<ElvinProjectMemoryIntent>(
+        raw,
+        ELVIN_PROJECT_MEMORY_TAG_PREFIX,
+        ELVIN_ROUTINE_TAG_SUFFIX,
+    );
+    (cleaned, parsed.filter(|p| !p.item.trim().is_empty()))
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinRememberIntent {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    rule_text: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinMultiDispatchItem {
+    project_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    assign_to: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinMultiDispatchIntent {
+    #[serde(default)]
+    tasks: Vec<ElvinMultiDispatchItem>,
+}
+
+fn extract_tagged_json<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    prefix: &str,
+    suffix: &str,
+) -> (String, Option<T>) {
+    let Some(start) = raw.find(prefix) else {
+        return (raw.trim().to_string(), None);
+    };
+    let after_prefix = &raw[start + prefix.len()..];
+    let Some(rel_end) = after_prefix.find(suffix) else {
+        return (raw.trim().to_string(), None);
+    };
+    let json_slice = after_prefix[..rel_end].trim();
+    let end = start + prefix.len() + rel_end + suffix.len();
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(raw[..start].trim_end());
+    let tail = raw[end..].trim();
+    if !tail.is_empty() {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(tail);
+    }
+    let parsed = serde_json::from_str::<T>(json_slice).ok();
+    (cleaned.trim().to_string(), parsed)
+}
+
+fn extract_elvin_remember_intent(raw: &str) -> (String, Option<ElvinRememberIntent>) {
+    extract_tagged_json(raw, ELVIN_REMEMBER_TAG_PREFIX, ELVIN_ROUTINE_TAG_SUFFIX)
+}
+
+fn extract_elvin_multi_dispatch_intent(raw: &str) -> (String, Option<ElvinMultiDispatchIntent>) {
+    let (cleaned, parsed) = extract_tagged_json::<ElvinMultiDispatchIntent>(
+        raw,
+        ELVIN_MULTI_TAG_PREFIX,
+        ELVIN_ROUTINE_TAG_SUFFIX,
+    );
+    (cleaned, parsed.filter(|m| !m.tasks.is_empty()))
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct ElvinRoutineIntent {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    employee_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    schedule_time: String,
+    #[serde(default)]
+    schedule_days: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default = "default_routine_notify_true")]
+    notify_telegram: bool,
+}
+
+fn default_routine_notify_true() -> bool {
+    true
+}
+
+fn extract_elvin_routine_intent(raw: &str) -> (String, Option<ElvinRoutineIntent>) {
+    let Some(start) = raw.find(ELVIN_ROUTINE_TAG_PREFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let after_prefix = &raw[start + ELVIN_ROUTINE_TAG_PREFIX.len()..];
+    let Some(rel_end) = after_prefix.find(ELVIN_ROUTINE_TAG_SUFFIX) else {
+        return (raw.trim().to_string(), None);
+    };
+    let json_slice = after_prefix[..rel_end].trim();
+    let end = start + ELVIN_ROUTINE_TAG_PREFIX.len() + rel_end + ELVIN_ROUTINE_TAG_SUFFIX.len();
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(raw[..start].trim_end());
+    let tail = raw[end..].trim();
+    if !tail.is_empty() {
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(tail);
+    }
+    let parsed = serde_json::from_str::<ElvinRoutineIntent>(json_slice).ok();
+    (cleaned.trim().to_string(), parsed)
+}
 
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
 struct ElvinSoloTaskIntent {
@@ -2540,10 +4097,7 @@ fn resolve_project_ref<'a>(
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(p) = projects
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
-    {
+    if let Some(p) = projects.iter().find(|p| p.id.eq_ignore_ascii_case(trimmed)) {
         return Some(p);
     }
     if let Some(p) = projects
@@ -2698,6 +4252,16 @@ fn dispatch_elvin_solo_task_to_local_server(
     title: &str,
     description: &str,
 ) -> Result<String, String> {
+    dispatch_task_to_local_server(project_id, title, description, Some("elvin"), true)
+}
+
+fn dispatch_task_to_local_server(
+    project_id: &str,
+    title: &str,
+    description: &str,
+    assign_to: Option<&str>,
+    solo: bool,
+) -> Result<String, String> {
     let base = std::env::var("V2_LOCAL_API_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -2712,8 +4276,8 @@ fn dispatch_elvin_solo_task_to_local_server(
         "title": title,
         "description": description,
         "origin": "telegram",
-        "assign_to": "elvin",
-        "solo": true,
+        "assign_to": assign_to,
+        "solo": solo,
         "autopilot": true,
     }));
     if let Ok(token) = std::env::var("V2_API_TOKEN") {
@@ -3318,5 +4882,176 @@ mod tests {
         );
         let ids: Vec<&str> = matched.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["proj-haebisil", "proj-gukbisil"]);
+    }
+
+    #[test]
+    fn extract_mentioned_filenames_handles_korean_particles_and_skips_secrets() {
+        let names = extract_mentioned_filenames(
+            "지금 우리 프로젝트 기존에 AGENTS.md 파일이 전반적으로 다 길게 있어? README.md가 있는지도 보고 .env는 빼고 확인해줄래?",
+        );
+        assert_eq!(
+            names,
+            vec!["AGENTS.md".to_string(), "README.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn direct_chat_readonly_inspection_scans_temp_projects_and_blocks_secrets_and_traversal() {
+        let root = std::env::temp_dir().join(format!("v2-elvin-read-test-{}", new_id()));
+        let proj_a = root.join("alpha");
+        let proj_b = root.join("beta");
+        fs::create_dir_all(&proj_a).expect("mkdir alpha");
+        fs::create_dir_all(&proj_b).expect("mkdir beta");
+        fs::write(proj_a.join("AGENTS.md"), "# Alpha Rules\nline 2\nline 3\n")
+            .expect("write alpha AGENTS");
+        fs::write(proj_a.join(".env"), "API_KEY=supersecret123456\n").expect("write env");
+        fs::write(
+            proj_b.join("AGENTS.md"),
+            format!("# Beta Long Rules\n{}", "detail line\n".repeat(40)),
+        )
+        .expect("write beta AGENTS");
+
+        let projects = vec![
+            ProjectRecord {
+                id: "proj-alpha".to_string(),
+                name: "알파".to_string(),
+                repository_root: proj_a.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "main".to_string(),
+                summary: String::new(),
+                active_goal_version_id: None,
+                created_at: "1".to_string(),
+                archived_at: None,
+            },
+            ProjectRecord {
+                id: "proj-beta".to_string(),
+                name: "베타".to_string(),
+                repository_root: proj_b.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "main".to_string(),
+                summary: String::new(),
+                active_goal_version_id: None,
+                created_at: "2".to_string(),
+                archived_at: None,
+            },
+        ];
+
+        let ctx = collect_direct_chat_file_context(
+            &projects,
+            None,
+            "지금 우리 프로젝트 기존에 AGENTS.md 파일이 전반적으로 다 길게 있어? 한 번 확인해줄래?",
+        )
+        .expect("pre-scan context");
+        assert!(ctx.contains("알파 (proj-alpha)"));
+        assert!(ctx.contains("AGENTS.md — 3줄"));
+        assert!(ctx.contains("베타 (proj-beta)"));
+        assert!(ctx.contains("AGENTS.md — 41줄"));
+        assert!(!ctx.contains("supersecret123456"));
+
+        // On-demand `read` works inside project, blocks `.env`, and blocks `../` traversal.
+        let ok_read = execute_elvin_readonly_inspection(
+            &projects,
+            None,
+            &ElvinReadRequest {
+                action: "read".to_string(),
+                project_id: "proj-alpha".to_string(),
+                path: "AGENTS.md".to_string(),
+                pattern: String::new(),
+                start_line: 1,
+                max_lines: 20,
+            },
+        );
+        assert!(ok_read.contains("# Alpha Rules"));
+
+        let blocked_env = execute_elvin_readonly_inspection(
+            &projects,
+            None,
+            &ElvinReadRequest {
+                action: "read".to_string(),
+                project_id: "proj-alpha".to_string(),
+                path: ".env".to_string(),
+                pattern: String::new(),
+                start_line: 1,
+                max_lines: 20,
+            },
+        );
+        assert!(blocked_env.contains("읽을 수 없습니다"));
+        assert!(!blocked_env.contains("supersecret123456"));
+
+        let blocked_traversal = execute_elvin_readonly_inspection(
+            &projects,
+            None,
+            &ElvinReadRequest {
+                action: "read".to_string(),
+                project_id: "proj-alpha".to_string(),
+                path: "../beta/AGENTS.md".to_string(),
+                pattern: String::new(),
+                start_line: 1,
+                max_lines: 20,
+            },
+        );
+        assert!(blocked_traversal.contains("허용되지 않습니다"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redact_multiline_reply_strips_dsml_and_extracts_read_tag() {
+        let dirty = "확인했습니다.\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">ls</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>\n완료입니다.";
+        let clean = redact_multiline_reply(dirty, 3800);
+        assert_eq!(clean, "확인했습니다.\n\n완료입니다.");
+
+        let with_read = "파일을 확인해 보겠습니다.\n[[V2_ELVIN_READ:{\"action\":\"find\",\"project_id\":\"all\",\"pattern\":\"AGENTS.md\"}]]";
+        let (vis, req) = extract_elvin_read_request(with_read);
+        assert_eq!(vis, "파일을 확인해 보겠습니다.");
+        let req = req.expect("read req");
+        assert_eq!(req.action, "find");
+        assert_eq!(req.project_id, "all");
+        assert_eq!(req.pattern, "AGENTS.md");
+    }
+
+    #[test]
+    fn autopilot_stop_and_run_receipt_notifications_sync_into_elvin_chat() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj-a".to_string()),
+                name: "알파 프로젝트".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "sum".to_string(),
+                objective: "obj".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "proj-a".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "테스트 과제".to_string(),
+                description: "설명".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+
+        let sent = ledger
+            .enqueue_autopilot_stop_notifications(
+                &task.id,
+                "preflight",
+                "검증 명령이 아직 등록되지 않았습니다",
+                &["777001".to_string()],
+            )
+            .expect("stop notif");
+        assert_eq!(sent.len(), 1);
+        let msgs = ledger.list_elvin_chat_messages(10).expect("chat msgs");
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "elvin" && m.body_text.contains("시작 전 사전 점검")));
     }
 }

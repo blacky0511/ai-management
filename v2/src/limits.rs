@@ -506,7 +506,13 @@ fn codex_limit_live(sources: &LimitSources, now: i64) -> Value {
             }
             run_for_output_with_env(
                 omp_cmd,
-                &["usage", "--provider", "openai-codex", "--json", "--no-extensions"],
+                &[
+                    "usage",
+                    "--provider",
+                    "openai-codex",
+                    "--json",
+                    "--no-extensions",
+                ],
                 &env_vars,
                 "OMP(코덱스)",
             )
@@ -527,10 +533,7 @@ fn codex_from_omp_output(output: &str, observed_at: i64, now: i64) -> Option<Val
     let mut best: Option<(i64, f64, Option<i64>, i64)> = None;
 
     for report in reports {
-        let prov = report
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let prov = report.get("provider").and_then(Value::as_str).unwrap_or("");
         if !prov.eq_ignore_ascii_case("openai-codex") {
             continue;
         }
@@ -591,7 +594,9 @@ fn codex_from_omp_output(output: &str, observed_at: i64, now: i64) -> Option<Val
     }
 
     let (minutes, used, resets, fetched) = best?;
-    Some(known(CODEX_ID, CODEX_NAME, used, minutes, resets, fetched, now))
+    Some(known(
+        CODEX_ID, CODEX_NAME, used, minutes, resets, fetched, now,
+    ))
 }
 
 fn modified_seconds(path: &Path) -> i64 {
@@ -759,8 +764,8 @@ mod tests {
                 }]
             }]
         }"#;
-        let parsed = codex_from_omp_output(output, 1_796_400_400, 1_796_400_500)
-            .expect("codex omp usage");
+        let parsed =
+            codex_from_omp_output(output, 1_796_400_400, 1_796_400_500).expect("codex omp usage");
         assert_eq!(parsed["known"], true);
         assert_eq!(parsed["weekly"], true);
         assert_eq!(parsed["used_percent"], 14);

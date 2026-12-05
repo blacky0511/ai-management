@@ -106,6 +106,16 @@ pub struct MergeStep {
 /// The model-calling and repository-changing steps, separated so tests can run the chain
 /// without real models or repositories.
 pub trait AutopilotSteps {
+    /// Checks repository, branch, assignee, worker capability, and verification settings before
+    /// spending council tokens. Returns `Ok(Some(reason))` to stop early with a clear message.
+    fn preflight(
+        &self,
+        _ledger: &Ledger,
+        _task_id: &str,
+        _job: &AutopilotJob,
+    ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
     fn work(
         &self,
@@ -149,7 +159,127 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
 /// Real steps: the live three-person council and the employee's own CLI worker.
 pub struct LiveSteps;
 
+/// Verifies everything needed to run a coding task before the Council starts:
+/// repository path, git repository, base branch, assigned employee, file-editing model capability,
+/// and project verification settings (preventing the v2/Cargo.toml fallback trap).
+pub fn check_task_preflight(
+    ledger: &Ledger,
+    task_id: &str,
+    assign_to: Option<&str>,
+) -> CoreResult<Option<String>> {
+    let Some(task) = ledger.get_task(task_id)? else {
+        return Ok(Some(format!(
+            "과제({task_id})를 원장에서 찾을 수 없습니다."
+        )));
+    };
+    let Some(project) = ledger.get_project(&task.project_id)? else {
+        return Ok(Some(format!(
+            "프로젝트({})를 원장에서 찾을 수 없습니다.",
+            task.project_id
+        )));
+    };
+    let repo_root = std::path::PathBuf::from(&project.repository_root);
+    if !repo_root.is_dir() {
+        return Ok(Some(format!(
+            "프로젝트 폴더를 찾을 수 없습니다: {}",
+            project.repository_root
+        )));
+    }
+    let git_check = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    let is_git_repo = matches!(git_check, Ok(ref out) if out.status.success());
+    if !is_git_repo {
+        return Ok(Some(format!(
+            "'{}' 폴더({})는 Git 저장소가 아니어서 코드 작업을 격리 실행할 수 없습니다.",
+            project.name, project.repository_root
+        )));
+    }
+    let branch_ref = format!("refs/heads/{}", project.base_branch);
+    let branch_ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--verify", &branch_ref])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(["rev-parse", "--verify", &project.base_branch])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    if !branch_ok {
+        return Ok(Some(format!(
+            "'{}' 저장소에 기준 브랜치 '{}'가 없습니다. 프로젝트 설정에서 기준 브랜치를 확인해 주세요.",
+            project.name, project.base_branch
+        )));
+    }
+
+    let worker_settings = ledger.get_project_worker_settings(&project.id)?;
+    if worker_settings.is_none() && !repo_root.join("v2").join("Cargo.toml").is_file() {
+        return Ok(Some(format!(
+            "'{}' 프로젝트에 수정 허용 경로와 검증 명령이 아직 등록되지 않았습니다(미등록 기본값은 v2/Cargo.toml 전용). 프로젝트 설정에서 검증 명령을 먼저 등록해 주세요.",
+            project.name
+        )));
+    }
+
+    let assignment = ledger.get_active_assignment(&project.id, Some(task_id))?;
+    let employee_id = match (assign_to, &assignment) {
+        (Some(direct), _) if !direct.trim().is_empty() => direct.trim().to_string(),
+        (_, Some(a)) => a.employee_id.clone(),
+        _ => {
+            return Ok(Some(format!(
+                "'{}' 프로젝트에 배정된 담당 직원이 없습니다. 병단 명부에서 담당 직원을 먼저 배정해 주세요.",
+                project.name
+            )));
+        }
+    };
+    let Some(employee) = ledger.get_employee(&employee_id)? else {
+        return Ok(Some(format!(
+            "담당 직원({employee_id})이 병단 명부에 없습니다."
+        )));
+    };
+    let route_assignment = assignment.as_ref().filter(|a| a.employee_id == employee.id);
+    let route = crate::routing::resolve_worker_route_from_ledger(
+        ledger,
+        &task,
+        &employee,
+        route_assignment,
+    );
+    let adapter =
+        resolve_provider_with_effort(&route.provider_id, &route.model_id, Some(&route.effort));
+    match adapter {
+        Ok(p) if !p.capability().supports_tools => {
+            return Ok(Some(format!(
+                "담당 직원 {}({})의 모델({}/{})은 글 전용이라 파일을 수정할 수 없습니다. 코딩 가능한 모델(Claude·Gemini·Codex)로 바꿔 주세요.",
+                employee.display_name, employee.id, route.provider_id, route.model_id
+            )));
+        }
+        Err(err) => {
+            return Ok(Some(format!(
+                "담당 직원 {}({})의 모델({}/{})을 준비할 수 없습니다: {err}",
+                employee.display_name, employee.id, route.provider_id, route.model_id
+            )));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
 impl AutopilotSteps for LiveSteps {
+    fn preflight(
+        &self,
+        ledger: &Ledger,
+        task_id: &str,
+        job: &AutopilotJob,
+    ) -> CoreResult<Option<String>> {
+        check_task_preflight(ledger, task_id, job.assign_to.as_deref())
+    }
+
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
         let (elvin, levi, hange) = crate::server::resolve_council_providers_from_ledger(ledger)?;
         let report = run_dynamic_live_council(
@@ -196,9 +326,8 @@ impl AutopilotSteps for LiveSteps {
         let task = ledger
             .get_task(task_id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-        let route = crate::routing::resolve_worker_route_from_ledger(
-            ledger, &task, employee, assignment,
-        );
+        let route =
+            crate::routing::resolve_worker_route_from_ledger(ledger, &task, employee, assignment);
         let provider_id = route.provider_id.clone();
         let model_id = route.model_id.clone();
         let effort = route.effort.clone();
@@ -323,6 +452,17 @@ fn stop(
         EVENT_STOPPED,
         json!({ "stage": stage, "reason": reason }),
     )?;
+    if !cfg!(test) && crate::channels::telegram_run_receipt_enabled_from_env() {
+        let tg_cfg = crate::channels::TelegramBotConfig::from_env();
+        if !tg_cfg.allowed_chat_ids.is_empty() {
+            let _ = ledger.enqueue_autopilot_stop_notifications(
+                task_id,
+                stage,
+                &reason,
+                &tg_cfg.allowed_chat_ids,
+            );
+        }
+    }
     Ok(EVENT_STOPPED)
 }
 
@@ -353,6 +493,11 @@ pub fn run_job(
                 task.policy_state
             ),
         );
+    }
+
+    // 0. Pre-flight check before spending tokens on the Council.
+    if let Some(reason) = steps.preflight(ledger, task_id, job)? {
+        return stop(ledger, task_id, project_id, "preflight", reason);
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
@@ -488,7 +633,12 @@ pub fn run_job(
         for run in ledger.list_runs_for_task(task_id)? {
             if matches!(
                 run.state.as_str(),
-                "queued" | "created" | "running" | "in_progress" | "verifying" | "ready_for_human_merge"
+                "queued"
+                    | "created"
+                    | "running"
+                    | "in_progress"
+                    | "verifying"
+                    | "ready_for_human_merge"
             ) {
                 let _ = ledger.cancel_run(&run.id, "대표님이 작업을 취소했습니다.");
             }
@@ -837,7 +987,10 @@ pub fn cleanup_run_worktree(run: &RunRecord) -> bool {
     let Some(wt_path_str) = meta.get("worktree_path").and_then(Value::as_str) else {
         return false;
     };
-    let branch_name = meta.get("branch_name").and_then(Value::as_str).unwrap_or("");
+    let branch_name = meta
+        .get("branch_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let wt_path = Path::new(wt_path_str);
     let safe_wt = wt_path
         .file_name()
@@ -893,7 +1046,10 @@ pub fn cancel_task(
         .get_task(task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
     let runs = ledger.list_runs_for_task(task_id)?;
-    if runs.iter().any(|r| r.state == "merged" || r.state == "reverted") {
+    if runs
+        .iter()
+        .any(|r| r.state == "merged" || r.state == "reverted")
+    {
         return Err(CoreError::InvalidState(
             "이미 합병 완료된 작업은 취소할 수 없습니다. '되돌리기' 버튼을 사용해 주세요."
                 .to_string(),
@@ -927,7 +1083,12 @@ pub fn cancel_task(
     for run in &runs {
         if matches!(
             run.state.as_str(),
-            "queued" | "created" | "running" | "in_progress" | "verifying" | "ready_for_human_merge"
+            "queued"
+                | "created"
+                | "running"
+                | "in_progress"
+                | "verifying"
+                | "ready_for_human_merge"
         ) && ledger.cancel_run(&run.id, cancel_reason).is_ok()
         {
             closed_runs += 1;
@@ -994,7 +1155,10 @@ pub const MAX_AUTO_RESUME_ATTEMPTS: usize = 2;
 const AUTO_RESUME_TAG_PREFIX: &str = "[재시작 자동 이어받기 #";
 
 fn parse_auto_resume_attempt(description: &str) -> usize {
-    let Some(rest) = description.trim_start().strip_prefix(AUTO_RESUME_TAG_PREFIX) else {
+    let Some(rest) = description
+        .trim_start()
+        .strip_prefix(AUTO_RESUME_TAG_PREFIX)
+    else {
         return 0;
     };
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -2079,7 +2243,9 @@ mod tests {
     fn startup_auto_resume_creates_continuation_and_acks_old_when_run_already_exists() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        ledger
+            .run_council(&task_id, FixtureMode::Agree)
+            .expect("council");
         let run = ledger
             .create_run(RunInput {
                 task_id: task_id.clone(),
@@ -2164,7 +2330,9 @@ mod tests {
     fn cancel_task_closes_active_run_marks_stopped_and_acks() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        ledger
+            .run_council(&task_id, FixtureMode::Agree)
+            .expect("council");
         let run = ledger
             .create_run(RunInput {
                 task_id: task_id.clone(),
@@ -2196,7 +2364,9 @@ mod tests {
     fn startup_recovery_closes_orphaned_active_run_when_auto_resume_off() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        ledger.run_council(&task_id, FixtureMode::Agree).expect("council");
+        ledger
+            .run_council(&task_id, FixtureMode::Agree)
+            .expect("council");
         let run = ledger
             .create_run(RunInput {
                 task_id: task_id.clone(),
@@ -2221,5 +2391,94 @@ mod tests {
         assert!(resumed.is_empty());
         let updated = ledger.get_run(&run.id).expect("get").expect("exists");
         assert_eq!(updated.state, "blocked");
+    }
+
+    #[test]
+    fn preflight_stops_non_git_folder_and_missing_worker_settings_before_council() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ledger = Ledger::open(dir.path().join("preflight.sqlite3")).expect("ledger");
+        let non_git = dir.path().join("plain-folder");
+        std::fs::create_dir_all(&non_git).expect("mkdir");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("plain".to_string()),
+                name: "Plain Folder".to_string(),
+                repository_root: non_git.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "non git".to_string(),
+                objective: "obj".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("init");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "plain".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "check".to_string(),
+                description: "check".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+
+        let reason = check_task_preflight(&ledger, &task.id, Some("jean"))
+            .expect("preflight")
+            .expect("should stop non-git");
+        assert!(reason.contains("Git 저장소가 아니어서"));
+
+        // Now create a git repo without v2/Cargo.toml and without project_worker_settings.
+        let git_repo = dir.path().join("py-app");
+        std::fs::create_dir_all(&git_repo).expect("mkdir");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&git_repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(git_repo.join("app.py"), "print('hi')\n").expect("write");
+        run_git(&["add", "app.py"]);
+        run_git(&["commit", "-m", "init"]);
+
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("pyapp".to_string()),
+                name: "Python App".to_string(),
+                repository_root: git_repo.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "python".to_string(),
+                objective: "obj".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("init py");
+        let task2 = ledger
+            .create_task(TaskInput {
+                project_id: "pyapp".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "fix".to_string(),
+                description: "fix".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task2");
+        let reason2 = check_task_preflight(&ledger, &task2.id, Some("jean"))
+            .expect("preflight")
+            .expect("should stop missing settings");
+        assert!(reason2.contains("검증 명령이 아직 등록되지 않았습니다"));
     }
 }

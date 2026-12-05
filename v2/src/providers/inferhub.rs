@@ -2,8 +2,9 @@
 
 use super::{
     blocked_readiness, blocked_response, failed_response, first_env, ready_readiness,
-    resolve_timeout_from_env, success_response, ModelProvider, ModelRequest, ModelResponse,
-    ProviderCapability, ProviderError, Readiness, TimeoutOverrides, TimeoutPolicy, Usage,
+    resolve_timeout_from_env, strip_leaked_tool_markup, success_response, ModelProvider,
+    ModelRequest, ModelResponse, ProviderCapability, ProviderError, Readiness, TimeoutOverrides,
+    TimeoutPolicy, Usage,
 };
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -572,7 +573,8 @@ fn parse_inferhub_response(
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let structured_json = serde_json::from_str::<Value>(text.trim())
+    let cleaned_for_json = strip_leaked_tool_markup(&text);
+    let structured_json = serde_json::from_str::<Value>(cleaned_for_json.trim())
         .ok()
         .filter(|structured| structured.is_object() || structured.is_array());
     success_response(

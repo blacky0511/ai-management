@@ -2268,6 +2268,7 @@
     tabTouched: false,
     openJobId: "",
     openEmpId: "",
+    pendingSends: [],
     realJobs: [],
     jobs: [],
     employees: [],
@@ -2556,8 +2557,13 @@
   }
 
   function stIsPreDeploy(j) {
-    if (!j || j.status !== "working") return false;
-    return j.autoStage === "council" || j.autoStage === "queued" || j.autoStage === "waiting";
+    if (!j || j.stuck || j.status === "done") return false;
+    return (
+      j.autoStage === "submitting" ||
+      j.autoStage === "council" ||
+      j.autoStage === "queued" ||
+      j.autoStage === "waiting"
+    );
   }
 
   function stIsBattleJob(j) {
@@ -2574,21 +2580,52 @@
     return n > 1e14 ? n / 1000 : n;
   }
 
-  // 구간별 5% 스텝업 진행률: 실제 단계의 바닥~천장 안에서 경과 시간에 맞춰 5%씩 올린다(완료 전 절대 100% 금지).
+  // 구간별 5% 스텝업 진행률:
+  // - 맡긴 일(given: 분류·접수·원탁회의·대기): 0% ~ 100% (회의 완료·출격 직전 100%)
+  // - 진행 중(working: 실제 대원 작업·검증·검수·합병): 출격 시 0%부터 새로 시작해 100%까지 상승
   function stComputeProgress5(j, nowMs) {
     if (!j) return 0;
     if (j.status === "done") return 100;
-    if (j.status !== "working") return 0;
+    const preDeploy = stIsPreDeploy(j);
+    if (!preDeploy && j.status !== "working") return 0;
     if (j.demo) return stSnap5(j.progress);
 
     const now = nowMs || Date.now();
+    const phase = preDeploy ? "given" : "working";
     let floor = 5;
     let ceil = 20;
-    let stepSec = 20;
+    let stepSec = 10;
     let stageKey = "council";
     let refMs = stUsToMs(j.createdAt);
+    let maxCap = 95;
 
-    if (j.autoStage === "merge" || j.hasMergeItem) {
+    if (preDeploy) {
+      if (j.autoStage === "submitting") {
+        floor = 5;
+        ceil = 20;
+        stepSec = 2;
+        stageKey = "submitting";
+        refMs = stUsToMs(j.createdAt) || now;
+      } else if (j.autoStage === "queued") {
+        floor = 20;
+        ceil = 20;
+        stepSec = 0;
+        stageKey = "queued";
+      } else if (j.autoStage === "waiting") {
+        floor = 100;
+        ceil = 100;
+        stepSec = 0;
+        stageKey = "waiting";
+        maxCap = 100;
+      } else {
+        // 원탁 회의 중: 25% -> 95% (6초당 5%씩 부드럽게 상승)
+        floor = 25;
+        ceil = 95;
+        stepSec = 6;
+        stageKey = "council";
+        refMs = stUsToMs(j.createdAt);
+      }
+    } else if (j.autoStage === "merge" || j.hasMergeItem) {
       floor = 95;
       ceil = 95;
       stepSec = 0;
@@ -2599,7 +2636,7 @@
       stepSec = 0;
       stageKey = "review";
     } else if (j.hasArtifact) {
-      floor = 75;
+      floor = 80;
       ceil = 85;
       stepSec = 10;
       stageKey = "artifact";
@@ -2610,34 +2647,24 @@
       stepSec = 12;
       stageKey = "verify";
       refMs = 0;
-    } else if (j.autoStage === "council") {
-      floor = 5;
-      ceil = 20;
-      stepSec = 20;
-      stageKey = "council";
-      refMs = stUsToMs(j.createdAt);
-    } else if (j.autoStage === "waiting") {
-      floor = 25;
-      ceil = 25;
-      stepSec = 0;
-      stageKey = "waiting";
     } else if (j.runState === "queued" || (!j.runId && j.autoStage === "work")) {
-      floor = 25;
-      ceil = 30;
-      stepSec = 8;
+      floor = 5;
+      ceil = 15;
+      stepSec = 5;
       stageKey = "prep";
-      refMs = stUsToMs(j.runCreatedAt);
+      refMs = stUsToMs(j.runCreatedAt) || stUsToMs(j.dispatchedAt);
     } else {
-      floor = 30;
+      floor = 15;
       ceil = 70;
-      stepSec = 15;
+      stepSec = 12;
       stageKey = "running";
-      refMs = stUsToMs(j.runCreatedAt);
+      refMs = stUsToMs(j.runCreatedAt) || stUsToMs(j.dispatchedAt);
     }
 
     let rec = st.progressTrack.get(j.id);
-    if (!rec) {
-      rec = { maxPct: floor, stageKey, stageAt: refMs || now };
+    if (!rec || rec.phase !== phase) {
+      // 맡긴 일(원탁회의) -> 진행 중(대원 출격)으로 단계가 바뀌면 0%대부터 새로 시작한다.
+      rec = { phase, maxPct: floor, stageKey, stageAt: refMs || now };
       st.progressTrack.set(j.id, rec);
     } else if (rec.stageKey !== stageKey) {
       rec.stageKey = stageKey;
@@ -2654,7 +2681,7 @@
     }
     pct = stSnap5(pct);
     if (pct > rec.maxPct) rec.maxPct = pct;
-    return Math.min(95, Math.max(floor, rec.maxPct));
+    return Math.min(maxCap, Math.max(floor, rec.maxPct));
   }
 
   function stMakeJob(project, task, run, ownerId) {
@@ -2754,19 +2781,18 @@
       const l = last[j.id];
       const d = (l && l.detail) || {};
       if (l && d.employee_id && !j.runId) j.employeeId = d.employee_id;
+      if (l && l.event_type === "autopilot_dispatched" && l.at) j.dispatchedAt = l.at;
       if (r) {
         if (r.employee_id) j.employeeId = r.employee_id;
         j.status = "working";
         j.stuck = false;
         if (r.stage === "council") {
           j.step = 1;
-          j.progress = Math.max(j.progress, 5);
           j.stageLabel = "원탁 회의 중";
           j.autoStage = "council";
         } else if (r.stage === "waiting") {
           j.step = 2;
-          j.progress = Math.max(j.progress, 25);
-          j.stageLabel = "직원 차례 기다리는 중";
+          j.stageLabel = "원탁 회의 완료 · 출격 대기";
           j.autoStage = "waiting";
         } else if (r.stage === "merge") {
           j.step = 4;
@@ -2775,13 +2801,13 @@
           j.autoStage = "merge";
         } else if (!j.runId) {
           j.step = 2;
-          j.progress = Math.max(j.progress, 25);
           j.stageLabel = "출격 준비";
           j.autoStage = "work";
         }
         return;
       }
       if (queued.has(j.id)) {
+        j.status = "working";
         j.stageLabel = `${stName(ST_CHIEF)} 대기열에서 차례 기다리는 중`;
         j.autoStage = "queued";
         return;
@@ -2882,6 +2908,12 @@
           try {
             const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
             if (d.run && d.run.created_at && !j.runCreatedAt) j.runCreatedAt = d.run.created_at;
+            if (d.live_worktree && typeof d.live_worktree.changed_files_count === "number") {
+              j.liveChangedCount = d.live_worktree.changed_files_count;
+              j.liveChangedSample = Array.isArray(d.live_worktree.changed_files_sample)
+                ? d.live_worktree.changed_files_sample
+                : [];
+            }
             if (d.merge_queue_item) j.hasMergeItem = true;
             if ((d.tool_executions || []).length) j.hasToolExec = true;
             if ((d.reviews || []).length || (d.independent_review && d.independent_review.reviewed)) {
@@ -4512,6 +4544,7 @@
   // 완료(done): 대표가 확인을 끝낸 일.
   const ST_DONE_LIMIT = 30; // 완료 목록은 최근 30건만 보여 준다
   function stBucket(j) {
+    if (stIsPreDeploy(j)) return "given";
     if (j.status === "working") return "working";
     // 검증을 통과해 합쳐졌거나 되돌린 일은 완료 탭에 둔다 (D-034·D-037).
     if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.runState === "reverted") return "done";
@@ -4775,18 +4808,53 @@
   }
 
   function stRowSide(j) {
-    if (j.status === "working") {
+    if (j.status === "working" || stIsPreDeploy(j)) {
       const pct = Math.floor(j.progress);
       return `<i class="st-bar"><u style="width:${pct}%"></u></i><em class="st-pct">${pct}%</em>`;
     }
     return `<span class="st-chip st-chip-${stStateKind(j)}">${esc(stStateText(j))}</span>`;
   }
 
-  function stRowHtml(j) {
+  function stFormatElapsedKo(startUs, nowMs) {
+    const startMs = stUsToMs(startUs);
+    if (!startMs) return "";
+    const sec = Math.max(0, Math.floor(((nowMs || Date.now()) - startMs) / 1000));
+    if (sec < 60) return `${sec}초 경과`;
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    if (min < 60) return rem >= 5 ? `${min}분 ${rem}초 경과` : `${min}분 경과`;
+    const hr = Math.floor(min / 60);
+    const remMin = min % 60;
+    return remMin ? `${hr}시간 ${remMin}분 경과` : `${hr}시간 경과`;
+  }
+
+  function stRowMetaText(j, nowMs) {
     const emp = stEmp(j.employeeId);
+    if (stIsPreDeploy(j)) {
+      const elapsed = stFormatElapsedKo(j.createdAt, nowMs) || stTimeAgo(j.createdAt);
+      return `${j.stageLabel || "접수 중"} · ${j.projectName} · ${elapsed}`;
+    }
+    const who = emp ? stShortName(emp) : "담당 미정";
+    if (j.status === "working") {
+      const elapsed =
+        stFormatElapsedKo(j.runCreatedAt || j.dispatchedAt || j.createdAt, nowMs) ||
+        stTimeAgo(j.createdAt);
+      const filePart =
+        typeof j.liveChangedCount === "number"
+          ? j.liveChangedCount > 0
+            ? `수정 파일 ${j.liveChangedCount}개`
+            : "코드 분석 중"
+          : j.stageLabel || "작업 중";
+      return `${who} · ${j.projectName} · ${filePart} · ${elapsed}`;
+    }
+    return `${who} · ${j.projectName} · ${stTimeAgo(j.createdAt)}`;
+  }
+
+  function stRowHtml(j) {
+    const meta = stRowMetaText(j, Date.now());
     return `<li><button type="button" class="st-row is-${stStateKind(j)}" data-st="open" data-job="${esc(j.id)}" title="눌러서 내용 보기">
-      ${stAvatar(j.employeeId, 34, 25, "st-row-av")}
-      <span class="st-row-main"><b class="st-row-title">${esc(stPlainTitle(j))}</b><small>${esc(emp ? stShortName(emp) : "담당 미정")} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}</small></span>
+      ${stAvatar(j.employeeId || ST_CHIEF, 34, 25, "st-row-av")}
+      <span class="st-row-main"><b class="st-row-title">${esc(stPlainTitle(j))}</b><small class="st-row-meta">${esc(meta)}</small></span>
       <span class="st-row-side">${stRowSide(j)}</span>
     </button></li>`;
   }
@@ -4812,9 +4880,9 @@
       done: "확인을 끝낸 일이 아직 없습니다.",
     }[st.tab];
     const guide = {
-      given: "작전 지시가 접수됐지만 아직 출정하지 않았습니다.",
+      given: "엘빈이 분류·원탁 회의를 진행하거나 대원 출격을 준비 중인 일입니다.",
       approval: "귀환 보고를 확인해 주세요. 대표님 결정이 필요한 일입니다.",
-      working: "대원들이 벽외에서 작전을 수행하고 있습니다.",
+      working: "원탁 회의를 마친 대원들이 벽외에서 실제 작업을 수행 중입니다.",
       done: all.length > ST_DONE_LIMIT ? `종료된 작전 ${all.length}건 중 최근 ${ST_DONE_LIMIT}건만 보여 줍니다.` : "대표님이 확인을 끝낸 작전입니다.",
     }[st.tab];
     st.dom.panel.innerHTML = `
@@ -4834,15 +4902,18 @@
   }
 
   function stPatchProgress() {
+    const nowMs = Date.now();
     st.jobs.forEach((j) => {
-      if (j.status !== "working") return;
+      if (j.status !== "working" && !stIsPreDeploy(j)) return;
       const pct = Math.floor(j.progress);
       const row = st.dom.panel.querySelector(`.st-row[data-job="${CSS.escape(j.id)}"]`);
       if (row) {
         const bar = row.querySelector(".st-bar u");
         const txt = row.querySelector(".st-pct");
+        const metaEl = row.querySelector(".st-row-meta");
         if (bar) bar.style.width = `${pct}%`;
         if (txt) txt.textContent = `${pct}%`;
+        if (metaEl) metaEl.textContent = stRowMetaText(j, nowMs);
       }
       if (st.openJobId === j.id && st.dom.modal && st.dom.modal.open) {
         const bar = st.dom.modal.querySelector(".st-progress u");
@@ -6263,6 +6334,10 @@
   function stOpenJob(jobId) {
     const j = st.jobs.find((x) => x.id === jobId);
     if (!j) return;
+    if (j.pending) {
+      showToast("엘빈이 요청을 분류·접수 중입니다. 잠시 후 상세 기록이 열립니다.");
+      return;
+    }
     st.openEmpId = "";
     st.openJobId = jobId;
     stRenderModal();
@@ -6430,7 +6505,7 @@
 
   // ---------- 루프 · 마운트 ----------
   function stRefresh() {
-    st.jobs = st.realJobs.concat(st.demoJobs);
+    st.jobs = (st.pendingSends || []).concat(st.realJobs).concat(st.demoJobs);
     stSync(false);
     stRenderHud();
     stRenderPanel(false);
@@ -6797,8 +6872,8 @@
     st.nextProgressAt = st.clock + 1.0;
     const nowMs = Date.now();
     let changed = false;
-    st.realJobs.forEach((j) => {
-      if (j.status !== "working") return;
+    (st.pendingSends || []).concat(st.realJobs).forEach((j) => {
+      if (j.status !== "working" && !stIsPreDeploy(j)) return;
       const next = stComputeProgress5(j, nowMs);
       if (next !== j.progress) {
         j.progress = next;
@@ -6810,8 +6885,8 @@
       st.titans.forEach((t) => {
         if (!t.dying) stPaintTitan(t);
       });
-      stPatchProgress();
     }
+    stPatchProgress();
   }
 
   function stStep(dt) {
@@ -7265,7 +7340,7 @@
     if (!alive) {
       stMount();
       await stLoad();
-      st.jobs = st.realJobs.concat(st.demoJobs);
+      st.jobs = (st.pendingSends || []).concat(st.realJobs).concat(st.demoJobs);
       stSync(true);
       stRestoreUi();
       stRenderHud();
@@ -7714,7 +7789,31 @@
       }
 
       if (isAutoClassify) {
-        showToast("엘빈에게 넘겼습니다. 뒤에서 프로젝트를 분류하고 담당 대원에게 배정합니다.");
+        const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        st.pendingSends.unshift({
+          id: pendingId,
+          pending: true,
+          demo: false,
+          projectId: "__auto__",
+          projectName: "엘빈 자동 분류",
+          title,
+          description: text,
+          employeeId: assignTo || ST_CHIEF,
+          runId: "",
+          runState: "",
+          runCreatedAt: "",
+          taskState: "received",
+          createdAt: String(Date.now() * 1000),
+          status: "working",
+          stuck: false,
+          progress: 5,
+          step: 0,
+          autoStage: "submitting",
+          stageLabel: "엘빈 프로젝트 분류 중",
+        });
+        stRefresh();
+        stRenderPanel(true);
+        showToast("엘빈에게 넘겼습니다. '맡긴 일'에서 분류·원탁 회의 진행 상황을 바로 보실 수 있습니다.");
         const attBlock = saved.length
           ? [`[첨부 ${saved.length}개]`]
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
@@ -7746,26 +7845,67 @@
             }
             showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 프로젝트별로 자동 분류해 맡겼습니다.`);
             await stLoad();
-            stRefresh();
-            stRenderPanel(true);
           } catch (bgErr) {
             showToast(`자동 분류 실패: ${bgErr.message}`, true);
+          } finally {
+            st.pendingSends = st.pendingSends.filter((p) => p.id !== pendingId);
+            st.progressTrack.delete(pendingId);
+            stRefresh();
+            stRenderPanel(true);
           }
         })();
         return;
       }
 
-      // 특정 프로젝트를 지정한 경우에도 창은 즉시 넘어가고 뒤에서 접수·갱신한다.
+      // 특정 프로젝트를 지정한 경우에도 창은 즉시 넘어가고 '맡긴 일'에 바로 카드를 띄운다.
+      const pendingProj = st.projects.find((p) => p.id === projectId);
+      const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      st.pendingSends.unshift({
+        id: pendingId,
+        pending: true,
+        demo: false,
+        projectId,
+        projectName: pendingProj ? pendingProj.name : projectId,
+        title,
+        description: text,
+        employeeId: assignTo || (pendingProj && st.owner[pendingProj.id]) || ST_CHIEF,
+        runId: "",
+        runState: "",
+        runCreatedAt: "",
+        taskState: "received",
+        createdAt: String(Date.now() * 1000),
+        status: "working",
+        stuck: false,
+        progress: 5,
+        step: 0,
+        autoStage: "submitting",
+        stageLabel: "지시 접수 중",
+      });
+      stRefresh();
+      stRenderPanel(true);
       showToast(
         assignTo === ST_CHIEF
-          ? `${stName(ST_CHIEF)}에게 넘겼습니다. 잠시 후 '맡긴 일'에 표시됩니다.`
+          ? `${stName(ST_CHIEF)}에게 넘겼습니다. '맡긴 일'에서 원탁 회의를 바로 보실 수 있습니다.`
           : assignTo
             ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
-            : `${stName(ST_CHIEF)}에게 전달했습니다. 뒤에서 바로 착수합니다.`
+            : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일'에서 원탁 회의 후 바로 출격합니다.`
       );
       const parts = [];
-      if (fromJob) parts.push(`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`);
-      if (text) parts.push(text);
+      if (fromJob) {
+        const prevCtx = [`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`];
+        const prevDesc = String(fromJob.description || "").trim();
+        if (prevDesc) {
+          prevCtx.push(`[원래 지시 내용]\n${prevDesc.slice(0, 1200)}`);
+        }
+        const prevQuestion = String(
+          fromJob.stopReason || fromJob.reason || fromJob.councilReason || ""
+        ).trim();
+        if (prevQuestion) {
+          prevCtx.push(`[직전 멈춤·회의 질문]\n${prevQuestion.slice(0, 600)}`);
+        }
+        parts.push(prevCtx.join("\n\n"));
+      }
+      if (text) parts.push(fromJob ? `[대표님 답변·추가 지시]\n${text}` : text);
       if (saved.length) {
         parts.push([`[첨부 ${saved.length}개]`]
           .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
@@ -7780,10 +7920,13 @@
             keepalive: taskPayload.length < 55000,
           });
           await stLoad();
-          stRefresh();
-          stRenderPanel(true);
         } catch (bgErr) {
           showToast(`작업 전달 실패: ${bgErr.message}`, true);
+        } finally {
+          st.pendingSends = st.pendingSends.filter((p) => p.id !== pendingId);
+          st.progressTrack.delete(pendingId);
+          stRefresh();
+          stRenderPanel(true);
         }
       })();
       return;

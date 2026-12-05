@@ -322,6 +322,283 @@ pub fn command_basename(command: &str) -> String {
         .unwrap_or_else(|| command.to_string())
 }
 
+/// Error message used when a model responds exclusively with raw internal tool-call / reasoning
+/// markup (for example DeepSeek `<｜｜DSML｜｜ calls>` or `<tool_call>`) and produces no user-facing
+/// answer after sanitization.
+pub const RAW_TOOL_MARKUP_ONLY_ERROR: &str =
+    "model emitted raw internal tool-call markup without an answer";
+
+/// Strips leaked model-internal tool-call and reasoning markup (DeepSeek DSML blocks, DeepSeek/Kimi
+/// pipe special tokens, `<tool_call>`, `<function_calls>`, `<think>`, etc.) from any model output
+/// so raw machine markup never leaks into web chat, Telegram, council decisions, reviews, or logs.
+pub fn strip_leaked_tool_markup(raw: &str) -> String {
+    const PAIRED_SPECIAL_BLOCKS: [(&str, &str); 7] = [
+        ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+        ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
+        ("<|tool_calls_section_begin|>", "<|tool_calls_section_end|>"),
+        ("<|tool_call_begin|>", "<|tool_call_end|>"),
+        ("<|tool_call|>", "<|/tool_call|>"),
+        ("<|call|>", "<|/call|>"),
+        ("<|thought|>", "<|/thought|>"),
+    ];
+    const SINGLE_SPECIAL_TOKENS: [&str; 13] = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜tool▁sep｜>",
+        "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁outputs▁end｜>",
+        "<｜tool▁output▁begin｜>",
+        "<｜tool▁output▁end｜>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+    ];
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while !rest.is_empty() {
+        let Some(lt_pos) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        if lt_pos > 0 {
+            out.push_str(&rest[..lt_pos]);
+            rest = &rest[lt_pos..];
+        }
+
+        // 1. DeepSeek DSML tags/blocks (e.g. `<｜｜DSML｜｜ calls>...</｜｜DSML｜｜ calls>`).
+        if let Some((is_close, tag_name, tag_len)) = parse_dsml_tag(rest) {
+            if is_close {
+                rest = &rest[tag_len..];
+            } else {
+                rest = skip_dsml_block(&rest[tag_len..], &tag_name);
+            }
+            continue;
+        }
+
+        // 2. Paired special tool/thought tokens (`<｜tool▁calls▁begin｜>...`, `<|tool_call|>...`).
+        if let Some((open_tok, close_tok)) = PAIRED_SPECIAL_BLOCKS
+            .iter()
+            .find(|(open_tok, _)| rest.starts_with(*open_tok))
+        {
+            let after_open = &rest[open_tok.len()..];
+            rest = match after_open.find(close_tok) {
+                Some(end_pos) => &after_open[end_pos + close_tok.len()..],
+                None => "",
+            };
+            continue;
+        }
+
+        // 3. Standalone model control tokens (`<｜begin▁of▁sentence｜>`, `<|im_end|>`, etc.).
+        if let Some(tok) = SINGLE_SPECIAL_TOKENS
+            .iter()
+            .find(|tok| rest.starts_with(**tok))
+        {
+            rest = &rest[tok.len()..];
+            continue;
+        }
+
+        // 4. XML-style leaked internal tool-call & reasoning blocks (`<tool_call>`, `<think>`, etc.).
+        if let Some((is_close, tag_name, self_closing, tag_len)) = parse_leaked_xml_tag(rest) {
+            if is_close || self_closing {
+                rest = &rest[tag_len..];
+            } else {
+                rest = skip_leaked_xml_block(&rest[tag_len..], tag_name);
+            }
+            continue;
+        }
+
+        // Normal `<` character (HTML, comparison operator, generic type, etc.): preserve verbatim.
+        out.push('<');
+        rest = &rest[1..];
+    }
+
+    // Collapse runs of 3+ blank lines left behind by removed blocks.
+    let mut normalized = String::with_capacity(out.len());
+    let mut newline_run = 0usize;
+    for ch in out.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            newline_run += 1;
+            if newline_run <= 2 {
+                normalized.push('\n');
+            }
+        } else {
+            newline_run = 0;
+            normalized.push(ch);
+        }
+    }
+    normalized.trim().to_string()
+}
+
+fn consume_ascii_ws(s: &str, mut idx: usize) -> usize {
+    while let Some(ch) = s[idx..].chars().next() {
+        if ch == ' ' || ch == '\t' {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn consume_pipes(s: &str, mut idx: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    while let Some(ch) = s[idx..].chars().next() {
+        if ch == '|' || ch == '｜' {
+            idx += ch.len_utf8();
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (idx, count)
+}
+
+/// Parses a DeepSeek DSML tag at the start of `s`, such as `<｜｜DSML｜｜ calls>` or
+/// `</｜DSML｜function_calls>`, returning `(is_close, lowercase_tag_name, total_byte_len)`.
+fn parse_dsml_tag(s: &str) -> Option<(bool, String, usize)> {
+    if !s.starts_with('<') {
+        return None;
+    }
+    let mut idx = 1;
+    let is_close = if s[idx..].starts_with('/') {
+        idx += 1;
+        true
+    } else {
+        false
+    };
+    idx = consume_ascii_ws(s, idx);
+    let (next_idx, left_pipes) = consume_pipes(s, idx);
+    if left_pipes == 0 {
+        return None;
+    }
+    idx = consume_ascii_ws(s, next_idx);
+    let after_left = s.get(idx..idx + 4)?;
+    if !after_left.eq_ignore_ascii_case("dsml") {
+        return None;
+    }
+    idx += 4;
+    idx = consume_ascii_ws(s, idx);
+    let (after_right, right_pipes) = consume_pipes(s, idx);
+    if right_pipes == 0 {
+        return None;
+    }
+    idx = consume_ascii_ws(s, after_right);
+    let name_start = idx;
+    while let Some(ch) = s[idx..].chars().next() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let tag_name = s[name_start..idx].to_ascii_lowercase();
+    let close_rel = s[idx..].find('>')?;
+    Some((is_close, tag_name, idx + close_rel + 1))
+}
+
+fn skip_dsml_block<'a>(mut rest: &'a str, open_tag_name: &str) -> &'a str {
+    let mut depth = 1usize;
+    while !rest.is_empty() {
+        let Some(lt_pos) = rest.find('<') else {
+            return "";
+        };
+        rest = &rest[lt_pos..];
+        if let Some((is_close, tag_name, tag_len)) = parse_dsml_tag(rest) {
+            rest = &rest[tag_len..];
+            if !open_tag_name.is_empty() && tag_name == open_tag_name {
+                if is_close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return rest;
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    ""
+}
+
+fn parse_leaked_xml_tag(s: &str) -> Option<(bool, &'static str, bool, usize)> {
+    const LEAKED_XML_TAGS: [&str; 10] = [
+        "antml:function_calls",
+        "antml:invoke",
+        "function_calls",
+        "function_call",
+        "tool_calls",
+        "tool_call",
+        "thinking",
+        "thought",
+        "reasoning",
+        "think",
+    ];
+    if !s.starts_with('<') {
+        return None;
+    }
+    let mut idx = 1;
+    let is_close = if s[idx..].starts_with('/') {
+        idx += 1;
+        true
+    } else {
+        false
+    };
+    let tail = &s[idx..];
+    let matched_tag = LEAKED_XML_TAGS.iter().copied().find(|tag| {
+        if tail.len() < tag.len() || !tail.is_char_boundary(tag.len()) {
+            return false;
+        }
+        if !tail[..tag.len()].eq_ignore_ascii_case(tag) {
+            return false;
+        }
+        matches!(
+            tail[tag.len()..].chars().next(),
+            Some('>') | Some('/') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
+        )
+    })?;
+    let after_name = idx + matched_tag.len();
+    let close_rel = s[after_name..].find('>')?;
+    let close_pos = after_name + close_rel;
+    let self_closing = !is_close && s[after_name..close_pos].trim_end().ends_with('/');
+    Some((is_close, matched_tag, self_closing, close_pos + 1))
+}
+
+fn skip_leaked_xml_block<'a>(mut rest: &'a str, open_tag: &str) -> &'a str {
+    let mut depth = 1usize;
+    while !rest.is_empty() {
+        let Some(lt_pos) = rest.find('<') else {
+            return "";
+        };
+        rest = &rest[lt_pos..];
+        if let Some((is_close, tag_name, self_closing, tag_len)) = parse_leaked_xml_tag(rest) {
+            rest = &rest[tag_len..];
+            if tag_name == open_tag && !self_closing {
+                if is_close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return rest;
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    ""
+}
+
 /// Secret-redacted, single-line form of a diagnostic, clipped to 200 characters for logs and
 /// error fields. Do not use it for content that must reach a model whole: see
 /// `redact_secrets_in_text`.
@@ -335,8 +612,9 @@ pub fn redact_diagnostic_text(raw: &str) -> Option<String> {
 /// The Council used the clipped form for task text, so every description reached the
 /// models cut at 200 characters with no truncation flag (D-027 step 3 fix).
 pub fn redact_secrets_in_text(raw: &str) -> Option<String> {
+    let stripped = strip_leaked_tool_markup(raw);
     let mut filtered_lines = Vec::new();
-    for line in raw.lines() {
+    for line in stripped.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -942,6 +1220,26 @@ pub(crate) fn success_response(
     usage: Option<Usage>,
     latency_ms: u128,
 ) -> ModelResponse {
+    let raw_had_text = !text.trim().is_empty();
+    let cleaned_text = strip_leaked_tool_markup(&text);
+    if raw_had_text && cleaned_text.trim().is_empty() {
+        let mut resp = failed_response(
+            provider_id,
+            requested_model_id,
+            ProviderError::InvalidResponse,
+            RAW_TOOL_MARKUP_ONLY_ERROR,
+            latency_ms,
+        );
+        resp.observed_model_id = observed_model_id;
+        resp.request_id = request_id;
+        resp.usage = usage;
+        return resp;
+    }
+    let structured_json = structured_json.or_else(|| {
+        serde_json::from_str::<Value>(cleaned_text.trim())
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+    });
     let normalized = if provider_id == "inferhub" {
         normalize_inferhub_observed_model(requested_model_id, observed_model_id.as_deref())
     } else {
@@ -954,7 +1252,7 @@ pub(crate) fn success_response(
         normalized_observed_model_id: normalized.normalized_observed_model_id,
         served_upstream: normalized.served_upstream,
         model_identity_status: normalized.model_identity_status,
-        text,
+        text: cleaned_text,
         structured_json,
         request_id,
         usage,
@@ -1798,5 +2096,66 @@ mod tests {
             omp_routed_model_for("claude-cli", "claude-sonnet-5-5", Some("")),
             None
         );
+    }
+
+    #[test]
+    fn strip_leaked_tool_markup_removes_deepseek_dsml_and_other_raw_blocks() {
+        let exact_dsml = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">pwd; ls -a</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        assert_eq!(strip_leaked_tool_markup(exact_dsml), "");
+
+        let mixed = format!("대표님, 확인했습니다.\n\n{exact_dsml}\n\n문제 없습니다.");
+        assert_eq!(
+            strip_leaked_tool_markup(&mixed),
+            "대표님, 확인했습니다.\n\n문제 없습니다."
+        );
+
+        let truncated_dsml =
+            "앞부분 안내\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read\">unclosed";
+        assert_eq!(strip_leaked_tool_markup(truncated_dsml), "앞부분 안내");
+
+        let special_tokens = "<｜tool▁calls▁begin｜>{\"name\":\"bash\"}<｜tool▁calls▁end｜><|tool_calls_section_begin|>x<|tool_calls_section_end|><｜Assistant｜>정상 답변";
+        assert_eq!(strip_leaked_tool_markup(special_tokens), "정상 답변");
+
+        let xml_blocks = "<think>내부 추론</think>\n<tool_call>{\"cmd\":\"ls\"}</tool_call>\n<function_calls><invoke name=\"x\"/></function_calls>\n실제 답변 <b>유지</b> a < b";
+        assert_eq!(
+            strip_leaked_tool_markup(xml_blocks),
+            "실제 답변 <b>유지</b> a < b"
+        );
+    }
+
+    #[test]
+    fn success_response_rejects_raw_tool_markup_only_output() {
+        let exact_dsml = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\"></｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let resp = success_response(
+            "omp-cli",
+            "inferhub/combo/ds1017",
+            Some("inferhub/combo/ds1017".to_string()),
+            exact_dsml.to_string(),
+            None,
+            Some("req-1".to_string()),
+            None,
+            42,
+        );
+        assert_eq!(resp.status, ModelResponseStatus::Failed);
+        assert_eq!(resp.error_type, Some(ProviderError::InvalidResponse));
+        assert_eq!(
+            resp.error_message.as_deref(),
+            Some(RAW_TOOL_MARKUP_ONLY_ERROR)
+        );
+        assert!(resp.text.is_empty());
+
+        let with_think = success_response(
+            "inferhub",
+            "deepseek-v4.1-flash",
+            Some("deepseek-v4.1-flash".to_string()),
+            "<think>checking</think>\n{\"decision\":\"proceed\"}".to_string(),
+            None,
+            None,
+            None,
+            10,
+        );
+        assert_eq!(with_think.status, ModelResponseStatus::Succeeded);
+        assert_eq!(with_think.text, "{\"decision\":\"proceed\"}");
+        assert!(with_think.structured_json.is_some());
     }
 }
