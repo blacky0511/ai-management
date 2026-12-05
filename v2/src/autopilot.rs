@@ -52,6 +52,9 @@ pub struct AutopilotJob {
     pub assign_to: Option<String>,
     /// Skip Levi/Hange council and record a direct Elvin solo approval before executing work.
     pub solo: bool,
+    /// Consult / plan / checklist mode: run the live Council (Elvin + Levi + Hange) and report
+    /// the plan/answer directly to the CEO without dispatching a coding worker or editing files.
+    pub plan_only: bool,
 }
 
 /// Where the runner is, for the screen. Kept in memory only; the ledger events are the record.
@@ -277,6 +280,9 @@ impl AutopilotSteps for LiveSteps {
         task_id: &str,
         job: &AutopilotJob,
     ) -> CoreResult<Option<String>> {
+        if job.plan_only {
+            return Ok(None);
+        }
         check_task_preflight(ledger, task_id, job.assign_to.as_deref())
     }
 
@@ -523,14 +529,14 @@ pub fn run_job(
                 }),
             )?;
         } else {
-            on_stage("council", None);
+            on_stage("council", if job.plan_only { Some("elvin") } else { None });
             record(
                 ledger,
                 task_id,
                 project_id,
                 None,
                 EVENT_COUNCIL_STARTED,
-                json!({}),
+                json!({ "plan_only": job.plan_only }),
             )?;
             let step = match steps.council(ledger, task_id) {
                 Ok(step) => step,
@@ -553,9 +559,30 @@ pub fn run_job(
                 json!({
                     "session_id": step.session_id,
                     "decision": step.decision,
-                    "proceed": step.proceed
+                    "proceed": step.proceed,
+                    "plan_only": job.plan_only
                 }),
             )?;
+            if job.plan_only {
+                let report_ko = extract_consult_report_ko(ledger, task_id);
+                let _ = ledger.complete_consult_task(task_id, &report_ko)?;
+                record(
+                    ledger,
+                    task_id,
+                    project_id,
+                    None,
+                    EVENT_FINISHED,
+                    json!({
+                        "employee_id": "elvin",
+                        "final_state": "consult_completed",
+                        "plan_only": true,
+                        "session_id": step.session_id,
+                        "decision": step.decision,
+                        "report_ko": report_ko
+                    }),
+                )?;
+                return Ok(EVENT_FINISHED);
+            }
             if !step.proceed {
                 let reason = step
                     .reason
@@ -563,6 +590,25 @@ pub fn run_job(
                 return stop(ledger, task_id, project_id, "council", reason);
             }
         }
+    }
+
+    if job.plan_only {
+        let report_ko = extract_consult_report_ko(ledger, task_id);
+        let _ = ledger.complete_consult_task(task_id, &report_ko)?;
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_FINISHED,
+            json!({
+                "employee_id": "elvin",
+                "final_state": "consult_completed",
+                "plan_only": true,
+                "report_ko": report_ko
+            }),
+        )?;
+        return Ok(EVENT_FINISHED);
     }
 
     // 2. Elvin hands it to an employee.
@@ -1178,7 +1224,51 @@ fn strip_auto_resume_prefix(description: &str) -> &str {
     trimmed
 }
 
-fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>, bool) {
+fn extract_consult_report_ko(ledger: &Ledger, task_id: &str) -> String {
+    let session = ledger
+        .get_latest_council_session_for_task(task_id)
+        .ok()
+        .flatten();
+    if let Some(s) = session {
+        if let Some(raw) = s.final_decision_json.as_deref() {
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                let rationale = v
+                    .get("short_rationale")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                let scope: Vec<String> = v
+                    .get("proposed_scope")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(6)
+                            .map(|s| format!("- {s}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut parts = Vec::new();
+                if !rationale.is_empty() {
+                    parts.push(rationale.to_string());
+                }
+                if !scope.is_empty() {
+                    parts.push(format!("핵심 항목:\n{}", scope.join("\n")));
+                }
+                if !parts.is_empty() {
+                    return parts.join("\n\n");
+                }
+            }
+        }
+    }
+    "원탁 회의가 요청하신 기획·체크리스트 내용을 정리했습니다. 아래 원탁 판단 카드를 확인해 주세요."
+        .to_string()
+}
+
+fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>, bool, bool) {
     let Ok(payload_json) = ledger.conn().query_row(
         "SELECT payload_json FROM events
          WHERE task_id = ?1 AND event_type = ?2
@@ -1187,10 +1277,10 @@ fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>,
         params![task_id, EVENT_QUEUED],
         |row| row.get::<_, String>(0),
     ) else {
-        return (None, false);
+        return (None, false, false);
     };
     let Ok(val) = serde_json::from_str::<Value>(&payload_json) else {
-        return (None, false);
+        return (None, false, false);
     };
     let detail = val.get("detail").unwrap_or(&val);
     let assign_to = detail
@@ -1200,7 +1290,11 @@ fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>,
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let solo = detail.get("solo").and_then(Value::as_bool).unwrap_or(false);
-    (assign_to, solo)
+    let plan_only = detail
+        .get("plan_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (assign_to, solo, plan_only)
 }
 
 fn count_restart_stops_for_task(ledger: &Ledger, task_id: &str) -> usize {
@@ -1313,7 +1407,7 @@ pub fn prepare_startup_recovery(
             continue;
         }
 
-        let (assign_to, solo) = latest_queued_job_options(ledger, &task_id);
+        let (assign_to, solo, plan_only) = latest_queued_job_options(ledger, &task_id);
         let prior_attempts = parse_auto_resume_attempt(&task.description)
             .max(count_restart_stops_for_task(ledger, &task_id));
 
@@ -1350,6 +1444,7 @@ pub fn prepare_startup_recovery(
                 task_id,
                 assign_to,
                 solo,
+                plan_only,
             });
         } else {
             // A worker run was already open: V2 enforces one run per task, so cleanly close
@@ -1391,6 +1486,7 @@ pub fn prepare_startup_recovery(
                 task_id: continuation.id,
                 assign_to,
                 solo,
+                plan_only,
             });
         }
     }
@@ -1547,7 +1643,7 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
         &task.project_id,
         None,
         EVENT_QUEUED,
-        json!({ "assign_to": job.assign_to, "solo": job.solo }),
+        json!({ "assign_to": job.assign_to, "solo": job.solo, "plan_only": job.plan_only }),
     )?;
     board.queue.push_back(job);
     drop(board);
@@ -1860,6 +1956,7 @@ mod tests {
             task_id: task_id.to_string(),
             assign_to: assign_to.map(str::to_string),
             solo: false,
+            plan_only: false,
         }
     }
 
@@ -2193,6 +2290,7 @@ mod tests {
             task_id: task_id.clone(),
             assign_to: Some("elvin".to_string()),
             solo: true,
+            plan_only: false,
         };
         let last = run_job(&mut ledger, &solo_job, &steps, &Unlimited, &|_, _| {}).expect("job");
         assert_eq!(last, EVENT_FINISHED);
@@ -2480,5 +2578,46 @@ mod tests {
             .expect("preflight")
             .expect("should stop missing settings");
         assert!(reason2.contains("검증 명령이 아직 등록되지 않았습니다"));
+    }
+
+    #[test]
+    fn plan_only_consult_job_runs_council_and_completes_without_worker() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let stages = RefCell::new(Vec::new());
+        let consult_job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: Some("elvin".to_string()),
+            solo: false,
+            plan_only: true,
+        };
+        let last = run_job(
+            &mut ledger,
+            &consult_job,
+            &steps,
+            &Unlimited,
+            &|stage, emp| {
+                stages
+                    .borrow_mut()
+                    .push((stage.to_string(), emp.map(str::to_string)));
+            },
+        )
+        .expect("consult job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert!(
+            steps.worked.borrow().is_empty(),
+            "consult must not run a worker"
+        );
+        assert_eq!(
+            *stages.borrow(),
+            vec![("council".to_string(), Some("elvin".to_string()))]
+        );
+        let task = ledger.get_task(&task_id).expect("get").expect("task");
+        assert_eq!(task.state, "completed");
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["employee_id"], "elvin");
+        assert_eq!(detail["final_state"], "consult_completed");
+        assert_eq!(detail["plan_only"], true);
     }
 }

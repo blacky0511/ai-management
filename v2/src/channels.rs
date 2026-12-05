@@ -1312,6 +1312,7 @@ impl Ledger {
                                     task_id: task.id.clone(),
                                     assign_to: assign_emp.clone(),
                                     solo: false,
+                                    plan_only: false,
                                 },
                             )?;
                             Ok((task.id, if queued { "queued" } else { "off" }))
@@ -1501,6 +1502,7 @@ impl Ledger {
                                     task_id: task.id.clone(),
                                     assign_to: Some("elvin".to_string()),
                                     solo: true,
+                                    plan_only: false,
                                 },
                             )?;
                             Ok((task.id, if queued { "queued" } else { "off" }))
@@ -1582,14 +1584,36 @@ impl Ledger {
     }
 
     /// Natural-language multi-project auto-classifier & dispatcher ("✨ 자동 분류").
-    /// Uses Elvin's configured model/effort to split a single natural-language instruction
-    /// into one or more per-project tasks and enqueue them on each project's normal autopilot
-    /// pipeline (council -> assigned employees -> review -> merge). Never guesses a demo
-    /// project when the request is ambiguous.
+    /// Uses Elvin's configured model/effort to classify a natural-language message into
+    /// consult/plan/checklist (council-only, no file edits), coding work (per-project tasks on
+    /// the normal autopilot pipeline), or routine/memory registration.
+    #[allow(dead_code)]
     pub fn run_elvin_auto_dispatch(
         &mut self,
         text: &str,
         origin: &str,
+        assign_to: Option<&str>,
+        attachments_block: Option<&str>,
+        run_autopilot: bool,
+        dry_run: bool,
+    ) -> CoreResult<ElvinAutoDispatchResult> {
+        self.run_elvin_auto_dispatch_with_project(
+            text,
+            origin,
+            None,
+            assign_to,
+            attachments_block,
+            run_autopilot,
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_elvin_auto_dispatch_with_project(
+        &mut self,
+        text: &str,
+        origin: &str,
+        preferred_project_id: Option<&str>,
         assign_to: Option<&str>,
         attachments_block: Option<&str>,
         run_autopilot: bool,
@@ -1617,6 +1641,11 @@ impl Ledger {
                 model_id: String::new(),
             });
         }
+
+        let preferred_proj = preferred_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "__auto__")
+            .and_then(|pid| resolve_project_ref(pid, &projects));
 
         let (provider_id, model_id, effort) = self
             .get_employee("elvin")
@@ -1663,23 +1692,38 @@ impl Ledger {
 
         let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
         let system_prompt = "\
-당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 프로젝트 자동 분류기입니다.\n\
-대표님의 자연어 지시문을 읽고, 아래 [대표님 영구 업무 분배 수첩]과 [등록된 프로젝트 목록]을 참고해 어느 프로젝트(들)에 맡길지 정확히 분류하고 작업별로 쪼개세요.\n\
+당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 자동 분류기입니다.\n\
+대표님의 자연어 메시지를 읽고, 아래 [대표님 영구 업무 분배 수첩]과 [등록된 프로젝트 목록]을 참고해 (1) 어떤 종류의 요청인지(kind)와 (2) 어느 프로젝트(들)에 맡길지 정확히 분류하세요.\n\
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
-2. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트 규칙이 적혀 있으면, 단순 단어 일치보다 수첩 규칙을 최우선으로 따르세요.\n\
-3. 지시문에 2개 이상의 프로젝트가 언급되거나 수첩 규칙상 여러 프로젝트로 나눠야 하면(예: 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 프로젝트별로 별도 task 항목으로 정확히 나누세요.\n\
-4. 프로젝트 이름이 직접 없더라도 수첩·도메인·폴더·목표로 단 하나의 프로젝트가 명확히 특정되면 그 프로젝트 id를 고르세요.\n\
-5. 어느 프로젝트의 일인지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
-6. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰세요.\n\
-7. 각 task의 title은 50자 이내 구체적 한국어 제목, description은 해당 프로젝트 담당 직원이 바로 작업할 수 있는 구체적 지시문으로 쓰세요.\n\
+2. kind는 반드시 다음 중 하나를 고르세요:\n\
+   - \"consult\": 질문, 상담, 의견 묻기, 상태·파일 점검, 체크리스트 작성 요청, 계획·아키텍처 설계, \"뭐부터 해야 해?\", \"어떻게 하는 게 좋을까?\", \"확인해 줘\" 등 **코드/파일을 고치지 않고 원탁 회의로 정리해 보고해야 하는 요청**.\n\
+   - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 작성, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실행을 지시한 요청.\n\
+   - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
+   - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
+3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트 규칙이 적혀 있으면 최우선으로 따르세요.\n\
+4. [선택된 프로젝트]가 지정돼 있으면 별도 프로젝트가 언급되지 않는 한 그 project_id를 사용하세요.\n\
+5. 지시문에 2개 이상의 프로젝트가 언급되거나 수첩 규칙상 여러 프로젝트로 나눠야 하면 프로젝트별로 별도 task 항목으로 나누세요.\n\
+6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 첫 번째 실제 프로젝트 id에 배정하세요.\n\
+7. kind가 \"work\"인데 어느 프로젝트 코드를 고칠지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
+8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
-{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\"}],\"question_ko\":\"...\"}";
+{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
 
+        let selected_hint = preferred_proj
+            .as_ref()
+            .map(|p| {
+                format!(
+                    "\n\n[선택된 프로젝트]\n- id: \"{}\" | 이름: \"{}\"",
+                    p.id, p.name
+                )
+            })
+            .unwrap_or_default();
         let user_prompt = format!(
-            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[등록된 프로젝트 목록]\n{}\n\n[대표님 지시문]\n{}",
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}\n\n[대표님 지시문]\n{}",
             elvin_rules_block,
             project_directory.join("\n"),
+            selected_hint,
             cleaned
         );
 
@@ -1711,24 +1755,55 @@ impl Ledger {
         };
 
         let mut planned_items = parsed_plan.tasks;
-        // Safety fallback: if LLM returned clarify/empty even though the user literally named
-        // registered project(s) verbatim, recover cleanly using deterministic name matching.
+        // Safety fallback: if LLM returned clarify/empty even though a project was selected,
+        // literally named verbatim, or the request is a general consult/planning question,
+        // recover cleanly without blocking the CEO.
         if planned_items.is_empty() && !cleaned.is_empty() {
+            let inferred_kind = if looks_like_consult_request(cleaned) {
+                "consult"
+            } else {
+                "work"
+            };
+            let fallback_title: String = cleaned
+                .lines()
+                .next()
+                .unwrap_or(cleaned)
+                .chars()
+                .take(60)
+                .collect();
             let det = match_projects_deterministically(cleaned, &projects);
             if !det.is_empty() {
-                let fallback_title: String = cleaned
-                    .lines()
-                    .next()
-                    .unwrap_or(cleaned)
-                    .chars()
-                    .take(60)
-                    .collect();
                 for proj in det {
                     planned_items.push(PlannedAutoDispatchItem {
+                        kind: inferred_kind.to_string(),
                         project_id: proj.id,
                         project_name: proj.name,
                         title: fallback_title.clone(),
                         description: cleaned.to_string(),
+                        routine: None,
+                        memory: None,
+                    });
+                }
+            } else if let Some(proj) = preferred_proj {
+                planned_items.push(PlannedAutoDispatchItem {
+                    kind: inferred_kind.to_string(),
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    title: fallback_title,
+                    description: cleaned.to_string(),
+                    routine: None,
+                    memory: None,
+                });
+            } else if inferred_kind == "consult" {
+                if let Some(default_proj) = default_consult_project(&projects) {
+                    planned_items.push(PlannedAutoDispatchItem {
+                        kind: "consult".to_string(),
+                        project_id: default_proj.id,
+                        project_name: default_proj.name,
+                        title: fallback_title,
+                        description: cleaned.to_string(),
+                        routine: None,
+                        memory: None,
                     });
                 }
             }
@@ -1772,6 +1847,7 @@ impl Ledger {
                 .into_iter()
                 .map(|it| ElvinAutoDispatchTaskItem {
                     id: String::new(),
+                    kind: it.kind,
                     project_id: it.project_id,
                     project_name: it.project_name,
                     title: it.title,
@@ -1809,6 +1885,7 @@ impl Ledger {
 
         let mut created: Vec<ElvinAutoDispatchTaskItem> = Vec::new();
         for item in planned_items {
+            let kind = normalize_auto_dispatch_kind(&item.kind);
             let mut full_desc = item.description.clone();
             if !cleaned.is_empty()
                 && full_desc.trim() != cleaned
@@ -1829,13 +1906,197 @@ impl Ledger {
                     full_desc.push_str(att);
                 }
             }
+
+            if kind == "routine" {
+                if let Some(rt) = &item.routine {
+                    let rt_title = if rt.title.trim().is_empty() {
+                        item.title.clone()
+                    } else {
+                        rt.title.trim().to_string()
+                    };
+                    let rt_time = if rt.schedule_time.trim().is_empty() {
+                        "09:00".to_string()
+                    } else {
+                        rt.schedule_time.trim().to_string()
+                    };
+                    let rt_days = if rt.schedule_days.trim().is_empty() {
+                        "daily".to_string()
+                    } else {
+                        rt.schedule_days.trim().to_string()
+                    };
+                    let rt_emp = if rt.employee_id.trim().is_empty() {
+                        "elvin".to_string()
+                    } else {
+                        rt.employee_id.trim().to_string()
+                    };
+                    let rt_prompt = if rt.prompt.trim().is_empty() {
+                        full_desc.clone()
+                    } else {
+                        rt.prompt.trim().to_string()
+                    };
+                    let rt_res = self.create_routine(crate::routines::RoutineCreateInput {
+                        title: rt_title.clone(),
+                        employee_id: rt_emp,
+                        project_id: Some(item.project_id.clone()),
+                        schedule_time: rt_time.clone(),
+                        schedule_days: rt_days.clone(),
+                        prompt: rt_prompt,
+                        notify_telegram: true,
+                        enabled: true,
+                        created_by: "ceo".to_string(),
+                    });
+                    if let Ok(saved_rt) = rt_res {
+                        let report_ko = format!(
+                            "정기 루틴 「{}」을 등록했습니다. ({} {} · 담당: {})\n상단 [루틴] 탭에서 언제든 수정하거나 지금 실행해 볼 수 있습니다.",
+                            saved_rt.title, saved_rt.schedule_days, saved_rt.schedule_time, saved_rt.employee_id
+                        );
+                        let task = self.create_task(TaskInput {
+                            project_id: item.project_id.clone(),
+                            goal_version_id: None,
+                            origin: clean_origin.to_string(),
+                            request_hash: None,
+                            title: format!("루틴 등록: {}", saved_rt.title)
+                                .chars()
+                                .take(80)
+                                .collect(),
+                            description: full_desc.clone(),
+                            policy_state: "auto_allowed".to_string(),
+                        })?;
+                        let _ = self.complete_consult_task(&task.id, &report_ko)?;
+                        let _ = autopilot::record(
+                            self,
+                            &task.id,
+                            &item.project_id,
+                            None,
+                            autopilot::EVENT_FINISHED,
+                            json!({
+                                "employee_id": "elvin",
+                                "final_state": "consult_completed",
+                                "plan_only": true,
+                                "report_ko": report_ko
+                            }),
+                        );
+                        created.push(ElvinAutoDispatchTaskItem {
+                            id: task.id,
+                            kind: "routine".to_string(),
+                            project_id: item.project_id,
+                            project_name: item.project_name,
+                            title: item.title,
+                            description: full_desc,
+                            autopilot: "done".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            } else if kind == "remember" {
+                if let Some(mem) = &item.memory {
+                    let rule_item = if mem.item.trim().is_empty() {
+                        cleaned.to_string()
+                    } else {
+                        mem.item.trim().to_string()
+                    };
+                    let saved_msg = if mem.scope.eq_ignore_ascii_case("global") {
+                        let r_title = if mem.title.trim().is_empty() {
+                            item.title.clone()
+                        } else {
+                            mem.title.trim().to_string()
+                        };
+                        self.create_elvin_dispatch_rule(crate::routines::ElvinRuleCreateInput {
+                            title: r_title,
+                            rule_text: rule_item,
+                            enabled: true,
+                            created_by: "ceo".to_string(),
+                        })
+                        .ok()
+                        .map(|r| {
+                            format!(
+                                "엘빈 영구 업무 분배 수첩에 규칙 「{}」을 저장했습니다.\n내용: {}\n앞으로 모든 분류와 작업에 최우선으로 반영합니다.",
+                                r.title, r.rule_text
+                            )
+                        })
+                    } else {
+                        let sec = match mem.section.trim().to_ascii_lowercase().as_str() {
+                            "keep" | "remember" | "avoid" => {
+                                mem.section.trim().to_ascii_lowercase()
+                            }
+                            _ => "remember".to_string(),
+                        };
+                        self.append_project_memory_item(&item.project_id, &sec, &rule_item, "ceo")
+                            .ok()
+                            .map(|_| {
+                                format!(
+                                    "[{}] 프로젝트 기억({})에 저장했습니다.\n내용: {}\n앞으로 원탁 회의와 담당 직원 작업에 자동 반영됩니다.",
+                                    item.project_name, sec, rule_item
+                                )
+                            })
+                    };
+                    if let Some(report_ko) = saved_msg {
+                        let task = self.create_task(TaskInput {
+                            project_id: item.project_id.clone(),
+                            goal_version_id: None,
+                            origin: clean_origin.to_string(),
+                            request_hash: None,
+                            title: format!("기억 저장: {}", item.title)
+                                .chars()
+                                .take(80)
+                                .collect(),
+                            description: full_desc.clone(),
+                            policy_state: "auto_allowed".to_string(),
+                        })?;
+                        let _ = self.complete_consult_task(&task.id, &report_ko)?;
+                        let _ = autopilot::record(
+                            self,
+                            &task.id,
+                            &item.project_id,
+                            None,
+                            autopilot::EVENT_FINISHED,
+                            json!({
+                                "employee_id": "elvin",
+                                "final_state": "consult_completed",
+                                "plan_only": true,
+                                "report_ko": report_ko
+                            }),
+                        );
+                        created.push(ElvinAutoDispatchTaskItem {
+                            id: task.id,
+                            kind: "remember".to_string(),
+                            project_id: item.project_id,
+                            project_name: item.project_name,
+                            title: item.title,
+                            description: full_desc,
+                            autopilot: "done".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            let is_consult = kind == "consult";
+            let final_desc = if is_consult {
+                const CONSULT_HEADER: &str = "[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고, 대표님 눈높이의 쉬운 한국어로 질문 답변·체크리스트·단계별 실행 계획·위험 요소를 정리해 보고하세요]";
+                let file_ctx =
+                    collect_direct_chat_file_context(&projects, Some(&item.project_id), cleaned)
+                        .map(|c| {
+                            let clipped: String = c.chars().take(1500).collect();
+                            format!("\n\n{clipped}")
+                        })
+                        .unwrap_or_default();
+                if full_desc.contains("기획·상담·체크리스트 전용") {
+                    format!("{full_desc}{file_ctx}")
+                } else {
+                    format!("{CONSULT_HEADER}\n\n{full_desc}{file_ctx}")
+                }
+            } else {
+                full_desc.clone()
+            };
+
             let task = self.create_task(TaskInput {
                 project_id: item.project_id.clone(),
                 goal_version_id: None,
                 origin: clean_origin.to_string(),
                 request_hash: None,
                 title: item.title.clone(),
-                description: full_desc.clone(),
+                description: final_desc.clone(),
                 policy_state: "auto_allowed".to_string(),
             })?;
             let queued = run_autopilot
@@ -1843,16 +2104,26 @@ impl Ledger {
                     self,
                     autopilot::AutopilotJob {
                         task_id: task.id.clone(),
-                        assign_to: clean_assign.clone(),
+                        assign_to: if is_consult {
+                            Some("elvin".to_string())
+                        } else {
+                            clean_assign.clone()
+                        },
                         solo: false,
+                        plan_only: is_consult,
                     },
                 )?;
             created.push(ElvinAutoDispatchTaskItem {
                 id: task.id,
+                kind: if is_consult {
+                    "consult".to_string()
+                } else {
+                    "work".to_string()
+                },
                 project_id: item.project_id,
                 project_name: item.project_name,
                 title: item.title,
-                description: full_desc,
+                description: final_desc,
                 autopilot: if queued {
                     "queued".to_string()
                 } else {
@@ -1863,13 +2134,15 @@ impl Ledger {
 
         let labels: Vec<String> = created
             .iter()
-            .map(|t| format!("[{}] {}", t.project_name, t.title))
+            .map(|t| {
+                if t.kind == "consult" {
+                    format!("[기획·상담/{}] {}", t.project_name, t.title)
+                } else {
+                    format!("[{}] {}", t.project_name, t.title)
+                }
+            })
             .collect();
-        let summary_ko = format!(
-            "✨ {}건 자동 분류 완료: {}",
-            created.len(),
-            labels.join(" · ")
-        );
+        let summary_ko = format!("{}건 접수 완료: {}", created.len(), labels.join(" · "));
 
         Ok(ElvinAutoDispatchResult {
             status: "dispatched".to_string(),
@@ -4031,6 +4304,7 @@ fn extract_elvin_solo_task(raw: &str) -> (String, Option<ElvinSoloTaskIntent>) {
 #[derive(Debug, Clone, Serialize)]
 pub struct ElvinAutoDispatchTaskItem {
     pub id: String,
+    pub kind: String,
     pub project_id: String,
     pub project_name: String,
     pub title: String,
@@ -4048,12 +4322,41 @@ pub struct ElvinAutoDispatchResult {
     pub model_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct RawAutoDispatchRoutine {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    employee_id: String,
+    #[serde(default)]
+    schedule_time: String,
+    #[serde(default)]
+    schedule_days: String,
+    #[serde(default)]
+    prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct RawAutoDispatchMemory {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    section: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    item: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlannedAutoDispatchItem {
+    kind: String,
     project_id: String,
     project_name: String,
     title: String,
     description: String,
+    routine: Option<RawAutoDispatchRoutine>,
+    memory: Option<RawAutoDispatchMemory>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4065,11 +4368,17 @@ struct AutoDispatchParsedPlan {
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RawAutoDispatchTask {
     #[serde(default)]
+    kind: String,
+    #[serde(default)]
     project_id: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    routine: Option<RawAutoDispatchRoutine>,
+    #[serde(default)]
+    memory: Option<RawAutoDispatchMemory>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -4141,6 +4450,78 @@ fn extract_json_object_slice(raw: &str) -> Option<&str> {
     }
 }
 
+fn normalize_auto_dispatch_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "consult" | "plan" | "plan_only" | "question" | "checklist" | "advice" => "consult",
+        "routine" => "routine",
+        "remember" | "memory" | "rule" => "remember",
+        _ => "work",
+    }
+}
+
+fn default_consult_project(projects: &[ProjectRecord]) -> Option<ProjectRecord> {
+    projects
+        .iter()
+        .find(|p| p.name.contains("전체 관리") || p.name.contains("전체"))
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|p| !p.name.eq_ignore_ascii_case("V2 Core Demo"))
+        })
+        .or_else(|| projects.first())
+        .cloned()
+}
+
+fn looks_like_consult_request(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let has_edit_verb = [
+        "고쳐",
+        "수정해",
+        "구현해",
+        "추가해",
+        "만들어",
+        "바꿔",
+        "삭제해",
+        "지워",
+        "리팩토링",
+        "적용해",
+        "진행해",
+        "반영해",
+        "fix ",
+        "implement ",
+    ]
+    .iter()
+    .any(|kw| t.to_ascii_lowercase().contains(kw));
+    let has_consult_cue = t.contains('?')
+        || [
+            "체크리스트",
+            "뭐부터",
+            "어떻게",
+            "계획",
+            "아키텍처",
+            "아키텍쳐",
+            "설계",
+            "의견",
+            "알려줘",
+            "알려 줘",
+            "설명해",
+            "정리해",
+            "점검해",
+            "확인해",
+            "괜찮을까",
+            "어때",
+            "무엇을",
+            "추천해",
+            "비교해",
+        ]
+        .iter()
+        .any(|kw| t.contains(kw));
+    has_consult_cue && !has_edit_verb
+}
+
 fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoDispatchParsedPlan {
     let Some(json_str) = extract_json_object_slice(raw_text) else {
         return AutoDispatchParsedPlan::default();
@@ -4162,7 +4543,17 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
 
     let mut tasks = Vec::new();
     for item in parsed.tasks.into_iter().take(10) {
-        let Some(proj) = resolve_project_ref(&item.project_id, projects) else {
+        let kind = normalize_auto_dispatch_kind(&item.kind).to_string();
+        let proj = resolve_project_ref(&item.project_id, projects)
+            .cloned()
+            .or_else(|| {
+                if kind != "work" {
+                    default_consult_project(projects)
+                } else {
+                    None
+                }
+            });
+        let Some(proj) = proj else {
             continue;
         };
         let title: String = item.title.trim().chars().take(80).collect();
@@ -4187,10 +4578,13 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
             description
         };
         tasks.push(PlannedAutoDispatchItem {
+            kind,
             project_id: proj.id.clone(),
             project_name: proj.name.clone(),
             title: final_title,
             description: final_desc,
+            routine: item.routine,
+            memory: item.memory,
         });
     }
 
@@ -4220,7 +4614,17 @@ fn match_projects_deterministically(text: &str, projects: &[ProjectRecord]) -> V
 }
 
 fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDispatchParsedPlan {
-    let matched = match_projects_deterministically(text, projects);
+    let kind = if looks_like_consult_request(text) {
+        "consult"
+    } else {
+        "work"
+    };
+    let mut matched = match_projects_deterministically(text, projects);
+    if matched.is_empty() && kind == "consult" {
+        if let Some(default_proj) = default_consult_project(projects) {
+            matched.push(default_proj);
+        }
+    }
     if matched.is_empty() {
         return AutoDispatchParsedPlan::default();
     }
@@ -4235,10 +4639,13 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
     let tasks = matched
         .into_iter()
         .map(|proj| PlannedAutoDispatchItem {
+            kind: kind.to_string(),
             project_id: proj.id,
             project_name: proj.name,
             title: title.clone(),
             description: text.trim().to_string(),
+            routine: None,
+            memory: None,
         })
         .collect();
     AutoDispatchParsedPlan {
@@ -4871,6 +5278,24 @@ mod tests {
 
         let det = match_projects_deterministically("버튼 색깔 좀 예쁘게 바꿔줘", &projects);
         assert!(det.is_empty());
+    }
+
+    #[test]
+    fn auto_dispatch_parser_recognizes_consult_vs_work_and_fallback_consult() {
+        let projects = sample_projects_for_auto_dispatch();
+        let llm_consult = r#"{"status":"dispatch","tasks":[{"kind":"consult","project_id":"proj-haebisil","title":"해비실 테스트 체크리스트","description":"테스트 순서를 정리해 보고"}]}"#;
+        let plan = parse_auto_dispatch_plan(llm_consult, &projects);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].kind, "consult");
+        assert_eq!(plan.tasks[0].project_id, "proj-haebisil");
+
+        assert!(looks_like_consult_request(
+            "쿠팡트래픽 테스트 시작해야하는데 뭐부터 해야할지 체크리스트 알려줘"
+        ));
+        assert!(!looks_like_consult_request("해비실 로그인 버그 고쳐줘"));
+        let fb = fallback_auto_dispatch_plan("계획 뭐부터 짜야 해?", &projects);
+        assert_eq!(fb.tasks.len(), 1);
+        assert_eq!(fb.tasks[0].kind, "consult");
     }
 
     #[test]

@@ -3437,6 +3437,40 @@ impl Ledger {
             .optional()?)
     }
 
+    /// Marks a consult/plan-only task completed without spawning a coding worker or editing
+    /// repository files, and appends an audit event in the same transaction.
+    pub fn complete_consult_task(
+        &mut self,
+        task_id: &str,
+        summary: &str,
+    ) -> CoreResult<TaskRecord> {
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = 'completed', updated_at = ? WHERE id = ?",
+            params![timestamp, task.id],
+        )?;
+        append_event(
+            &tx,
+            "task",
+            &task.id,
+            Some(&task.id),
+            None,
+            "task_consult_completed",
+            "elvin",
+            json!({
+                "project_id": task.project_id,
+                "summary": summary
+            }),
+        )?;
+        tx.commit()?;
+        self.get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))
+    }
+
     /// Appends one line to a project's 3-section guide (`keep` / `remember` / `avoid`), using the
     /// exact same `## 지켜야 할 것 / ## 기억해야 할 것 / ## 하지 말아야 할 것` layout as the PWA modal,
     /// and syncs `constraints` / `prohibited_scope` on the active goal so the Council sees it too.

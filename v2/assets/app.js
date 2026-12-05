@@ -2828,6 +2828,7 @@
         return;
       }
       if (!l) return;
+      if (l && d.failure_reason) j.failureReason = String(d.failure_reason);
       if (l.event_type === "autopilot_stopped") {
         // 서버 재시작·취소 등으로 멈춘 작업은 run 상태가 잠시 남아 있더라도 더 이상 "진행 중"으로 묶어 두지 않는다.
         if (j.status === "working") j.status = "waiting";
@@ -2835,6 +2836,13 @@
         j.autoStop = d;
         j.cancelled = d.stage === "cancelled" || j.runState === "cancelled";
         j.stageLabel = j.cancelled ? "취소됨" : "막힘";
+      } else if (l.event_type === "autopilot_finished" && d.final_state === "consult_completed") {
+        j.status = "done";
+        j.stuck = false;
+        j.consultCompleted = true;
+        j.consultReport = String(d.report_ko || "");
+        j.employeeId = d.employee_id || ST_CHIEF;
+        j.stageLabel = "기획·보고 완료";
       } else if (l.event_type === "autopilot_finished" && d.merge) {
         if (j.runState === "reverted") {
           j.stuck = false;
@@ -4568,8 +4576,11 @@
   function stBucket(j) {
     if (stIsPreDeploy(j)) return "given";
     if (j.status === "working") return "working";
-    // 검증을 통과해 합쳐졌거나 되돌린 일은 완료 탭에 둔다 (D-034·D-037).
-    if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.runState === "reverted") return "done";
+    if (j.runState === "reverted") return "done";
+    // 자동 합병이 끝난 일도 대표님이 보고를 읽고 '확인 완료'를 누르기 전까지는 확인 대기에 남겨 둔다.
+    if ((j.merge && j.merge.status === "merged") || j.runState === "merged") {
+      return st.acked.has(j.id) ? "done" : "approval";
+    }
     if (j.status === "done" || j.stuck) return st.acked.has(j.id) ? "done" : "approval";
     return "given";
   }
@@ -4808,12 +4819,16 @@
   function stStateText(j) {
     if (j.status === "working") return j.autoStage && j.autoStage !== "work" ? j.stageLabel : "진행 중";
     const acked = st.acked.has(j.id);
+    if (j.consultCompleted) return acked ? "보고 완료" : "기획·보고 확인 필요";
     if (j.runState === "reverted") return "되돌림 완료";
-    if (j.merge && j.merge.status === "merged") return j.stageLabel === "완료 · 합병됨" ? "완료 · 합병됨" : "완료 · 자동 합병됨";
+    if (j.merge && j.merge.status === "merged") {
+      if (acked) return j.stageLabel === "완료 · 합병됨" ? "완료 · 합병됨" : "완료 · 자동 합병됨";
+      return "자동 합병 · 확인 필요";
+    }
     if (j.merge && j.merge.status === "needs_ceo") return acked ? "확인함 · 합병 안 됨" : "합병 확인 필요";
     if (j.autoStage === "queued") return "차례 기다리는 중";
     if (j.status === "done") {
-      if (j.runState === "merged") return "완료 · 합병됨";
+      if (j.runState === "merged") return acked ? "완료 · 합병됨" : "합병됨 · 확인 필요";
       if (acked) return "완료";
       return j.runState === "ready_for_human_merge" ? "병합 승인 필요" : "결과 확인 필요";
     }
@@ -5123,6 +5138,9 @@
     if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
     if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
     if (j.autoStage === "merge") return `${whoGa} 작업을 끝냈고 검증을 통과했습니다. 지금 프로젝트에 합치는 중입니다.`;
+    if (j.consultCompleted) {
+      return `${stJosa(chief, "이", "가")} 원탁 회의를 거쳐 요청하신 기획·체크리스트·질문 내용을 정리해 보고했습니다. (프로젝트 파일은 수정하지 않았습니다.)`;
+    }
     if (j.runState === "reverted") return `${whoGa} 작업을 합쳤다가 대표님 요청으로 되돌렸습니다 (새 되돌림 커밋 생성).`;
     if (j.merge && j.merge.status === "merged") return `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 합쳤습니다.${revSay}`;
     if (j.merge && j.merge.status === "needs_ceo") return `${whoGa} 작업을 끝냈고 검증도 통과했지만, ${ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other}`;
@@ -5136,6 +5154,9 @@
       return `${whoGa} 작업을 마쳤습니다.${revSay}`;
     }
     if (j.stuck && j.runId) {
+      if (/timeout|timed out/i.test(String(j.failureReason || ""))) {
+        return `${whoGa} 작업 제한 시간을 초과해 멈췄습니다. 큰 작업은 단계를 나눠서 다시 맡겨 주세요.`;
+      }
       return `${whoGa} 작업하다가 멈췄습니다. ${ST_RUN_STATE_KO[j.runState] || `기록된 상태는 "${j.runState}"입니다.`}`;
     }
     if (j.stuck) {
@@ -5317,8 +5338,8 @@
         </div>`
       : "";
     const defaultHint = opt.assignTo
-      ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지).`
-      : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). 보내면 엘빈에게 새 지시로 전달됩니다.";
+      ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지 · Enter 전송 · Shift+Enter 줄바꿈).`
+      : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). Enter로 바로 보내고, Shift+Enter로 줄을 바꿉니다.";
     const directHint = "텔레그램 자연어와 같은 직통방입니다. 질문은 바로 대답하고, 작업 요청은 엘빈이 단독으로 바로 착수합니다. (Enter 전송 · Shift+Enter 줄바꿈)";
     const directPlaceholder = "엘빈에게 바로 물어보거나 시킬 일을 적어 주세요. (Enter 전송 · Shift+Enter 줄바꿈)";
     return `<form id="stReorderForm" class="st-form">${assign}
@@ -5745,6 +5766,19 @@
         ["범위 줄여서 다시", "한 번에 다 바꾸지 말고 가장 안전한 핵심 1가지만 먼저 다시 해 줘."],
         ["원인·대안 먼저 보고", "왜 문제가 생겼는지 원인과 대안만 먼저 정리해서 보고해 줘."],
       ];
+    } else if (j.consultCompleted) {
+      tag = "기획 · 보고 완료";
+      tone = "ok";
+      ask = "원탁 회의가 요청하신 기획·체크리스트·질문 내용을 정리해 올렸습니다. 파일은 수정하지 않았으니 내용을 보시고 다음 방향을 알려 주세요.";
+      options = [
+        "이 계획대로 실제 코드 작업을 시작하려면 5번 칸에 <b>\"1단계부터 진행해 줘\"</b>처럼 적어 보내 주세요.",
+        "내용 확인만 끝나면 아래 <b>[확인 완료]</b>를 눌러 확인 대기에서 내려 주세요.",
+      ];
+      chips = [
+        ["이 계획 1단계 바로 진행해 줘", "방금 정리해 준 계획의 1단계부터 실제 코드 구현을 진행해 줘."],
+        ["계획 전체 구현해 줘", "방금 정리해 준 계획 전체를 실제 코드로 구현해 줘."],
+        ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
+      ];
     } else if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.status === "done") {
       tag = "완료 보고 · 확인 대기";
       tone = "ok";
@@ -5762,9 +5796,12 @@
     } else if (j.stuck || j.autoStop) {
       tag = "막힘 · 대표님 판단 필요";
       tone = "warn";
-      const why = j.autoStop
-        ? stAutoStopKo(j.autoStop)
-        : (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
+      const isTimeout = /timeout|timed out/i.test(String(j.failureReason || ""));
+      const why = isTimeout
+        ? "작업 제한 시간(최대 30분)을 초과해 멈췄습니다. 범위가 큰 작업은 단계를 나눠서 맡기시면 훨씬 잘 통과합니다."
+        : j.autoStop
+          ? stAutoStopKo(j.autoStop)
+          : (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
       ask = `진행이 멈춘 이유: ${why}`;
       options = [
         `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
@@ -6226,13 +6263,12 @@
       st.modalSig = `emp|${emp.id}|${projNames.join(",")}|${mine.map(stModalSig).join(",")}`;
       const jobsHtml = `<ul class="st-rows st-rows-inline">${mine.length ? mine.map(stRowHtml).join("") : `<li class="st-empty-row">아직 맡은 일이 없습니다.</li>`}</ul>`;
       const order = isChief
-        ? sec(1, `${esc(name)}에게 일 시키기`, "", stOpinionForm({
+        ? sec(1, `${esc(name)}에게 물어보기 · 일 시키기`, "자동 분류 · 최대 5건 동시 병렬", stOpinionForm({
             projectId: "__auto__",
             pickProject: true,
             allowAutoClassify: true,
-            allowDirectChief: emp.id,
-            label: "시킬 일",
-            placeholder: "예) 해비실은 로그인 고치고, 국비실은 디자인 바꿔줘 (프로젝트 선택 없이 말로 적으면 엘빈이 알아서 분배합니다)",
+            label: "물어보기 또는 시킬 일",
+            placeholder: "예) 쿠팡트래픽 테스트 체크리스트 짜줘 / 멀티테넌트 설계해 줘 / 해비실 로그인 고쳐줘\n(질문·기획은 엘빈이 원탁 회의로 정리해 보고하고, 코드 수정은 담당 직원에게 자동 분배합니다)",
             submit: `${name}에게 보내기`,
           }))
         : "";
@@ -6386,6 +6422,9 @@
         if (ai) more.push(`<p class="st-fine">이 일을 한 AI: ${esc(ai)}${workspace.intended_branch ? ` · 작업 브랜치: ${esc(workspace.intended_branch)}` : ""}</p>`);
       }
 
+      if (j.consultCompleted && j.consultReport && !detail) {
+        html += `<div class="st-council-ceo-box"><span class="st-council-ceo-label">엘빈 · 원탁 회의 정리 보고</span><div class="st-text">${stRich(j.consultReport)}</div></div>`;
+      }
       // ② 원탁 회의 · 의사결정 (전용 2번 칸에 표시, 원본 JSON은 3번 자세히 보기에도 유지)
       const session = (councils || []).filter((s) => s.task_id === j.id).pop() || null;
       if (session) {
@@ -7738,14 +7777,12 @@
     }
   });
 
-  // 엘빈 직접 하기(직통 대화) 모드에서는 IME 조합 중(한글) 안전하게 Enter 전송, Shift+Enter 줄바꿈
+  // 모든 지시·의견 입력칸에서 한글 IME 조합 중은 안전하게 지키면서 Enter 전송, Shift+Enter 줄바꿈
   els.viewHost.addEventListener("keydown", (e) => {
     if (e.target.id !== "stReorderText") return;
-    const chk = document.getElementById("stChiefDirectCheck");
-    if (!chk || !chk.checked) return;
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
       const form = e.target.closest("#stReorderForm");
       if (form) form.requestSubmit();
     }
@@ -7886,17 +7923,19 @@
         return;
       }
 
-      if (isAutoClassify) {
+      const useAutoClassifier = isAutoClassify || !assignTo;
+      if (useAutoClassifier) {
+        const pendingProj = !isAutoClassify ? st.projects.find((p) => p.id === projectId) : null;
         const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         st.pendingSends.unshift({
           id: pendingId,
           pending: true,
           demo: false,
-          projectId: "__auto__",
-          projectName: "엘빈 자동 분류",
+          projectId: isAutoClassify ? "__auto__" : projectId,
+          projectName: pendingProj ? pendingProj.name : "엘빈 자동 분류",
           title,
           description: text,
-          employeeId: assignTo || ST_CHIEF,
+          employeeId: ST_CHIEF,
           runId: "",
           runState: "",
           runCreatedAt: "",
@@ -7907,19 +7946,32 @@
           progress: 5,
           step: 0,
           autoStage: "submitting",
-          stageLabel: "엘빈 프로젝트 분류 중",
+          stageLabel: "엘빈 자동 분류 중",
         });
         stRefresh();
         stRenderPanel(true);
-        showToast("엘빈에게 넘겼습니다. '맡긴 일'에서 분류·원탁 회의 진행 상황을 바로 보실 수 있습니다.");
+        showToast("엘빈에게 넘겼습니다. '맡긴 일'에서 진행 상황을 바로 보실 수 있고, 다음 지시도 바로 보내셔도 됩니다.");
         const attBlock = saved.length
           ? [`[첨부 ${saved.length}개]`]
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
               .join("\n")
           : null;
+        let dispatchText = text;
+        if (fromJob) {
+          const prevCtx = [`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`];
+          const prevDesc = String(fromJob.description || "").trim();
+          if (prevDesc) prevCtx.push(`[원래 지시 내용]\n${prevDesc.slice(0, 1000)}`);
+          const prevNote = String(
+            fromJob.consultReport || fromJob.stopReason || fromJob.reason || fromJob.councilReason || ""
+          ).trim();
+          if (prevNote) prevCtx.push(`[직전 보고·질문 내용]\n${prevNote.slice(0, 1000)}`);
+          if (text) prevCtx.push(`[대표님 답변·추가 지시]\n${text}`);
+          dispatchText = prevCtx.join("\n\n");
+        }
         const payload = JSON.stringify({
-          text,
+          text: dispatchText,
           origin: "pwa",
+          project_id: isAutoClassify ? null : projectId,
           assign_to: assignTo || null,
           attachments_block: attBlock,
           autopilot: true,
@@ -7941,7 +7993,7 @@
               }
               return;
             }
-            showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 프로젝트별로 자동 분류해 맡겼습니다.`);
+            showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 자동 분류해 접수했습니다.`);
             await stLoad();
           } catch (bgErr) {
             showToast(`자동 분류 실패: ${bgErr.message}`, true);

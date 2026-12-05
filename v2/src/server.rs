@@ -1418,6 +1418,7 @@ fn dispatch_api(
                         task_id: task.id.clone(),
                         assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
                         solo: parsed.solo,
+                        plan_only: false,
                     },
                 )?;
             let mut out = json!(task);
@@ -1443,6 +1444,7 @@ fn dispatch_api(
                     task_id: (*task_id).to_string(),
                     assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
                     solo: parsed.solo,
+                    plan_only: false,
                 },
             )?;
             if !queued {
@@ -1533,6 +1535,7 @@ fn dispatch_api(
                 text: String,
                 #[serde(default)]
                 origin: String,
+                project_id: Option<String>,
                 assign_to: Option<String>,
                 attachments_block: Option<String>,
                 #[serde(default = "default_true_flag")]
@@ -1544,13 +1547,14 @@ fn dispatch_api(
                 true
             }
             let parsed: Body = serde_json::from_slice(body)?;
-            let result = ledger.run_elvin_auto_dispatch(
+            let result = ledger.run_elvin_auto_dispatch_with_project(
                 &parsed.text,
                 if parsed.origin.trim().is_empty() {
                     "pwa"
                 } else {
                     parsed.origin.trim()
                 },
+                parsed.project_id.as_deref(),
                 parsed.assign_to.as_deref(),
                 parsed.attachments_block.as_deref(),
                 parsed.autopilot,

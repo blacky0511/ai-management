@@ -1,4 +1,4 @@
-# Shared runtime environment loader for V2 Survey Corps HQ.
+﻿# Shared runtime environment loader for V2 Survey Corps HQ.
 # Reads non-secret User environment variables and loads the Telegram Bot token
 # directly from Windows Credential Manager into process memory only (never logged or written to disk).
 
@@ -77,6 +77,10 @@ if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMM
 # claude-cli here and accept that the contract applies to it in worker mode.
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
   $env:V2_OMP_ROUTING = "openai-codex,inferhub"
+}
+# Give coding workers 30 minutes (1800s) by default for larger multi-file tasks unless overridden.
+if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
+  $env:V2_WORKER_TIMEOUT_SECONDS = "1800"
 }
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler
