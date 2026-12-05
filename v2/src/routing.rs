@@ -30,8 +30,163 @@ pub const DESIGN_MODEL: &str = "gpt-6.2-astra";
 pub const FALLBACK_CODEX_MODEL: &str = "gpt-6.2-sol";
 pub const FALLBACK_CLAUDE_MODEL: &str = "claude-opus-5-5";
 pub const FALLBACK_GEMINI_MODEL: &str = "gemini-4-neon";
+pub const SPECIALIST_HYDROGEN_MODEL: &str = "gemini-4-hydrogen";
 pub const FALLBACK_EMERGENCY_PROVIDER: &str = "inferhub";
 pub const FALLBACK_EMERGENCY_MODEL: &str = "deepseek-v4.1-flash";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecialistKind {
+    Default,
+    CoreBackendOrSecurity,
+    DeepAnalysisOrExplore,
+    UiOrQuickFix,
+    BulkRepetitive,
+}
+
+impl SpecialistKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::CoreBackendOrSecurity => "core_backend_or_security",
+            Self::DeepAnalysisOrExplore => "deep_analysis_or_explore",
+            Self::UiOrQuickFix => "ui_or_quick_fix",
+            Self::BulkRepetitive => "bulk_repetitive",
+        }
+    }
+}
+
+/// Enables hybrid task-kind specialist routing (project chart + task specialist model).
+/// Defaults to `false` so the CEO's UI-selected model on each employee is honored strictly
+/// unless explicitly enabled via `V2_SPECIALIST_ROUTING=on`.
+pub fn specialist_routing_enabled_from_env() -> bool {
+    match std::env::var("V2_SPECIALIST_ROUTING") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Controls whether UI/design tasks automatically override the employee's UI-selected model
+/// to GPT 6.2 Astra. Defaults to `true` when unset (preserving unit test contracts), and can be
+/// set to `off` (default in `load-v2-env.ps1`) so the CEO's UI model choice always runs as-is.
+pub fn design_auto_override_enabled_from_env() -> bool {
+    match std::env::var("V2_DESIGN_AUTO_OVERRIDE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn has_inferhub_api_key_in_env() -> bool {
+    std::env::var("INFERHUB_API_KEY")
+        .or_else(|_| std::env::var("DSH_INFERHUB_API_KEY"))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Classifies task kind for hybrid specialist routing while respecting full UI design overrides
+/// and protecting security/payment tasks from lightweight bulk models.
+pub fn classify_specialist_kind(
+    title: &str,
+    description: &str,
+    target_files: &[String],
+    design_tier: DesignTier,
+) -> SpecialistKind {
+    if design_tier.is_design_override() {
+        return SpecialistKind::Default;
+    }
+    let lower = format!("{title}\n{description}").to_ascii_lowercase();
+
+    const CORE_SECURITY_SIGNALS: &[&str] = &[
+        "결제",
+        "정산",
+        "보안",
+        "인증",
+        "권한",
+        "마이그레이션",
+        "스키마",
+        "트랜잭션",
+        "동시성",
+        "핵심 로직",
+        "러스트 엔진",
+        "암호화",
+        "토큰 검증",
+        "deadlock",
+        "race",
+        "security",
+        "payment",
+    ];
+    if CORE_SECURITY_SIGNALS.iter().any(|k| lower.contains(k)) {
+        return SpecialistKind::CoreBackendOrSecurity;
+    }
+
+    const DEEP_ANALYSIS_SIGNALS: &[&str] = &[
+        "로그 분석",
+        "원인 분석",
+        "원인 조사",
+        "데이터 분석",
+        "자료 분석",
+        "대량 탐색",
+        "전수 조사",
+        "맹점",
+        "비교 분석",
+        "리서치",
+        "심층 분석",
+        "딥시크",
+        "deepseek",
+        "log analysis",
+    ];
+    if DEEP_ANALYSIS_SIGNALS.iter().any(|k| lower.contains(k)) {
+        return SpecialistKind::DeepAnalysisOrExplore;
+    }
+
+    const BULK_REPETITIVE_SIGNALS: &[&str] = &[
+        "일괄",
+        "대량",
+        "반복 생성",
+        "반복 작업",
+        "여러 개 변환",
+        "번역",
+        "초안 대량",
+        "하이드로젠",
+        "hydrogen",
+    ];
+    if BULK_REPETITIVE_SIGNALS.iter().any(|k| lower.contains(k)) {
+        return SpecialistKind::BulkRepetitive;
+    }
+
+    const QUICK_UI_DOC_SIGNALS: &[&str] = &[
+        "오타",
+        "문구 수정",
+        "문구 바꿔",
+        "글자만",
+        "버튼 문구",
+        "안내 문구",
+        "문서 정리",
+        "가이드 수정",
+        "readme",
+        "copy tweak",
+        "typo",
+    ];
+    let has_doc_only_files = !target_files.is_empty()
+        && target_files.iter().all(|f| {
+            let fl = f.trim().to_ascii_lowercase();
+            fl.ends_with(".md") || fl.ends_with(".txt")
+        });
+    if design_tier == DesignTier::MinorUiTweak
+        || QUICK_UI_DOC_SIGNALS.iter().any(|k| lower.contains(k))
+        || has_doc_only_files
+    {
+        return SpecialistKind::UiOrQuickFix;
+    }
+
+    SpecialistKind::Default
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +221,7 @@ pub struct ResolvedWorkerRoute {
     pub original_model_id: String,
     pub original_effort: String,
     pub design_tier: DesignTier,
+    pub specialist_kind: SpecialistKind,
     pub auto_effort_used: bool,
     pub escalated_from_failures: usize,
     pub quota_fallback_from: Option<String>,
@@ -773,7 +929,51 @@ pub fn resolve_worker_route_with_options(
     gemini_api_key_available: bool,
     codex_keep_running_with_credits: bool,
 ) -> ResolvedWorkerRoute {
+    resolve_worker_route_hybrid(
+        base_provider,
+        base_model,
+        base_effort,
+        title,
+        description,
+        target_files,
+        prior_failures,
+        quota,
+        min_remaining_pct,
+        now,
+        gemini_api_key_available,
+        codex_keep_running_with_credits,
+        true,
+        false,
+        false,
+    )
+}
+
+/// Full hybrid route resolver combining project chart defaults with optional design override,
+/// optional task-kind specialist routing, and 3-provider quota fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_worker_route_hybrid(
+    base_provider: &str,
+    base_model: &str,
+    base_effort: &str,
+    title: &str,
+    description: &str,
+    target_files: &[String],
+    prior_failures: usize,
+    quota: &ProviderRemainingQuota,
+    min_remaining_pct: i64,
+    now: i64,
+    gemini_api_key_available: bool,
+    codex_keep_running_with_credits: bool,
+    enable_design_override: bool,
+    enable_specialist_routing: bool,
+    inferhub_available: bool,
+) -> ResolvedWorkerRoute {
     let design_tier = classify_design_work(title, description, target_files);
+    let specialist_kind = if enable_specialist_routing {
+        classify_specialist_kind(title, description, target_files, design_tier)
+    } else {
+        SpecialistKind::Default
+    };
     let mut provider = base_provider.trim().to_string();
     let mut model = base_model.trim().to_string();
     let base_effort_clean = base_effort.trim().to_ascii_lowercase();
@@ -808,10 +1008,10 @@ pub fn resolve_worker_route_with_options(
         base_effort_clean.clone()
     };
 
-    // 2. Design override: force `openai-codex / gpt-6.2-astra` (`xhigh` or `max`).
+    // 2. Design override or hybrid task-kind specialist routing.
     //    Applies ONLY to real coding providers (never overrides `fixture` in unit tests!).
     let is_real_provider = normalize_provider_family(&provider) != "other";
-    if is_real_provider && design_tier.is_design_override() {
+    if is_real_provider && enable_design_override && design_tier.is_design_override() {
         let design_eff = if design_tier == DesignTier::MajorRedesign || prior_failures > 0 {
             "max"
         } else {
@@ -829,6 +1029,48 @@ pub fn resolve_worker_route_with_options(
             },
             effort_label_ko(design_eff)
         ));
+    } else if is_real_provider && specialist_kind != SpecialistKind::Default {
+        match specialist_kind {
+            SpecialistKind::CoreBackendOrSecurity => {
+                provider = "claude-cli".to_string();
+                model = FALLBACK_CLAUDE_MODEL.to_string();
+                if matches!(effort.as_str(), "low" | "medium") {
+                    effort = "high".to_string();
+                }
+                reasons_ko.push(
+                    "핵심 로직·보안 작업 감지 → 리바이(클로드 오푸스) 전문의 자동 배정".to_string(),
+                );
+            }
+            SpecialistKind::DeepAnalysisOrExplore => {
+                if inferhub_available && !is_provider_in_cooldown("inferhub", now) {
+                    provider = FALLBACK_EMERGENCY_PROVIDER.to_string();
+                    model = FALLBACK_EMERGENCY_MODEL.to_string();
+                    effort = "high".to_string();
+                    reasons_ko.push(
+                        "방대한 분석·탐색 작업 감지 → 한지(딥시크) 전문의 자동 배정".to_string(),
+                    );
+                } else {
+                    reasons_ko
+                        .push("딥시크 미설정·쿨다운 → 프로젝트 기본 담당 모델 유지".to_string());
+                }
+            }
+            SpecialistKind::BulkRepetitive => {
+                provider = "gemini-cli".to_string();
+                model = SPECIALIST_HYDROGEN_MODEL.to_string();
+                effort = "high".to_string();
+                reasons_ko.push(
+                    "단순 대량 반복 작업 감지 → 하이드로젠(깊게) 빠른 보조 자동 배정".to_string(),
+                );
+            }
+            SpecialistKind::UiOrQuickFix => {
+                provider = "gemini-cli".to_string();
+                model = FALLBACK_GEMINI_MODEL.to_string();
+                effort = "high".to_string();
+                reasons_ko
+                    .push("가벼운 화면·문구·문서 수정 감지 → 네온 빠른 보조 자동 배정".to_string());
+            }
+            SpecialistKind::Default => {}
+        }
     }
 
     // 3. Pre-dispatch cross-provider quota fallback (only for real providers).
@@ -897,6 +1139,7 @@ pub fn resolve_worker_route_with_options(
         original_model_id: base_model.to_string(),
         original_effort: base_effort.to_string(),
         design_tier,
+        specialist_kind,
         auto_effort_used,
         escalated_from_failures: prior_failures,
         quota_fallback_from,
@@ -997,7 +1240,10 @@ pub fn resolve_worker_route_from_ledger(
     let gemini_api_key_available =
         !cfg!(test) && crate::providers::cli_agents::has_gemini_api_key_in_env();
     let codex_credits = !cfg!(test) && codex_keep_running_with_credits();
-    resolve_worker_route_with_options(
+    let design_override_on = design_auto_override_enabled_from_env();
+    let specialist_on = specialist_routing_enabled_from_env();
+    let inferhub_available = !cfg!(test) && has_inferhub_api_key_in_env();
+    resolve_worker_route_hybrid(
         &base_provider,
         &base_model,
         &base_effort,
@@ -1010,6 +1256,9 @@ pub fn resolve_worker_route_from_ledger(
         now,
         gemini_api_key_available,
         codex_credits,
+        design_override_on,
+        specialist_on,
+        inferhub_available,
     )
 }
 
@@ -1468,5 +1717,171 @@ mod tests {
             Some("openai-codex")
         );
         clear_all_cooldowns_for_test();
+    }
+
+    #[test]
+    fn hybrid_specialist_routing_picks_claude_deepseek_neon_hydrogen_and_keeps_security_safe() {
+        clear_all_cooldowns_for_test();
+        let healthy = ProviderRemainingQuota {
+            claude: Some(80),
+            gemini: Some(80),
+            codex: Some(80),
+        };
+
+        // 1. Core/Security task -> Claude Opus 5.5 (never Hydrogen even if bulk word appears).
+        let sec = resolve_worker_route_hybrid(
+            "gemini-cli",
+            "gemini-4-neon",
+            "medium",
+            "결제 정산 일괄 처리 버그 수정",
+            "트랜잭션 보안 검증 강화",
+            &["v2/src/core.rs".to_string()],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(sec.specialist_kind, SpecialistKind::CoreBackendOrSecurity);
+        assert_eq!(sec.provider_id, "claude-cli");
+        assert_eq!(sec.model_id, "claude-opus-5-5");
+        assert_eq!(sec.effort, "high");
+
+        // 2. Deep log/data analysis -> DeepSeek (when InferHub key is available).
+        let deep = resolve_worker_route_hybrid(
+            "claude-cli",
+            "claude-opus-5-5",
+            "high",
+            "로그 분석 및 원인 조사",
+            "10만 줄 로그에서 맹점과 실패 패턴 찾아줘",
+            &[],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(deep.specialist_kind, SpecialistKind::DeepAnalysisOrExplore);
+        assert_eq!(deep.provider_id, "inferhub");
+        assert_eq!(deep.model_id, "deepseek-v4.1-flash");
+
+        // 2b. Deep analysis without InferHub key safely keeps project default model.
+        let deep_no_key = resolve_worker_route_hybrid(
+            "claude-cli",
+            "claude-opus-5-5",
+            "high",
+            "로그 분석 및 원인 조사",
+            "실패 패턴 찾아줘",
+            &[],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(deep_no_key.provider_id, "claude-cli");
+        assert_eq!(deep_no_key.model_id, "claude-opus-5-5");
+
+        // 3. Non-sensitive bulk repetition -> Gemini 4 Hydrogen (High).
+        let bulk = resolve_worker_route_hybrid(
+            "claude-cli",
+            "claude-opus-5-5",
+            "high",
+            "상품 설명 일괄 번역",
+            "초안 대량 생성해 줘",
+            &[],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(bulk.specialist_kind, SpecialistKind::BulkRepetitive);
+        assert_eq!(bulk.provider_id, "gemini-cli");
+        assert_eq!(bulk.model_id, "gemini-4-hydrogen");
+        assert_eq!(bulk.effort, "high");
+
+        // 4. Quick UI copy/doc fix -> Gemini 4 Neon (High).
+        let quick = resolve_worker_route_hybrid(
+            "claude-cli",
+            "claude-opus-5-5",
+            "high",
+            "버튼 문구 수정",
+            "로그인 안내 문구 오타만 고쳐줘",
+            &["v2/assets/app.js".to_string()],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(quick.specialist_kind, SpecialistKind::UiOrQuickFix);
+        assert_eq!(quick.provider_id, "gemini-cli");
+        assert_eq!(quick.model_id, "gemini-4-neon");
+        assert_eq!(quick.effort, "high");
+
+        // 5. Ordinary task -> keeps project default assigned doctor unchanged.
+        let normal = resolve_worker_route_hybrid(
+            "openai-codex",
+            "gpt-6.2-sol",
+            "high",
+            "검색 필터 추가",
+            "목록에 날짜 범위 필터 1개 추가",
+            &["v2/src/server.rs".to_string()],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(normal.specialist_kind, SpecialistKind::Default);
+        assert_eq!(normal.provider_id, "openai-codex");
+        assert_eq!(normal.model_id, "gpt-6.2-sol");
+
+        // 6. When both overrides are OFF, UI-selected model is 100% preserved even for major redesign.
+        let strict_ui = resolve_worker_route_hybrid(
+            "gemini-cli",
+            "gemini-4-neon",
+            "high",
+            "홈페이지 전면 리디자인",
+            "AI 티 제거하고 새 랜딩페이지 제작",
+            &["v2/assets/styles.css".to_string()],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(strict_ui.provider_id, "gemini-cli");
+        assert_eq!(strict_ui.model_id, "gemini-4-neon");
+        assert_eq!(strict_ui.effort, "high");
     }
 }

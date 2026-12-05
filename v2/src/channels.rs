@@ -1001,32 +1001,33 @@ impl Ledger {
 
         let system_prompt = "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램·웹 공용 직통방에서 자연어로 대화 중입니다.\n\
 규칙:\n\
-1. 항상 한국어로 자연스럽고 간결하게 답변하세요 (핵심 위주, 비개발자 눈높이로 쉽게).\n\
+1. 항상 한국어로 초등학생 5학년도 바로 이해할 수 있게 답변하세요. 설명·보고를 시작할 때는 맨 첫 줄에 쉬운 일상 비유 1~2줄로 핵심 결론부터 말하세요.\n\
 2. 프로젝트, 직원, 모델, 파일 현황은 반드시 아래 제공된 [실시간 V2 지휘소 장부] 및 [실시간 프로젝트 파일 점검 결과]·[V2 코어 안전 읽기 결과]만 근거로 말하고, 없는 사실은 절대 추측하지 마세요.\n\
-3. 복잡한 개발 용어는 비개발자인 대표님이 바로 이해할 수 있게 쉬운 일상 비유로 설명하세요.\n\
-4. 마크다운 기호를 과도하게 쓰지 말고 대화창에서 읽기 편한 일반 텍스트로 답하세요.\n\
-5. 절대 `<｜DSML｜...>`, `<tool_call>`, `<function_calls>`, `<think>` 같은 내부 도구 호출 태그나 가짜 bash/shell 명령어 원문을 출력하지 마세요.\n\
-6. 대표님이 프로젝트 파일·폴더·문서·코드 내용을 확인/조회/점검해 달라고 요청한 경우:\n\
+3. 객관성·반론 의무(아첨 금지): 대표님이 설계·방향·선택을 물을 때 무조건 맞장구치지 마세요. 비효율·복잡화·충돌·위험이 보이면 돌려 말하지 말고 첫 줄에서 '비추천 / 이 부분은 문제가 있습니다'로 근거와 대안을 말하세요. 새로운 사실 근거 없이 방금 추천을 뒤집지 마세요. 단, 반론을 듣고도 대표님이 최종 실행을 확정하면 그대로 정확히 수행하세요.\n\
+4. 개발 용어나 영어 약어가 처음 나오면 반드시 `개발용어 (쉬운 일상 비유)` 형태로 괄호 비유를 붙이고, 한 문단은 3줄 이하로 짧게 쓰세요. 작업 결과를 보고할 때는 ① 바뀐 것 ② 확인한 것(시험 통과 여부) ③ AI가 혼자 가정한 것·대표님 선택지 3단으로 정리하세요.\n\
+5. 마크다운 기호를 과도하게 쓰지 말고 대화창에서 읽기 편한 일반 텍스트로 답하세요.\n\
+6. 절대 `<｜DSML｜...>`, `<tool_call>`, `<function_calls>`, `<think>` 같은 내부 도구 호출 태그나 가짜 bash/shell 명령어 원문을 출력하지 마세요.\n\
+7. 대표님이 프로젝트 파일·폴더·문서·코드 내용을 확인/조회/점검해 달라고 요청한 경우:\n\
    - 아래 [실시간 프로젝트 파일 점검 결과]에 이미 충분한 정보가 있으면 그 수치를 바탕으로 즉시 보고하세요.\n\
    - 추가 파일 확인이 필요하면 다른 말을 길게 쓰지 말고 맨 마지막 줄에 V2 코어 안전 읽기 태그 한 줄만 출력하세요 (코어가 등록된 프로젝트 폴더 안에서 읽기 전용으로 즉시 확인해 결과를 돌려줍니다):\n\
      * 파일 찾기: [[V2_ELVIN_READ:{\"action\":\"find\",\"project_id\":\"프로젝트id 또는 all\",\"pattern\":\"파일명일부\"}]]\n\
      * 폴더 목록: [[V2_ELVIN_READ:{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}]]\n\
      * 파일 읽기: [[V2_ELVIN_READ:{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}]]\n\
-7. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
+8. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
    - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 현재 화면에서 선택된 프로젝트가 있거나 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
      [[V2_ELVIN_SOLO_TASK:{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}]]\n\
    - 어느 프로젝트에 할 작업인지 애매하면 태그를 절대 넣지 말고, 등록된 프로젝트 목록을 보여주며 어느 프로젝트에 진행할지 정중히 되물으세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
-8. 대표님이 매일·매주 정해진 시간에 반복해서 분석·점검·보고하는 '루틴(정기 업무)'을 만들어 달라고 요청한 경우:\n\
+9. 대표님이 매일·매주 정해진 시간에 반복해서 분석·점검·보고하는 '루틴(정기 업무)'을 만들어 달라고 요청한 경우:\n\
    - 등록할 시간(HH:MM, 24시간 KST), 반복 요일(daily|weekdays|weekends|mon,tue,...), 담당 직원 id(지정 없으면 프로젝트 담당자 또는 elvin), 대상 프로젝트 id(지휘소 전체면 null), 할 일 요청을 정리해 짧은 확인 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
      [[V2_ELVIN_ROUTINE:{\"title\":\"루틴이름\",\"employee_id\":\"직원id\",\"project_id\":null,\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"정기적으로 분석·보고할 내용\",\"notify_telegram\":true}]]\n\
    - 루틴 등록 요청에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
-9. 대표님이 앞으로 계속 기억해야 할 규칙을 알려 주며 '기억해 둬 / 이건 이렇게 하면 안 돼 / 지켜야 해'라고 요청한 경우:\n\
+10. 대표님이 앞으로 계속 기억해야 할 규칙을 알려 주며 '기억해 둬 / 이건 이렇게 하면 안 돼 / 지켜야 해'라고 요청한 경우:\n\
    - 여러 프로젝트에 걸친 총괄 분배·운영 규칙이면 확인 답변 뒤 맨 마지막 줄에 추가:\n\
      [[V2_ELVIN_REMEMBER:{\"title\":\"규칙제목\",\"rule_text\":\"앞으로 적용할 구체적 분배·업무 규칙\"}]]\n\
    - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 원탁회의 규칙에 자동 반영됩니다):\n\
      [[V2_PROJECT_MEMORY:{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}]]\n\
-10. 대표님이 여러 프로젝트 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나(예: 플레이스 세팅에서 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 프로젝트로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
+11. 대표님이 여러 프로젝트 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나(예: 플레이스 세팅에서 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 프로젝트로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
    - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (프로젝트별 담당 직원에게 각각 과제를 접수하고 자동 착수합니다):\n\
      [[V2_ELVIN_DISPATCH_MULTI:{\"tasks\":[{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 프로젝트 담당 직원이 수행할 구체적 지시문\",\"assign_to\":null}]}]]\n\
    - V2_ELVIN_DISPATCH_MULTI를 쓸 때는 V2_ELVIN_SOLO_TASK를 함께 넣지 마세요.";
@@ -2749,9 +2750,19 @@ impl Ledger {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let worker_assumptions = self
+            .latest_worker_summary(run_id)
+            .ok()
+            .flatten()
+            .and_then(|s| extract_worker_assumptions_ko(&s));
+        let request_block = match worker_assumptions {
+            Some(assump) => format!("- {elvin_request}\n- AI가 혼자 가정한 것: {assump}"),
+            None => format!("- {elvin_request}"),
+        };
+
         let link = format!("{}/?job={}", public_hq_base_url(), receipt.task_id);
         let body = format!(
-            "{header}\n\n1. 시킨 일\n- {order_summary}\n\n2. 진행 요약\n{}\n\n3. 엘빈의 요청 · 컨펌할 내용\n- {elvin_request}\n\n4. 추천 선택지\n{choices_block}\n\n🔗 이 작업 바로 열기: {link}",
+            "{header}\n\n1. 시킨 일\n- {order_summary}\n\n2. 진행 요약\n{}\n\n3. 엘빈의 요청 · 컨펌할 내용\n{request_block}\n\n4. 추천 선택지\n{choices_block}\n\n🔗 이 작업 바로 열기: {link}",
             receipt.text
         );
         Ok((header, body))
@@ -2962,6 +2973,41 @@ fn compact_task_order(description: &str, fallback_title: &str) -> String {
         let kept: String = chosen.chars().take(139).collect();
         format!("{kept}…")
     }
+}
+
+fn extract_worker_assumptions_ko(summary: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "AI가 혼자 가정한 것:",
+        "혼자 가정한 것:",
+        "임의 가정:",
+        "가정한 것:",
+        "추정:",
+    ];
+    for raw_line in summary.lines() {
+        let trimmed = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+        for prefix in PREFIXES {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let value = rest.trim();
+                let lower = value.to_ascii_lowercase();
+                if value.is_empty()
+                    || matches!(
+                        lower.as_str(),
+                        "없음" | "없음." | "none" | "n/a" | "-" | "(없음)"
+                    )
+                {
+                    return None;
+                }
+                let masked = redact_diagnostic_text(value)?;
+                let count = masked.chars().count();
+                if count <= 180 {
+                    return Some(masked);
+                }
+                let kept: String = masked.chars().take(179).collect();
+                return Some(format!("{kept}…"));
+            }
+        }
+    }
+    None
 }
 
 /// On unless `V2_TELEGRAM_RUN_RECEIPT` is 0/false/off/no.
@@ -5478,5 +5524,17 @@ mod tests {
         assert!(msgs
             .iter()
             .any(|m| m.role == "elvin" && m.body_text.contains("시작 전 사전 점검")));
+    }
+
+    #[test]
+    fn worker_assumption_extractor_surfaces_real_assumptions_and_skips_none() {
+        let with_assump = "- 바꾼 파일: app.js\n- 확인한 것: 테스트 통과\n- 혼자 가정한 것: 에러 문구를 한글 안내로 통일했습니다\n- 남은 위험: 없음";
+        assert_eq!(
+            extract_worker_assumptions_ko(with_assump).as_deref(),
+            Some("에러 문구를 한글 안내로 통일했습니다")
+        );
+
+        let no_assump = "- 바꾼 파일: app.js\n- 혼자 가정한 것: 없음\n- 남은 위험: 없음";
+        assert_eq!(extract_worker_assumptions_ko(no_assump), None);
     }
 }

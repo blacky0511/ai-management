@@ -730,7 +730,8 @@ impl Ledger {
                 default_reasoning_effort TEXT NOT NULL,
                 capabilities_json TEXT NOT NULL,
                 availability TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                archived_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS tasks (
@@ -1517,6 +1518,19 @@ impl Ledger {
         )?;
         self.ensure_independent_review_reply_columns()?;
         self.ensure_project_archive_column()?;
+        self.ensure_employee_archive_column()?;
+        Ok(())
+    }
+
+    fn ensure_employee_archive_column(&self) -> CoreResult<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(employees)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !existing.iter().any(|c| c == "archived_at") {
+            self.conn
+                .execute("ALTER TABLE employees ADD COLUMN archived_at TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -4057,7 +4071,7 @@ impl Ledger {
 
     pub fn list_employees(&self) -> CoreResult<Vec<EmployeeRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees ORDER BY created_at, id",
+            "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees WHERE archived_at IS NULL ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(EmployeeRecord {
@@ -4071,6 +4085,133 @@ impl Ledger {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_archived_employees(&self) -> CoreResult<Vec<EmployeeRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(EmployeeRecord {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                default_provider: row.get(2)?,
+                default_model_id: row.get(3)?,
+                default_reasoning_effort: row.get(4)?,
+                capabilities: parse_json(row.get(5)?)?,
+                availability: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn archive_employee(
+        &mut self,
+        employee_id: &str,
+        actor: &str,
+    ) -> CoreResult<EmployeeRecord> {
+        let trimmed = employee_id.trim();
+        if trimmed == "elvin" {
+            return Err(CoreError::InvalidState(
+                "총괄 오케스트레이터 엘빈은 숨길 수 없습니다.".to_string(),
+            ));
+        }
+        let employee = self
+            .get_employee(trimmed)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {trimmed}")))?;
+        let active_runs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE employee_id = ? AND state IN ('queued', 'running')",
+            [trimmed],
+            |row| row.get(0),
+        )?;
+        if active_runs > 0 {
+            return Err(CoreError::InvalidState(format!(
+                "진행 중이거나 대기 중인 작업이 {active_runs}건 있어 직원을 숨길 수 없습니다."
+            )));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        let active_assignments: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, project_id FROM project_assignments WHERE employee_id = ? AND task_id IS NULL AND status = 'active'",
+            )?;
+            let mapped = stmt.query_map([trimmed], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "UPDATE project_assignments SET status = 'cleared' WHERE employee_id = ? AND task_id IS NULL AND status = 'active'",
+            [trimmed],
+        )?;
+        for (assignment_id, project_id) in &active_assignments {
+            append_event(
+                &tx,
+                "project_assignment",
+                assignment_id,
+                None,
+                None,
+                "project_assignment_cleared",
+                actor,
+                json!({
+                    "project_id": project_id,
+                    "employee_id": trimmed,
+                    "reason": "employee_archived"
+                }),
+            )?;
+        }
+        tx.execute(
+            "UPDATE employees SET archived_at = ? WHERE id = ?",
+            params![timestamp, trimmed],
+        )?;
+        append_event(
+            &tx,
+            "employee",
+            trimmed,
+            None,
+            None,
+            "employee_archived",
+            actor,
+            json!({
+                "employee_id": trimmed,
+                "display_name": employee.display_name,
+                "archived_at": timestamp,
+                "cleared_assignments": active_assignments.len()
+            }),
+        )?;
+        tx.commit()?;
+        self.get_employee(trimmed)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {trimmed}")))
+    }
+
+    pub fn restore_employee(
+        &mut self,
+        employee_id: &str,
+        actor: &str,
+    ) -> CoreResult<EmployeeRecord> {
+        let trimmed = employee_id.trim();
+        let employee = self
+            .get_employee(trimmed)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {trimmed}")))?;
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE employees SET archived_at = NULL WHERE id = ?",
+            [trimmed],
+        )?;
+        append_event(
+            &tx,
+            "employee",
+            trimmed,
+            None,
+            None,
+            "employee_restored",
+            actor,
+            json!({
+                "employee_id": trimmed,
+                "display_name": employee.display_name
+            }),
+        )?;
+        tx.commit()?;
+        self.get_employee(trimmed)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {trimmed}")))
     }
 
     pub fn list_tasks_for_project(&self, project_id: &str) -> CoreResult<Vec<TaskRecord>> {
@@ -5248,5 +5389,51 @@ mod tests {
         assert!(!path_is_allowed("secrets/credentials.json", &all));
         assert!(!path_is_allowed(".git/config", &all));
         assert!(!path_is_allowed("../outside.txt", &all));
+    }
+
+    #[test]
+    fn employee_archive_hides_from_roster_restores_cleanly_and_protects_elvin() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        ledger.ensure_council_leads_seeded().expect("seed leads");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "connie".to_string(),
+                display_name: "코니".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-neon".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["ops".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed connie");
+
+        // Elvin cannot be archived.
+        assert!(ledger.archive_employee("elvin", "ceo").is_err());
+
+        // Archive connie -> hidden from list_employees, visible in list_archived_employees, still readable via get_employee.
+        ledger.archive_employee("connie", "ceo").expect("archive");
+        assert!(!ledger
+            .list_employees()
+            .expect("list")
+            .iter()
+            .any(|e| e.id == "connie"));
+        assert!(ledger
+            .list_archived_employees()
+            .expect("archived")
+            .iter()
+            .any(|e| e.id == "connie"));
+        assert!(ledger.get_employee("connie").expect("get").is_some());
+
+        // Restore connie -> back in list_employees.
+        ledger.restore_employee("connie", "ceo").expect("restore");
+        assert!(ledger
+            .list_employees()
+            .expect("list")
+            .iter()
+            .any(|e| e.id == "connie"));
+        assert!(ledger
+            .list_archived_employees()
+            .expect("archived")
+            .is_empty());
     }
 }

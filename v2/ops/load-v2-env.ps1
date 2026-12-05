@@ -93,6 +93,24 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
+# Single-orchestrator (Elvin Neon) fast-track for simple tasks.
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_FAST_TRACK)) {
+  $env:V2_ELVIN_FAST_TRACK = "on"
+}
+# Honor the CEO's UI-selected employee models strictly (disable silent model overrides).
+if ([string]::IsNullOrWhiteSpace($env:V2_SPECIALIST_ROUTING)) {
+  $env:V2_SPECIALIST_ROUTING = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_DESIGN_AUTO_OVERRIDE)) {
+  $env:V2_DESIGN_AUTO_OVERRIDE = "off"
+}
+# Unlimited global parallelism; cap only per employee (5 concurrent jobs per employee).
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTOPILOT_PARALLEL)) {
+  $env:V2_AUTOPILOT_PARALLEL = "unlimited"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTOPILOT_PER_EMPLOYEE)) {
+  $env:V2_AUTOPILOT_PER_EMPLOYEE = "5"
+}
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler
 $extraPaths = @(

@@ -2039,7 +2039,7 @@ fn hash_text(value: &str) -> String {
 /// before any code is written.
 macro_rules! council_planning_rules {
     () => {
-        "Make at least one acceptance condition a counterexample: a concrete, observable result that would mean the task has failed. Begin that condition with \"Fails if\" (or the same words in the task's language) so that nobody reads it as a result to achieve, and keep it under 200 characters. If the task changes structure, storage or permissions, first judge whether keeping the current design or a small adjustment would meet the objective; if it would, limit scope to that. "
+        "Do not flatter or blindly agree with the request: if the requested approach is flawed, overly complex, risky, or contradicts the goal, choose revise, ask_user, or block and state the objective flaw plainly. Make at least one acceptance condition a counterexample: a concrete, observable result that would mean the task has failed. Begin that condition with \"Fails if\" (or the same words in the task's language) so that nobody reads it as a result to achieve, and keep it under 200 characters. If the task changes structure, storage or permissions, first judge whether keeping the current design or a small adjustment would meet the objective; if it would, limit scope to that. "
     };
 }
 

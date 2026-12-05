@@ -864,6 +864,7 @@
         </section>
       </div>
       <footer class="st-modal-foot">
+        ${e.id !== "elvin" ? `<button type="button" class="btn btn-danger" data-emp-archive="${esc(e.id)}" style="margin-right:auto;">직원 숨기기(삭제)</button>` : ""}
         <button type="button" class="btn btn-quiet" data-roster-close>닫기</button>
       </footer>`;
   }
@@ -927,10 +928,27 @@
     if (nextBody) nextBody.scrollTop = prevScroll;
   }
 
+  function rosterArchivedHtml(archived) {
+    if (!archived || !archived.length) return "";
+    return `<details class="pj-archived-box" id="rosterArchivedBox" style="margin-top:1rem;">
+      <summary>숨긴 직원 복구 <small>${archived.length}명</small></summary>
+      <div class="pj-archived-list">
+        ${archived.map((e) => `<div class="pj-archived-row">
+          <div class="pj-archived-info">
+            <span class="pj-name">${esc(e.display_name)}</span>
+            <span class="pj-path">${esc(stAiName(e.default_provider, e.default_model_id))}</span>
+          </div>
+          <button class="btn btn-sm" type="button" data-emp-restore="${esc(e.id)}">복구</button>
+        </div>`).join("")}
+      </div>
+    </details>`;
+  }
+
   async function renderRoster() {
-    const [emps, assignments] = await Promise.all([
+    const [emps, assignments, archivedEmps] = await Promise.all([
       api("/api/v1/employees"),
       api("/api/v1/assignments"),
+      api("/api/v1/employees/archived").catch(() => []),
     ]);
     const projects = (state.dashboard && state.dashboard.projects) || [];
     // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 프로젝트 배정이 담당이다 (목록은 최신 순, 프로젝트·마을 화면과 같은 기준).
@@ -952,6 +970,8 @@
       const countEl = document.getElementById("rosterCount");
       if (countEl) countEl.textContent = `${emps.length}명`;
       existingGrid.innerHTML = rosterCardsHtml(emps, projects, ownerOf);
+      const archWrap = document.getElementById("rosterArchivedWrap");
+      if (archWrap) archWrap.innerHTML = rosterArchivedHtml(archivedEmps);
       if (state.rosterOpen && existingModal.open) {
         openRosterEmpModal(state.rosterOpen, true);
       }
@@ -997,6 +1017,7 @@
           </form>
           </div>
           <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(emps, projects, ownerOf)}</div>
+          <div id="rosterArchivedWrap">${rosterArchivedHtml(archivedEmps)}</div>
         </article>
         <dialog class="st-modal roster-emp-modal" id="rosterEmpModal" closedby="any" aria-labelledby="rosterEmpModalTitle"></dialog>
     `;
@@ -1911,6 +1932,42 @@
         await api("/api/v1/employees/seed-council", { method: "POST", body: "{}" });
         showToast("팀장 3명(엘빈·리바이·한지) 명부 등록 완료!");
         await renderRoster();
+        return;
+      }
+      if (btn.dataset.empArchive) {
+        const empId = btn.dataset.empArchive;
+        if (!window.confirm(`'${empId}' 직원을 명부에서 숨길까요?\n(과거 작업 기록은 그대로 남고, 아래 '숨긴 직원 복구'에서 언제든 되살릴 수 있습니다. 배정된 프로젝트 담당은 해제됩니다.)`)) {
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const archived = await api(`/api/v1/employees/${encodeURIComponent(empId)}/archive`, {
+            method: "POST",
+            body: "{}",
+          });
+          const modal = document.getElementById("rosterEmpModal");
+          if (modal && modal.open) closeTopLayerDialog(modal);
+          state.rosterOpen = "";
+          showToast(`'${archived.display_name}' 직원을 숨겼습니다.`);
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.empRestore) {
+        const empId = btn.dataset.empRestore;
+        btn.disabled = true;
+        try {
+          const restored = await api(`/api/v1/employees/${encodeURIComponent(empId)}/restore`, {
+            method: "POST",
+            body: "{}",
+          });
+          showToast(`'${restored.display_name}' 직원을 복구했습니다.`);
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
         return;
       }
     } catch (err) {

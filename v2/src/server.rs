@@ -1935,6 +1935,18 @@ fn dispatch_api(
             })?;
             Ok(HttpResponse::json(200, &json!(emp)))
         }
+        ("GET", ["api", "v1", "employees", "archived"]) => Ok(HttpResponse::json(
+            200,
+            &json!(ledger.list_archived_employees()?),
+        )),
+        ("POST", ["api", "v1", "employees", employee_id, "archive"]) => {
+            let emp = ledger.archive_employee(employee_id, "ceo")?;
+            Ok(HttpResponse::json(200, &json!(emp)))
+        }
+        ("POST", ["api", "v1", "employees", employee_id, "restore"]) => {
+            let emp = ledger.restore_employee(employee_id, "ceo")?;
+            Ok(HttpResponse::json(200, &json!(emp)))
+        }
         ("POST", ["api", "v1", "employees", employee_id, "update"]) => {
             let parsed: EmployeeUpdateBody = serde_json::from_slice(body)?;
             let emp = ledger.update_employee_defaults(EmployeeUpdateInput {

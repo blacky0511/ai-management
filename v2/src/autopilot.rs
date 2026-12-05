@@ -324,11 +324,12 @@ impl AutopilotSteps for LiveSteps {
 2. **맨 위 `### 쉬운 비유로 먼저 이해하기` (3~5줄)**: 개발 용어를 최소화하고, 가게·주방·일상 비유로 핵심 결론을 3~5줄 안에 먼저 설명하세요.\n\
 3. **개발 용어 = 반드시 `개발용어 (일상 비유)` 세트**: 처음 나오는 개발 용어나 영어 약어마다 바로 옆에 초등학생 5학년도 이해할 비유를 괄호로 붙이세요.\n\
 4. **짧은 문단 + 뛰어난 가독성**: 한 문단은 3줄 이하로 쓰고, 소제목(`###`), 번호 매긴 단계(`1. 2. 3.`), 불릿(`-`), 마크다운 표(`| 항목 | 설명 |`), 실제 실행 명령 코드블록(```)을 적극 활용해 1초 만에 읽히게 정리하세요.\n\
-5. **체크리스트·계획·질문에는 알맹이 바로 제공**:\n\
+5. **객관성·반론 의무 (아첨 금지)**: 대표님 아이디어·요청에 비효율·복잡화·위험·충돌이 보이면 무조건 맞장구치지 말고 첫 줄에서 \"비추천 / 이 부분은 문제가 있습니다\"라고 근거와 대안을 분명히 말하세요. 새로운 사실 근거 없이 기존 판단을 뒤집지 마세요.\n\
+6. **체크리스트·계획·질문에는 알맹이 바로 제공**:\n\
    - 체크리스트/테스트 순서를 물으면: 실제 파일 경로·실행 명령·확인 기준까지 빠짐없이 번호 매겨 바로 써 주세요.\n\
    - 선택이 필요하면: **추천 결론 1줄 → 5초 비교표(장점 / 단점 / 추천)** 순서로 보여 주세요.\n\
    - 맨 마지막에 `### 지금 바로 하실 일` 섹션으로 대표님이 다음에 할 행동 1~3가지를 깔끔하게 적어 주세요.\n\
-6. **절대 금지**: JSON 심사표(`{\"decision\":...}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문만 출력하세요.";
+7. **절대 금지**: JSON 심사표(`{\"decision\":...}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문만 출력하세요.";
 
         let clean_desc = task
             .description
@@ -581,6 +582,59 @@ fn stop(
     Ok(EVENT_STOPPED)
 }
 
+/// Enables single-orchestrator (Elvin Neon) fast-track for simple/standard tasks while
+/// preserving multi-model council consultation for high-risk or complex tasks.
+pub fn elvin_fast_track_enabled_from_env() -> bool {
+    match std::env::var("V2_ELVIN_FAST_TRACK") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => !cfg!(test),
+    }
+}
+
+/// Returns `true` when a task is small/clear enough for Elvin (Neon) to approve solo and dispatch
+/// immediately without waiting on a 3-way council. High-risk, architectural, destructive, or long
+/// ambiguous tasks return `false` so Levi and Hange are consulted first.
+pub fn should_fast_track_elvin_solo(title: &str, description: &str) -> bool {
+    if description.chars().count() >= 500 {
+        return false;
+    }
+    let lower = format!("{title}\n{description}").to_ascii_lowercase();
+    const CONSULT_TRIGGERS: &[&str] = &[
+        "결제",
+        "정산",
+        "과금",
+        "보안",
+        "권한",
+        "인증",
+        "마이그레이션",
+        "스키마",
+        "db ",
+        "sqlite",
+        "postgres",
+        "삭제",
+        "배포",
+        "운영 교체",
+        "아키텍처",
+        "전면 개편",
+        "전체 구조",
+        "리디자인",
+        "전면 디자인",
+        "새 서비스",
+        "멀티에이전트",
+        "오케스트레이션",
+        "원탁회의",
+        "합의",
+        "security",
+        "migration",
+        "architecture",
+        "redesign",
+    ];
+    !CONSULT_TRIGGERS.iter().any(|kw| lower.contains(kw))
+}
+
 /// Runs one job to its end and records every stage. Returns the last event type written.
 /// Errors from a step become `autopilot_stopped` with the reason; this only fails when the
 /// ledger itself cannot be read or written.
@@ -616,10 +670,14 @@ pub fn run_job(
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
-    // When `job.solo` is true (e.g. Telegram direct Elvin solo request), Elvin approves solo
+    // When `job.solo` is true OR single-orchestrator fast-track qualifies, Elvin approves solo
     // without calling Levi or Hange and proceeds straight into isolated worker execution.
     if task.state != "ready" {
-        if job.solo {
+        let auto_fast_track = !job.solo
+            && !job.plan_only
+            && elvin_fast_track_enabled_from_env()
+            && should_fast_track_elvin_solo(&task.title, &task.description);
+        if job.solo || auto_fast_track {
             let session = match ledger.record_elvin_solo_approval(task_id) {
                 Ok(session) => session,
                 Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
@@ -633,7 +691,8 @@ pub fn run_job(
                 json!({
                     "session_id": session.id,
                     "decision": "proceed",
-                    "mode": "elvin_solo",
+                    "mode": if auto_fast_track { "elvin_solo_fast_track" } else { "elvin_solo" },
+                    "fast_track": auto_fast_track,
                     "proceed": true
                 }),
             )?;
@@ -815,6 +874,7 @@ pub fn run_job(
             "model": route.model_id,
             "effort": route.effort,
             "design_tier": route.design_tier.as_str(),
+            "specialist_kind": route.specialist_kind.as_str(),
             "auto_effort": route.auto_effort_used,
             "quota_fallback_from": route.quota_fallback_from,
             "routing_summary_ko": route.summary_ko()
@@ -1101,7 +1161,9 @@ struct Runner {
     board: Mutex<Board>,
     wake: Condvar,
     limiter: EmployeeLimiter,
+    /// `0` means no global concurrency cap (only `limiter.per_employee` caps each employee).
     parallel: usize,
+    db_path: PathBuf,
 }
 
 static RUNNER: OnceLock<Runner> = OnceLock::new();
@@ -1676,10 +1738,23 @@ pub fn prepare_startup_recovery(
     Ok(to_resume)
 }
 
-/// Starts the runner for this process: `V2_AUTOPILOT_PARALLEL` threads (default 5) take jobs
-/// from one queue, and each employee works on at most `V2_AUTOPILOT_PER_EMPLOYEE` (default 3)
-/// at once. Every council call and every worker is its own CLI process, so each process does
-/// one thing. Unfinished jobs from a previous run are automatically resumed (up to
+/// Parses `V2_AUTOPILOT_PARALLEL`. Returns `0` for unlimited global concurrency (`0`, `unlimited`,
+/// `none`, `off`) so only `V2_AUTOPILOT_PER_EMPLOYEE` limits concurrency per employee.
+pub fn parse_parallel_limit(raw: Option<String>, default: usize) -> usize {
+    let Some(val) = raw else {
+        return default;
+    };
+    let lower = val.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "unlimited" | "none" | "off") {
+        return 0;
+    }
+    count_from(Some(val), default, 64)
+}
+
+/// Starts the runner for this process: `V2_AUTOPILOT_PARALLEL` threads (or `unlimited` for no
+/// global cap) run jobs, and each employee works on at most `V2_AUTOPILOT_PER_EMPLOYEE` (default 3,
+/// production 5) at once. Every council call and every worker is its own CLI process, so each process
+/// does one thing. Unfinished jobs from a previous run are automatically resumed (up to
 /// `MAX_AUTO_RESUME_ATTEMPTS`) unless `V2_AUTOPILOT_AUTO_RESUME=off`.
 /// Calling it twice keeps the first runner.
 pub fn start(db_path: PathBuf) -> CoreResult<()> {
@@ -1691,21 +1766,21 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
     let resume_jobs = prepare_startup_recovery(&mut ledger, auto_resume)?;
     drop(ledger);
 
-    let parallel = count_from(
+    let parallel = parse_parallel_limit(
         std::env::var("V2_AUTOPILOT_PARALLEL").ok(),
         DEFAULT_PARALLEL,
-        16,
     );
     let per_employee = count_from(
         std::env::var("V2_AUTOPILOT_PER_EMPLOYEE").ok(),
         DEFAULT_PER_EMPLOYEE,
-        8,
+        16,
     );
     let runner = Runner {
         board: Mutex::new(Board::default()),
         wake: Condvar::new(),
         limiter: EmployeeLimiter::new(per_employee),
         parallel,
+        db_path: db_path.clone(),
     };
     if RUNNER.set(runner).is_err() {
         return Ok(());
@@ -1729,6 +1804,40 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
         );
     }
     Ok(())
+}
+
+fn execute_runner_job(db_path: &std::path::Path, runner: &Runner, job: AutopilotJob) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _task_guard = CurrentTaskGuard::enter(&job.task_id);
+        let mut ledger = Ledger::open(db_path)?;
+        let result = run_job(
+            &mut ledger,
+            &job,
+            &LiveSteps,
+            &runner.limiter,
+            &|stage, emp| set_stage(&job.task_id, stage, emp),
+        );
+        if let Err(err) = &result {
+            if !is_task_cancelled(&job.task_id) {
+                stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
+            }
+        }
+        result
+    }));
+    if outcome.is_err() && !is_task_cancelled(&job.task_id) {
+        if let Ok(mut ledger) = Ledger::open(db_path) {
+            stop_by_task(
+                &mut ledger,
+                &job.task_id,
+                "crash",
+                "autopilot stopped unexpectedly on this task".to_string(),
+            );
+        }
+    }
+    clear_task_cancelled(&job.task_id);
+    if let Ok(mut board) = runner.board.lock() {
+        board.running.retain(|r| r.task_id != job.task_id);
+    }
 }
 
 fn runner_loop(db_path: &std::path::Path) {
@@ -1755,37 +1864,7 @@ fn runner_loop(db_path: &std::path::Path) {
                 };
             }
         };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _task_guard = CurrentTaskGuard::enter(&job.task_id);
-            let mut ledger = Ledger::open(db_path)?;
-            let result = run_job(
-                &mut ledger,
-                &job,
-                &LiveSteps,
-                &runner.limiter,
-                &|stage, emp| set_stage(&job.task_id, stage, emp),
-            );
-            if let Err(err) = &result {
-                if !is_task_cancelled(&job.task_id) {
-                    stop_by_task(&mut ledger, &job.task_id, "ledger", err.to_string());
-                }
-            }
-            result
-        }));
-        if outcome.is_err() && !is_task_cancelled(&job.task_id) {
-            if let Ok(mut ledger) = Ledger::open(db_path) {
-                stop_by_task(
-                    &mut ledger,
-                    &job.task_id,
-                    "crash",
-                    "autopilot stopped unexpectedly on this task".to_string(),
-                );
-            }
-        }
-        clear_task_cancelled(&job.task_id);
-        if let Ok(mut board) = runner.board.lock() {
-            board.running.retain(|r| r.task_id != job.task_id);
-        }
+        execute_runner_job(db_path, runner, job);
     }
 }
 
@@ -1827,6 +1906,24 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
         EVENT_QUEUED,
         json!({ "assign_to": job.assign_to, "solo": job.solo, "plan_only": job.plan_only }),
     )?;
+    if runner.parallel == 0 {
+        board.running.push(CurrentJob {
+            task_id: job.task_id.clone(),
+            stage: "council".to_string(),
+            employee_id: None,
+        });
+        drop(board);
+        let db_path = runner.db_path.clone();
+        let thread_name = format!("v2-autopilot-{}", &job.task_id[..job.task_id.len().min(8)]);
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                if let Some(r) = RUNNER.get() {
+                    execute_runner_job(&db_path, r, job);
+                }
+            })?;
+        return Ok(true);
+    }
     board.queue.push_back(job);
     drop(board);
     runner.wake.notify_one();
@@ -2801,5 +2898,38 @@ mod tests {
         assert_eq!(detail["employee_id"], "elvin");
         assert_eq!(detail["final_state"], "consult_completed");
         assert_eq!(detail["plan_only"], true);
+    }
+
+    #[test]
+    fn elvin_fast_track_classifier_splits_simple_tasks_from_high_risk_council_tasks() {
+        assert!(should_fast_track_elvin_solo(
+            "버튼 문구 수정",
+            "로그인 버튼 글자를 시작하기로 바꿔 줘"
+        ));
+        assert!(should_fast_track_elvin_solo(
+            "목록 검색 필터 추가",
+            "날짜 범위 필터를 추가하고 테스트를 통과시켜 줘"
+        ));
+        assert!(!should_fast_track_elvin_solo(
+            "결제 정산 로직 수정",
+            "결제 실패 시 환불 처리 보강"
+        ));
+        assert!(!should_fast_track_elvin_solo(
+            "DB 스키마 마이그레이션",
+            "새 테이블 추가 및 기존 컬럼 이전"
+        ));
+        assert!(!should_fast_track_elvin_solo(
+            "긴 복합 기능 요청",
+            &"요구사항 ".repeat(150)
+        ));
+    }
+
+    #[test]
+    fn parse_parallel_limit_supports_unlimited_and_bounded_values() {
+        assert_eq!(parse_parallel_limit(Some("unlimited".to_string()), 5), 0);
+        assert_eq!(parse_parallel_limit(Some("0".to_string()), 5), 0);
+        assert_eq!(parse_parallel_limit(Some("none".to_string()), 5), 0);
+        assert_eq!(parse_parallel_limit(Some("5".to_string()), 5), 5);
+        assert_eq!(parse_parallel_limit(None, 5), 5);
     }
 }
