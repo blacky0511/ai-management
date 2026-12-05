@@ -124,26 +124,36 @@ if ([string]::IsNullOrWhiteSpace($env:V2_AUTOPILOT_PER_EMPLOYEE)) {
   $env:V2_AUTOPILOT_PER_EMPLOYEE = "5"
 }
 
-# Ensure subscription CLI and local media/research tool directories are always on PATH even under Task Scheduler
+# Ensure subscription CLI and local media/research tool directories are always on PATH even under Task Scheduler.
+# Note: the foreach loop prepends each entry, so later items have higher PATH priority.
+# Put Python 3.12 AFTER hermes/venv so `python` resolves to 3.12 (required by last30days v4) while `yt-dlp` stays reachable.
 $extraPaths = @(
   (Join-Path $env:LOCALAPPDATA "agy\bin"),
   (Join-Path $env:USERPROFILE ".local\bin"),
+  (Join-Path $env:USERPROFILE ".local\share\ego\active_version_dir"),
   (Join-Path $env:APPDATA "npm"),
   (Join-Path $env:LOCALAPPDATA "hermes\hermes-agent\venv\Scripts"),
+  (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312"),
+  (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\Scripts"),
   "C:\Program Files\GitHub CLI"
 )
-$asideDir = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Aside\CLI\versions") -Filter "aside.exe" -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+$asideDir = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Aside\CLI\versions") -Filter "aside.exe" -File -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
 if ($asideDir) {
   $extraPaths += $asideDir.DirectoryName
 }
-$ffmpegWinGet = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*") -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+$ffmpegWinGet = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*") -Filter "ffmpeg.exe" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($ffmpegWinGet) {
   $extraPaths += $ffmpegWinGet.DirectoryName
 }
 foreach ($p in $extraPaths) {
-  if ((Test-Path $p) -and ($env:PATH -notlike "*$p*")) {
+  if ((-not [string]::IsNullOrWhiteSpace($p)) -and (Test-Path $p) -and ($env:PATH -notlike "*$p*")) {
     $env:PATH = "$p;$env:PATH"
   }
+}
+# Always prefer Python 3.12+ ahead of hermes/venv Python 3.11 so `last30days` v4 runs directly via `python`
+$py312Dir = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312"
+if (Test-Path (Join-Path $py312Dir "python.exe")) {
+  $env:PATH = "$py312Dir;$env:PATH"
 }
 
 # Default owner private chat allowlist (paired with @ErwinScoutOfficeBot)
