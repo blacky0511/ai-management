@@ -175,6 +175,7 @@ def run_agy_turn(conv_id: str | None, prompt: str) -> tuple[str | None, str]:
     env.pop("AGY_TELEGRAM_BOT_TOKEN", None)
     env["PYTHONUTF8"] = "1"
 
+    turn_timeout = int(os.environ.get("AGY_TURN_TIMEOUT_SECONDS", "1200") or "1200")
     proc = subprocess.run(
         cmd,
         cwd=WORKSPACE,
@@ -183,7 +184,7 @@ def run_agy_turn(conv_id: str | None, prompt: str) -> tuple[str | None, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=600,
+        timeout=max(60, turn_timeout),
     )
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()

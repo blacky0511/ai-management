@@ -83,7 +83,16 @@ if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
   $env:V2_WORKER_TIMEOUT_SECONDS = "1800"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_COUNCIL_TIMEOUT_SECONDS)) {
-  $env:V2_COUNCIL_TIMEOUT_SECONDS = "300"
+  $env:V2_COUNCIL_TIMEOUT_SECONDS = "600"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CHAT_TIMEOUT_SECONDS)) {
+  $env:V2_ELVIN_CHAT_TIMEOUT_SECONDS = "900"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS)) {
+  $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "600"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS)) {
+  $env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS = "300"
 }
 # Switch to another provider only when remaining quota is actually 0% (not while 1-5% remains).
 if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
@@ -115,12 +124,22 @@ if ([string]::IsNullOrWhiteSpace($env:V2_AUTOPILOT_PER_EMPLOYEE)) {
   $env:V2_AUTOPILOT_PER_EMPLOYEE = "5"
 }
 
-# Ensure subscription CLI directories are always on PATH even under Task Scheduler
+# Ensure subscription CLI and local media/research tool directories are always on PATH even under Task Scheduler
 $extraPaths = @(
   (Join-Path $env:LOCALAPPDATA "agy\bin"),
   (Join-Path $env:USERPROFILE ".local\bin"),
-  (Join-Path $env:APPDATA "npm")
+  (Join-Path $env:APPDATA "npm"),
+  (Join-Path $env:LOCALAPPDATA "hermes\hermes-agent\venv\Scripts"),
+  "C:\Program Files\GitHub CLI"
 )
+$asideDir = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Aside\CLI\versions") -Filter "aside.exe" -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if ($asideDir) {
+  $extraPaths += $asideDir.DirectoryName
+}
+$ffmpegWinGet = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*") -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($ffmpegWinGet) {
+  $extraPaths += $ffmpegWinGet.DirectoryName
+}
 foreach ($p in $extraPaths) {
   if ((Test-Path $p) -and ($env:PATH -notlike "*$p*")) {
     $env:PATH = "$p;$env:PATH"

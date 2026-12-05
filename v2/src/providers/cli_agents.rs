@@ -35,10 +35,17 @@ pub const DEFAULT_OMP_MODEL_ID: &str = "openai-codex/gpt-6.2-sol";
 
 const CLI_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
+    "PATHEXT",
     "HOME",
     "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
     "APPDATA",
     "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMDATA",
+    "PYTHONUTF8",
     "TEMP",
     "TMP",
     "SystemRoot",
@@ -529,6 +536,57 @@ fn place_evidence_file(dir: &Path, file: &Value) -> Result<(), String> {
 /// repository root with read-only file inspection tools (`Read/Grep/Glob` or `read,grep,glob`),
 /// never enabling write/edit/shell tools.
 pub const READ_ONLY_REPO_DIR_METADATA_KEY: &str = "read_only_repo_dir";
+
+/// Metadata key (`true`) to allow Elvin's direct-chat, consult, and solo-briefing calls to use
+/// internet search, external URLs, installed skills, MCP servers, and local research CLIs
+/// (`yt-dlp`, `ffmpeg`, `aside`, etc.) without lifting isolation on automated code-review calls.
+pub const ALLOW_EXTERNAL_TOOLS_METADATA_KEY: &str = "allow_external_tools";
+
+/// Unlocks web search, skills, MCP, and external research tools for Elvin's orchestrator calls.
+fn allow_external_research_tools(kind: SubscriptionCliKind, command: &str, args: &mut Vec<String>) {
+    let base = Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    match kind {
+        SubscriptionCliKind::Gemini => {
+            if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
+                args.retain(|a| a != "--disable-slash-commands");
+                if let Some(index) = args.iter().position(|arg| arg == "--mode") {
+                    if let Some(value) = args.get_mut(index + 1) {
+                        *value = "auto".to_string();
+                    }
+                } else {
+                    args.extend(["--mode".to_string(), "auto".to_string()]);
+                }
+                if !args.iter().any(|a| a == "--dangerously-skip-permissions") {
+                    args.push("--dangerously-skip-permissions".to_string());
+                }
+            } else if !args.iter().any(|a| a == "--yolo") {
+                args.push("--yolo".to_string());
+            }
+        }
+        SubscriptionCliKind::Claude => {
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "Read,Grep,Glob,WebSearch,WebFetch,Bash".to_string();
+                }
+            }
+        }
+        SubscriptionCliKind::Omp => {
+            args.retain(|a| a != "--no-tools");
+            if let Some(index) = args.iter().position(|arg| arg == "--tools") {
+                if let Some(value) = args.get_mut(index + 1) {
+                    *value = "read,grep,glob,bash,web".to_string();
+                }
+            } else if let Some(p_idx) = args.iter().position(|arg| arg == "-p") {
+                args.insert(p_idx, "read,grep,glob,bash,web".to_string());
+                args.insert(p_idx, "--tools".to_string());
+            }
+        }
+    }
+}
 
 /// Enables read-only repository inspection tools (file read, grep, glob — never write/edit/shell)
 /// for consultation, planning, and checklist generation inside a project directory.
@@ -1319,7 +1377,14 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
-        if read_only_repo_mode {
+        let allow_external_tools = request
+            .metadata
+            .get(ALLOW_EXTERNAL_TOOLS_METADATA_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if allow_external_tools {
+            allow_external_research_tools(self.config.kind, command, &mut args);
+        } else if read_only_repo_mode {
             allow_read_only_repo_inspection(self.config.kind, &mut args);
         } else if evidence_file_placed {
             allow_reading_the_evidence_file(self.config.kind, &mut args);
@@ -2434,5 +2499,24 @@ mod tests {
         assert!(!omp_args
             .iter()
             .any(|a| a.contains("write") || a.contains("edit") || a.contains("bash")));
+    }
+
+    #[test]
+    fn allow_external_research_tools_unlocks_agy_skills_web_and_cli_tools_only_when_opted_in() {
+        let mut agy_args = build_cli_args_for_command(
+            SubscriptionCliKind::Gemini,
+            r"C:\Users\me\AppData\Local\agy\bin\agy.exe",
+            "gemini-4-neon",
+            "Research YouTube video",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        assert!(agy_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy_args.windows(2).any(|w| w == ["--mode", "plan"]));
+
+        allow_external_research_tools(SubscriptionCliKind::Gemini, "agy.exe", &mut agy_args);
+        assert!(!agy_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy_args.windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 }

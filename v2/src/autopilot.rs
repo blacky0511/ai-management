@@ -24,7 +24,9 @@ use crate::core::{append_event, hash_text, EmployeeRecord, Ledger, RunRecord, Ta
 use crate::council::{run_dynamic_live_council, CouncilDecision};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
-use crate::providers::cli_agents::READ_ONLY_REPO_DIR_METADATA_KEY;
+use crate::providers::cli_agents::{
+    ALLOW_EXTERNAL_TOOLS_METADATA_KEY, READ_ONLY_REPO_DIR_METADATA_KEY,
+};
 use crate::providers::{
     redact_secrets_preserving_newlines, resolve_provider_with_effort, strip_leaked_tool_markup,
     ExecutionMode, ModelRequest, ModelResponseStatus,
@@ -364,11 +366,12 @@ impl AutopilotSteps for LiveSteps {
         user_parts.push(format!("[대표님 요청 내용]\n{clean_desc}"));
         let user_prompt = user_parts.join("\n\n");
 
-        let timeout_seconds = std::env::var("V2_COUNCIL_TIMEOUT_SECONDS")
+        let timeout_seconds = std::env::var("V2_ELVIN_CONSULT_TIMEOUT_SECONDS")
+            .or_else(|_| std::env::var("V2_COUNCIL_TIMEOUT_SECONDS"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 60)
-            .unwrap_or(300);
+            .unwrap_or(600);
 
         let req = ModelRequest {
             provider_id: elvin_emp.default_provider.clone(),
@@ -382,6 +385,7 @@ impl AutopilotSteps for LiveSteps {
                 "actor": "elvin",
                 "channel": "consult_report",
                 READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
                 "reasoning_effort": elvin_emp.default_reasoning_effort,
             }),
         };
@@ -486,7 +490,7 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 30)
-            .unwrap_or(120);
+            .unwrap_or(300);
 
         let req = ModelRequest {
             provider_id: elvin_emp.default_provider.clone(),
@@ -500,6 +504,7 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
                 "actor": "elvin",
                 "channel": "solo_briefing",
                 READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
                 "reasoning_effort": elvin_emp.default_reasoning_effort,
             }),
         };
