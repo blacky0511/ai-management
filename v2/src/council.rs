@@ -437,7 +437,12 @@ fn build_lightweight_repo_snapshot(ledger: &Ledger, task_id: &str) -> Option<Str
     }
     if let Ok(Some(ws)) = ledger.get_project_worker_settings(&project.id) {
         if !ws.allowed_paths.is_empty() {
-            parts.push(format!("allowed paths: {}", ws.allowed_paths.join(", ")));
+            let scope_desc = if ws.allowed_paths.iter().any(|p| p == "*") {
+                "entire repository (except .env, secret/key files, and .git)".to_string()
+            } else {
+                ws.allowed_paths.join(", ")
+            };
+            parts.push(format!("allowed paths: {scope_desc}"));
         }
         if !ws.verification_commands.is_empty() {
             let cmds: Vec<String> = ws

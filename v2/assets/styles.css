@@ -4849,6 +4849,7 @@ textarea:focus-visible {
 }
 
 .btn-danger {
+  color: #fff;
   background: #9d3431;
   border-color: #7d2927;
 }

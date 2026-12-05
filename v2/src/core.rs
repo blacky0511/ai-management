@@ -126,10 +126,53 @@ fn normalize_guide_text(raw: &str, max_chars: usize) -> CoreResult<(String, usiz
     Ok((text, chars))
 }
 
+/// True when a repository-relative path points at a secret/credential file or git internals
+/// that workers must never modify even when whole-repository (`*`) access is granted.
+pub fn is_protected_secret_path(path: &str) -> bool {
+    let normalized = path.trim().replace('\\', "/");
+    for seg in normalized.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if lower == ".git" {
+            return true;
+        }
+        if lower == ".env"
+            || (lower.starts_with(".env.")
+                && !matches!(
+                    lower.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template"
+                ))
+        {
+            return true;
+        }
+    }
+    let file_name = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "credentials.json"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+    ) || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".jks")
+}
+
 /// Normalises one allowed path: forward slashes, no leading `./` or `/`, no trailing `/`.
+/// Accepts `*` or `.` as the whole-repository wildcard (normalized to `*`).
 /// Rejects empty, absolute and parent-escaping paths.
 pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
     let unified = raw.trim().replace('\\', "/");
+    if matches!(unified.as_str(), "*" | "." | "./") {
+        return Ok("*".to_string());
+    }
     let trimmed = unified
         .trim_start_matches("./")
         .trim_end_matches('/')
@@ -150,12 +193,21 @@ pub fn normalize_allowed_path(raw: &str) -> CoreResult<String> {
 
 /// True when the repository path is one of the allowed files or lies under an allowed
 /// directory. Matching is case-sensitive, like git paths.
+/// Wildcard `*` allows all normal repository files while still blocking secret/key files
+/// and `.git` internals.
 pub fn path_is_allowed(path: &str, allowed_paths: &[String]) -> bool {
+    if path.is_empty() || path.split('/').any(|part| part == "..") {
+        return false;
+    }
     allowed_paths.iter().any(|allowed| {
-        path == allowed
-            || path
-                .strip_prefix(allowed.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
+        if allowed == "*" {
+            !is_protected_secret_path(path)
+        } else {
+            path == allowed
+                || path
+                    .strip_prefix(allowed.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
     })
 }
 
@@ -5139,5 +5191,28 @@ mod tests {
             .prohibited_scope
             .iter()
             .any(|p| p.contains("기존 로그인 API는 건드리지 않는다")));
+    }
+
+    #[test]
+    fn wildcard_allowed_path_permits_normal_files_and_blocks_secrets() {
+        assert_eq!(normalize_allowed_path("*").unwrap(), "*");
+        assert_eq!(normalize_allowed_path(".").unwrap(), "*");
+        assert_eq!(normalize_allowed_path("./").unwrap(), "*");
+
+        let all = vec!["*".to_string()];
+        assert!(path_is_allowed("src/app/page.tsx", &all));
+        assert!(path_is_allowed("prisma/schema.prisma", &all));
+        assert!(path_is_allowed("scripts/verify-multitenant.mjs", &all));
+        assert!(path_is_allowed(".env.example", &all));
+        assert!(path_is_allowed("config/.env.template", &all));
+
+        assert!(!path_is_allowed(".env", &all));
+        assert!(!path_is_allowed(".env.local", &all));
+        assert!(!path_is_allowed("deploy/.env.production", &all));
+        assert!(!path_is_allowed("certs/server.key", &all));
+        assert!(!path_is_allowed("tls/private.pem", &all));
+        assert!(!path_is_allowed("secrets/credentials.json", &all));
+        assert!(!path_is_allowed(".git/config", &all));
+        assert!(!path_is_allowed("../outside.txt", &all));
     }
 }

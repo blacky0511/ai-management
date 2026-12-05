@@ -408,6 +408,8 @@ pub fn build_worker_prompts_with_design(
         .unwrap_or_default();
     let allowed = if context.allowed_paths.is_empty() {
         format!("{DEFAULT_WORKER_ALLOWED_PATH}/**")
+    } else if context.allowed_paths.iter().any(|path| path == "*") {
+        "entire repository (except secret/credential files such as .env, *.pem, *.key, credentials.json, and .git)".to_string()
     } else {
         context
             .allowed_paths

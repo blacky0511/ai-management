@@ -2297,6 +2297,8 @@
     panelHidden: localStorage.getItem("v2_stage_panel_hidden") === "1", // 상태창을 접어 두었는지
     demo: new URLSearchParams(location.search).has("demo"),
     demoJobs: [],
+    ackPending: new Map(), // taskId -> { acked: boolean, seq: number }
+    ackSeq: 0,
     progressTrack: new Map(), // jobId -> { maxPct, stageKey, stageAt }
     nextProgressAt: 0,
     followId: "",
@@ -2550,11 +2552,23 @@
       localStorage.setItem(ST_ACK_KEY, JSON.stringify(Array.from(st.acked).slice(-500)));
     } catch (_) {}
     if (changedTaskId && !st.demo) {
-      api("/api/v1/ui/acked-tasks", {
+      const ackedBool = Boolean(isAcked);
+      const seq = (st.ackSeq || 0) + 1;
+      st.ackSeq = seq;
+      if (st.ackPending) st.ackPending.set(changedTaskId, { acked: ackedBool, seq });
+      return api("/api/v1/ui/acked-tasks", {
         method: "POST",
-        body: JSON.stringify({ task_id: changedTaskId, acked: Boolean(isAcked) }),
-      }).catch(() => {});
+        body: JSON.stringify({ task_id: changedTaskId, acked: ackedBool }),
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (st.ackPending) {
+            const cur = st.ackPending.get(changedTaskId);
+            if (cur && cur.seq === seq) st.ackPending.delete(changedTaskId);
+          }
+        });
     }
+    return Promise.resolve();
   }
 
   function stIsPreDeploy(j) {
@@ -2877,9 +2891,16 @@
           } catch (_) {}
         }
       }
-      st.acked = new Set(serverIds);
+      const nextAcked = new Set(serverIds);
+      if (st.ackPending && st.ackPending.size) {
+        st.ackPending.forEach((entry, tid) => {
+          if (entry && entry.acked) nextAcked.add(tid);
+          else nextAcked.delete(tid);
+        });
+      }
+      st.acked = nextAcked;
       try {
-        localStorage.setItem(ST_ACK_KEY, JSON.stringify(serverIds.slice(-500)));
+        localStorage.setItem(ST_ACK_KEY, JSON.stringify(Array.from(nextAcked).slice(-500)));
       } catch (_) {}
     }
     renderAlerts(dash.blocked_runs || []);
@@ -7641,10 +7662,12 @@
           body: JSON.stringify({ reason: "대표님이 작업을 취소했습니다." }),
         });
         st.acked.add(j.id);
-        stSaveAcked(j.id, true);
+        await stSaveAcked(j.id, true);
         showToast("작업을 취소했습니다. (원본 코드 변경 없음)");
       } else if (act === "resend") {
         await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
+        st.tab = "given";
+        st.tabTouched = true;
         showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
       } else {
         // 같은 일은 한 번만 작업할 수 있어서, 같은 내용으로 새 일을 만들어 맡긴다.
@@ -7657,7 +7680,9 @@
           }),
         });
         st.acked.add(j.id);
-        stSaveAcked(j.id, true);
+        await stSaveAcked(j.id, true);
+        st.tab = "given";
+        st.tabTouched = true;
         showToast(`${stName(ST_CHIEF)}에게 새로 맡겼습니다.`);
       }
       stCloseModal();
@@ -7841,7 +7866,7 @@
         st.chiefJustSent = true;
         st.lastAutoClarify = null;
       }
-      if (fromJob && fromJob.status === "done") {
+      if (fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")) {
         st.acked.add(fromJob.id);
         stSaveAcked(fromJob.id, true);
       }
