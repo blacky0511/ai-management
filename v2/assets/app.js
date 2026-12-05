@@ -2268,6 +2268,7 @@
     tabTouched: false,
     openJobId: "",
     openEmpId: "",
+    descExpanded: new Set(),
     pendingSends: [],
     realJobs: [],
     jobs: [],
@@ -5180,7 +5181,20 @@
   }
 
   // 지시문에서 첨부 줄을 골라내 글과 첨부를 따로 보여 준다: 그림은 그림으로, 그 밖의 파일은 누르는 이름표로.
-  function stDescHtml(desc) {
+  function stDescSummaryText(raw) {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    const nonEmpty = clean
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !/^\[.+\]$/.test(l));
+    const joined = nonEmpty.slice(0, 3).join("\n");
+    if (joined.length <= 210 && nonEmpty.length <= 3) return joined;
+    return joined.slice(0, 200).trimEnd() + "…";
+  }
+
+  function stDescHtml(desc, opt) {
+    const o = opt || {};
     const atts = [];
     const lines = [];
     String(desc || "").split("\n").forEach((line) => {
@@ -5191,8 +5205,46 @@
     const text = lines.join("\n").trim();
     const pics = atts.filter((a) => ST_ATT_IMG.test(a.name));
     const docs = atts.filter((a) => !ST_ATT_IMG.test(a.name));
+
+    let textHtml = "";
+    if (text) {
+      const splitIdx = text.indexOf("\n[대표님 원문]");
+      const hasOriginalSplit = splitIdx > 0;
+      const lineCount = text.split("\n").length;
+      const isLong = o.collapsible && (hasOriginalSplit || text.length > 230 || lineCount > 5);
+      if (isLong) {
+        const key = String(o.jobId || "desc");
+        const expanded = st.descExpanded && st.descExpanded.has(key);
+        const summaryPart = hasOriginalSplit
+          ? text.slice(0, splitIdx).trim()
+          : stDescSummaryText(text);
+        const origPart = hasOriginalSplit ? text.slice(splitIdx).trim() : text;
+        const chevDown = `<svg class="st-more-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5.8 8 10.3l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        const label = expanded
+          ? (hasOriginalSplit ? "원문 접기" : "전문 접기")
+          : (hasOriginalSplit ? "대표님 원문 더보기" : "지시 내용 더보기");
+        textHtml = `
+          <div class="st-desc-wrap${expanded ? " is-open" : ""}">
+            <div class="st-desc-summary">
+              <div class="st-desc-summary-head">핵심 요약</div>
+              <div class="st-text">${stRich(summaryPart)}</div>
+            </div>
+            ${
+              expanded
+                ? `<div class="st-desc-full"><div class="st-text">${stRich(origPart)}</div></div>`
+                : ""
+            }
+            <button type="button" class="st-more-btn" data-st="desc-toggle" data-desc-key="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">
+              <span>${label}</span>${chevDown}
+            </button>
+          </div>`;
+      } else {
+        textHtml = `<div class="st-text">${stRich(text)}</div>`;
+      }
+    }
+
     return (
-      (text ? `<div class="st-text">${stRich(text)}</div>` : "") +
+      textHtml +
       (pics.length ? `<div class="st-pics">${pics.map((a) => `<a class="st-fig" href="${esc(a.url)}" target="_blank" rel="noopener" data-att="1" title="${esc(a.name)} — 눌러서 크게 보기"><img data-att-src="${esc(a.url)}" alt="${esc(a.name)}"></a>`).join("")}</div>` : "") +
       (docs.length ? `<div class="st-docs">${docs.map((a) => `<a class="st-att" href="${esc(a.url)}" target="_blank" rel="noopener" data-att="1"><i class="st-att-doc" aria-hidden="true"></i><span class="st-att-name">${esc(a.name)}</span></a>`).join("")}</div>` : "")
     );
@@ -6205,7 +6257,7 @@
         ${closeBtn}
       </header>
       <div class="st-modal-body">
-        ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
+        ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
         ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
         ${sec(3, "귀환 보고", "핵심 요약", did)}
         ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
@@ -7380,6 +7432,14 @@
       stRenderPanel(true);
     } else if (act === "open") {
       stOpenJob(t.dataset.job);
+    } else if (act === "desc-toggle") {
+      const key = t.dataset.descKey || "";
+      if (key) {
+        if (st.descExpanded.has(key)) st.descExpanded.delete(key);
+        else st.descExpanded.add(key);
+        st.modalSig = "";
+        stSyncModal();
+      }
     } else if (act === "back") {
       stCloseModal();
     } else if (act === "ai-pop-close") {

@@ -2119,6 +2119,15 @@ a.st-fig { cursor: zoom-in; }
 }
 .st-box > h3 > small { margin-left: auto; font-size: 0.8em; font-weight: 400; color: var(--ink-muted); }
 .st-box .st-text { font-size: 1.05rem; line-height: 1.75; }
+.st-desc-wrap { display: flex; flex-direction: column; gap: 0.65rem; }
+.st-desc-summary { padding: 0.7rem 0.9rem; background: rgba(90, 62, 40, 0.06); border: 1px solid rgba(90, 62, 40, 0.16); border-radius: 10px; }
+.st-desc-summary-head { font-size: 0.78rem; font-weight: 700; color: var(--leather); margin-bottom: 0.3rem; letter-spacing: -0.01em; }
+.st-desc-full { padding: 0.75rem 0.9rem; background: rgba(255, 252, 245, 0.75); border: 1px dashed rgba(90, 62, 40, 0.24); border-radius: 10px; max-height: 46vh; overflow-y: auto; }
+.st-more-btn { width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; padding: 0.68rem 1rem; border: 1px solid rgba(90, 62, 40, 0.32); border-radius: 9px; background: #fffdf8; color: var(--ink); font-family: inherit; font-size: 0.92rem; font-weight: 700; cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease; }
+.st-more-btn:hover { background: #f6efe0; border-color: rgba(90, 62, 40, 0.5); }
+.st-more-btn:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.st-more-chev { width: 15px; height: 15px; transition: transform 0.18s ease; }
+.st-desc-wrap.is-open .st-more-chev { transform: rotate(180deg); }
 .st-box .st-form { margin-top: 0; }
 .st-box .st-lead + .st-progress { margin-top: 0.6rem; }
 .st-box #stModalExtra > :first-child { margin-top: 0.7rem; }
