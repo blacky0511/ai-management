@@ -78,9 +78,12 @@ if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMM
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
   $env:V2_OMP_ROUTING = "openai-codex,inferhub"
 }
-# Give coding workers 30 minutes (1800s) by default for larger multi-file tasks unless overridden.
+# Give coding workers 30 minutes (1800s) and council (Opus 5.5 / Gemini 4 Carbon) 5 minutes (300s) by default.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
   $env:V2_WORKER_TIMEOUT_SECONDS = "1800"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_COUNCIL_TIMEOUT_SECONDS)) {
+  $env:V2_COUNCIL_TIMEOUT_SECONDS = "300"
 }
 
 # Ensure subscription CLI directories are always on PATH even under Task Scheduler

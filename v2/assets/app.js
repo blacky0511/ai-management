@@ -6321,9 +6321,10 @@
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
       <div id="stModalExtra">${j.demo ? "" : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     m.innerHTML = `
-      <header class="st-modal-head">
+      <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
         <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
           <p>${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일</p></div>
+        ${emp ? stAiForm(emp) : ""}
         ${closeBtn}
       </header>
       <div class="st-modal-body">
@@ -7540,7 +7541,8 @@
       stSaveAcked(id, nextAcked);
       if (nextAcked) stFireFlare("gold");
       renderAlerts(state.lastBlockedRuns || []);
-      stCloseModal();
+      const left = nextAcked ? stAdvanceOrCloseApproval(id) : (stCloseModal(), 0);
+      if (nextAcked && left > 0) showToast(`확인 완료 · 다음 확인 대기 건 (남은 ${left}건)`);
       stRefresh();
       stRenderPanel(true);
     } else if (act === "actor") {
@@ -7635,9 +7637,22 @@
     if (tab) stSelectCouncilTab(tab, false);
   });
 
+  function stAdvanceOrCloseApproval(prevJobId) {
+    const remaining = stRowsFor("approval").filter((x) => x.id !== prevJobId);
+    if (remaining.length) {
+      st.tab = "approval";
+      st.tabTouched = true;
+      stOpenJob(remaining[0].id);
+      return remaining.length;
+    }
+    stCloseModal();
+    return 0;
+  }
+
   async function stAutoAction(act, btn) {
     const j = st.jobs.find((x) => x.id === btn.dataset.job);
     if (!j || btn.disabled) return;
+    const wasApproval = stBucket(j) === "approval";
     btn.disabled = true;
     try {
       if (act === "merge-retry") {
@@ -7724,8 +7739,9 @@
         st.tabTouched = true;
         showToast(`${stName(ST_CHIEF)}에게 새로 맡겼습니다.`);
       }
-      stCloseModal();
       await stLoad();
+      const left = wasApproval ? stAdvanceOrCloseApproval(j.id) : (stCloseModal(), 0);
+      if (wasApproval && left > 0) showToast(`다음 확인 대기 건을 열었습니다 (남은 ${left}건)`);
       stRefresh();
       stRenderPanel(true);
     } catch (err) {
@@ -7903,14 +7919,19 @@
         st.chiefJustSent = true;
         st.lastAutoClarify = null;
       }
-      if (fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")) {
+      const fromWasApproval = Boolean(
+        fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")
+      );
+      if (fromWasApproval) {
         st.acked.add(fromJob.id);
         stSaveAcked(fromJob.id, true);
       }
-      st.tab = "given";
-      st.tabTouched = true;
       st.sending = false;
-      stCloseModal();
+      const leftApproval = fromWasApproval ? stAdvanceOrCloseApproval(fromJob.id) : (stCloseModal(), 0);
+      if (!leftApproval) {
+        st.tab = "given";
+        st.tabTouched = true;
+      }
       stRefresh();
       stRenderPanel(true);
 
@@ -7950,7 +7971,11 @@
         });
         stRefresh();
         stRenderPanel(true);
-        showToast("엘빈에게 넘겼습니다. '맡긴 일'에서 진행 상황을 바로 보실 수 있고, 다음 지시도 바로 보내셔도 됩니다.");
+        showToast(
+          leftApproval > 0
+            ? `엘빈에게 넘겼습니다 · 다음 확인 대기 건 (남은 ${leftApproval}건)`
+            : "엘빈에게 넘겼습니다. '맡긴 일'에서 진행 상황을 바로 보실 수 있고, 다음 지시도 바로 보내셔도 됩니다."
+        );
         const attBlock = saved.length
           ? [`[첨부 ${saved.length}개]`]
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
