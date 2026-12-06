@@ -2685,6 +2685,21 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .st-quick-chip.is-picked { background: var(--scout-green); color: #fff; border-color: var(--scout-green); }
 .st-quick-chip:hover .st-chip-key,
 .st-quick-chip.is-picked .st-chip-key { background: rgba(255, 255, 255, 0.24); color: #fff; }
+.st-quick-chip-study {
+  color: #6b470c;
+  background: rgba(194, 150, 66, 0.14);
+  border-color: rgba(173, 126, 38, 0.55);
+}
+.st-quick-chip-study .st-chip-key {
+  color: #6b470c;
+  background: rgba(173, 126, 38, 0.2);
+}
+.st-quick-chip-study:hover,
+.st-quick-chip-study.is-picked {
+  background: #8a5d12;
+  color: #fff;
+  border-color: #8a5d12;
+}
 
 /* 엘빈 직접 하기 체크박스 */
 .st-direct-check {

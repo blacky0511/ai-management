@@ -1764,6 +1764,13 @@ impl Ledger {
         };
 
         let mut planned_items = parsed_plan.tasks;
+        if cleaned.contains("[코드 수정 없이 공부 전용]") {
+            for item in &mut planned_items {
+                if item.kind == "work" {
+                    item.kind = "consult".to_string();
+                }
+            }
+        }
         // Safety fallback: if LLM returned clarify/empty even though a project was selected,
         // literally named verbatim, or the request is a general consult/planning question,
         // recover cleanly without blocking the CEO.
@@ -4594,6 +4601,9 @@ fn looks_like_consult_request(text: &str) -> bool {
     if t.is_empty() {
         return false;
     }
+    if t.contains("[코드 수정 없이 공부 전용]") || t.contains("코드 수정 없이") {
+        return true;
+    }
     let has_edit_verb = [
         "고쳐",
         "수정해",
@@ -5408,6 +5418,9 @@ mod tests {
 
         assert!(looks_like_consult_request(
             "쿠팡트래픽 테스트 시작해야하는데 뭐부터 해야할지 체크리스트 알려줘"
+        ));
+        assert!(looks_like_consult_request(
+            "[코드 수정 없이 공부 전용] 방금 작업의 중간 흐름을 12살한테 설명하듯 알려줘"
         ));
         assert!(!looks_like_consult_request("해비실 로그인 버그 고쳐줘"));
         let fb = fallback_auto_dispatch_plan("계획 뭐부터 짜야 해?", &projects);

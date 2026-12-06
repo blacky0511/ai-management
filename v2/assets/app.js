@@ -5844,7 +5844,11 @@
       chips = [
         ["이어서 다음 작업", "완료된 결과에서 이어서 다음 작업도 진행해 줘: "],
         ["불편한 점 수정 요청", "확인해 보니 아래 부분이 아쉬워. 이렇게 고쳐 줘: "],
-        ["핵심만 3줄 다시 요약", "이번에 바뀐 핵심 내용과 내가 직접 확인할 점만 3줄로 다시 정리해 줘."],
+        [
+          "원리 3분 공부하기",
+          ST_STUDY_CHIP_PROMPT,
+          "study",
+        ],
       ];
     } else if (j.stuck || j.autoStop) {
       tag = "막힘 · 대표님 판단 필요";
@@ -5919,7 +5923,7 @@
     }
 
     const chipHtml = chips.length
-      ? `<div class="st-quick-row">${chips.slice(0, 3).map(([label, fill], idx) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(label)}</span></button>`).join("")}</div>`
+      ? `<div class="st-quick-row">${chips.slice(0, 4).map(([label, fill, kind], idx) => `<button type="button" class="st-quick-chip${kind === "study" ? " st-quick-chip-study" : ""}" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(label)}</span></button>`).join("")}</div>`
       : "";
 
     return `<div class="st-elvin-brief st-elvin-${tone}">
@@ -6305,6 +6309,10 @@
     }
   }
 
+  const ST_STUDY_CHIP_LABEL = "원리 3분 공부하기";
+  const ST_STUDY_CHIP_PROMPT =
+    "[코드 수정 없이 공부 전용] 방금 작업의 ① 데이터·코드 중간 흐름(어디서 들어와 어디서 바뀌었는지)을 12살한테 설명하듯 단계별로 보여주고, ② 비개발자 대표로서 꼭 알아야 할 핵심 개발 개념 1개만 뽑아 설명한 뒤, ③ 내가 진짜 이해했는지 30초 확인 질문 1개만 내줘.";
+
   // 보고서 본문에서 [[V2_NEXT_CHOICES:...]] 태그를 분리하고, 구버전 보고서는 본문의 선택지/행동 항목을 자동 추출한다.
   function stParseConsultReportAndChoices(raw) {
     let text = String(raw || "").replace(/\r\n/g, "\n");
@@ -6390,18 +6398,22 @@
       choices = [
         ["추천안대로 진행해 줘", "방금 제안해 준 추천 방향 그대로 진행해 줘."],
         ["다른 대안도 비교해 줘", "다른 대안 2가지를 장단점 표로 비교해서 보여 줘."],
-        ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
       ];
     }
-    return { markdown: text, choices };
+    // Always append "원리 3분 공부하기" as the final numbered slot on consult reports (max 4 chips total).
+    const trimmedChoices = choices
+      .filter(([lbl]) => !String(lbl || "").includes("원리 3분 공부"))
+      .slice(0, 3);
+    trimmedChoices.push([ST_STUDY_CHIP_LABEL, ST_STUDY_CHIP_PROMPT, "study"]);
+    return { markdown: text, choices: trimmedChoices };
   }
 
   function stRenderConsultChipsHtml(choices) {
     return (choices || [])
       .slice(0, 4)
       .map(
-        ([lbl, fill], idx) =>
-          `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lbl)}</span></button>`
+        ([lbl, fill, kind], idx) =>
+          `<button type="button" class="st-quick-chip${kind === "study" ? " st-quick-chip-study" : ""}" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lbl)}</span></button>`
       )
       .join("");
   }
