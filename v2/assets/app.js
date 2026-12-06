@@ -5826,16 +5826,12 @@
     } else if (j.consultCompleted) {
       tag = "기획 · 보고 완료";
       tone = "ok";
-      ask = "원탁 회의가 요청하신 기획·체크리스트·질문 내용을 정리해 올렸습니다. 파일은 수정하지 않았으니 내용을 보시고 다음 방향을 알려 주세요.";
+      ask = "엘빈이 요청하신 내용을 확인해 정리했습니다. 파일은 수정하지 않았으니 아래 추천 선택지(숫자 1·2·3)나 의견 칸으로 다음 방향을 알려 주세요.";
       options = [
-        "이 계획대로 실제 코드 작업을 시작하려면 5번 칸에 <b>\"1단계부터 진행해 줘\"</b>처럼 적어 보내 주세요.",
+        "아래 추천 선택지(키보드 숫자 <b>1·2·3</b> 또는 클릭)를 고르거나 직접 의견을 적어 보내 주세요.",
         "내용 확인만 끝나면 아래 <b>[확인 완료]</b>를 눌러 확인 대기에서 내려 주세요.",
       ];
-      chips = [
-        ["이 계획 1단계 바로 진행해 줘", "방금 정리해 준 계획의 1단계부터 실제 코드 구현을 진행해 줘."],
-        ["계획 전체 구현해 줘", "방금 정리해 준 계획 전체를 실제 코드로 구현해 줘."],
-        ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
-      ];
+      chips = stParseConsultReportAndChoices(j.consultReport || "").choices;
     } else if ((j.merge && j.merge.status === "merged") || j.runState === "merged" || j.status === "done") {
       tag = "완료 보고 · 확인 대기";
       tone = "ok";
@@ -5923,7 +5919,7 @@
     }
 
     const chipHtml = chips.length
-      ? `<div class="st-quick-row">${chips.slice(0, 3).map(([label, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(label)}</button>`).join("")}</div>`
+      ? `<div class="st-quick-row">${chips.slice(0, 3).map(([label, fill], idx) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(label)}</span></button>`).join("")}</div>`
       : "";
 
     return `<div class="st-elvin-brief st-elvin-${tone}">
@@ -6309,16 +6305,154 @@
     }
   }
 
+  // 보고서 본문에서 [[V2_NEXT_CHOICES:...]] 태그를 분리하고, 구버전 보고서는 본문의 선택지/행동 항목을 자동 추출한다.
+  function stParseConsultReportAndChoices(raw) {
+    let text = String(raw || "").replace(/\r\n/g, "\n");
+    let choices = [];
+    const tagRe = /\[\[V2_NEXT_CHOICES:(\[[\s\S]*?\])\]\]/g;
+    text = text.replace(tagRe, (_, jsonStr) => {
+      try {
+        const arr = JSON.parse(jsonStr);
+        if (Array.isArray(arr)) {
+          choices = arr
+            .filter((item) => item && typeof item.label === "string" && typeof item.prompt === "string")
+            .map((item) => [item.label.trim().slice(0, 44), item.prompt.trim()])
+            .filter(([l, p]) => l && p)
+            .slice(0, 4);
+        }
+      } catch (_) {}
+      return "";
+    }).trim();
+
+    if (!choices.length && text) {
+      // Fallback for existing reports: extract real choices from the action/choice section at the bottom.
+      const lines = text.split("\n");
+      let startIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (/^(#{1,4}\s+)?.*(지금 바로 하실 일|5초 선택표|선택표|어떻게 할까요|다음 할 일|결정해 주세요)/.test(lines[i].trim())) {
+          startIdx = i;
+          break;
+        }
+      }
+      const tail = startIdx >= 0 ? lines.slice(startIdx) : lines.slice(-24);
+      const seen = new Set();
+      const pushChoice = (label, prompt) => {
+        const cleanLabel = String(label || "")
+          .replace(/\[([^\]]+)\]\((?:file|https?):\/\/[^)]+\)/g, "$1")
+          .replace(/[`*_~]/g, "")
+          .replace(/^\d+[.)]\s*/, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!cleanLabel || cleanLabel.length < 2 || seen.has(cleanLabel)) return;
+        seen.add(cleanLabel);
+        const shortLabel = cleanLabel.length > 34 ? `${cleanLabel.slice(0, 33)}…` : cleanLabel;
+        const cleanPrompt = String(prompt || "")
+          .replace(/\[([^\]]+)\]\((?:file|https?):\/\/[^)]+\)/g, "$1")
+          .replace(/[`*_~]/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        choices.push([shortLabel, cleanPrompt || `${cleanLabel} 방향으로 진행해 줘.`]);
+      };
+
+      for (const ln of tail) {
+        const t = ln.trim();
+        // Bullet with bold choice: - **그대로 두기 (추천)**: 설명...
+        const bm = t.match(/^[-*•]\s+\*\*([^*]{2,48})\*\*\s*[:：\-—]?\s*(.*)$/);
+        if (bm) {
+          const head = bm[1].trim();
+          const rest = (bm[2] || "").trim();
+          const prompt = /그대로|유지|보류|취소|안\s*해도|승인하지/.test(head)
+            ? `${head}로 할게. 추가 작업 없이 이대로 마무리해 줘.`
+            : rest
+              ? `${head}로 진행해 줘. (${rest.slice(0, 120)})`
+              : `${head}로 진행해 줘.`;
+          pushChoice(head, prompt);
+          if (choices.length >= 3) break;
+          continue;
+        }
+        // Table option row: | **1번 (추천)** | 내용 | ...
+        if (t.startsWith("|") && !/^\|\s*[-:]+/.test(t) && !/선택지\s*\|/.test(t)) {
+          const cols = t.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+          if (cols.length >= 2 && /(\d+번|[A-C]안|추천)/.test(cols[0])) {
+            const head = cols[0].replace(/[`*]/g, "").trim();
+            const desc = cols[1].replace(/[`*]/g, "").replace(/<br\s*\/?>/gi, " ").trim();
+            pushChoice(head, `${head}으로 진행해 줘. (${desc.slice(0, 120)})`);
+            if (choices.length >= 3) break;
+          }
+        }
+      }
+      if (choices.length > 0 && choices.length < 3) {
+        pushChoice("좀 더 쉽게 설명해 줘", "방금 보고 내용 중 헷갈리는 부분을 비개발자 눈높이로 더 쉽게 설명해 줘.");
+      }
+    }
+
+    if (!choices.length) {
+      choices = [
+        ["추천안대로 진행해 줘", "방금 제안해 준 추천 방향 그대로 진행해 줘."],
+        ["다른 대안도 비교해 줘", "다른 대안 2가지를 장단점 표로 비교해서 보여 줘."],
+        ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
+      ];
+    }
+    return { markdown: text, choices };
+  }
+
+  function stRenderConsultChipsHtml(choices) {
+    return (choices || [])
+      .slice(0, 4)
+      .map(
+        ([lbl, fill], idx) =>
+          `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lbl)}</span></button>`
+      )
+      .join("");
+  }
+
+  function stFormatFileLinkBadge(label, rawUrl) {
+    const rawHref = String(rawUrl || "").trim();
+    const hashIdx = rawHref.indexOf("#");
+    const basePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+    const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : "";
+    let cleanPath = basePart.replace(/^file:\/\/\/?/i, "");
+    try {
+      cleanPath = decodeURIComponent(cleanPath);
+    } catch (_) {}
+    if (/^\/[A-Za-z]:\//.test(cleanPath)) cleanPath = cleanPath.slice(1);
+    const fullCopyPath = anchor ? `${cleanPath}#${anchor}` : cleanPath;
+    const baseName = cleanPath.split(/[\\/]/).pop() || cleanPath;
+    let display = String(label || "").trim() || baseName;
+    if (anchor && !display.includes(anchor) && /^L\d+/.test(anchor)) {
+      display = `${display}:${anchor}`;
+    }
+    return `<button type="button" class="st-md-file" data-st="copy-path" data-path="${esc(fullCopyPath)}" title="${esc(fullCopyPath)} (클릭하여 경로 복사)">${esc(display)}</button>`;
+  }
+
   // 대표님용 마크다운 보고서 렌더러 (XSS-safe: 먼저 esc 후 제한된 마크다운 문법만 변환)
   function stMdInline(line) {
-    let s = esc(line);
-    s = s.replace(/`([^`]+)`/g, '<code class="st-md-ic">$1</code>');
+    const tokens = [];
+    const stash = (html) => {
+      const id = `\u0000MDTOK${tokens.length}\u0000`;
+      tokens.push(html);
+      return id;
+    };
+    let raw = String(line || "");
+    // 1) Markdown links: [label](file:///...) -> clean file badge, [label](https://...) -> safe external link
+    raw = raw.replace(/\[([^\]]+)\]\(((?:file|https?):\/\/[^)\s]+)\)/g, (_, label, url) => {
+      if (/^file:\/\//i.test(url)) {
+        return stash(stFormatFileLinkBadge(label, url));
+      }
+      return stash(
+        `<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`
+      );
+    });
+    // 2) Inline code `...`
+    raw = raw.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="st-md-ic">${esc(code)}</code>`));
+    let s = esc(raw);
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\u0000MDTOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
     return s;
   }
 
   function stMarkdownHtml(raw) {
-    const src = String(raw || "").replace(/\r\n/g, "\n").trim();
+    const src = stParseConsultReportAndChoices(raw).markdown;
     if (!src) return `<p class="st-hint">보고 내용이 비어 있습니다.</p>`;
     const lines = src.split("\n");
     const out = [];
@@ -6535,30 +6669,27 @@
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
       <div id="stModalExtra">${j.demo ? "" : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     const isConsultCard = Boolean(j.consultCompleted && !j.runId);
-    const consultQuickChips = [
-      ["이 계획 1단계 바로 진행해 줘", "방금 정리해 준 계획의 1단계부터 실제 코드 구현을 진행해 줘."],
-      ["계획 전체 구현해 줘", "방금 정리해 준 계획 전체를 실제 코드로 구현해 줘."],
-      ["좀 더 쉽게 설명해 줘", "방금 보고 내용을 비개발자 눈높이로 더 쉽게 풀어서 다시 설명해 줘."],
-    ]
-      .map(([lbl, fill]) => `<button type="button" class="st-quick-chip" data-st="quick-opinion" data-fill="${esc(fill)}">${esc(lbl)}</button>`)
-      .join("");
+    const parsedConsult = isConsultCard
+      ? stParseConsultReportAndChoices(j.consultReport || "")
+      : { markdown: "", choices: [] };
+    const consultQuickChips = stRenderConsultChipsHtml(parsedConsult.choices);
     const modalBodyHtml = isConsultCard
       ? `
         ${sec(
           1,
           `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
           "읽기 전용 확인 · 파일 수정 없음",
-          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(j.consultReport || "보고 내용을 불러오는 중입니다...")}</div>`
+          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...")}</div>`
         )}
         ${sec(
           2,
           "이어서 말하기 · 바로 실행",
-          "Enter 전송 · Shift+Enter 줄바꿈",
-          `<div class="st-quick-chips st-consult-chips">${consultQuickChips}</div>${stOpinionForm({
+          "숫자 1·2·3 빠른 입력 · Enter 전송 · Shift+Enter 줄바꿈",
+          `<div id="stModalConsultChips" class="st-quick-chips st-consult-chips">${consultQuickChips}</div>${stOpinionForm({
             projectId: j.projectId,
             pickProject: false,
             label: "이어서 말하기",
-            placeholder: "더 궁금한 점을 물어보시거나, \"이대로 1단계 진행해 줘\"라고 적고 Enter를 누르세요.",
+            placeholder: "숫자 1·2·3을 눌러 선택지를 채우거나, 이어서 물어볼 내용을 적고 Enter를 누르세요.",
             submit: `${stName(ST_CHIEF)}에게 보내기`,
           })}`
         )}
@@ -6706,7 +6837,10 @@
         const legacyMd = stBuildLegacyConsultMd(x.fin);
         if (legacyMd) {
           j.consultReport = legacyMd;
-          consultBody.innerHTML = stMarkdownHtml(legacyMd);
+          const parsedLegacy = stParseConsultReportAndChoices(legacyMd);
+          consultBody.innerHTML = stMarkdownHtml(parsedLegacy.markdown);
+          const chipHost = document.getElementById("stModalConsultChips");
+          if (chipHost) chipHost.innerHTML = stRenderConsultChipsHtml(parsedLegacy.choices);
         }
       }
     }
@@ -7842,6 +7976,19 @@
       stRenderAttach();
     } else if (act === "council-tab") {
       stSelectCouncilTab(t, false);
+    } else if (act === "copy-path") {
+      const fullPath = t.dataset.path || "";
+      if (fullPath) {
+        const label = fullPath.split(/[\\/]/).pop() || fullPath;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(fullPath).then(
+            () => showToast(`파일 경로를 복사했습니다: ${label}`),
+            () => showToast(`경로: ${fullPath}`)
+          );
+        } else {
+          showToast(`경로: ${fullPath}`);
+        }
+      }
     } else if (act === "quick-opinion") {
       const box = document.getElementById("stReorderText");
       if (box) {
@@ -7852,6 +7999,8 @@
           ui.drafts[key] = fill;
           uiSave();
         }
+        t.classList.add("is-picked");
+        setTimeout(() => t.classList.remove("is-picked"), 450);
         box.scrollIntoView({ behavior: "smooth", block: "center" });
         box.focus();
         box.setSelectionRange(box.value.length, box.value.length);
@@ -7874,6 +8023,36 @@
   });
 
   // ② 원탁 회의 단계 탭: 좌우 방향키·Home/End 전환 및 Ctrl+F(beforematch) 동기화
+  document.addEventListener("keydown", (e) => {
+    // 모달이 열려 있을 때 숫자 1~4 키로 추천 선택지 문구 자동 입력 (입력창이 비어 있거나 입력창 바깥일 때만)
+    if (
+      st.dom.modal &&
+      st.dom.modal.open &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.isComposing &&
+      /^[1-4]$/.test(e.key)
+    ) {
+      const active = document.activeElement;
+      const box = document.getElementById("stReorderText");
+      const inOtherInput =
+        active &&
+        active !== box &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable);
+      const boxHasText = Boolean(box && active === box && box.value.trim().length > 0);
+      if (!inOtherInput && !boxHasText) {
+        const chip = st.dom.modal.querySelector(
+          `button.st-quick-chip[data-st="quick-opinion"][data-key="${e.key}"]`
+        );
+        if (chip) {
+          e.preventDefault();
+          chip.click();
+        }
+      }
+    }
+  });
+
   els.viewHost.addEventListener("keydown", (e) => {
     const tab = e.target.closest('[role="tab"][data-st="council-tab"]');
     if (!tab) return;
