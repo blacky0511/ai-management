@@ -2020,9 +2020,91 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
-  padding: 0.75rem 1.2rem;
+  padding: 0.65rem 1.2rem;
   background: var(--parchment-deep);
   border-top: 1px solid rgba(90, 62, 40, 0.35);
+}
+/* 하단 고정 입력 바: 위 보고서를 읽으면서 스크롤 이동 없이 바로 답변 입력 */
+.st-modal-composer {
+  flex: none;
+  padding: 0.62rem 1.25rem 0.72rem;
+  background: linear-gradient(180deg, rgba(246, 239, 224, 0.98), var(--parchment-deep));
+  border-top: 2px solid rgba(173, 126, 38, 0.42);
+  box-shadow: 0 -8px 24px rgba(24, 18, 10, 0.08);
+  z-index: 2;
+}
+.st-composer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-bottom: 0.48rem;
+}
+.st-composer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.38rem;
+  min-width: 0;
+  flex: 1;
+}
+.st-composer-label {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--scout-green);
+}
+.st-composer-label small {
+  margin-left: 0.45rem;
+  font-weight: 500;
+  font-size: 0.76rem;
+  color: var(--ink-muted, #6b5b45);
+}
+.st-composer-toggle {
+  flex: none;
+  padding: 0.2rem 0.58rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-muted, #5c4b37);
+  background: rgba(255, 255, 255, 0.65);
+  border: 1px solid rgba(90, 62, 40, 0.28);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.st-composer-toggle:hover { background: rgba(90, 62, 40, 0.12); color: var(--ink); }
+.st-composer-body[hidden] { display: none; }
+.st-modal-composer:has(.st-composer-body[hidden]) .st-composer-top { margin-bottom: 0; }
+.st-form-docked { gap: 0.42rem; }
+.st-dock-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+.st-dock-clip {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+}
+.st-dock-clip svg { width: 19px; height: 19px; }
+.st-form-docked textarea.st-dock-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 54px;
+  max-height: 180px;
+  padding: 0.52rem 0.75rem;
+  font-size: 0.94rem;
+  line-height: 1.5;
+  resize: vertical;
+  overflow-y: auto;
+}
+.st-dock-send {
+  flex: none;
+  height: 40px;
+  padding: 0 1.05rem;
+  white-space: nowrap;
 }
 .st-modal-foot .btn { padding: 0.55rem 1.1rem; }
 .btn-quiet { color: var(--ink); background: transparent; border-color: rgba(90, 62, 40, 0.5); }
@@ -5655,6 +5737,9 @@ dialog.st-modal {
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-modal-composer { background: #1c241e; border-top-color: rgba(224, 186, 108, 0.38); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-composer-label { color: #f3dfb0; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-composer-toggle { background: rgba(255, 255, 255, 0.08); color: #e2d8c3; border-color: rgba(224, 186, 108, 0.3); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }
@@ -5673,6 +5758,9 @@ dialog.st-modal {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-modal-composer { background: #1c241e; border-top-color: rgba(224, 186, 108, 0.38); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-composer-label { color: #f3dfb0; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-composer-toggle { background: rgba(255, 255, 255, 0.08); color: #e2d8c3; border-color: rgba(224, 186, 108, 0.3); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }

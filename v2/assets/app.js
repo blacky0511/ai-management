@@ -1801,6 +1801,7 @@
 
   els.viewHost.addEventListener("input", (e) => {
     if (e.target.id === "stReorderText") {
+      stAutoSizeDockInput(e.target);
       const key = stDraftKey();
       if (key) {
         if (e.target.value.trim()) ui.drafts[key] = e.target.value;
@@ -5399,6 +5400,22 @@
       : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). Enter로 바로 보내고, Shift+Enter로 줄을 바꿉니다.";
     const directHint = "텔레그램 자연어와 같은 직통방입니다. 질문은 바로 대답하고, 작업 요청은 엘빈이 단독으로 바로 착수합니다. (Enter 전송 · Shift+Enter 줄바꿈)";
     const directPlaceholder = "엘빈에게 바로 물어보거나 시킬 일을 적어 주세요. (Enter 전송 · Shift+Enter 줄바꿈)";
+    if (opt.docked) {
+      const hiddenProj = !opt.pickProject && opt.projectId
+        ? `<input type="hidden" name="project_id" value="${esc(opt.projectId)}">`
+        : "";
+      return `<form id="stReorderForm" class="st-form st-form-docked">${assign}${hiddenProj}
+        <div class="st-attach" id="stAttachList"></div>
+        <div class="st-dock-row">
+          <button type="button" class="btn btn-quiet st-dock-clip" data-st="attach-pick" aria-label="사진·파일 붙이기" title="사진·파일 붙이기 (Ctrl+V · 드래그앤드롭 · 최대 25MB)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.2 9 14.7a3 3 0 0 1-4.2-4.2l6.3-6.3a2 2 0 0 1 2.8 2.8l-6.2 6.2a1 1 0 0 1-1.4-1.4L11.8 6.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <input type="file" id="stAttachInput" multiple hidden>
+          <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
+          <textarea id="stReorderText" name="text" rows="2" class="st-dock-input" data-default-placeholder="${esc(opt.placeholder)}" placeholder="${esc(opt.placeholder)}"></textarea>
+          <button type="submit" class="btn btn-brass st-dock-send" data-default-submit="${esc(opt.submit)}">${esc(opt.submit)}</button>
+        </div>
+        <div class="st-clarify-box" id="stAutoClarify" role="status" hidden></div>
+      </form>`;
+    }
     return `<form id="stReorderForm" class="st-form">${assign}
       ${chatBox}
       <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
@@ -6425,6 +6442,25 @@
       .join("");
   }
 
+  function stAutoSizeDockInput(box) {
+    if (!box || !box.classList.contains("st-dock-input")) return;
+    box.style.height = "auto";
+    const next = Math.max(54, Math.min(180, box.scrollHeight));
+    box.style.height = `${next}px`;
+  }
+
+  function stExpandComposerIfCollapsed() {
+    const body = document.getElementById("stComposerBody");
+    const btn = document.querySelector('button[data-st="toggle-composer"]');
+    if (body && body.hidden) {
+      body.hidden = false;
+      if (btn) {
+        btn.setAttribute("aria-expanded", "true");
+        btn.textContent = "입력창 접기";
+      }
+    }
+  }
+
   function stEnsureStudyState() {
     if (!st.studyCache) st.studyCache = new Map();
     if (!st.studyOpen) st.studyOpen = new Set();
@@ -6581,8 +6617,11 @@
     });
     // 2) Inline code `...`
     raw = raw.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="st-md-ic">${esc(code)}</code>`));
+    // 3) Explicit <br> line breaks inside tables/paragraphs
+    raw = raw.replace(/<br\s*\/?>/gi, () => stash("<br>"));
     let s = esc(raw);
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
     s = s.replace(/\u0000MDTOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
     return s;
   }
@@ -6817,18 +6856,7 @@
           "읽기 전용 확인 · 파일 수정 없음",
           `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...")}</div>`
         )}
-        ${sec(
-          2,
-          "이어서 말하기 · 바로 실행",
-          "숫자 1·2·3 빠른 입력 · Enter 전송 · Shift+Enter 줄바꿈",
-          `<div id="stModalConsultChips" class="st-quick-chips st-consult-chips">${consultQuickChips}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>${stOpinionForm({
-            projectId: j.projectId,
-            pickProject: false,
-            label: "이어서 말하기",
-            placeholder: "숫자 1·2·3을 눌러 선택지를 채우거나, 이어서 물어볼 내용을 적고 Enter를 누르세요.",
-            submit: `${stName(ST_CHIEF)}에게 보내기`,
-          })}`
-        )}
+        <div id="stStudyDrawer" class="st-study-drawer" hidden></div>
         ${stFold(
           "내가 보낸 질문 원문 · 세부 기록 보기",
           `${stDescHtml(j.description, { collapsible: false, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`}<div id="stModalExtra"></div><div id="stModalCouncil"></div>`
@@ -6839,14 +6867,30 @@
         ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
         ${sec(3, "귀환 보고", "핵심 요약", did)}
         ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
-        ${sec(5, "대표님 의견", "", stOpinionForm({
-          projectId: j.projectId,
-          pickProject: false,
-          label: "작전 의견",
-          placeholder: "엘빈의 지휘와 귀환 보고를 확인한 뒤, 다음 작전 방향이나 수정 지시를 적어 주세요.",
-          submit: `${stName(ST_CHIEF)}에게 보내기`,
-        }))}
       `;
+    const composerHtml = `
+      <div class="st-modal-composer" id="stModalComposer">
+        <div class="st-composer-top">
+          ${
+            isConsultCard
+              ? `<div id="stModalConsultChips" class="st-quick-chips st-composer-chips">${consultQuickChips}</div>`
+              : `<span class="st-composer-label">이어서 말하기 · 바로 지시 <small>Enter 전송 · Shift+Enter 줄바꿈</small></span>`
+          }
+          <button type="button" class="st-composer-toggle" data-st="toggle-composer" aria-expanded="true" title="입력창 접기/펼치기">입력창 접기</button>
+        </div>
+        <div class="st-composer-body" id="stComposerBody">
+          ${stOpinionForm({
+            docked: true,
+            projectId: j.projectId,
+            pickProject: false,
+            label: isConsultCard ? "이어서 말하기" : "작전 의견",
+            placeholder: isConsultCard
+              ? "위 보고서를 읽으면서 바로 답변을 적으세요 · 숫자 1·2·3 빠른 입력 · Enter 전송 · Shift+Enter 줄바꿈"
+              : "위 보고를 보면서 바로 수정 지시나 다음 방향을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈",
+            submit: `${stName(ST_CHIEF)}에게 보내기`,
+          })}
+        </div>
+      </div>`;
     m.innerHTML = `
       <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
         <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
@@ -6857,12 +6901,15 @@
       <div class="st-modal-body">
         ${modalBodyHtml}
       </div>
+      ${composerHtml}
       <footer class="st-modal-foot">
         ${stAutoActions(j)}
         ${ackBtn ? `<button type="button" class="btn ${acked ? "" : "btn-brass"}" data-st="ack" data-job="${esc(j.id)}">${ackBtn}</button>` : ""}
         <button type="button" class="btn btn-quiet" data-st="back">닫기</button>
       </footer>`;
     stRestoreDraft();
+    const dockedBox = m.querySelector("#stReorderText.st-dock-input");
+    if (dockedBox) stAutoSizeDockInput(dockedBox);
     if (!m.open) m.showModal();
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
@@ -8134,6 +8181,14 @@
           showToast(`경로: ${fullPath}`);
         }
       }
+    } else if (act === "toggle-composer") {
+      const body = document.getElementById("stComposerBody");
+      if (body) {
+        const nextHidden = !body.hidden;
+        body.hidden = nextHidden;
+        t.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+        t.textContent = nextHidden ? "입력창 펼치기" : "입력창 접기";
+      }
     } else if (act === "toggle-study") {
       if (st.openJobId) {
         const curJob = st.jobs.find((x) => x.id === st.openJobId);
@@ -8155,10 +8210,12 @@
         }
       }
     } else if (act === "quick-opinion") {
+      stExpandComposerIfCollapsed();
       const box = document.getElementById("stReorderText");
       if (box) {
         const fill = t.dataset.fill || "";
         box.value = fill;
+        stAutoSizeDockInput(box);
         const key = stDraftKey();
         if (key) {
           ui.drafts[key] = fill;
@@ -8166,7 +8223,9 @@
         }
         t.classList.add("is-picked");
         setTimeout(() => t.classList.remove("is-picked"), 450);
-        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (!box.classList.contains("st-dock-input")) {
+          box.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
         box.focus();
         box.setSelectionRange(box.value.length, box.value.length);
       }
