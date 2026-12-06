@@ -2700,6 +2700,97 @@ button, input, select, textarea, dialog { font-family: inherit; }
   color: #fff;
   border-color: #8a5d12;
 }
+/* 모달 내 접고 펼 수 있는 인라인 3분 공부방 */
+.st-study-drawer {
+  margin: 0.65rem 0 0.9rem;
+  border: 1.5px solid rgba(173, 126, 38, 0.52);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(255, 250, 236, 0.96), rgba(248, 240, 219, 0.92));
+  overflow: hidden;
+  box-shadow: 0 6px 20px rgba(72, 50, 14, 0.08);
+}
+.st-study-drawer[hidden] { display: none; }
+.st-study-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.62rem 0.95rem;
+  background: rgba(173, 126, 38, 0.14);
+  border-bottom: 1px solid rgba(173, 126, 38, 0.25);
+}
+.st-study-head strong {
+  color: #5b3b06;
+  font-size: 0.94rem;
+  margin-right: 0.5rem;
+}
+.st-study-sub {
+  font-size: 0.78rem;
+  color: #7c5b24;
+}
+.st-study-close {
+  flex: none;
+  padding: 0.22rem 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #5b3b06;
+  background: rgba(255, 255, 255, 0.75);
+  border: 1px solid rgba(173, 126, 38, 0.45);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.st-study-close:hover { background: #8a5d12; color: #fff; border-color: #8a5d12; }
+.st-study-body {
+  padding: 0.9rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-height: 460px;
+  overflow-y: auto;
+}
+.st-study-msg-ceo {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 0.48rem 0.82rem;
+  border-radius: 10px 10px 2px 10px;
+  background: rgba(29, 59, 44, 0.11);
+  border: 1px solid rgba(29, 59, 44, 0.22);
+}
+.st-study-msg-ceo p { margin: 0.15rem 0 0; font-size: 0.9rem; line-height: 1.5; }
+.st-study-role {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--scout-green, #1d3b2c);
+}
+.st-study-loading {
+  margin: 0.2rem 0;
+  font-size: 0.88rem;
+  color: #7c5b24;
+  font-style: italic;
+}
+.st-study-form {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  background: rgba(173, 126, 38, 0.08);
+  border-top: 1px solid rgba(173, 126, 38, 0.22);
+}
+.st-study-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.48rem 0.75rem;
+  font-size: 0.88rem;
+  border-radius: 8px;
+  border: 1px solid rgba(173, 126, 38, 0.45);
+  background: #fff;
+  color: var(--ink);
+}
+.st-study-send {
+  flex: none;
+  padding: 0.45rem 0.95rem;
+  font-size: 0.84rem;
+}
 
 /* 엘빈 직접 하기 체크박스 */
 .st-direct-check {
@@ -5556,6 +5647,14 @@ dialog.st-modal {
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-file { background: rgba(120, 198, 152, 0.14); border-color: rgba(120, 198, 152, 0.38); color: #b7f0cc; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-file:hover { background: #2d6a4f; color: #fff; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-link { color: #8be0b0; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-drawer { background: rgba(42, 35, 22, 0.94); border-color: rgba(224, 186, 108, 0.42); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-head { background: rgba(224, 186, 108, 0.14); border-color: rgba(224, 186, 108, 0.24); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-head strong { color: #f5dfab; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-sub,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-loading { color: #d8c395; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }
@@ -5566,6 +5665,14 @@ dialog.st-modal {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-file { background: rgba(120, 198, 152, 0.14); border-color: rgba(120, 198, 152, 0.38); color: #b7f0cc; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-file:hover { background: #2d6a4f; color: #fff; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-link { color: #8be0b0; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-drawer { background: rgba(42, 35, 22, 0.94); border-color: rgba(224, 186, 108, 0.42); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-head { background: rgba(224, 186, 108, 0.14); border-color: rgba(224, 186, 108, 0.24); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-head strong { color: #f5dfab; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-sub,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-loading { color: #d8c395; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }

@@ -18,11 +18,15 @@ use crate::limits;
 use crate::memory::{ExplicitMemoryInput, MemoryReviseInput};
 use crate::probe::{run_all as run_all_probes, run_selected as run_selected_probe, ProbeSelection};
 use crate::providers::{
-    cli_agents::{ClaudeCliAdapter, GeminiCliAdapter},
+    cli_agents::{
+        ClaudeCliAdapter, GeminiCliAdapter, ALLOW_EXTERNAL_TOOLS_METADATA_KEY,
+        READ_ONLY_REPO_DIR_METADATA_KEY,
+    },
     codex::CodexExecAdapter,
     inferhub::InferHubAdapter,
-    provider_catalog, resolve_provider, resolve_provider_with_effort, strip_leaked_tool_markup,
-    ModelProvider, TimeoutPolicy,
+    provider_catalog, redact_secrets_preserving_newlines, resolve_provider,
+    resolve_provider_with_effort, strip_leaked_tool_markup, ExecutionMode, ModelProvider,
+    ModelRequest, ModelResponseStatus, TimeoutPolicy,
 };
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -1467,6 +1471,36 @@ fn dispatch_api(
             let outcome = autopilot::cancel_task(ledger, task_id, parsed.reason.as_deref())?;
             Ok(HttpResponse::json(200, &json!(outcome)))
         }
+        ("GET", ["api", "v1", "tasks", task_id, "study"]) => {
+            let _ = ledger
+                .get_task(task_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+            let messages = ledger.list_task_study_messages(task_id)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "task_id": task_id, "messages": messages }),
+            ))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "study"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                question: Option<String>,
+                #[serde(default)]
+                regenerate: bool,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let out = run_inline_task_study(
+                ledger,
+                task_id,
+                parsed.question.as_deref(),
+                parsed.regenerate,
+            )?;
+            Ok(HttpResponse::json(200, &out))
+        }
         ("GET", ["api", "v1", "autopilot"]) => {
             let mut out = json!(autopilot::status());
             out["auto_merge"] = json!(autopilot::auto_merge_from_env());
@@ -2506,6 +2540,204 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResul
     stream.write_all(&resp.body)?;
     stream.flush()?;
     Ok(())
+}
+
+/// Runs read-only 3-minute engineering study Q&A directly inside a task modal (no new task card,
+/// no file edits, persisted per task in `task_study_messages` for instant reopen & multi-turn Q&A).
+fn run_inline_task_study(
+    ledger: &mut Ledger,
+    task_id: &str,
+    question: Option<&str>,
+    regenerate: bool,
+) -> CoreResult<Value> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let project = ledger
+        .get_project(&task.project_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+    let trimmed_q = question.map(str::trim).filter(|s| !s.is_empty());
+    let history = ledger.list_task_study_messages(task_id)?;
+
+    if trimmed_q.is_none() && !regenerate && !history.is_empty() {
+        let last_md = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "elvin")
+            .map(|m| m.body_text.clone())
+            .unwrap_or_default();
+        return Ok(json!({
+            "task_id": task_id,
+            "cached": true,
+            "reply_md": last_md,
+            "messages": history,
+        }));
+    }
+
+    let elvin_emp = ledger
+        .get_employee("elvin")?
+        .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
+    let adapter = resolve_provider_with_effort(
+        &elvin_emp.default_provider,
+        &elvin_emp.default_model_id,
+        Some(&elvin_emp.default_reasoning_effort),
+    )
+    .map_err(CoreError::InvalidState)?;
+
+    let runs = ledger.list_runs_for_task(task_id).unwrap_or_default();
+    let latest_run = runs.last();
+    let worker_summary = latest_run
+        .and_then(|r| ledger.latest_worker_summary(&r.id).ok().flatten())
+        .unwrap_or_default();
+
+    let consult_report = ledger
+        .list_events(Some(task_id), 80)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find_map(|ev| {
+            let v: Value = serde_json::from_str(&ev.payload_json).ok()?;
+            v.pointer("/detail/report_ko")
+                .or_else(|| v.get("report_ko"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+
+    let is_followup = trimmed_q.is_some();
+    let system_prompt = if is_followup {
+        "\
+당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 현재 모달 안의 '원리 3분 공부방'에서 대표님의 30초 퀴즈 답변이나 꼬리 질문('왜?')에 답하고 있습니다.\n\
+\n\
+## 규칙 (Be direct and concrete. Show all intermediate states. Explain like I'm 12.)\n\
+1. **읽기 전용**: 파일을 절대 수정·삭제하지 마세요. 실제 코드 확인이 필요하면 읽기 전용으로만 확인하세요.\n\
+2. 대표님이 퀴즈에 답했으면: 맞은 부분과 살짝 놓친 부분을 구체적으로 짚어 칭찬·교정해 주세요.\n\
+3. 대표님이 꼬리 질문('왜?', '없으면 어떡해?')을 했으면: 12살도 바로 이해할 비유 + 실제 중간 과정 2~3단계 + 우리 사업에서 왜 중요한지 짧고 명확하게 설명하세요.\n\
+4. 한 문단 3줄 이하, 개발 용어마다 괄호 비유 필수, 장황한 서론·JSON 태그·`[[V2_NEXT_CHOICES:...]]` 출력 금지."
+    } else {
+        "\
+당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 대표님이 방금 보고 있는 작업 창 안에서 바로 읽는 **'원리 3분 공부 노트'**를 작성하세요.\n\
+\n\
+## 규칙 (Be direct and concrete. Show all intermediate states. Explain like I'm 12.)\n\
+1. **실제 코드 기반 (읽기 전용)**: 파일을 수정하지 말고, 필요하면 프로젝트 폴더에서 관련 파일만 읽기 전용으로 확인해 우리 실제 사업 코드 기준으로 설명하세요. (`.env`·비밀키는 절대 열거나 출력 금지)\n\
+2. **정확히 4단 구성으로 3분 안에 읽히게 작성**:\n\
+   - `### 1. 쉬운 비유 2줄`: 이 작업이 하는 일을 12살 눈높이 일상 비유 2줄로 요약\n\
+   - `### 2. 중간 과정 흐름`: 데이터가 어디서 들어와 → 어떤 중간 단계를 거쳐 → 어디서 바뀌었는지(또는 왜 문제가 생겼는지) 3~5단계 화살표 흐름으로 구체적으로 표시\n\
+   - `### 3. 오늘의 핵심 개발 개념 1개`: 이 작업에서 비개발자 대표님이 꼭 알면 좋은 핵심 개념 **딱 1개**만 골라 (왜 필요한지 / 없으면 우리 사업에서 어떤 사고가 나는지 / 대안과의 차이) 정리\n\
+   - `### 4. 30초 확인 질문 1개`: 대표님이 한 줄로 바로 답해볼 수 있는 쉽고 구체적인 질문 1개 (아래 입력창에 바로 답하실 수 있게)\n\
+3. **금지**: 코드 문법 암기식 설명, 긴 코드 덤프, `[[V2_NEXT_CHOICES:...]]`, JSON 껍데기, 내부 도구 태그."
+    };
+
+    let mut ctx_parts = vec![
+        format!("프로젝트: {} ({})", project.name, project.id),
+        format!("프로젝트 폴더: {}", project.repository_root),
+        format!("작업 제목: {}", task.title.trim()),
+    ];
+    let desc_clip: String = task.description.trim().chars().take(1500).collect();
+    if !desc_clip.is_empty() {
+        ctx_parts.push(format!("[작업 요청 내용]\n{desc_clip}"));
+    }
+    if let Some(run) = latest_run {
+        ctx_parts.push(format!(
+            "[최근 실행 상태] state={}, model={}/{}",
+            run.state, run.resolved_provider, run.resolved_model_id
+        ));
+    }
+    if !worker_summary.trim().is_empty() {
+        let clip: String = worker_summary.trim().chars().take(1500).collect();
+        ctx_parts.push(format!("[작업 완료 요약]\n{clip}"));
+    }
+    if !consult_report.is_empty() {
+        let clip: String = consult_report.chars().take(2000).collect();
+        ctx_parts.push(format!("[직전 엘빈 보고서]\n{clip}"));
+    }
+    if !history.is_empty() {
+        let hist_lines: Vec<String> = history
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let who = if m.role == "ceo" {
+                    "대표님"
+                } else {
+                    "엘빈"
+                };
+                let body: String = m.body_text.chars().take(900).collect();
+                format!("[{who}]\n{body}")
+            })
+            .collect();
+        ctx_parts.push(format!(
+            "[지금까지의 공부 대화]\n{}",
+            hist_lines.join("\n\n")
+        ));
+    }
+    if let Some(q) = trimmed_q {
+        ctx_parts.push(format!("[대표님의 답변 / 꼬리 질문]\n{q}"));
+    } else {
+        ctx_parts.push(
+            "위 작업을 바탕으로 대표님용 '원리 3분 공부 노트' 4단 구성을 작성해 주세요."
+                .to_string(),
+        );
+    }
+
+    let timeout_seconds = std::env::var("V2_ELVIN_STUDY_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 30)
+        .unwrap_or(180);
+
+    let req = ModelRequest {
+        provider_id: elvin_emp.default_provider.clone(),
+        model_id: elvin_emp.default_model_id.clone(),
+        system_prompt: system_prompt.to_string(),
+        user_prompt: ctx_parts.join("\n\n"),
+        frozen_packet_hash: crate::core::hash_text(&format!(
+            "task-study|{task_id}|{}|{}",
+            history.len(),
+            trimmed_q.unwrap_or("init")
+        )),
+        timeout_seconds,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "elvin",
+            "channel": "task_study",
+            READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: false,
+            "reasoning_effort": elvin_emp.default_reasoning_effort,
+        }),
+    };
+
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        let err_msg = resp
+            .error_message
+            .unwrap_or_else(|| format!("엘빈 3분 공부 응답 실패 ({:?})", resp.status));
+        return Err(CoreError::InvalidState(err_msg));
+    }
+    let cleaned = strip_leaked_tool_markup(&resp.text);
+    let safe_reply = redact_secrets_preserving_newlines(cleaned.trim());
+    if safe_reply.is_empty() {
+        return Err(CoreError::InvalidState(
+            "엘빈이 빈 공부 노트를 반환했습니다.".to_string(),
+        ));
+    }
+
+    if let Some(q) = trimmed_q {
+        ledger.append_task_study_message(task_id, "ceo", q)?;
+    }
+    ledger.append_task_study_message(task_id, "elvin", &safe_reply)?;
+    let updated = ledger.list_task_study_messages(task_id)?;
+    Ok(json!({
+        "task_id": task_id,
+        "cached": false,
+        "reply_md": safe_reply,
+        "messages": updated,
+    }))
 }
 
 #[cfg(test)]
@@ -3982,5 +4214,70 @@ mod tests {
             token,
         );
         assert_eq!(r_del.status, 200);
+    }
+
+    #[test]
+    fn task_study_get_and_cached_post_return_persisted_messages_without_model_call() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("study-proj".to_string()),
+                name: "Study Proj".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "study test".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["v2".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: proj.id,
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "샘플 작업".to_string(),
+                description: "테스트용 작업".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("task");
+        let token = "test-tok";
+
+        let r0 = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/tasks/{}/study", task.id),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(r0.status, 200);
+        let j0: Value = serde_json::from_slice(&r0.body).expect("json");
+        assert!(j0["messages"].as_array().unwrap().is_empty());
+
+        ledger
+            .append_task_study_message(&task.id, "elvin", "### 쉬운 비유\n테스트 원리입니다.")
+            .expect("seed study");
+
+        let r1 = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/tasks/{}/study", task.id),
+                Some(token),
+                br#"{}"#,
+            ),
+            token,
+        );
+        assert_eq!(r1.status, 200);
+        let j1: Value = serde_json::from_slice(&r1.body).expect("json");
+        assert_eq!(j1["cached"], true);
+        assert_eq!(j1["messages"].as_array().unwrap().len(), 1);
     }
 }

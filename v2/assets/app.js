@@ -5923,7 +5923,12 @@
     }
 
     const chipHtml = chips.length
-      ? `<div class="st-quick-row">${chips.slice(0, 4).map(([label, fill, kind], idx) => `<button type="button" class="st-quick-chip${kind === "study" ? " st-quick-chip-study" : ""}" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(label)}</span></button>`).join("")}</div>`
+      ? `<div class="st-quick-row">${chips.slice(0, 4).map(([label, fill, kind], idx) => {
+          const isStudy = kind === "study";
+          const hasSaved = isStudy && j && st.studyCache && (st.studyCache.get(j.id) || []).length > 0;
+          const lblText = isStudy && hasSaved ? "원리 3분 공부 열기" : label;
+          return `<button type="button" class="st-quick-chip${isStudy ? " st-quick-chip-study" : ""}" data-st="${isStudy ? "toggle-study" : "quick-opinion"}" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lblText)}</span></button>`;
+        }).join("")}</div>`
       : "";
 
     return `<div class="st-elvin-brief st-elvin-${tone}">
@@ -6408,14 +6413,133 @@
     return { markdown: text, choices: trimmedChoices };
   }
 
-  function stRenderConsultChipsHtml(choices) {
+  function stRenderConsultChipsHtml(choices, jobId) {
+    const hasSaved = Boolean(jobId && st.studyCache && (st.studyCache.get(jobId) || []).length > 0);
     return (choices || [])
       .slice(0, 4)
-      .map(
-        ([lbl, fill, kind], idx) =>
-          `<button type="button" class="st-quick-chip${kind === "study" ? " st-quick-chip-study" : ""}" data-st="quick-opinion" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lbl)}</span></button>`
-      )
+      .map(([lbl, fill, kind], idx) => {
+        const isStudy = kind === "study";
+        const text = isStudy && hasSaved ? "원리 3분 공부 열기" : lbl;
+        return `<button type="button" class="st-quick-chip${isStudy ? " st-quick-chip-study" : ""}" data-st="${isStudy ? "toggle-study" : "quick-opinion"}" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(text)}</span></button>`;
+      })
       .join("");
+  }
+
+  function stEnsureStudyState() {
+    if (!st.studyCache) st.studyCache = new Map();
+    if (!st.studyOpen) st.studyOpen = new Set();
+    if (!st.studyLoading) st.studyLoading = new Set();
+  }
+
+  function stRenderStudyDrawer(jobId) {
+    stEnsureStudyState();
+    const drawer = document.getElementById("stStudyDrawer");
+    if (!drawer || st.openJobId !== jobId) return;
+    const isOpen = st.studyOpen.has(jobId);
+    drawer.hidden = !isOpen;
+    if (!isOpen) return;
+    const msgs = st.studyCache.get(jobId) || [];
+    const loading = st.studyLoading.has(jobId);
+    const msgsHtml = msgs.length
+      ? msgs
+          .map((m) =>
+            m.role === "ceo"
+              ? `<div class="st-study-msg st-study-msg-ceo"><span class="st-study-role">대표님</span><p>${esc(m.body_text)}</p></div>`
+              : `<div class="st-study-msg st-study-msg-elvin st-md">${stMarkdownHtml(m.body_text)}</div>`
+          )
+          .join("")
+      : loading
+        ? `<p class="st-study-loading">엘빈이 이 작업의 중간 과정 흐름과 핵심 개념을 3분 공부용으로 정리하고 있습니다... (약 10~20초)</p>`
+        : `<p class="st-hint">공부 노트를 불러오는 중입니다...</p>`;
+    const loadingMore = loading && msgs.length
+      ? `<p class="st-study-loading">엘빈이 답변을 정리하고 있습니다...</p>`
+      : "";
+    drawer.innerHTML = `
+      <header class="st-study-head">
+        <div>
+          <strong>원리 3분 공부방</strong>
+          <span class="st-study-sub">코드 수정 없음 · 이 창 안에서 바로 확인</span>
+        </div>
+        <button type="button" class="st-study-close" data-st="close-study" aria-label="공부방 접기">접기</button>
+      </header>
+      <div class="st-study-body">${msgsHtml}${loadingMore}</div>
+      <form class="st-study-form" id="stStudyForm" data-job="${esc(jobId)}">
+        <input type="text" id="stStudyInput" name="question" placeholder="30초 질문에 한 줄로 답하거나, 궁금한 단어에 '왜?' 꼬리 질문을 적고 Enter..." autocomplete="off" ${loading ? "disabled" : ""}>
+        <button type="submit" class="btn btn-brass st-study-send" ${loading ? "disabled" : ""}>${loading ? "생각 중..." : "물어보기"}</button>
+      </form>`;
+    const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+    if (studyBtn && msgs.length > 0) studyBtn.textContent = "원리 3분 공부 접기";
+  }
+
+  async function stToggleInlineStudy(jobId) {
+    stEnsureStudyState();
+    if (!jobId) return;
+    if (st.studyOpen.has(jobId)) {
+      st.studyOpen.delete(jobId);
+      stRenderStudyDrawer(jobId);
+      const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+      if (studyBtn) {
+        const hasSaved = (st.studyCache.get(jobId) || []).length > 0;
+        studyBtn.textContent = hasSaved ? "원리 3분 공부 열기" : ST_STUDY_CHIP_LABEL;
+      }
+      return;
+    }
+    st.studyOpen.add(jobId);
+    const cached = st.studyCache.get(jobId) || [];
+    if (cached.length > 0) {
+      stRenderStudyDrawer(jobId);
+      const drawer = document.getElementById("stStudyDrawer");
+      if (drawer) drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    st.studyLoading.add(jobId);
+    stRenderStudyDrawer(jobId);
+    const drawer = document.getElementById("stStudyDrawer");
+    if (drawer) drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    try {
+      const res = await api(`/api/v1/tasks/${stEnc(jobId)}/study`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (res && Array.isArray(res.messages)) {
+        st.studyCache.set(jobId, res.messages);
+      }
+    } catch (err) {
+      showToast(`3분 공부 노트를 불러오지 못했습니다: ${err.message}`, true);
+      st.studyOpen.delete(jobId);
+    } finally {
+      st.studyLoading.delete(jobId);
+      stRenderStudyDrawer(jobId);
+      const input = document.getElementById("stStudyInput");
+      if (input && st.studyOpen.has(jobId)) input.focus();
+    }
+  }
+
+  async function stSendInlineStudyQuestion(jobId, question) {
+    stEnsureStudyState();
+    const q = String(question || "").trim();
+    if (!jobId || !q || st.studyLoading.has(jobId)) return;
+    const prev = (st.studyCache.get(jobId) || []).slice();
+    prev.push({ id: `tmp-${Date.now()}`, task_id: jobId, role: "ceo", body_text: q });
+    st.studyCache.set(jobId, prev);
+    st.studyLoading.add(jobId);
+    stRenderStudyDrawer(jobId);
+    try {
+      const res = await api(`/api/v1/tasks/${stEnc(jobId)}/study`, {
+        method: "POST",
+        body: JSON.stringify({ question: q }),
+      });
+      if (res && Array.isArray(res.messages)) {
+        st.studyCache.set(jobId, res.messages);
+      }
+    } catch (err) {
+      showToast(`꼬리 질문 응답 실패: ${err.message}`, true);
+    } finally {
+      st.studyLoading.delete(jobId);
+      stRenderStudyDrawer(jobId);
+      const input = document.getElementById("stStudyInput");
+      if (input && st.studyOpen.has(jobId)) input.focus();
+    }
   }
 
   function stFormatFileLinkBadge(label, rawUrl) {
@@ -6684,7 +6808,7 @@
     const parsedConsult = isConsultCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
       : { markdown: "", choices: [] };
-    const consultQuickChips = stRenderConsultChipsHtml(parsedConsult.choices);
+    const consultQuickChips = stRenderConsultChipsHtml(parsedConsult.choices, j.id);
     const modalBodyHtml = isConsultCard
       ? `
         ${sec(
@@ -6697,7 +6821,7 @@
           2,
           "이어서 말하기 · 바로 실행",
           "숫자 1·2·3 빠른 입력 · Enter 전송 · Shift+Enter 줄바꿈",
-          `<div id="stModalConsultChips" class="st-quick-chips st-consult-chips">${consultQuickChips}</div>${stOpinionForm({
+          `<div id="stModalConsultChips" class="st-quick-chips st-consult-chips">${consultQuickChips}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>${stOpinionForm({
             projectId: j.projectId,
             pickProject: false,
             label: "이어서 말하기",
@@ -6714,7 +6838,7 @@
         ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
         ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
         ${sec(3, "귀환 보고", "핵심 요약", did)}
-        ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div>`)}
+        ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
         ${sec(5, "대표님 의견", "", stOpinionForm({
           projectId: j.projectId,
           pickProject: false,
@@ -6750,10 +6874,19 @@
     let councilView = null;
     const x = { review: null, fin: null };
     try {
-      const [detail, councils] = await Promise.all([
+      const [detail, councils, studyData] = await Promise.all([
         j.runId ? api(`/api/v1/runs/${stEnc(j.runId)}`) : Promise.resolve(null),
         api(`/api/v1/projects/${stEnc(j.projectId)}/councils`).catch(() => []),
+        api(`/api/v1/tasks/${stEnc(j.id)}/study`).catch(() => null),
       ]);
+      if (studyData && Array.isArray(studyData.messages) && studyData.messages.length > 0) {
+        stEnsureStudyState();
+        st.studyCache.set(j.id, studyData.messages);
+        if (st.openJobId === j.id && !st.studyOpen.has(j.id)) {
+          const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+          if (studyBtn) studyBtn.textContent = "원리 3분 공부 열기";
+        }
+      }
       const raw = {};
       const more = []; // "자세한 기록 보기" 안에 넣을 것
       let payload = null;
@@ -6852,7 +6985,7 @@
           const parsedLegacy = stParseConsultReportAndChoices(legacyMd);
           consultBody.innerHTML = stMarkdownHtml(parsedLegacy.markdown);
           const chipHost = document.getElementById("stModalConsultChips");
-          if (chipHost) chipHost.innerHTML = stRenderConsultChipsHtml(parsedLegacy.choices);
+          if (chipHost) chipHost.innerHTML = stRenderConsultChipsHtml(parsedLegacy.choices, j.id);
         }
       }
     }
@@ -8001,6 +8134,26 @@
           showToast(`경로: ${fullPath}`);
         }
       }
+    } else if (act === "toggle-study") {
+      if (st.openJobId) {
+        const curJob = st.jobs.find((x) => x.id === st.openJobId);
+        if (curJob && curJob.demo) {
+          showToast("시연 작업에서는 3분 공부방을 열 수 없습니다.");
+        } else {
+          stToggleInlineStudy(st.openJobId);
+        }
+      }
+    } else if (act === "close-study") {
+      if (st.openJobId) {
+        stEnsureStudyState();
+        st.studyOpen.delete(st.openJobId);
+        stRenderStudyDrawer(st.openJobId);
+        const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+        if (studyBtn) {
+          const hasSaved = (st.studyCache.get(st.openJobId) || []).length > 0;
+          studyBtn.textContent = hasSaved ? "원리 3분 공부 열기" : ST_STUDY_CHIP_LABEL;
+        }
+      }
     } else if (act === "quick-opinion") {
       const box = document.getElementById("stReorderText");
       if (box) {
@@ -8055,7 +8208,7 @@
       const boxHasText = Boolean(box && active === box && box.value.trim().length > 0);
       if (!inOtherInput && !boxHasText) {
         const chip = st.dom.modal.querySelector(
-          `button.st-quick-chip[data-st="quick-opinion"][data-key="${e.key}"]`
+          `button.st-quick-chip[data-key="${e.key}"]`
         );
         if (chip) {
           e.preventDefault();
@@ -8260,6 +8413,16 @@
 
   els.viewHost.addEventListener("submit", async (e) => {
     const form = e.target;
+    if (form.id === "stStudyForm") {
+      e.preventDefault();
+      const input = form.querySelector("#stStudyInput");
+      const q = input ? input.value.trim() : "";
+      const jobId = form.dataset.job || st.openJobId;
+      if (!q || !jobId) return;
+      if (input) input.value = "";
+      stSendInlineStudyQuestion(jobId, q);
+      return;
+    }
     if (form.id !== "stReorderForm") return;
     e.preventDefault();
     if (st.sending) return;

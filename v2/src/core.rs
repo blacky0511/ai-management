@@ -325,6 +325,15 @@ pub struct ElvinChatMessage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskStudyMessage {
+    pub id: String,
+    pub task_id: String,
+    pub role: String,
+    pub body_text: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -1424,6 +1433,18 @@ impl Ledger {
             );
             CREATE INDEX IF NOT EXISTS idx_elvin_chat_created
                 ON elvin_chat_messages(created_at, seq);
+
+            -- In-modal 3-minute engineering study Q&A per task (read-only, cached per task).
+            CREATE TABLE IF NOT EXISTS task_study_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('ceo', 'elvin')),
+                body_text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_study_messages_task_seq
+                ON task_study_messages(task_id, seq);
 
             -- Scheduled read-only analysis & daily reporting routines (KST schedule).
             CREATE TABLE IF NOT EXISTS routines (
@@ -4418,6 +4439,59 @@ impl Ledger {
         Ok(items)
     }
 
+    pub fn list_task_study_messages(&self, task_id: &str) -> CoreResult<Vec<TaskStudyMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, role, body_text, created_at
+             FROM task_study_messages
+             WHERE task_id = ?1
+             ORDER BY seq ASC
+             LIMIT 60",
+        )?;
+        let rows = stmt.query_map([task_id], |row| {
+            Ok(TaskStudyMessage {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                role: row.get(2)?,
+                body_text: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn append_task_study_message(
+        &mut self,
+        task_id: &str,
+        role: &str,
+        body_text: &str,
+    ) -> CoreResult<TaskStudyMessage> {
+        if role != "ceo" && role != "elvin" {
+            return Err(CoreError::InvalidState(format!(
+                "invalid study message role: {role}"
+            )));
+        }
+        let body = body_text.trim();
+        if body.is_empty() {
+            return Err(CoreError::InvalidState(
+                "study message body must not be empty".to_string(),
+            ));
+        }
+        let id = format!("study-{}", Uuid::new_v4());
+        let now = now_micros().to_string();
+        self.conn.execute(
+            "INSERT INTO task_study_messages (id, task_id, role, body_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, task_id, role, body, now],
+        )?;
+        Ok(TaskStudyMessage {
+            id,
+            task_id: task_id.to_string(),
+            role: role.to_string(),
+            body_text: body.to_string(),
+            created_at: now,
+        })
+    }
+
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -5461,5 +5535,28 @@ mod tests {
             .list_archived_employees()
             .expect("archived")
             .is_empty());
+    }
+
+    #[test]
+    fn task_study_messages_persist_in_order_per_task() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        assert!(ledger
+            .list_task_study_messages("task-1")
+            .expect("empty")
+            .is_empty());
+        ledger
+            .append_task_study_message("task-1", "elvin", "1. 쉬운 비유\n2. 흐름")
+            .expect("elvin");
+        ledger
+            .append_task_study_message("task-1", "ceo", "왜 WAL 잠금이 필요해?")
+            .expect("ceo");
+        ledger
+            .append_task_study_message("task-2", "elvin", "다른 작업")
+            .expect("other");
+        let t1 = ledger.list_task_study_messages("task-1").expect("list");
+        assert_eq!(t1.len(), 2);
+        assert_eq!(t1[0].role, "elvin");
+        assert_eq!(t1[1].role, "ceo");
+        assert!(t1[1].body_text.contains("WAL"));
     }
 }
