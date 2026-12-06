@@ -338,6 +338,8 @@ impl AutopilotSteps for LiveSteps {
    - 체크리스트/테스트 순서를 물으면: 실제 파일 경로·실행 명령·확인 기준까지 빠짐없이 번호 매겨 바로 써 주세요.\n\
    - 선택이 필요하면: **추천 결론 1줄 → 5초 비교표(장점 / 단점 / 추천)** 순서로 보여 주세요.\n\
    - 맨 마지막에 `### 지금 바로 하실 일` 섹션으로 대표님이 다음에 할 행동 1~3가지를 깔끔하게 적어 주세요.\n\
+   - **`### 오늘의 1분 원리` 자동 포함 (3~4줄)**: 기술 보고·설계·점검·분석 답변에서는 `### 지금 바로 하실 일` 바로 아래(선택지 태그 직전)에 대표님의 개발 감각이 매일 쌓이도록 딱 3~4줄로 **① 중간 흐름 1줄 (`A → B → C`) + ② 오늘 다룬 핵심 개발 개념 1개 (`개념명 (일상 비유)`)**를 자연스럽게 덧붙이세요. (단순 인사·짧은 확인에서는 생략)\n\
+   - **패킷·HTTP 위장·크롤링 요청 시 `PACKET_GUIDE.md` 최우선 준수**: 대표님이 패킷 따기·패킷 자동화·HTTP/TLS/HTTP2 지문 위장·쿠키 이관·브라우저→패킷 바통터치를 요청하면 어느 프로젝트에서든 반드시 `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md`와 `packet-guide` 스킬을 직접 읽고 **모드 판정(순수 패킷/하이브리드/실브라우저+OS입력) → 정품 캡처(`packet-console`, 프록시 TLS 측정 금지) → 10층 정합성 체크리스트 → 신규는 Rust `naver-kit/packet-core` (`wreq`) 우선** 기준으로 설계·보고하세요.\n\
    - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하고, 추가 작업이 불필요하면 '그대로 유지하기'처럼 상황에 맞게 쓰세요):\n\
      `[[V2_NEXT_CHOICES:[{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"},{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}]]]`\n\
 7. **절대 금지**: JSON 심사표(`{\"decision\":...}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문과 맨 끝 `[[V2_NEXT_CHOICES:...]]` 한 줄만 출력하세요.";
@@ -451,6 +453,7 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
    - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
    - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
    - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
+   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` first and embed its exact Phase 0-5 requirements into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting).\n\
 4. **Output format**: Output ONLY the clean Markdown execution prompt addressed directly to the Worker AI (imperative, concrete, ready to paste into the Worker's Instruction block). Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup.";
 
         let mut user_parts = vec![

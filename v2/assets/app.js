@@ -5861,11 +5861,7 @@
       chips = [
         ["이어서 다음 작업", "완료된 결과에서 이어서 다음 작업도 진행해 줘: "],
         ["불편한 점 수정 요청", "확인해 보니 아래 부분이 아쉬워. 이렇게 고쳐 줘: "],
-        [
-          "원리 3분 공부하기",
-          ST_STUDY_CHIP_PROMPT,
-          "study",
-        ],
+        ["놓친 예외·위험 재점검", "방금 반영된 부분에 놓친 예외나 부작용이 없는지 한 번 더 점검해 줘."],
       ];
     } else if (j.stuck || j.autoStop) {
       tag = "막힘 · 대표님 판단 필요";
@@ -6422,11 +6418,10 @@
         ["다른 대안도 비교해 줘", "다른 대안 2가지를 장단점 표로 비교해서 보여 줘."],
       ];
     }
-    // Always append "원리 3분 공부하기" as the final numbered slot on consult reports (max 4 chips total).
+    // Return up to 3 clean context-specific choices (원리 설명은 보고서 본문 '오늘의 1분 원리'에 자동 포함).
     const trimmedChoices = choices
       .filter(([lbl]) => !String(lbl || "").includes("원리 3분 공부"))
       .slice(0, 3);
-    trimmedChoices.push([ST_STUDY_CHIP_LABEL, ST_STUDY_CHIP_PROMPT, "study"]);
     return { markdown: text, choices: trimmedChoices };
   }
 
@@ -6921,19 +6916,10 @@
     let councilView = null;
     const x = { review: null, fin: null };
     try {
-      const [detail, councils, studyData] = await Promise.all([
+      const [detail, councils] = await Promise.all([
         j.runId ? api(`/api/v1/runs/${stEnc(j.runId)}`) : Promise.resolve(null),
         api(`/api/v1/projects/${stEnc(j.projectId)}/councils`).catch(() => []),
-        api(`/api/v1/tasks/${stEnc(j.id)}/study`).catch(() => null),
       ]);
-      if (studyData && Array.isArray(studyData.messages) && studyData.messages.length > 0) {
-        stEnsureStudyState();
-        st.studyCache.set(j.id, studyData.messages);
-        if (st.openJobId === j.id && !st.studyOpen.has(j.id)) {
-          const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
-          if (studyBtn) studyBtn.textContent = "원리 3분 공부 열기";
-        }
-      }
       const raw = {};
       const more = []; // "자세한 기록 보기" 안에 넣을 것
       let payload = null;
