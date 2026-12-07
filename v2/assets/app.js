@@ -1199,6 +1199,13 @@
   if (brandHomeBtn) {
     brandHomeBtn.addEventListener("click", () => switchView("village"));
   }
+  const syncMobileNavMetrics = () => {
+    const navTabs = document.querySelector(".nav-tabs");
+    if (!navTabs) return;
+    if (window.getComputedStyle(navTabs).position === "fixed" && navTabs.offsetHeight > 0) {
+      document.documentElement.style.setProperty("--mobile-nav-h", `${Math.ceil(navTabs.offsetHeight)}px`);
+    }
+  };
   const mobileMenuBtn = document.getElementById("mobileMenuBtn");
   if (mobileMenuBtn) {
     const syncMobileMenu = (collapsed) => {
@@ -1207,6 +1214,7 @@
       try {
         localStorage.setItem("v2_mobile_nav_collapsed", collapsed ? "1" : "0");
       } catch (_) {}
+      requestAnimationFrame(syncMobileNavMetrics);
     };
     let initCollapsed = false;
     try {
@@ -1216,6 +1224,10 @@
     mobileMenuBtn.addEventListener("click", () => {
       syncMobileMenu(!document.body.classList.contains("mobile-nav-collapsed"));
     });
+  }
+  window.addEventListener("resize", syncMobileNavMetrics);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(syncMobileNavMetrics).catch(() => {});
   }
   els.projectSelect.addEventListener("change", () => {
     state.projectId = els.projectSelect.value;
@@ -2806,29 +2818,33 @@
 
   // ---------- 자동 진행 (엘빈에게 맡긴 일: 회의 → 직원에게 넘김 → 작업 → 자동 합병, D-032·D-034) ----------
   function stAutoStopKo(d) {
-    const why = String((d && d.reason) || "");
+    const why = String((d && d.reason) || "").trim();
+    const shortWhy = why ? (why.length > 160 ? `${why.slice(0, 159)}…` : why) : "";
     switch (d && d.stage) {
+      case "preflight":
+        return shortWhy || "작업 시작 전 환경 점검에서 멈췄습니다. (프로젝트 폴더가 Git 저장소인지 확인해 주세요.)";
       case "policy":
         return "승인이 필요한 일로 등록돼서 자동으로 돌리지 않았습니다.";
       case "council":
         if (/402|payment|insufficient/i.test(why)) return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI 하나가 결제 문제로 답하지 못했습니다.";
         if (/final decision is (ask_user|block)/.test(why)) return "원탁 회의 결과, 엘빈이 대표님 확인이 필요하다고 판단해 작업을 시작하지 않았습니다.";
-        return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI가 제대로 답하지 못했습니다.";
+        if (/model .* is not rec/i.test(why)) return "원탁 회의 중 AI 모델 조회가 일시적으로 흔들려 멈췄습니다. 다시 보내기 한 번이면 바로 복구됩니다.";
+        return shortWhy ? `원탁 회의에서 멈췄습니다. (${shortWhy})` : "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI가 제대로 답하지 못했습니다.";
       case "dispatch":
         if (/no assigned employee/.test(why)) return "이 프로젝트에 담당 직원이 없어서 엘빈이 일을 넘기지 못했습니다. 프로젝트 탭에서 담당 직원을 정해 주세요.";
         if (/not in the roster/.test(why)) return "지정한 직원이 병단 명부에 없어서 일을 넘기지 못했습니다.";
-        return "엘빈이 직원에게 일을 넘기지 못했습니다.";
+        return shortWhy ? `엘빈이 직원에게 일을 넘기지 못했습니다. (${shortWhy})` : "엘빈이 직원에게 일을 넘기지 못했습니다.";
       case "work":
         if (/text-only/.test(why)) return "담당 직원의 AI가 글만 쓰는 AI라 파일을 고칠 수 없습니다. 병단 명부에서 담당을 Claude·Gemini 직원으로 바꿔 주세요.";
         if (/already has/.test(why)) return "이미 한 번 작업한 일이라 같은 일로는 다시 돌릴 수 없습니다. 아래 단추로 새로 맡겨 주세요.";
         if (/base branch|branch .* is not/.test(why)) return "프로젝트 폴더의 기준 브랜치를 찾지 못해 작업을 시작하지 못했습니다. 프로젝트 칸에서 경로를 확인해 주세요.";
-        return "직원 작업을 시작하지 못했습니다.";
+        return shortWhy ? `직원 작업을 시작하지 못했습니다. (${shortWhy})` : "직원 작업을 시작하지 못했습니다.";
       case "restart":
         return "서버가 다시 켜지면서 진행 중이던 일이 멈췄습니다. 다시 보내 주세요.";
       case "cancelled":
         return "대표님이 작업을 취소했습니다. 원본 프로젝트 코드는 변경되지 않았습니다.";
       default:
-        return "자동 진행 중 오류로 멈췄습니다.";
+        return shortWhy ? `자동 진행 중 멈췄습니다: ${shortWhy}` : "자동 진행 중 오류로 멈췄습니다.";
     }
   }
 
@@ -5410,7 +5426,7 @@
           <button type="button" class="btn btn-quiet st-dock-clip" data-st="attach-pick" aria-label="사진·파일 붙이기" title="사진·파일 붙이기 (Ctrl+V · 드래그앤드롭 · 최대 25MB)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.2 9 14.7a3 3 0 0 1-4.2-4.2l6.3-6.3a2 2 0 0 1 2.8 2.8l-6.2 6.2a1 1 0 0 1-1.4-1.4L11.8 6.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <input type="file" id="stAttachInput" multiple hidden>
           <label class="sr-only" for="stReorderText">${esc(opt.label)}</label>
-          <textarea id="stReorderText" name="text" rows="2" class="st-dock-input" data-default-placeholder="${esc(opt.placeholder)}" placeholder="${esc(opt.placeholder)}"></textarea>
+          <textarea id="stReorderText" name="text" rows="1" class="st-dock-input" data-default-placeholder="${esc(opt.placeholder)}" placeholder="${esc(opt.placeholder)}"></textarea>
           <button type="submit" class="btn btn-brass st-dock-send" data-default-submit="${esc(opt.submit)}">${esc(opt.submit)}</button>
         </div>
         <div class="st-clarify-box" id="stAutoClarify" role="status" hidden></div>
@@ -6439,8 +6455,11 @@
 
   function stAutoSizeDockInput(box) {
     if (!box || !box.classList.contains("st-dock-input")) return;
-    box.style.height = "auto";
-    const next = Math.max(54, Math.min(180, box.scrollHeight));
+    const compact = window.matchMedia && window.matchMedia("(max-width: 1080px)").matches;
+    const minH = compact ? 38 : 40;
+    const maxH = compact ? 112 : 124;
+    box.style.height = `${minH}px`;
+    const next = Math.max(minH, Math.min(maxH, box.scrollHeight));
     box.style.height = `${next}px`;
   }
 
@@ -6621,11 +6640,13 @@
     return s;
   }
 
-  function stMarkdownHtml(raw) {
+  function stMarkdownHtml(raw, opts = {}) {
     const src = stParseConsultReportAndChoices(raw).markdown;
     if (!src) return `<p class="st-hint">보고 내용이 비어 있습니다.</p>`;
     const lines = src.split("\n");
     const out = [];
+    const jumpItems = [];
+    const withJump = Boolean(opts && opts.withJump);
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -6656,7 +6677,21 @@
       const hm = trim.match(/^(#{1,4})\s+(.+)$/);
       if (hm) {
         const lvl = Math.min(4, hm[1].length);
-        out.push(`<h${lvl + 1} class="st-md-h st-md-h${lvl}">${stMdInline(hm[2])}</h${lvl + 1}>`);
+        let idAttr = "";
+        if (withJump && lvl <= 3 && jumpItems.length < 8) {
+          const secId = `stMdSec-${jumpItems.length + 1}`;
+          const plain = hm[2]
+            .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+            .replace(/[`*_~]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (plain) {
+            const label = plain.length > 22 ? `${plain.slice(0, 21)}…` : plain;
+            jumpItems.push({ id: secId, label, full: plain });
+            idAttr = ` id="${secId}"`;
+          }
+        }
+        out.push(`<h${lvl + 1}${idAttr} class="st-md-h st-md-h${lvl}">${stMdInline(hm[2])}</h${lvl + 1}>`);
         i += 1;
         continue;
       }
@@ -6733,6 +6768,12 @@
         i += 1;
       }
       out.push(`<p class="st-md-p">${para.join("<br>")}</p>`);
+    }
+    if (withJump && jumpItems.length >= 3) {
+      const chips = jumpItems
+        .map((item) => `<button type="button" class="st-md-jump-btn" data-st="md-jump" data-target="${esc(item.id)}" title="${esc(item.full)}">${esc(item.label)}</button>`)
+        .join("");
+      return `<nav class="st-md-jump" aria-label="보고서 섹션 바로 이동"><span class="st-md-jump-label">바로 이동</span>${chips}</nav>${out.join("")}`;
     }
     return out.join("");
   }
@@ -6849,7 +6890,7 @@
           1,
           `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
           "읽기 전용 확인 · 파일 수정 없음",
-          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...")}</div>`
+          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...", { withJump: true })}</div>`
         )}
         <div id="stStudyDrawer" class="st-study-drawer" hidden></div>
         ${stFold(
@@ -6903,9 +6944,9 @@
         <button type="button" class="btn btn-quiet" data-st="back">닫기</button>
       </footer>`;
     stRestoreDraft();
+    if (!m.open) m.showModal();
     const dockedBox = m.querySelector("#stReorderText.st-dock-input");
     if (dockedBox) stAutoSizeDockInput(dockedBox);
-    if (!m.open) m.showModal();
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
     if (!j.demo) stLoadModalExtra(j);
@@ -7016,7 +7057,7 @@
         if (legacyMd) {
           j.consultReport = legacyMd;
           const parsedLegacy = stParseConsultReportAndChoices(legacyMd);
-          consultBody.innerHTML = stMarkdownHtml(parsedLegacy.markdown);
+          consultBody.innerHTML = stMarkdownHtml(parsedLegacy.markdown, { withJump: true });
           const chipHost = document.getElementById("stModalConsultChips");
           if (chipHost) chipHost.innerHTML = stRenderConsultChipsHtml(parsedLegacy.choices, j.id);
         }
@@ -7710,6 +7751,7 @@
     if (topbar && topbar.offsetHeight) {
       document.documentElement.style.setProperty("--topbar-h", `${topbar.offsetHeight}px`);
     }
+    syncMobileNavMetrics();
     const vw = st.dom.stage.clientWidth;
     const vh = st.dom.stage.clientHeight;
     const full = !!(ST_FULL_MQ && ST_FULL_MQ.matches);
@@ -8166,6 +8208,12 @@
         } else {
           showToast(`경로: ${fullPath}`);
         }
+      }
+    } else if (act === "md-jump") {
+      const targetId = t.dataset.target || "";
+      const targetEl = targetId ? document.getElementById(targetId) : null;
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     } else if (act === "toggle-composer") {
       const body = document.getElementById("stComposerBody");

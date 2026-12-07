@@ -1966,9 +1966,10 @@ button.st-pill:hover { background: rgba(60, 44, 20, 0.96); }
    가운데 창: 일 내용 · 대원 정보 (목록이나 대원을 누르면 화면 가운데에 뜬다)
    ===================================================================== */
 dialog.st-modal {
-  width: min(1120px, calc(100vw - 2.5rem));
+  width: min(1160px, calc(100vw - 2.5rem));
   max-width: none;
   max-height: min(92vh, 1180px);
+  max-height: min(92dvh, 1180px);
   padding: 0;
   overflow: hidden;
   color: var(--ink);
@@ -2019,15 +2020,15 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 0.5rem;
-  padding: 0.65rem 1.2rem;
+  gap: 0.45rem;
+  padding: 0.48rem 1.15rem;
   background: var(--parchment-deep);
   border-top: 1px solid rgba(90, 62, 40, 0.35);
 }
-/* 하단 고정 입력 바: 위 보고서를 읽으면서 스크롤 이동 없이 바로 답변 입력 */
+/* 하단 고정 입력 바: 위 보고서를 읽으면서 스크롤 이동 없이 바로 답변 입력 (PC 2안 슬림 1줄 기본 + 자동 확장) */
 .st-modal-composer {
   flex: none;
-  padding: 0.62rem 1.25rem 0.72rem;
+  padding: 0.48rem 1.15rem 0.56rem;
   background: linear-gradient(180deg, rgba(246, 239, 224, 0.98), var(--parchment-deep));
   border-top: 2px solid rgba(173, 126, 38, 0.42);
   box-shadow: 0 -8px 24px rgba(24, 18, 10, 0.08);
@@ -2037,31 +2038,38 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem;
-  margin-bottom: 0.48rem;
+  gap: 0.55rem;
+  margin-bottom: 0.38rem;
 }
 .st-composer-chips {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
   gap: 0.38rem;
+  padding-bottom: 2px;
   min-width: 0;
   flex: 1;
 }
+.st-composer-chips > * {
+  flex: none;
+  white-space: nowrap;
+}
 .st-composer-label {
-  font-size: 0.84rem;
+  font-size: 0.82rem;
   font-weight: 700;
   color: var(--scout-green);
 }
 .st-composer-label small {
   margin-left: 0.45rem;
   font-weight: 500;
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   color: var(--ink-muted, #6b5b45);
 }
 .st-composer-toggle {
   flex: none;
-  padding: 0.2rem 0.58rem;
-  font-size: 0.74rem;
+  padding: 0.18rem 0.56rem;
+  font-size: 0.73rem;
   font-weight: 600;
   color: var(--ink-muted, #5c4b37);
   background: rgba(255, 255, 255, 0.65);
@@ -2072,41 +2080,41 @@ dialog.st-modal::backdrop { background: rgba(8, 12, 10, 0.66); }
 .st-composer-toggle:hover { background: rgba(90, 62, 40, 0.12); color: var(--ink); }
 .st-composer-body[hidden] { display: none; }
 .st-modal-composer:has(.st-composer-body[hidden]) .st-composer-top { margin-bottom: 0; }
-.st-form-docked { gap: 0.42rem; }
+.st-form-docked { gap: 0.36rem; }
 .st-dock-row {
   display: flex;
   align-items: flex-end;
-  gap: 0.5rem;
+  gap: 0.45rem;
 }
 .st-dock-clip {
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 9px;
 }
-.st-dock-clip svg { width: 19px; height: 19px; }
+.st-dock-clip svg { width: 18px; height: 18px; }
 .st-form-docked textarea.st-dock-input {
   flex: 1;
   min-width: 0;
-  min-height: 54px;
-  max-height: 180px;
-  padding: 0.52rem 0.75rem;
-  font-size: 0.94rem;
-  line-height: 1.5;
+  min-height: 40px;
+  max-height: 124px;
+  padding: 0.44rem 0.72rem;
+  font-size: 0.92rem;
+  line-height: 1.45;
   resize: vertical;
   overflow-y: auto;
 }
 .st-dock-send {
   flex: none;
-  height: 40px;
-  padding: 0 1.05rem;
+  height: 38px;
+  padding: 0 0.98rem;
   white-space: nowrap;
 }
-.st-modal-foot .btn { padding: 0.55rem 1.1rem; }
+.st-modal-foot .btn { padding: 0.42rem 0.95rem; font-size: 0.88rem; }
 .btn-quiet { color: var(--ink); background: transparent; border-color: rgba(90, 62, 40, 0.5); }
 .btn-quiet:hover { background: rgba(90, 62, 40, 0.12); }
 
@@ -2941,7 +2949,7 @@ button, input, select, textarea, dialog { font-family: inherit; }
     width: 30px;
     height: 30px;
   }
-  /* 기존 2번째 줄로 내려가던 탭을 왼쪽 세로 플로팅 카드로 이동 */
+  /* 기존 2번째 줄로 내려가던 탭을 왼쪽 세로 플로팅 카드로 이동 (손가락 터치 안전선 유지 + 적정 컴팩트) */
   .nav-tabs {
     position: fixed;
     left: 10px;
@@ -2952,8 +2960,8 @@ button, input, select, textarea, dialog { font-family: inherit; }
     flex-direction: column;
     align-items: stretch;
     justify-content: flex-start;
-    gap: 4px;
-    padding: 6px;
+    gap: 2px;
+    padding: 5px;
     overflow: visible;
     background: rgba(18, 22, 27, 0.9);
     border: 1.5px solid rgba(199, 159, 79, 0.55);
@@ -2965,14 +2973,15 @@ button, input, select, textarea, dialog { font-family: inherit; }
   .nav-tab {
     justify-content: flex-start;
     width: 100%;
-    padding: 0.46rem 0.65rem;
-    font-size: 0.88rem;
+    padding: 0.34rem 0.62rem;
+    font-size: 0.84rem;
+    line-height: 1.3;
     border-radius: 8px;
   }
   .nav-tab svg {
     display: inline-block;
-    width: 1.15em;
-    height: 1.15em;
+    width: 1.1em;
+    height: 1.1em;
   }
   body.mobile-nav-collapsed .nav-tabs {
     transform: translateX(-160px);
@@ -3667,7 +3676,7 @@ button, input, select, textarea, dialog { font-family: inherit; }
 @media (max-width: 1080px) {
   .st-roster-dock {
     left: 10px;
-    top: 234px;
+    top: calc(var(--mobile-nav-h, 212px) + 18px);
     width: 136px;
   }
   body.mobile-nav-collapsed .st-roster-dock {
@@ -3731,25 +3740,33 @@ button, input, select, textarea, dialog { font-family: inherit; }
   }
 }
 
-/* ===== 모바일·태블릿 모달 크기(PC 비율 유지) + 다크모드 모달 제목/닫기 버튼 대비 보정 ===== */
+/* ===== 모바일·태블릿·폴드8 모달 비율 최적화(넓은 본문 + 슬림 1줄 입력바) ===== */
 @media (max-width: 1080px) {
   dialog.st-modal {
-    width: min(620px, 76vw);
-    max-height: 78vh;
+    width: min(860px, 94vw);
+    max-height: 92vh;
+    max-height: 92dvh;
     border-radius: 12px;
   }
   .st-modal-head {
-    padding: 0.7rem 0.95rem;
+    padding: 0.52rem 0.85rem;
+    gap: 0.55rem;
   }
   .st-modal-title h2 {
-    font-size: 1.05rem;
-    margin: 0.25rem 0 0.15rem;
+    font-size: 0.98rem;
+    line-height: 1.32;
+    margin: 0.18rem 0 0.12rem;
   }
   .st-modal-title p {
-    font-size: 0.78rem;
+    font-size: 0.74rem;
+  }
+  .st-modal-x {
+    width: 32px;
+    height: 32px;
+    font-size: 22px;
   }
   .st-modal-body {
-    padding: 0.75rem 0.9rem 0.9rem;
+    padding: 0.62rem 0.82rem 0.78rem;
   }
   .st-emp {
     flex-wrap: nowrap;
@@ -3788,18 +3805,67 @@ button, input, select, textarea, dialog { font-family: inherit; }
     font-size: 0.64rem;
   }
   .st-box {
-    margin-top: 0.65rem;
-    padding: 0.68rem 0.85rem 0.78rem;
+    margin-top: 0.5rem;
+    padding: 0.58rem 0.74rem 0.68rem;
   }
   .st-box > h3 {
-    font-size: 0.96rem;
-    margin-bottom: 0.48rem;
+    font-size: 0.92rem;
+    margin-bottom: 0.42rem;
   }
-  .st-form textarea {
+  .st-form:not(.st-form-docked) textarea {
     min-height: 68px;
     max-height: 110px;
     font-size: 0.86rem;
     padding: 0.5rem 0.65rem;
+  }
+  .st-modal-composer {
+    padding: 0.42rem 0.78rem 0.48rem;
+  }
+  .st-composer-top {
+    margin-bottom: 0.32rem;
+  }
+  .st-composer-label {
+    font-size: 0.76rem;
+  }
+  .st-composer-label small {
+    display: none;
+  }
+  .st-composer-toggle {
+    padding: 0.14rem 0.48rem;
+    font-size: 0.7rem;
+  }
+  .st-dock-row {
+    gap: 0.38rem;
+  }
+  .st-dock-clip {
+    width: 36px;
+    height: 36px;
+  }
+  .st-form-docked textarea.st-dock-input {
+    min-height: 38px;
+    max-height: 112px;
+    padding: 0.38rem 0.6rem;
+    font-size: 0.86rem;
+    line-height: 1.42;
+  }
+  .st-dock-send {
+    height: 36px;
+    padding: 0 0.78rem;
+    font-size: 0.82rem;
+  }
+  .st-modal-foot {
+    padding: 0.38rem 0.78rem;
+    gap: 0.38rem;
+  }
+  .st-modal-foot .btn {
+    padding: 0.36rem 0.78rem;
+    font-size: 0.8rem;
+  }
+  dialog.st-modal .st-modal-foot > button[data-st="back"] {
+    display: none;
+  }
+  dialog.st-modal .st-modal-foot:not(:has(> :not([data-st="back"]))) {
+    display: none;
   }
   .st-direct-check {
     margin: 0.35rem 0 0.4rem;
@@ -3822,8 +3888,9 @@ button, input, select, textarea, dialog { font-family: inherit; }
 
 @media (max-width: 640px) {
   dialog.st-modal {
-    width: 90vw;
-    max-height: 82vh;
+    width: calc(100vw - 12px);
+    max-height: 94vh;
+    max-height: 94dvh;
   }
 }
 
@@ -5608,45 +5675,95 @@ dialog.st-modal {
   }
 }
 
-/* 엘빈 대화형 마크다운 보고서 (가독성 최우선) */
+/* 엘빈 대화형 마크다운 보고서 (근접성 리듬: 본문 행간 1.54 쫀쫀 + 제목 위 여백 넉넉 + 읽기 전용 고딕) */
 .st-md {
+  font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, -apple-system, sans-serif;
   font-size: 0.96rem;
-  line-height: 1.72;
+  line-height: 1.54;
+  letter-spacing: -0.005em;
   color: var(--ink);
   word-break: keep-all;
   overflow-wrap: anywhere;
 }
 .st-md > :first-child { margin-top: 0; }
 .st-md > :last-child { margin-bottom: 0; }
-.st-md-h {
-  margin: 1.15rem 0 0.5rem;
+.st-md > .st-md-p,
+.st-md > .st-md-ul,
+.st-md > .st-md-ol,
+.st-md > .st-md-quote,
+.st-md > .st-md-h {
+  max-width: 78ch;
+}
+.st-md-jump {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.38rem;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  margin: 0 0 0.9rem;
+  padding: 0 0 0.55rem;
+  border-bottom: 1px solid rgba(29, 59, 44, 0.14);
+}
+.st-md-jump-label {
+  flex: none;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+  margin-right: 0.15rem;
+}
+.st-md-jump-btn {
+  flex: none;
+  white-space: nowrap;
+  padding: 0.24rem 0.62rem;
+  font-family: inherit;
+  font-size: 0.76rem;
   font-weight: 700;
   color: var(--scout-green, #1d3b2c);
-  line-height: 1.35;
+  background: rgba(29, 59, 44, 0.06);
+  border: 1px solid rgba(29, 59, 44, 0.2);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
-.st-md-h1 { font-size: 1.14rem; border-bottom: 2px solid rgba(29, 59, 44, 0.2); padding-bottom: 0.3rem; }
-.st-md-h2 { font-size: 1.06rem; border-bottom: 1px solid rgba(29, 59, 44, 0.16); padding-bottom: 0.25rem; }
-.st-md-h3 { font-size: 1rem; }
-.st-md-p { margin: 0.45rem 0; }
-.st-md-ul, .st-md-ol { margin: 0.45rem 0 0.65rem; padding-left: 1.35rem; display: grid; gap: 0.32rem; }
-.st-md-ul li, .st-md-ol li { line-height: 1.65; }
-.st-md-hr { border: 0; border-top: 1px solid rgba(107, 77, 47, 0.22); margin: 0.9rem 0; }
+.st-md-jump-btn:hover {
+  background: var(--scout-green, #1d3b2c);
+  color: #fff;
+  border-color: var(--scout-green, #1d3b2c);
+}
+.st-md-h {
+  margin: 1.85rem 0 0.58rem;
+  font-weight: 800;
+  color: var(--scout-green, #1d3b2c);
+  line-height: 1.35;
+  scroll-margin-top: 12px;
+}
+.st-md-h1 { font-size: 1.24rem; border-bottom: 1.5px solid rgba(29, 59, 44, 0.2); padding-bottom: 0.3rem; }
+.st-md-h2 { font-size: 1.14rem; border-bottom: 1px solid rgba(29, 59, 44, 0.14); padding-bottom: 0.24rem; }
+.st-md-h3 { font-size: 1.03rem; margin-top: 1.35rem; }
+.st-md-h4 { font-size: 0.97rem; margin-top: 1.05rem; }
+.st-md-p { margin: 0.42rem 0 0.68rem; }
+.st-md-ul, .st-md-ol { margin: 0.32rem 0 0.78rem; padding-left: 1.35rem; display: grid; gap: 0.24rem; }
+.st-md-ul li, .st-md-ol li { line-height: 1.54; }
+.st-md-hr { border: 0; border-top: 1px solid rgba(107, 77, 47, 0.22); margin: 1.2rem 0; }
 .st-md-quote {
-  margin: 0.6rem 0;
-  padding: 0.65rem 0.9rem;
+  margin: 0.65rem 0 0.85rem;
+  padding: 0.62rem 0.9rem;
   border-left: 3.5px solid var(--brass, #c29642);
   background: rgba(194, 150, 66, 0.11);
   border-radius: 0 8px 8px 0;
 }
 .st-md-ic {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 0.86em;
-  padding: 0.1rem 0.38rem;
+  font-family: inherit;
+  font-size: 0.9em;
+  font-weight: 600;
+  padding: 0.08rem 0.38rem;
   border-radius: 5px;
   background: rgba(29, 59, 44, 0.09);
   color: #1a3829;
   overflow-wrap: break-word;
   word-break: normal;
+  white-space: normal;
 }
 .st-md-file {
   display: inline-flex;
@@ -5678,52 +5795,52 @@ dialog.st-modal {
 }
 .st-md-link:hover { color: #0f3a25; }
 .st-md-code {
-  margin: 0.6rem 0;
-  padding: 0.75rem 0.9rem;
+  margin: 0.65rem 0 0.85rem;
+  padding: 0.72rem 0.9rem;
   border-radius: 8px;
   background: #17271e;
   color: #f2ece0;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.84rem;
-  line-height: 1.55;
+  line-height: 1.5;
   overflow-x: auto;
   white-space: pre;
 }
 .st-md-table-wrap {
-  margin: 0.65rem 0;
+  margin: 0.75rem 0 1rem;
   overflow-x: auto;
   border: 1px solid rgba(107, 77, 47, 0.24);
-  border-radius: 8px;
+  border-radius: 9px;
 }
 .st-md-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.89rem;
-  line-height: 1.5;
+  line-height: 1.54;
 }
 .st-md-table th, .st-md-table td {
-  padding: 0.55rem 0.78rem;
+  padding: 0.56rem 0.76rem;
   border-bottom: 1px solid rgba(107, 77, 47, 0.16);
   text-align: left;
   vertical-align: top;
   word-break: keep-all;
   overflow-wrap: break-word;
 }
-.st-md-table th:first-child, .st-md-table td:first-child {
-  min-width: 148px;
-}
-.st-md-table .st-md-ic {
-  white-space: nowrap;
-}
 .st-md-table thead th {
-  background: rgba(29, 59, 44, 0.08);
+  background: rgba(29, 59, 44, 0.09);
   font-weight: 700;
   color: #1d3b2c;
+  white-space: nowrap;
 }
+.st-md-table tbody tr:nth-child(even) { background: rgba(194, 150, 66, 0.055); }
+.st-md-table tbody tr:hover { background: rgba(194, 150, 66, 0.12); }
 .st-md-table tbody tr:last-child td { border-bottom: 0; }
 .st-consult-chips { margin-bottom: 0.65rem; }
 
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md { color: #f4efe3; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-jump { border-bottom-color: rgba(224, 186, 108, 0.2); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-jump-btn { background: rgba(224, 186, 108, 0.1); border-color: rgba(224, 186, 108, 0.28); color: #f3dfb0; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-jump-btn:hover { background: #c29642; border-color: #c29642; color: #191307; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-h { color: #f3dfb0; border-color: rgba(224, 186, 108, 0.25); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-ic { background: rgba(224, 186, 108, 0.16); color: #f5e2b5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-file { background: rgba(120, 198, 152, 0.14); border-color: rgba(120, 198, 152, 0.38); color: #b7f0cc; }
@@ -5743,8 +5860,13 @@ dialog.st-modal {
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table tbody tr:nth-child(even) { background: rgba(224, 186, 108, 0.05); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-table tbody tr:hover { background: rgba(224, 186, 108, 0.11); }
 @media (prefers-color-scheme: dark) {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md { color: #f4efe3; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-jump { border-bottom-color: rgba(224, 186, 108, 0.2); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-jump-btn { background: rgba(224, 186, 108, 0.1); border-color: rgba(224, 186, 108, 0.28); color: #f3dfb0; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-jump-btn:hover { background: #c29642; border-color: #c29642; color: #191307; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-h { color: #f3dfb0; border-color: rgba(224, 186, 108, 0.25); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-ic { background: rgba(224, 186, 108, 0.16); color: #f5e2b5; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-file { background: rgba(120, 198, 152, 0.14); border-color: rgba(120, 198, 152, 0.38); color: #b7f0cc; }
@@ -5764,4 +5886,6 @@ dialog.st-modal {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table-wrap { border-color: rgba(224, 186, 108, 0.26); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table thead th { background: rgba(224, 186, 108, 0.12); color: #f3dfb0; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table tbody tr:nth-child(even) { background: rgba(224, 186, 108, 0.05); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table tbody tr:hover { background: rgba(224, 186, 108, 0.11); }
 }
