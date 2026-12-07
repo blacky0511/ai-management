@@ -371,10 +371,40 @@ pub fn run_dynamic_live_council(
     levi: &dyn ModelProvider,
     hange: &dyn ModelProvider,
 ) -> CoreResult<LiveCouncilDryRunReport> {
+    run_dynamic_live_council_with_investigation(ledger, task_id, elvin, levi, hange, None)
+}
+
+pub fn run_dynamic_live_council_with_investigation(
+    ledger: &mut Ledger,
+    task_id: &str,
+    elvin: &dyn ModelProvider,
+    levi: &dyn ModelProvider,
+    hange: &dyn ModelProvider,
+    code_investigation: Option<&str>,
+) -> CoreResult<LiveCouncilDryRunReport> {
     let policy = TimeoutPolicy::from_env();
     let overrides = TimeoutOverrides::from_env();
-    let limits = CouncilContextLimits::default();
+    let mut limits = CouncilContextLimits::default();
+    if code_investigation
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        limits.max_investigation_summary_chars = 3_600;
+        limits.max_context_packet_bytes = 24_576;
+        limits.max_prompt_bytes = 36_864;
+    }
     let snapshot = build_lightweight_repo_snapshot(ledger, task_id);
+    let combined = match (
+        snapshot.as_deref(),
+        code_investigation.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(snap), Some(inv)) => {
+            Some(format!("{snap}\n\n[Elvin Verified Codebase Scout]\n{inv}"))
+        }
+        (None, Some(inv)) => Some(format!("[Elvin Verified Codebase Scout]\n{inv}")),
+        (Some(snap), None) => Some(snap.to_string()),
+        (None, None) => None,
+    };
     run_live_council_internal(
         ledger,
         task_id,
@@ -383,7 +413,7 @@ pub fn run_dynamic_live_council(
         hange,
         &policy,
         &overrides,
-        snapshot.as_deref(),
+        combined.as_deref(),
         &limits,
         false,
     )
@@ -452,6 +482,17 @@ fn build_lightweight_repo_snapshot(ledger: &Ledger, task_id: &str) -> Option<Str
                 .collect();
             parts.push(format!("verification: {}", cmds.join(" ; ")));
         }
+    } else if let Some(auto_ws) = crate::worker::detect_global_project_worker_settings(&repo_root) {
+        parts.push(format!(
+            "allowed paths: entire repository (auto-detected {} stack)",
+            auto_ws.stack
+        ));
+        let cmds: Vec<String> = auto_ws
+            .verification_commands
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        parts.push(format!("verification (auto): {}", cmds.join(" ; ")));
     }
     if parts.is_empty() {
         None

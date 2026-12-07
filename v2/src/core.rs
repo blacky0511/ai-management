@@ -540,6 +540,7 @@ pub struct RunInput {
 pub struct WorkerRunInput {
     pub task_id: String,
     pub employee_id: String,
+    pub parent_run_id: Option<String>,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
     pub reasoning_override: Option<String>,
@@ -2289,6 +2290,199 @@ impl Ledger {
         })
     }
 
+    /// Records a pre-coding Elvin pushback / 1-shot clarification stop (`ask_user`) before
+    /// any coding worker mutates files, transitioning the task cleanly to `blocked` / `ask_user`.
+    pub fn record_elvin_pre_coding_ask_user(
+        &mut self,
+        task_id: &str,
+        question_ko: &str,
+    ) -> CoreResult<CouncilSessionRecord> {
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+        let clean_q = question_ko.trim();
+        let packet = json!({
+            "mode": "elvin_pre_coding_gate",
+            "task_id": task.id,
+            "project_id": task.project_id,
+            "goal_version_id": task.goal_version_id,
+            "title": task.title,
+            "origin": task.origin,
+        });
+        let packet_json = packet.to_string();
+        let packet_hash = hash_text(&packet_json);
+        let final_decision_json = json!({
+            "decision": "ask_user",
+            "mode": "elvin_pre_coding_gate",
+            "owner": "elvin",
+            "short_rationale": clean_q,
+            "rationale": clean_q,
+            "title": task.title,
+        })
+        .to_string();
+        self.record_external_council_session(ExternalCouncilSessionInput {
+            task_id: task.id,
+            packet_json,
+            packet_hash,
+            mode: "elvin_pre_coding_gate".to_string(),
+            hange_called: false,
+            hange_rounds: 0,
+            material_agreement: true,
+            task_state: "blocked".to_string(),
+            policy_state: "ask_user".to_string(),
+            event_type: "council_blocked".to_string(),
+            final_decision_json,
+            context_diagnostics_json: None,
+            opinions: Vec::new(),
+            provider_attempts: Vec::new(),
+        })
+    }
+
+    /// Appends Elvin's grounded read-only codebase briefing for a full 3-way Council task
+    /// into the append-only event ledger without mutating `council_sessions`.
+    pub fn record_task_grounded_briefing(
+        &mut self,
+        task_id: &str,
+        project_id: &str,
+        briefing: &str,
+    ) -> CoreResult<()> {
+        let trimmed = briefing.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let sha = hash_text(trimmed);
+        let tx = self.immediate_transaction()?;
+        append_event(
+            &tx,
+            "task",
+            task_id,
+            Some(task_id),
+            None,
+            "council_grounded_briefing_recorded",
+            "elvin",
+            json!({
+                "project_id": project_id,
+                "sha256": sha,
+                "chars": trimmed.chars().count(),
+                "briefing": trimmed,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the most recent grounded codebase briefing recorded for `task_id`, if any.
+    pub fn get_latest_task_grounded_briefing(&self, task_id: &str) -> CoreResult<Option<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events
+                 WHERE task_id = ?1 AND event_type = 'council_grounded_briefing_recorded'
+                 ORDER BY created_at DESC, event_id DESC
+                 LIMIT 1",
+                params![task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(payload_json) = raw else {
+            return Ok(None);
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&payload_json) else {
+            return Ok(None);
+        };
+        Ok(val
+            .get("briefing")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
+    /// Supersedes an unmerged `queued` Run before a 1-shot automated self-repair Run starts
+    /// (for example, when build/tests passed on Run 1 but independent cross-model review failed).
+    /// Never supersedes a Run that has test/check weakening findings (D-031) or an already merged item.
+    pub fn supersede_queued_run_for_repair(
+        &mut self,
+        run_id: &str,
+        reason: &str,
+    ) -> CoreResult<Option<String>> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let weakening_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM run_check_weakenings WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        if weakening_count > 0 {
+            return Err(CoreError::PolicyBlocked(
+                "cannot auto-supersede a run with test/check weakening findings; human acknowledgement is required"
+                    .to_string(),
+            ));
+        }
+        if let Some(mq) = self.get_merge_queue_by_run(run_id)? {
+            if mq.status != "queued" {
+                return Err(CoreError::InvalidState(format!(
+                    "merge queue item {} for run {} is in state {} (expected queued)",
+                    mq.id, run_id, mq.status
+                )));
+            }
+        }
+        let clean_reason = reason.trim();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE merge_queue
+             SET status = 'superseded', policy_state = 'cancelled', updated_at = ?1
+             WHERE run_id = ?2 AND status = 'queued'",
+            params![timestamp, run_id],
+        )?;
+        tx.execute(
+            "UPDATE runs
+             SET state = 'cancelled_superseded', updated_at = ?1
+             WHERE id = ?2",
+            params![timestamp, run_id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(&run.task_id),
+            Some(run_id),
+            "run_superseded_for_repair",
+            "v2-core",
+            json!({
+                "state": "cancelled_superseded",
+                "reason": clean_reason,
+            }),
+        )?;
+        tx.commit()?;
+
+        let mut deleted_branch = None;
+        if let Ok(meta) = serde_json::from_str::<Value>(&run.workspace_metadata_json) {
+            let repo_root = meta
+                .get("repository_root")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let branch = meta
+                .get("branch_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !repo_root.is_empty() && branch.starts_with("codex/v2-worker/") {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo_root)
+                    .args(["branch", "-D", branch])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                deleted_branch = Some(branch.to_string());
+            }
+        }
+        Ok(deleted_branch)
+    }
+
     pub fn create_run(&mut self, input: RunInput) -> CoreResult<RunRecord> {
         let task = self
             .get_task(&input.task_id)?
@@ -2542,7 +2736,15 @@ impl Ledger {
         let task = self
             .get_task(&input.task_id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {}", input.task_id)))?;
-        if task.state != "ready" {
+        let is_repair_child = input.parent_run_id.is_some();
+        if is_repair_child {
+            if !matches!(task.state.as_str(), "ready" | "active" | "failed") {
+                return Err(CoreError::InvalidState(format!(
+                    "task {} must be in ready/active/failed state before starting a self-repair worker run (found {})",
+                    task.id, task.state
+                )));
+            }
+        } else if task.state != "ready" {
             return Err(CoreError::InvalidState(format!(
                 "task {} must be in ready state before starting a worker run (found {})",
                 task.id, task.state
@@ -2564,7 +2766,28 @@ impl Ledger {
                 ))
             })?;
         let existing_runs = self.list_runs_for_task(&task.id)?;
-        if !existing_runs.is_empty() {
+        if let Some(ref parent_id) = input.parent_run_id {
+            if existing_runs.len() != 1 {
+                return Err(CoreError::InvalidState(format!(
+                    "task {} allows at most 1 automated self-repair run (currently has {} run(s))",
+                    task.id,
+                    existing_runs.len()
+                )));
+            }
+            let parent = &existing_runs[0];
+            if parent.id != *parent_id {
+                return Err(CoreError::InvalidState(format!(
+                    "self-repair parent_run_id {} does not match task {} initial run {}",
+                    parent_id, task.id, parent.id
+                )));
+            }
+            if !matches!(parent.state.as_str(), "failed" | "cancelled_superseded") {
+                return Err(CoreError::InvalidState(format!(
+                    "self-repair parent run {} must be failed or cancelled_superseded (found {})",
+                    parent.id, parent.state
+                )));
+            }
+        } else if !existing_runs.is_empty() {
             return Err(CoreError::InvalidState(format!(
                 "task {} already has {} run(s); Gate C allows only a single run",
                 task.id,
@@ -2634,12 +2857,13 @@ impl Ledger {
 
         let tx = self.immediate_transaction()?;
         tx.execute(
-            "INSERT INTO runs (id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 'running', 'auto_allowed', ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO runs (id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', 'auto_allowed', ?, ?, ?, ?, ?, ?)",
             params![
                 run_id,
                 task.id,
                 task.goal_version_id,
                 employee.id,
+                input.parent_run_id,
                 resolved_provider,
                 resolved_model_id,
                 resolved_reasoning_effort,

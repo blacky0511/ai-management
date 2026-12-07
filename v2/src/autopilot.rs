@@ -24,7 +24,9 @@ use crate::core::{
     append_event, hash_text, EmployeeRecord, Ledger, ProjectRecord, RunRecord, TaskInput,
     TaskRecord,
 };
-use crate::council::{run_dynamic_live_council, CouncilDecision};
+use crate::council::{
+    run_dynamic_live_council, run_dynamic_live_council_with_investigation, CouncilDecision,
+};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
 use crate::providers::cli_agents::{
@@ -34,7 +36,10 @@ use crate::providers::{
     redact_secrets_preserving_newlines, resolve_provider_with_effort, strip_leaked_tool_markup,
     ExecutionMode, ModelRequest, ModelResponseStatus,
 };
-use crate::worker::{execute_single_worker_run, ProviderWorkerExecutor, WorkerRunRequest};
+use crate::worker::{
+    detect_global_project_worker_settings, execute_single_worker_run, ProviderWorkerExecutor,
+    WorkerRunReport, WorkerRunRequest,
+};
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -50,9 +55,14 @@ pub const EVENT_QUEUED: &str = "autopilot_queued";
 pub const EVENT_COUNCIL_STARTED: &str = "autopilot_council_started";
 pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
 pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
+pub const EVENT_SELF_REPAIR: &str = "autopilot_self_repair_started";
 pub const EVENT_REROUTED: &str = "autopilot_rerouted";
 pub const EVENT_FINISHED: &str = "autopilot_finished";
 pub const EVENT_STOPPED: &str = "autopilot_stopped";
+
+/// Prefix Elvin uses when pausing before coding to push back on a risky/flawed idea or ask
+/// at most 1 round of high-leverage clarification questions.
+pub const ASK_CEO_MARKER: &str = "[[V2_ASK_CEO]]";
 
 const AUTO_REROUTE_TAG_PREFIX: &str = "[타 프로젝트 자율 인계 #1:";
 
@@ -100,6 +110,16 @@ pub struct CouncilStep {
     pub reason: Option<String>,
 }
 
+/// Actionable diagnosis from Attempt 1 (either core verification failure or cross-model
+/// independent review failure) used to drive at most 1 automated Worker self-repair attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRepairFeedback {
+    /// `"verification_failed"` or `"independent_review_failed"`.
+    pub trigger: String,
+    pub summary: String,
+    pub repair_instruction: String,
+}
+
 /// Outcome of the worker step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkStep {
@@ -107,6 +127,7 @@ pub struct WorkStep {
     pub final_state: String,
     pub failure_reason: Option<String>,
     pub preserved_commit: Option<String>,
+    pub repair_feedback: Option<WorkerRepairFeedback>,
 }
 
 /// Actor recorded on merges the autopilot makes under the CEO's standing approval (D-034).
@@ -145,7 +166,23 @@ pub trait AutopilotSteps {
     fn solo_briefing(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
+    /// Pre-council read-only codebase scout for 500+ char / high-risk tasks: Elvin inspects the
+    /// real repository before the 3-way Council so all three Council members see verified file
+    /// paths, functions, and root causes (and Elvin can push back or ask 1 clarification before
+    /// spending Council/Worker tokens), and the resulting blueprint is handed to the Worker once
+    /// the Council approves.
+    fn council_scout(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
+    fn council_with_investigation(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        _investigation: Option<&str>,
+    ) -> CoreResult<CouncilStep> {
+        self.council(ledger, task_id)
+    }
     fn work(
         &self,
         ledger: &mut Ledger,
@@ -153,6 +190,19 @@ pub trait AutopilotSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep>;
+    /// Runs at most 1 automated self-repair attempt on the same task when Attempt 1 failed
+    /// automated verification or failed cross-model independent review (with zero test weakenings).
+    fn repair_work(
+        &self,
+        _ledger: &mut Ledger,
+        _task_id: &str,
+        _employee: &EmployeeRecord,
+        _assignment: Option<&ProjectAssignmentRecord>,
+        _previous_run_id: &str,
+        _repair_instruction: &str,
+    ) -> CoreResult<Option<WorkStep>> {
+        Ok(None)
+    }
     /// Merges the verified Run into the project's base branch. An error leaves it for the CEO.
     fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep>;
     /// When a Worker stops with zero file changes because the target files live in another
@@ -261,7 +311,11 @@ pub fn check_task_preflight(
     }
 
     let worker_settings = ledger.get_project_worker_settings(&project.id)?;
-    if worker_settings.is_none() && !repo_root.join("v2").join("Cargo.toml").is_file() {
+    let has_auto_settings = detect_global_project_worker_settings(&repo_root).is_some();
+    if worker_settings.is_none()
+        && !has_auto_settings
+        && !repo_root.join("v2").join("Cargo.toml").is_file()
+    {
         return Ok(Some(format!(
             "'{}' 프로젝트에 수정 허용 경로와 검증 명령이 아직 등록되지 않았습니다(미등록 기본값은 v2/Cargo.toml 전용). 프로젝트 설정에서 검증 명령을 먼저 등록해 주세요.",
             project.name
@@ -430,136 +484,42 @@ impl AutopilotSteps for LiveSteps {
     }
 
     fn solo_briefing(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
-        let task = ledger
-            .get_task(task_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-        let project = ledger
-            .get_project(&task.project_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
-        let goal = ledger.get_active_goal(&project.id).ok();
-        let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
-        let worker_settings = ledger
-            .get_project_worker_settings(&project.id)
-            .ok()
-            .flatten();
-        let assignment = ledger
-            .get_active_assignment(&project.id, Some(task_id))
-            .ok()
-            .flatten();
-        let assigned_employee = assignment
-            .as_ref()
-            .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
-        let elvin_emp = ledger.get_employee("elvin")?.ok_or_else(|| {
-            CoreError::InvalidState("elvin employee record is missing".to_string())
-        })?;
-        let adapter = resolve_provider_with_effort(
-            &elvin_emp.default_provider,
-            &elvin_emp.default_model_id,
-            Some(&elvin_emp.default_reasoning_effort),
-        )
-        .map_err(CoreError::InvalidState)?;
+        run_elvin_codebase_briefing(ledger, task_id, "solo_briefing")
+    }
 
-        let system_prompt = "\
-You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to turn the CEO's request into a high-precision, ready-to-execute engineering prompt addressed directly to the assigned coding Worker AI.\n\
-\n\
-## Rules for Writing an Effective AI-to-AI Execution Prompt\n\
-1. **Inspect the real codebase first (Read-Only)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt. Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
-2. **Do NOT compress into a vague summary**: Your reader is a coding AI, not a non-technical human. Skip pleasantries, analogies, and filler. Write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly).\n\
-3. **Include everything the Worker needs to execute accurately**:\n\
-   - **Stop Contract (Observable Completion Criteria)**: Open with 2-3 concrete, observable conditions that define completion (exact file/function behavior that must hold while keeping all existing tests and checks untouched — never phrase completion as \"just make tests pass\" in a way that invites test weakening).\n\
-   - **Objective & Expected Behavior**: Exact target behavior (before vs after) and user-visible or API contract requirements.\n\
-   - **Verified Code Map / Root Cause**: Exact file paths, functions/types, call sites, and verified root cause (for debugging/analysis) or exact integration points (for new features).\n\
-   - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
-   - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
-   - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
-   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n\
-4. **Output format**: Output ONLY the clean Markdown execution prompt addressed directly to the Worker AI (imperative, concrete, ready to paste into the Worker's Instruction block). Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup.";
-
-        let mut user_parts = vec![
-            format!("프로젝트: {} (id: {})", project.name, project.id),
-            format!("프로젝트 폴더: {}", project.repository_root),
-        ];
-        if let Some(emp) = assigned_employee {
-            user_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
-        }
-        if let Some(ws) = worker_settings {
-            if !ws.allowed_paths.is_empty() {
-                user_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
-            }
-            if !ws.verification_commands.is_empty() {
-                let cmds: Vec<String> = ws
-                    .verification_commands
-                    .iter()
-                    .map(|c| c.join(" "))
-                    .collect();
-                user_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
-            }
-        }
-        if let Some(g) = goal {
-            if !g.objective.trim().is_empty() {
-                user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
-            }
-        }
-        if let Some(gd) = guide {
-            let clipped: String = gd.guide_text.chars().take(1500).collect();
-            if !clipped.trim().is_empty() {
-                user_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
-            }
-        }
-        user_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
-        user_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
-        let user_prompt = user_parts.join("\n\n");
-
-        let timeout_seconds = std::env::var("V2_ELVIN_BRIEFING_TIMEOUT_SECONDS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|v| *v >= 30)
-            .unwrap_or(300);
-
-        let req = ModelRequest {
-            provider_id: elvin_emp.default_provider.clone(),
-            model_id: elvin_emp.default_model_id.clone(),
-            system_prompt: system_prompt.to_string(),
-            user_prompt,
-            frozen_packet_hash: hash_text(&format!("elvin-briefing|{}|{}", task.id, task.title)),
-            timeout_seconds,
-            execution_mode: ExecutionMode::CouncilReview,
-            metadata: json!({
-                "actor": "elvin",
-                "channel": "solo_briefing",
-                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
-                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-                "reasoning_effort": elvin_emp.default_reasoning_effort,
-            }),
-        };
-
-        let resp = adapter.complete(&req);
-        if resp.status != ModelResponseStatus::Succeeded {
-            let err_msg = resp
-                .error_message
-                .unwrap_or_else(|| format!("엘빈 방향 지시 생성 실패 ({:?})", resp.status));
-            return Err(CoreError::InvalidState(err_msg));
-        }
-        let cleaned = strip_leaked_tool_markup(&resp.text);
-        let safe = redact_secrets_preserving_newlines(cleaned.trim());
-        if safe.is_empty() {
-            return Err(CoreError::InvalidState(
-                "엘빈이 빈 작업 지시서를 반환했습니다.".to_string(),
-            ));
-        }
-        let clipped: String = safe.chars().take(5_800).collect();
-        Ok(Some(clipped))
+    fn council_scout(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
+        run_elvin_codebase_briefing(ledger, task_id, "council_scout")
     }
 
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+        self.council_with_investigation(ledger, task_id, None)
+    }
+
+    fn council_with_investigation(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        investigation: Option<&str>,
+    ) -> CoreResult<CouncilStep> {
         let (elvin, levi, hange) = crate::server::resolve_council_providers_from_ledger(ledger)?;
-        let report = run_dynamic_live_council(
-            ledger,
-            task_id,
-            elvin.as_ref(),
-            levi.as_ref(),
-            hange.as_ref(),
-        )?;
+        let report = if investigation.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            run_dynamic_live_council_with_investigation(
+                ledger,
+                task_id,
+                elvin.as_ref(),
+                levi.as_ref(),
+                hange.as_ref(),
+                investigation,
+            )?
+        } else {
+            run_dynamic_live_council(
+                ledger,
+                task_id,
+                elvin.as_ref(),
+                levi.as_ref(),
+                hange.as_ref(),
+            )?
+        };
         let decision = report
             .final_decision
             .as_ref()
@@ -594,40 +554,45 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep> {
-        let task = ledger
-            .get_task(task_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-        let route =
-            crate::routing::resolve_worker_route_from_ledger(ledger, &task, employee, assignment);
-        let provider_id = route.provider_id.clone();
-        let model_id = route.model_id.clone();
-        let effort = route.effort.clone();
-        let adapter = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
-            .map_err(CoreError::InvalidState)?;
-        if !adapter.capability().supports_tools {
-            return Err(CoreError::InvalidState(format!(
-                "{} uses {provider_id}/{model_id}, a text-only AI that cannot edit files; give this project to an employee on Claude, Gemini or Codex",
-                employee.id
-            )));
-        }
-        let mut req = WorkerRunRequest::for_task(task_id);
-        req.employee_id = Some(employee.id.clone());
-        req.provider_override = Some(provider_id);
-        req.model_override = Some(model_id);
-        req.reasoning_override = Some(effort.clone());
-        req.run_cargo_checks = true;
-        req.cleanup_worktree = true;
-        req.enqueue_merge_queue = true;
-        // An empty instruction is filled in from the task, the goal and the council decision.
-        let executor = ProviderWorkerExecutor::new(adapter.as_ref(), String::new())
-            .with_quota_fallback(route.design_tier, effort);
-        let report = execute_single_worker_run(ledger, &req, &executor)?;
-        Ok(WorkStep {
-            run_id: report.run.id,
-            final_state: report.final_state,
-            failure_reason: report.failure_reason,
-            preserved_commit: report.preserved_commit,
-        })
+        let grounded_instruction = ledger
+            .get_latest_task_grounded_briefing(task_id)?
+            .unwrap_or_default();
+        execute_live_worker_attempt(
+            ledger,
+            task_id,
+            employee,
+            assignment,
+            None,
+            grounded_instruction,
+        )
+    }
+
+    fn repair_work(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        employee: &EmployeeRecord,
+        assignment: Option<&ProjectAssignmentRecord>,
+        previous_run_id: &str,
+        repair_instruction: &str,
+    ) -> CoreResult<Option<WorkStep>> {
+        let base_briefing = resolve_base_worker_briefing_for_repair(ledger, task_id)?;
+        let clipped_base: String = base_briefing.trim().chars().take(2_100).collect();
+        let clipped_repair: String = repair_instruction.trim().chars().take(3_700).collect();
+        let combined = if clipped_base.is_empty() {
+            clipped_repair
+        } else {
+            format!("{clipped_base}\n\n{clipped_repair}")
+        };
+        let step = execute_live_worker_attempt(
+            ledger,
+            task_id,
+            employee,
+            assignment,
+            Some(previous_run_id.to_string()),
+            combined,
+        )?;
+        Ok(Some(step))
     }
 
     fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
@@ -813,6 +778,467 @@ fn stop(
     Ok(EVENT_STOPPED)
 }
 
+/// Enables at most 1 automated Worker self-repair attempt when Attempt 1 fails verification
+/// or fails cross-model independent review (on by default unless `V2_WORKER_SELF_REPAIR=off`).
+pub fn worker_self_repair_enabled_from_env() -> bool {
+    match std::env::var("V2_WORKER_SELF_REPAIR") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => true,
+    }
+}
+
+/// Outcome of parsing Elvin's pre-coding codebase scout / briefing output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElvinBriefingOutcome {
+    WorkOrder(String),
+    AskCeo(String),
+}
+
+/// Machine check that determines whether the CEO has ALREADY answered a prior question on this
+/// task lineage, enforcing the hard Max-1-Shot clarification cap (zero endless ping-pong).
+pub fn has_prior_ceo_clarification(ledger: &Ledger, task_id: &str, description: &str) -> bool {
+    const FOLLOWUP_MARKERS: &[&str] = &[
+        "[대표님 답변·추가 지시]",
+        "[직전 멈춤·회의 질문]",
+        "[직전 보고·질문 내용]",
+        "[직전 보고·질문 핵심]",
+    ];
+    if FOLLOWUP_MARKERS.iter().any(|m| description.contains(m)) {
+        return true;
+    }
+    let Ok(mut stmt) = ledger.conn().prepare(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1 AND event_type = ?2",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map(params![task_id, EVENT_STOPPED], |row| {
+        row.get::<_, String>(0)
+    }) else {
+        return false;
+    };
+    let found = rows.flatten().any(|raw| {
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .unwrap_or(&v)
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .map(|stage| stage == "ask_user")
+            })
+            .unwrap_or(false)
+    });
+    found
+}
+
+/// Parses Elvin's pre-coding output into either a 1-shot CEO pushback/question (`AskCeo`)
+/// or an AI-to-AI `WorkOrder`, strictly refusing `AskCeo` if `allow_ask_ceo` is false.
+pub fn parse_elvin_briefing_or_ask(raw: &str, allow_ask_ceo: bool) -> ElvinBriefingOutcome {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix(ASK_CEO_MARKER) {
+        let body = rest.trim();
+        if allow_ask_ceo && !body.is_empty() {
+            return ElvinBriefingOutcome::AskCeo(body.to_string());
+        }
+        return ElvinBriefingOutcome::WorkOrder(body.to_string());
+    }
+    ElvinBriefingOutcome::WorkOrder(trimmed.to_string())
+}
+
+fn run_elvin_codebase_briefing(
+    ledger: &mut Ledger,
+    task_id: &str,
+    channel: &'static str,
+) -> CoreResult<Option<String>> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let project = ledger
+        .get_project(&task.project_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+    let goal = ledger.get_active_goal(&project.id).ok();
+    let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
+    let repo_root = Path::new(&project.repository_root);
+    let worker_settings = ledger
+        .get_project_worker_settings(&project.id)
+        .ok()
+        .flatten();
+    let auto_worker_settings = if worker_settings.is_none() {
+        detect_global_project_worker_settings(repo_root)
+    } else {
+        None
+    };
+    let assignment = ledger
+        .get_active_assignment(&project.id, Some(task_id))
+        .ok()
+        .flatten();
+    let assigned_employee = assignment
+        .as_ref()
+        .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
+    let elvin_emp = ledger
+        .get_employee("elvin")?
+        .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
+    let adapter = resolve_provider_with_effort(
+        &elvin_emp.default_provider,
+        &elvin_emp.default_model_id,
+        Some(&elvin_emp.default_reasoning_effort),
+    )
+    .map_err(CoreError::InvalidState)?;
+
+    let already_clarified = has_prior_ceo_clarification(ledger, task_id, &task.description);
+    let gate_clause = if already_clarified {
+        "\n\
+## Pre-Coding Clarification Status (Already Answered — Do NOT Ask Again)\n\
+The CEO has ALREADY answered your previous question (`[대표님 답변·추가 지시]`). You are strictly forbidden from outputting `[[V2_ASK_CEO]]` or asking further questions. Resolve any remaining minor details using repository conventions and write the execution prompt now.\n"
+    } else {
+        "\n\
+## Pre-Coding Pushback & Max-1-Shot Clarification Gate (Before Mutating Any Code)\n\
+Before writing an execution prompt, judge objectively after reading the actual repository:\n\
+- **When to proceed directly (default)**: If the target behavior and files are clear from the request + codebase conventions, do NOT ask unnecessary questions — write the Worker execution prompt directly.\n\
+- **When to pause with `[[V2_ASK_CEO]]` (ONLY 2 cases)**:\n\
+  1. **Objective Pushback (Anti-Sycophancy / Office-Hours Critique)**: Inspecting the real code reveals that the CEO's requested approach would break existing functionality, introduce a security/data hazard, or is far more complex/fragile than a cleaner alternative you found in the codebase.\n\
+  2. **Blocking Ambiguity**: Even after reading the repository, a core product decision or target is genuinely ambiguous (two incompatible behaviors/screens exist and guessing wrong wastes the build).\n\
+- **Exact format when pausing**: Put `[[V2_ASK_CEO]]` on the very first line, then write a short plain-Korean message for a non-developer CEO (elementary-school clarity, everyday analogies in parentheses next to technical terms, max 3 short paragraphs, bundling all needed questions into ONE single turn with your recommended option #1 first), and end on the final line with clickable choices:\n\
+  `[[V2_NEXT_CHOICES:[{\"label\":\"1번 추천안으로 진행\",\"prompt\":\"1번 추천안대로 진행해 줘.\"},{\"label\":\"원래 지시대로 진행\",\"prompt\":\"위험 감수하고 원래 지시한 방식대로 진행해 줘.\"}]]]`\n"
+    };
+
+    let system_prompt = format!(
+        "\
+You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to inspect the real repository read-only, catch flawed or ambiguous instructions before any code is mutated, and otherwise produce a high-precision, ready-to-execute engineering prompt for the coding Worker AI (and Council).\n\
+{gate_clause}\n\
+## Rules for Writing an Effective AI-to-AI Execution Prompt\n\
+1. **Inspect the real codebase first (Read-Only)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt. Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
+2. **Do NOT compress into a vague summary**: When proceeding, your reader is a coding AI. Skip pleasantries, analogies, and filler. Write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly).\n\
+3. **Include everything the Worker needs to execute accurately**:\n\
+   - **Stop Contract (Observable Completion Criteria)**: Open with 2-3 concrete, observable conditions that define completion (exact file/function behavior that must hold while keeping all existing tests and checks untouched — never phrase completion as \"just make tests pass\" in a way that invites test weakening).\n\
+   - **Objective & Expected Behavior**: Exact target behavior (before vs after) and user-visible or API contract requirements.\n\
+   - **Verified Code Map / Root Cause**: Exact file paths, functions/types, call sites, and verified root cause (for debugging/analysis) or exact integration points (for new features).\n\
+   - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
+   - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
+   - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
+   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n\
+4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR ONLY the clean Markdown execution prompt addressed directly to the Worker AI. Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup."
+    );
+
+    let mut user_parts = vec![
+        format!("프로젝트: {} (id: {})", project.name, project.id),
+        format!("프로젝트 폴더: {}", project.repository_root),
+    ];
+    if let Some(emp) = assigned_employee {
+        user_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
+    }
+    if let Some(ws) = worker_settings {
+        if !ws.allowed_paths.is_empty() {
+            user_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
+        }
+        if !ws.verification_commands.is_empty() {
+            let cmds: Vec<String> = ws
+                .verification_commands
+                .iter()
+                .map(|c| c.join(" "))
+                .collect();
+            user_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
+        }
+    } else if let Some(auto_ws) = auto_worker_settings {
+        user_parts.push(format!(
+            "수정 허용 경로(전역 자동 감지 {}): {}",
+            auto_ws.stack,
+            auto_ws.allowed_paths.join(", ")
+        ));
+        let cmds: Vec<String> = auto_ws
+            .verification_commands
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        user_parts.push(format!(
+            "자동 검증 명령(전역 자동 감지): {}",
+            cmds.join(" ; ")
+        ));
+    }
+    if let Some(g) = goal {
+        if !g.objective.trim().is_empty() {
+            user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
+        }
+    }
+    if let Some(gd) = guide {
+        let clipped: String = gd.guide_text.chars().take(1500).collect();
+        if !clipped.trim().is_empty() {
+            user_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
+        }
+    }
+    user_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
+    user_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
+    let user_prompt = user_parts.join("\n\n");
+
+    let timeout_seconds = std::env::var("V2_ELVIN_BRIEFING_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 30)
+        .unwrap_or(300);
+
+    let req = ModelRequest {
+        provider_id: elvin_emp.default_provider,
+        model_id: elvin_emp.default_model_id,
+        system_prompt,
+        user_prompt,
+        frozen_packet_hash: hash_text(&format!("elvin-{channel}|{}|{}", task.id, task.title)),
+        timeout_seconds,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "elvin",
+            "channel": channel,
+            READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+            "reasoning_effort": elvin_emp.default_reasoning_effort,
+        }),
+    };
+
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        let err_msg = resp
+            .error_message
+            .unwrap_or_else(|| format!("엘빈 방향 지시 생성 실패 ({:?})", resp.status));
+        return Err(CoreError::InvalidState(err_msg));
+    }
+    let cleaned = strip_leaked_tool_markup(&resp.text);
+    let safe = redact_secrets_preserving_newlines(cleaned.trim());
+    if safe.is_empty() {
+        return Err(CoreError::InvalidState(
+            "엘빈이 빈 작업 지시서를 반환했습니다.".to_string(),
+        ));
+    }
+    let clipped: String = safe.chars().take(5_800).collect();
+    Ok(Some(clipped))
+}
+
+fn resolve_base_worker_briefing_for_repair(ledger: &Ledger, task_id: &str) -> CoreResult<String> {
+    if let Some(grounded) = ledger.get_latest_task_grounded_briefing(task_id)? {
+        return Ok(grounded);
+    }
+    if let Some(session) = ledger.get_latest_council_session_for_task(task_id)? {
+        if let Some(raw) = session.final_decision_json.as_deref() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                if let Some(b) = parsed
+                    .get("briefing")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(b.to_string());
+                }
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+fn execute_live_worker_attempt(
+    ledger: &mut Ledger,
+    task_id: &str,
+    employee: &EmployeeRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+    parent_run_id: Option<String>,
+    instruction: String,
+) -> CoreResult<WorkStep> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let route =
+        crate::routing::resolve_worker_route_from_ledger(ledger, &task, employee, assignment);
+    let provider_id = route.provider_id.clone();
+    let model_id = route.model_id.clone();
+    let effort = route.effort.clone();
+    let adapter = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
+        .map_err(CoreError::InvalidState)?;
+    if !adapter.capability().supports_tools {
+        return Err(CoreError::InvalidState(format!(
+            "{} uses {provider_id}/{model_id}, a text-only AI that cannot edit files; give this project to an employee on Claude, Gemini or Codex",
+            employee.id
+        )));
+    }
+    let is_first_attempt = parent_run_id.is_none();
+    let mut req = WorkerRunRequest::for_task(task_id);
+    req.employee_id = Some(employee.id.clone());
+    req.parent_run_id = parent_run_id;
+    req.provider_override = Some(provider_id);
+    req.model_override = Some(model_id);
+    req.reasoning_override = Some(effort.clone());
+    req.run_cargo_checks = true;
+    req.cleanup_worktree = true;
+    req.enqueue_merge_queue = true;
+    let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction)
+        .with_quota_fallback(route.design_tier, effort);
+    let report = execute_single_worker_run(ledger, &req, &executor)?;
+    let repair_feedback = if is_first_attempt {
+        build_worker_repair_feedback(&report)
+    } else {
+        None
+    };
+    Ok(WorkStep {
+        run_id: report.run.id,
+        final_state: report.final_state,
+        failure_reason: report.failure_reason,
+        preserved_commit: report.preserved_commit,
+        repair_feedback,
+    })
+}
+
+/// Builds actionable 1-shot self-repair instructions when Attempt 1 either failed automated
+/// verification (compile/lint/test error) or failed cross-model independent review (`fail`),
+/// while strictly refusing auto-repair whenever test/check weakenings were detected (D-031).
+pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRepairFeedback> {
+    if !report.check_weakenings.is_empty() {
+        return None;
+    }
+
+    // Case 1: Automated verification gate failed (build / lint / unit test failure).
+    if report.final_state == "failed" {
+        let reason = report.failure_reason.as_deref().unwrap_or("");
+        if reason.starts_with("worker verification gate failed:") {
+            let failed_check = report
+                .verification_checks
+                .iter()
+                .find(|c| !c.passed)
+                .or_else(|| report.verification_checks.last());
+            let cmd_label = failed_check
+                .map(|c| format!("{} (exit {})", c.command, c.exit_code))
+                .unwrap_or_else(|| reason.to_string());
+            let err_tail = failed_check
+                .and_then(|c| c.output_tail.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("(no stderr/stdout tail captured)");
+            let files_line = if report.changed_files.is_empty() {
+                "(none)".to_string()
+            } else {
+                report.changed_files.join(", ")
+            };
+            let diff_section = report
+                .attempted_diff_excerpt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| {
+                    format!(
+                        "\n### Previous Attempt Diff Excerpt (Note: this fresh worktree starts clean from the base branch — re-apply valid edits and fix the error)\n```diff\n{}\n```",
+                        d.chars().take(2_400).collect::<String>()
+                    )
+                })
+                .unwrap_or_default();
+            let instruction = format!(
+                "## [1-Shot Automated Self-Repair — Attempt 2 of 2]\n\
+                 Your first attempt (Run `{}`) failed the project's automated verification gate.\n\
+                 - **Failed check**: `{cmd_label}`\n\
+                 - **Files touched in Attempt 1**: {files_line}\n\
+                 ### Compiler / Test Error Output\n\
+                 ```text\n\
+                 {}\n\
+                 ```{diff_section}\n\n\
+                 Fix the root cause cleanly on this fresh worktree so every verification check passes. \
+                 NEVER delete, skip, or weaken any existing test, assertion, or lint rule.",
+                report.run.id,
+                err_tail.chars().take(2_200).collect::<String>(),
+            );
+            return Some(WorkerRepairFeedback {
+                trigger: "verification_failed".to_string(),
+                summary: format!("자동 채점 실패 1회 자가 수정: {cmd_label}"),
+                repair_instruction: instruction,
+            });
+        }
+    }
+
+    // Case 2: Verification passed, but cross-model independent review returned `fail`.
+    if report.final_state == "ready_for_human_merge" {
+        if let Some(rev) = report.independent_review.as_ref() {
+            if rev.status == crate::review::REVIEW_FAIL {
+                let blocking_lines: Vec<String> = rev
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == "blocking")
+                    .take(8)
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        format!(
+                            "{}. [{}] {} (quoted line: `{}`)",
+                            idx + 1,
+                            f.path,
+                            f.problem_ko,
+                            f.quote
+                        )
+                    })
+                    .collect();
+                let findings_block = if blocking_lines.is_empty() {
+                    format!("- {}", rev.summary_ko)
+                } else {
+                    blocking_lines.join("\n")
+                };
+                let diff_section = report
+                    .attempted_diff_excerpt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|d| {
+                        format!(
+                            "\n### Previous Attempt Diff Excerpt (Note: this fresh worktree starts clean from the base branch — re-apply the solution with every blocking review finding fixed)\n```diff\n{}\n```",
+                            d.chars().take(2_400).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_default();
+                let instruction = format!(
+                    "## [1-Shot Cross-Model Review Self-Repair — Attempt 2 of 2]\n\
+                     Your first attempt (Run `{}`) passed build/tests, but was rejected by the independent cross-model reviewer (`{}/{}`).\n\
+                     - **Reviewer summary**: {}\n\
+                     ### Blocking Defects to Fix\n\
+                     {findings_block}{diff_section}\n\n\
+                     Re-implement the complete solution cleanly on this fresh worktree with all blocking defects resolved, \
+                     keeping all verification checks passing and never weakening existing tests.",
+                    report.run.id,
+                    rev.reviewer_provider,
+                    rev.reviewer_model,
+                    rev.summary_ko,
+                );
+                return Some(WorkerRepairFeedback {
+                    trigger: "independent_review_failed".to_string(),
+                    summary: format!(
+                        "타사 교차 검수({}/{}) 불합격 1회 자가 수정: {}",
+                        rev.reviewer_provider,
+                        rev.reviewer_model,
+                        rev.summary_ko.chars().take(180).collect::<String>()
+                    ),
+                    repair_instruction: instruction,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn stop_for_pre_coding_ask_ceo(
+    ledger: &mut Ledger,
+    task_id: &str,
+    project_id: &str,
+    question_ko: String,
+) -> CoreResult<&'static str> {
+    let session = match ledger.record_elvin_pre_coding_ask_user(task_id, &question_ko) {
+        Ok(s) => s,
+        Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+    };
+    record(
+        ledger,
+        task_id,
+        project_id,
+        None,
+        EVENT_COUNCIL_FINISHED,
+        json!({
+            "session_id": session.id,
+            "decision": "ask_user",
+            "mode": "elvin_pre_coding_gate",
+            "proceed": false,
+            "report_ko": question_ko,
+        }),
+    )?;
+    stop(ledger, task_id, project_id, "ask_user", question_ko)
+}
+
 /// Enables single-orchestrator (Elvin Neon) fast-track for simple/standard tasks while
 /// preserving multi-model council consultation for high-risk or complex tasks.
 pub fn elvin_fast_track_enabled_from_env() -> bool {
@@ -963,7 +1389,8 @@ fn run_job_with_elvin_flags(
                 }),
             )?;
         } else if auto_fast_track {
-            let briefing_opt = if solo_briefing_enabled {
+            let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
+            let raw_briefing_opt = if solo_briefing_enabled {
                 on_stage("council", Some("elvin"));
                 record(
                     ledger,
@@ -988,6 +1415,20 @@ fn run_job_with_elvin_flags(
                 result
             } else {
                 None
+            };
+            let briefing_opt = match raw_briefing_opt {
+                Some(raw) => match parse_elvin_briefing_or_ask(&raw, allow_ask_ceo) {
+                    ElvinBriefingOutcome::AskCeo(question_ko) => {
+                        return stop_for_pre_coding_ask_ceo(
+                            ledger,
+                            task_id,
+                            project_id,
+                            question_ko,
+                        );
+                    }
+                    ElvinBriefingOutcome::WorkOrder(order) => Some(order),
+                },
+                None => None,
             };
             let has_briefing = briefing_opt
                 .as_deref()
@@ -1084,6 +1525,7 @@ fn run_job_with_elvin_flags(
             )?;
             return Ok(EVENT_FINISHED);
         } else {
+            let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
             on_stage("council", None);
             record(
                 ledger,
@@ -1093,7 +1535,45 @@ fn run_job_with_elvin_flags(
                 EVENT_COUNCIL_STARTED,
                 json!({ "plan_only": false }),
             )?;
-            let step = match steps.council(ledger, task_id) {
+            let scout_work_order = if solo_briefing_enabled {
+                let raw_scout = match steps.council_scout(ledger, task_id) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                    }
+                };
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                match raw_scout {
+                    Some(raw) => match parse_elvin_briefing_or_ask(&raw, allow_ask_ceo) {
+                        ElvinBriefingOutcome::AskCeo(question_ko) => {
+                            return stop_for_pre_coding_ask_ceo(
+                                ledger,
+                                task_id,
+                                project_id,
+                                question_ko,
+                            );
+                        }
+                        ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
+                            Some(order)
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let step = match steps.council_with_investigation(
+                ledger,
+                task_id,
+                scout_work_order.as_deref(),
+            ) {
                 Ok(step) => step,
                 Err(err) => {
                     if is_task_cancelled(task_id) {
@@ -1105,6 +1585,10 @@ fn run_job_with_elvin_flags(
             if is_task_cancelled(task_id) {
                 return Ok(EVENT_STOPPED);
             }
+            let has_grounded_briefing = step.proceed && scout_work_order.is_some();
+            if let (true, Some(ref grounded)) = (step.proceed, &scout_work_order) {
+                let _ = ledger.record_task_grounded_briefing(task_id, project_id, grounded);
+            }
             record(
                 ledger,
                 task_id,
@@ -1115,7 +1599,8 @@ fn run_job_with_elvin_flags(
                     "session_id": step.session_id,
                     "decision": step.decision,
                     "proceed": step.proceed,
-                    "plan_only": false
+                    "plan_only": false,
+                    "grounded_briefing": has_grounded_briefing
                 }),
             )?;
             if !step.proceed {
@@ -1229,7 +1714,7 @@ fn run_job_with_elvin_flags(
         return Ok(EVENT_STOPPED);
     }
     match outcome {
-        Ok(work) => {
+        Ok(mut work) => {
             let is_no_changes_failure = work.final_state == "failed"
                 && work.failure_reason.as_deref().is_some_and(|r| {
                     r.starts_with("worker produced no file changes inside worktree")
@@ -1239,6 +1724,71 @@ fn run_job_with_elvin_flags(
                     try_autonomous_cross_project_reroute(ledger, &task, &employee, &work, steps)?
                 {
                     return Ok(rerouted_event);
+                }
+            }
+
+            // 3.5. 1-Shot Automated Worker Self-Repair (strictly capped at 1 retry — zero loop risk).
+            let mut self_repaired = false;
+            if worker_self_repair_enabled_from_env() && !is_task_cancelled(task_id) {
+                if let Some(feedback) = work.repair_feedback.take() {
+                    let can_supersede = if feedback.trigger == "independent_review_failed" {
+                        match ledger.get_run(&work.run_id)? {
+                            Some(_) => ledger
+                                .supersede_queued_run_for_repair(&work.run_id, &feedback.summary)
+                                .is_ok(),
+                            None => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if can_supersede {
+                        let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+                        record(
+                            ledger,
+                            task_id,
+                            project_id,
+                            prev_run_link.as_deref(),
+                            EVENT_SELF_REPAIR,
+                            json!({
+                                "attempt": 1,
+                                "employee_id": employee.id,
+                                "previous_run_id": work.run_id,
+                                "trigger": feedback.trigger,
+                                "reason": feedback.summary,
+                            }),
+                        )?;
+                        on_stage("waiting", Some(&employee.id));
+                        let repair_slot = SlotGuard::take(slots, &employee.id);
+                        if is_task_cancelled(task_id) {
+                            drop(repair_slot);
+                            return Ok(EVENT_STOPPED);
+                        }
+                        on_stage("work", Some(&employee.id));
+                        let repair_outcome = steps.repair_work(
+                            ledger,
+                            task_id,
+                            &employee,
+                            route_assignment,
+                            &work.run_id,
+                            &feedback.repair_instruction,
+                        );
+                        drop(repair_slot);
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        match repair_outcome {
+                            Ok(Some(mut repaired_work)) => {
+                                // Enforce hard 1-shot cap: Attempt 2 can never trigger Attempt 3.
+                                repaired_work.repair_feedback = None;
+                                work = repaired_work;
+                                self_repaired = true;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return stop(ledger, task_id, project_id, "work", err.to_string());
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1276,6 +1826,7 @@ fn run_job_with_elvin_flags(
                     "final_state": work.final_state,
                     "failure_reason": work.failure_reason,
                     "preserved_commit": work.preserved_commit,
+                    "self_repaired": self_repaired,
                     "merge": merge
                 }),
             )?;
@@ -1799,7 +2350,9 @@ fn is_project_git_work_ready(ledger: &Ledger, project: &ProjectRecord) -> bool {
         .ok()
         .flatten()
         .is_some();
-    has_settings || repo_root.join("v2").join("Cargo.toml").is_file()
+    has_settings
+        || repo_root.join("v2").join("Cargo.toml").is_file()
+        || detect_global_project_worker_settings(repo_root).is_some()
 }
 
 fn eligible_reroute_candidates(
@@ -2702,6 +3255,7 @@ mod tests {
                 final_state: "ready_for_human_merge".to_string(),
                 failure_reason: None,
                 preserved_commit: Some("abc123".to_string()),
+                repair_feedback: None,
             })
         }
 
@@ -3771,6 +4325,7 @@ mod tests {
                             .to_string(),
                     ),
                     preserved_commit: None,
+                    repair_feedback: None,
                 })
             } else {
                 let run = ledger.create_run(RunInput {
@@ -3786,6 +4341,7 @@ mod tests {
                     final_state: "ready_for_human_merge".to_string(),
                     failure_reason: None,
                     preserved_commit: Some("abc1234".to_string()),
+                    repair_feedback: None,
                 })
             }
         }
@@ -3993,5 +4549,558 @@ mod tests {
                 reasoning_override: None,
             })
             .expect("assignment");
+    }
+
+    #[test]
+    fn global_auto_detector_enables_preflight_and_detects_rust_python_node_go_manifests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Rust root repo
+        let rust_repo = dir.path().join("rust-svc");
+        std::fs::create_dir_all(&rust_repo).expect("mkdir");
+        std::fs::write(rust_repo.join("Cargo.toml"), "[package]\nname=\"x\"\n").expect("w");
+        std::fs::write(rust_repo.join("Cargo.lock"), "# lock\n").expect("w");
+        let rust_auto = detect_global_project_worker_settings(&rust_repo).expect("rust auto");
+        assert_eq!(rust_auto.stack, "rust");
+        assert_eq!(rust_auto.allowed_paths, vec!["*"]);
+        assert_eq!(rust_auto.verification_commands.len(), 4);
+        assert!(rust_auto.verification_commands[1].contains(&"--locked".to_string()));
+
+        // 2. TypeScript + Vitest repo (must pass `--run` so watch mode never hangs)
+        let ts_repo = dir.path().join("ts-web");
+        std::fs::create_dir_all(&ts_repo).expect("mkdir");
+        std::fs::write(ts_repo.join("tsconfig.json"), "{}").expect("w");
+        std::fs::write(
+            ts_repo.join("package.json"),
+            r#"{"scripts":{"lint":"eslint .","test":"vitest"}}"#,
+        )
+        .expect("w");
+        let ts_auto = detect_global_project_worker_settings(&ts_repo).expect("ts auto");
+        assert_eq!(ts_auto.stack, "node");
+        assert!(ts_auto
+            .verification_commands
+            .iter()
+            .any(|cmd| cmd.contains(&"--run".to_string())));
+
+        // 3. Go repo
+        let go_repo = dir.path().join("go-api");
+        std::fs::create_dir_all(&go_repo).expect("mkdir");
+        std::fs::write(go_repo.join("go.mod"), "module example.com/m\n").expect("w");
+        let go_auto = detect_global_project_worker_settings(&go_repo).expect("go auto");
+        assert_eq!(go_auto.stack, "go");
+        assert_eq!(go_auto.verification_commands.len(), 2);
+
+        // 4. Python project with pyproject.toml + tests passes preflight WITHOUT manual settings
+        let py_repo = dir.path().join("py-pkg");
+        std::fs::create_dir_all(py_repo.join("tests")).expect("mkdir");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&py_repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(
+            py_repo.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\n",
+        )
+        .expect("w");
+        std::fs::write(
+            py_repo.join("tests").join("test_ok.py"),
+            "def test_ok():\n    assert 1 == 1\n",
+        )
+        .expect("w");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let mut ledger = Ledger::open(dir.path().join("auto-gate.sqlite3")).expect("ledger");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "jean".to_string(),
+                display_name: "Jean".to_string(),
+                default_provider: "claude-cli".to_string(),
+                default_model_id: "claude-sonnet-4-6".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: Vec::new(),
+                availability: "available".to_string(),
+            })
+            .expect("seed jean");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("pypkg".to_string()),
+                name: "Python Package".to_string(),
+                repository_root: py_repo.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "python manifest".to_string(),
+                objective: "obj".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("init pypkg");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "pypkg".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "add helper".to_string(),
+                description: "add helper".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        let preflight = check_task_preflight(&ledger, &task.id, Some("jean")).expect("preflight");
+        assert!(
+            preflight.is_none(),
+            "manifest-backed Python project should pass preflight via global auto-detector, got {preflight:?}"
+        );
+    }
+
+    struct GroundedCouncilSteps {
+        inner: FakeSteps,
+        scout_output: Option<String>,
+        observed_investigation: RefCell<Option<String>>,
+    }
+
+    impl AutopilotSteps for GroundedCouncilSteps {
+        fn council_scout(
+            &self,
+            _ledger: &mut Ledger,
+            _task_id: &str,
+        ) -> CoreResult<Option<String>> {
+            Ok(self.scout_output.clone())
+        }
+
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            self.inner.council(ledger, task_id)
+        }
+
+        fn council_with_investigation(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            investigation: Option<&str>,
+        ) -> CoreResult<CouncilStep> {
+            *self.observed_investigation.borrow_mut() = investigation.map(str::to_string);
+            self.inner.council(ledger, task_id)
+        }
+
+        fn work(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            self.inner.work(ledger, task_id, employee, assignment)
+        }
+
+        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            self.inner.merge(ledger, run_id)
+        }
+    }
+
+    #[test]
+    fn high_risk_or_long_council_task_runs_codebase_scout_and_stores_grounded_worker_briefing() {
+        let (_dir, mut ledger, _task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let big_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 트랜잭션 보강".to_string(),
+                description: format!("결제 실패 시 환불 정산 무결성 보장 {}", "상세 ".repeat(180)),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("big task");
+        let blueprint =
+            "## Verified Code Map\n- `src/billing/settle.rs`: `refund_tx` 누락 분기 보강"
+                .to_string();
+        let steps = GroundedCouncilSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            scout_output: Some(blueprint.clone()),
+            observed_investigation: RefCell::new(None),
+        };
+        let job = AutopilotJob {
+            task_id: big_task.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("grounded council job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(
+            steps.observed_investigation.borrow().as_deref(),
+            Some(blueprint.as_str()),
+            "3-way council must receive Elvin's verified codebase scout summary"
+        );
+        let stored = ledger
+            .get_latest_task_grounded_briefing(&big_task.id)
+            .expect("get grounded briefing");
+        assert_eq!(stored.as_deref(), Some(blueprint.as_str()));
+    }
+
+    #[test]
+    fn pre_coding_pushback_pauses_once_as_ask_user_and_never_loops_after_ceo_reply() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let question_msg = format!(
+            "{ASK_CEO_MARKER}\n### 쉬운 비유로 먼저 확인하기\n기존 로그인 세션을 지우면 자동 로그인이 끊깁니다. 1번 안전 방식으로 진행할까요?\n[[V2_NEXT_CHOICES:[{{\"label\":\"1번 안전 방식 (추천)\",\"prompt\":\"1번 안전 방식으로 진행해 줘.\"}}]]]"
+        );
+        let steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Ok(Some(question_msg)),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job1 = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let first_outcome = run_job_with_elvin_flags(
+            &mut ledger,
+            &job1,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("first ask_user stop");
+        assert_eq!(first_outcome, EVENT_STOPPED);
+        assert!(
+            steps.inner.worked.borrow().is_empty(),
+            "worker must not run before CEO answers pre-coding pushback"
+        );
+        let paused_task = ledger.get_task(&task_id).expect("get").expect("task");
+        assert_eq!(paused_task.state, "blocked");
+        assert_eq!(paused_task.policy_state, "ask_user");
+        let stop_detail = last_detail(&ledger, &task_id);
+        assert_eq!(stop_detail["stage"], "ask_user");
+
+        // Turn 2: CEO replies (`[대표님 답변·추가 지시]`). Even if the model mistakenly emits
+        // `[[V2_ASK_CEO]]` again, the machine Max-1-Shot guard forbids a second ask_user stop!
+        let followup = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "로그인 세션 정리".to_string(),
+                description: "[대표님 답변·추가 지시]\n1번 안전 방식으로 진행해 줘.\n\n[이전 대화 맥락]\n- 직전 멈춤·회의 질문: 기존 로그인 세션을 지우면 끊깁니다.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("followup task");
+        let second_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Ok(Some(format!(
+                "{ASK_CEO_MARKER}\n1. 수정 파일: src/session.rs 안전 만료 처리"
+            ))),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job2 = AutopilotJob {
+            task_id: followup.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let second_outcome = run_job_with_elvin_flags(
+            &mut ledger,
+            &job2,
+            &second_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("followup must execute without asking again");
+        assert_eq!(second_outcome, EVENT_FINISHED);
+        assert_eq!(second_steps.inner.worked.borrow().len(), 1);
+    }
+
+    struct SelfRepairSteps {
+        inner: FakeSteps,
+        first_trigger: &'static str,
+        second_also_fails: bool,
+        repair_calls: RefCell<Vec<(String, String)>>,
+    }
+
+    impl AutopilotSteps for SelfRepairSteps {
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            self.inner.council(ledger, task_id)
+        }
+
+        fn work(
+            &self,
+            _ledger: &mut Ledger,
+            task_id: &str,
+            _employee: &EmployeeRecord,
+            _assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            Ok(WorkStep {
+                run_id: format!("attempt1-{task_id}"),
+                final_state: if self.first_trigger == "verification_failed" {
+                    "failed".to_string()
+                } else {
+                    "ready_for_human_merge".to_string()
+                },
+                failure_reason: if self.first_trigger == "verification_failed" {
+                    Some("worker verification gate failed: cargo test (exit 101)".to_string())
+                } else {
+                    None
+                },
+                preserved_commit: if self.first_trigger == "verification_failed" {
+                    None
+                } else {
+                    Some("c0ffee1".to_string())
+                },
+                repair_feedback: Some(WorkerRepairFeedback {
+                    trigger: self.first_trigger.to_string(),
+                    summary: "1차 오류 발견".to_string(),
+                    repair_instruction: "error[E0425]: missing variable `total`".to_string(),
+                }),
+            })
+        }
+
+        fn repair_work(
+            &self,
+            _ledger: &mut Ledger,
+            task_id: &str,
+            _employee: &EmployeeRecord,
+            _assignment: Option<&ProjectAssignmentRecord>,
+            previous_run_id: &str,
+            repair_instruction: &str,
+        ) -> CoreResult<Option<WorkStep>> {
+            self.repair_calls
+                .borrow_mut()
+                .push((previous_run_id.to_string(), repair_instruction.to_string()));
+            if self.second_also_fails {
+                Ok(Some(WorkStep {
+                    run_id: format!("attempt2-failed-{task_id}"),
+                    final_state: "failed".to_string(),
+                    failure_reason: Some(
+                        "worker verification gate failed: cargo test (exit 101)".to_string(),
+                    ),
+                    preserved_commit: None,
+                    // Even if populated, run_job must cap at 1 repair and never loop!
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "verification_failed".to_string(),
+                        summary: "2차 오류".to_string(),
+                        repair_instruction: "still broken".to_string(),
+                    }),
+                }))
+            } else {
+                Ok(Some(WorkStep {
+                    run_id: format!("attempt2-ok-{task_id}"),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("fixed777".to_string()),
+                    repair_feedback: None,
+                }))
+            }
+        }
+
+        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            self.inner.merge(ledger, run_id)
+        }
+    }
+
+    #[test]
+    fn worker_self_repair_fixes_verification_or_review_failure_in_one_shot_and_never_loops() {
+        // 1. Attempt 1 fails verification -> 1-shot self-repair succeeds -> auto-merges!
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = SelfRepairSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            first_trigger: "verification_failed",
+            second_also_fails: false,
+            repair_calls: RefCell::new(Vec::new()),
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+        )
+        .expect("self repair job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(steps.repair_calls.borrow().len(), 1);
+        assert!(steps.repair_calls.borrow()[0].1.contains("error[E0425]"));
+        let evs = events(&ledger, &task_id);
+        assert!(evs.iter().any(|(kind, _)| kind == EVENT_SELF_REPAIR));
+        let fin = last_detail(&ledger, &task_id);
+        assert_eq!(fin["self_repaired"], true);
+        assert_eq!(fin["merge"]["status"], "merged");
+
+        // 2. Hard 1-shot cap: when Attempt 2 also fails, repair_work is called ONCE (never twice).
+        let task2 = new_task(&mut ledger, "still broken", "auto_allowed");
+        let failing_steps = SelfRepairSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            first_trigger: "verification_failed",
+            second_also_fails: true,
+            repair_calls: RefCell::new(Vec::new()),
+        };
+        let last2 = run_job_with_elvin_flags(
+            &mut ledger,
+            &job(&task2, None),
+            &failing_steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+        )
+        .expect("capped repair job");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(
+            failing_steps.repair_calls.borrow().len(),
+            1,
+            "self-repair must be strictly capped at 1 retry"
+        );
+        let fin2 = last_detail(&ledger, &task2);
+        assert_eq!(fin2["final_state"], "failed");
+    }
+
+    #[test]
+    fn ledger_enforces_at_most_one_repair_child_run_and_protects_weakening_runs_from_supersede() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(repo.join("a.txt"), "1\n").expect("w");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let mut ledger = Ledger::open(dir.path().join("repair-ledger.sqlite3")).expect("ledger");
+        for (id, provider) in [("elvin", "gemini-cli"), ("jean", "claude-cli")] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.to_string(),
+                    display_name: id.to_string(),
+                    default_provider: provider.to_string(),
+                    default_model_id: "model".to_string(),
+                    default_reasoning_effort: "medium".to_string(),
+                    capabilities: Vec::new(),
+                    availability: "available".to_string(),
+                })
+                .expect("seed employee");
+        }
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("p".to_string()),
+                name: "P".to_string(),
+                repository_root: repo.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "s".to_string(),
+                objective: "o".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("init");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "p".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                request_hash: None,
+                title: "t".to_string(),
+                description: "d".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger.record_elvin_solo_approval(&task.id).expect("ready");
+
+        let (run1, _) = ledger
+            .create_worker_run(crate::core::WorkerRunInput {
+                task_id: task.id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+                execution_mode: "worker_execution".to_string(),
+                worktree_id: "wt1".to_string(),
+                worktree_path: repo.display().to_string(),
+                branch_name: "codex/v2-worker/wt1".to_string(),
+                base_commit: "0000000".to_string(),
+            })
+            .expect("run1");
+        ledger
+            .supersede_queued_run_for_repair(&run1.id, "cross-model review fail")
+            .expect("supersede run1");
+
+        // Attempt 2 (child of run1) succeeds at the ledger level.
+        let (run2, _) = ledger
+            .create_worker_run(crate::core::WorkerRunInput {
+                task_id: task.id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: Some(run1.id.clone()),
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+                execution_mode: "worker_execution".to_string(),
+                worktree_id: "wt2".to_string(),
+                worktree_path: repo.display().to_string(),
+                branch_name: "codex/v2-worker/wt2".to_string(),
+                base_commit: "0000000".to_string(),
+            })
+            .expect("run2");
+        assert_eq!(run2.parent_run_id.as_deref(), Some(run1.id.as_str()));
+        ledger
+            .fail_or_block_run(&run2.id, "failed", "still failed")
+            .expect("fail run2");
+
+        // Attempt 3 MUST be refused by the ledger (hard 1-shot cap).
+        let third = ledger.create_worker_run(crate::core::WorkerRunInput {
+            task_id: task.id.clone(),
+            employee_id: "jean".to_string(),
+            parent_run_id: Some(run2.id.clone()),
+            provider_override: None,
+            model_override: None,
+            reasoning_override: None,
+            execution_mode: "worker_execution".to_string(),
+            worktree_id: "wt3".to_string(),
+            worktree_path: repo.display().to_string(),
+            branch_name: "codex/v2-worker/wt3".to_string(),
+            base_commit: "0000000".to_string(),
+        });
+        assert!(third.is_err(), "ledger must reject a 3rd run (2nd repair)");
     }
 }

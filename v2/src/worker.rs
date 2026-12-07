@@ -27,6 +27,7 @@ use uuid::Uuid;
 pub struct WorkerRunRequest {
     pub task_id: String,
     pub employee_id: Option<String>,
+    pub parent_run_id: Option<String>,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
     pub reasoning_override: Option<String>,
@@ -51,6 +52,7 @@ impl WorkerRunRequest {
         Self {
             task_id: task_id.into(),
             employee_id: None,
+            parent_run_id: None,
             provider_override: None,
             model_override: None,
             reasoning_override: None,
@@ -867,6 +869,367 @@ pub struct WorkerRunReport {
     /// Changes in this Run that weaken, or may weaken, the project's tests or checks (D-031).
     /// When this is not empty the merge cannot be approved until a person acknowledges them.
     pub check_weakenings: Vec<WeakeningFinding>,
+    /// Bounded, secret-redacted `git show --stat --patch` excerpt of this Run's recorded commit,
+    /// captured before any failed worktree is cleaned up so 1-shot automated self-repair can see
+    /// what Attempt 1 tried.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_diff_excerpt: Option<String>,
+}
+
+/// Global language-detected verification settings for repositories that have not registered
+/// manual `project_worker_settings` in SQLite (and are not using the `v2/Cargo.toml` layout).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDetectedWorkerSettings {
+    pub stack: &'static str,
+    pub allowed_paths: Vec<String>,
+    pub verification_commands: Vec<Vec<String>>,
+}
+
+fn has_python_test_files(dir: &Path, depth: usize) -> bool {
+    if depth > 3 || !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if path.is_dir() {
+            if matches!(
+                name.as_str(),
+                ".git" | ".venv" | "venv" | "node_modules" | "__pycache__" | "target"
+            ) {
+                continue;
+            }
+            if has_python_test_files(&path, depth + 1) {
+                return true;
+            }
+        } else if (name.starts_with("test_") && name.ends_with(".py")) || name.ends_with("_test.py")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_repo_python_binary(repo_root: &Path) -> String {
+    let candidates = [
+        repo_root.join(".venv").join("Scripts").join("python.exe"),
+        repo_root.join("venv").join("Scripts").join("python.exe"),
+        repo_root.join(".venv").join("bin").join("python"),
+        repo_root.join("venv").join("bin").join("python"),
+    ];
+    for cand in &candidates {
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    "python".to_string()
+}
+
+fn detect_node_package_manager(repo_root: &Path) -> &'static str {
+    if repo_root.join("pnpm-lock.yaml").is_file() {
+        if cfg!(windows) {
+            "pnpm.cmd"
+        } else {
+            "pnpm"
+        }
+    } else if repo_root.join("yarn.lock").is_file() {
+        if cfg!(windows) {
+            "yarn.cmd"
+        } else {
+            "yarn"
+        }
+    } else if repo_root.join("bun.lockb").is_file() || repo_root.join("bun.lock").is_file() {
+        if cfg!(windows) {
+            "bun.exe"
+        } else {
+            "bun"
+        }
+    } else if cfg!(windows) {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+/// Deterministically detects global standard verification commands and allowed scope (`["*"]`)
+/// from explicit project manifests (`Cargo.toml`, `pyproject.toml`/`pytest.ini`/`setup.cfg`/`requirements.txt`,
+/// `tsconfig.json`/`package.json`, `go.mod`, `pom.xml`/`build.gradle*`) when no manual
+/// `project_worker_settings` row is registered and `v2/Cargo.toml` is not present.
+/// Returns `None` for bare folders without a recognized project manifest or verifiable script.
+pub fn detect_global_project_worker_settings(
+    repo_root: &Path,
+) -> Option<AutoDetectedWorkerSettings> {
+    if !repo_root.is_dir() || repo_root.join("v2").join("Cargo.toml").is_file() {
+        return None;
+    }
+
+    // 1. Rust root crate/workspace
+    if repo_root.join("Cargo.toml").is_file() {
+        let locked = repo_root.join("Cargo.lock").is_file();
+        let check_cmd = if locked {
+            vec![
+                "cargo".to_string(),
+                "check".to_string(),
+                "--locked".to_string(),
+                "--all-targets".to_string(),
+            ]
+        } else {
+            vec![
+                "cargo".to_string(),
+                "check".to_string(),
+                "--all-targets".to_string(),
+            ]
+        };
+        let test_cmd = if locked {
+            vec![
+                "cargo".to_string(),
+                "test".to_string(),
+                "--locked".to_string(),
+            ]
+        } else {
+            vec!["cargo".to_string(), "test".to_string()]
+        };
+        let clippy_cmd = if locked {
+            vec![
+                "cargo".to_string(),
+                "clippy".to_string(),
+                "--locked".to_string(),
+                "--all-targets".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ]
+        } else {
+            vec![
+                "cargo".to_string(),
+                "clippy".to_string(),
+                "--all-targets".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ]
+        };
+        return Some(AutoDetectedWorkerSettings {
+            stack: "rust",
+            allowed_paths: vec!["*".to_string()],
+            verification_commands: vec![
+                vec![
+                    "cargo".to_string(),
+                    "fmt".to_string(),
+                    "--check".to_string(),
+                ],
+                check_cmd,
+                test_cmd,
+                clippy_cmd,
+            ],
+        });
+    }
+
+    // 2. Python project with explicit manifest
+    let has_pyproject = repo_root.join("pyproject.toml").is_file();
+    let has_pytest_ini = repo_root.join("pytest.ini").is_file();
+    let has_setup_cfg = repo_root.join("setup.cfg").is_file();
+    let has_requirements = repo_root.join("requirements.txt").is_file();
+    if has_pyproject || has_pytest_ini || has_setup_cfg || has_requirements {
+        let py = detect_repo_python_binary(repo_root);
+        let mut cmds = vec![vec![
+            py.clone(),
+            "-m".to_string(),
+            "compileall".to_string(),
+            "-q".to_string(),
+            ".".to_string(),
+        ]];
+        let pyproject_mentions_pytest = has_pyproject
+            && fs::read_to_string(repo_root.join("pyproject.toml"))
+                .map(|s| s.contains("pytest"))
+                .unwrap_or(false);
+        let setup_mentions_pytest = has_setup_cfg
+            && fs::read_to_string(repo_root.join("setup.cfg"))
+                .map(|s| s.contains("pytest"))
+                .unwrap_or(false);
+        let has_tests = has_pytest_ini
+            || pyproject_mentions_pytest
+            || setup_mentions_pytest
+            || has_python_test_files(&repo_root.join("tests"), 0)
+            || has_python_test_files(repo_root, 0);
+        if has_tests {
+            cmds.push(vec![
+                py,
+                "-m".to_string(),
+                "pytest".to_string(),
+                "-q".to_string(),
+            ]);
+        }
+        return Some(AutoDetectedWorkerSettings {
+            stack: "python",
+            allowed_paths: vec!["*".to_string()],
+            verification_commands: cmds,
+        });
+    }
+
+    // 3. TypeScript / Node project
+    let has_tsconfig = repo_root.join("tsconfig.json").is_file();
+    let pkg_path = repo_root.join("package.json");
+    if has_tsconfig || pkg_path.is_file() {
+        let pm = detect_node_package_manager(repo_root);
+        let scripts: serde_json::Map<String, serde_json::Value> = fs::read_to_string(&pkg_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("scripts").and_then(|s| s.as_object()).cloned())
+            .unwrap_or_default();
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+
+        if scripts
+            .get("typecheck")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            cmds.push(vec![
+                pm.to_string(),
+                "run".to_string(),
+                "typecheck".to_string(),
+            ]);
+        } else if has_tsconfig {
+            let local_tsc = if cfg!(windows) {
+                repo_root.join("node_modules").join(".bin").join("tsc.cmd")
+            } else {
+                repo_root.join("node_modules").join(".bin").join("tsc")
+            };
+            if local_tsc.is_file() {
+                cmds.push(vec![
+                    local_tsc.to_string_lossy().into_owned(),
+                    "--noEmit".to_string(),
+                ]);
+            } else {
+                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+                cmds.push(vec![
+                    npx.to_string(),
+                    "--no-install".to_string(),
+                    "tsc".to_string(),
+                    "--noEmit".to_string(),
+                ]);
+            }
+        }
+
+        if scripts
+            .get("lint")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            cmds.push(vec![pm.to_string(), "run".to_string(), "lint".to_string()]);
+        }
+
+        if let Some(test_script) = scripts
+            .get("test")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("no test specified"))
+        {
+            if test_script == "vitest" {
+                cmds.push(vec![
+                    pm.to_string(),
+                    "run".to_string(),
+                    "test".to_string(),
+                    "--".to_string(),
+                    "--run".to_string(),
+                ]);
+            } else {
+                cmds.push(vec![pm.to_string(), "test".to_string()]);
+            }
+        } else if cmds.is_empty()
+            && scripts
+                .get("build")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            cmds.push(vec![pm.to_string(), "run".to_string(), "build".to_string()]);
+        }
+
+        if !cmds.is_empty() {
+            return Some(AutoDetectedWorkerSettings {
+                stack: "node",
+                allowed_paths: vec!["*".to_string()],
+                verification_commands: cmds,
+            });
+        }
+    }
+
+    // 4. Go module
+    if repo_root.join("go.mod").is_file() {
+        return Some(AutoDetectedWorkerSettings {
+            stack: "go",
+            allowed_paths: vec!["*".to_string()],
+            verification_commands: vec![
+                vec!["go".to_string(), "vet".to_string(), "./...".to_string()],
+                vec!["go".to_string(), "test".to_string(), "./...".to_string()],
+            ],
+        });
+    }
+
+    // 5. Java Gradle / Maven
+    let gradlew = if cfg!(windows) {
+        repo_root.join("gradlew.bat")
+    } else {
+        repo_root.join("gradlew")
+    };
+    if gradlew.is_file()
+        || repo_root.join("build.gradle").is_file()
+        || repo_root.join("build.gradle.kts").is_file()
+    {
+        let bin = if gradlew.is_file() {
+            gradlew.to_string_lossy().into_owned()
+        } else {
+            "gradle".to_string()
+        };
+        return Some(AutoDetectedWorkerSettings {
+            stack: "java-gradle",
+            allowed_paths: vec!["*".to_string()],
+            verification_commands: vec![vec![bin, "test".to_string(), "--no-daemon".to_string()]],
+        });
+    }
+    let mvnw = if cfg!(windows) {
+        repo_root.join("mvnw.cmd")
+    } else {
+        repo_root.join("mvnw")
+    };
+    if mvnw.is_file() || repo_root.join("pom.xml").is_file() {
+        let bin = if mvnw.is_file() {
+            mvnw.to_string_lossy().into_owned()
+        } else if cfg!(windows) {
+            "mvn.cmd".to_string()
+        } else {
+            "mvn".to_string()
+        };
+        return Some(AutoDetectedWorkerSettings {
+            stack: "java-maven",
+            allowed_paths: vec!["*".to_string()],
+            verification_commands: vec![vec![bin, "-B".to_string(), "test".to_string()]],
+        });
+    }
+
+    None
+}
+
+fn capture_commit_diff_excerpt(
+    worktree_path: &Path,
+    commit: &str,
+    max_chars: usize,
+) -> Option<String> {
+    let raw = run_git(
+        worktree_path,
+        &["show", "--stat", "--patch", "--no-color", commit],
+    )
+    .ok()?;
+    let safe = redact_secrets_in_text(&raw)?;
+    let trimmed = safe.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(clip_chars(trimmed, max_chars))
+    }
 }
 
 /// Result of running the verification gate on the recorded commit.
@@ -1027,12 +1390,19 @@ pub fn execute_single_worker_run_reviewed_by(
             reviewers,
         );
     }
-    // A project with Worker settings is verified by its own commands (D-028); every other
-    // project keeps the original cargo gate on `v2/`.
+    // A project with Worker settings is verified by its own commands (D-028); projects without
+    // manual settings auto-detect global language verification commands from repository manifests,
+    // while `v2/Cargo.toml` repositories keep the original cargo gate on `v2/`.
     let project_commands = match ledger.get_task(&request.task_id)? {
-        Some(task) => ledger
-            .get_project_worker_settings(&task.project_id)?
-            .map(|settings| settings.verification_commands),
+        Some(task) => match ledger.get_project_worker_settings(&task.project_id)? {
+            Some(settings) => Some(settings.verification_commands),
+            None => ledger
+                .get_project(&task.project_id)?
+                .and_then(|proj| {
+                    detect_global_project_worker_settings(Path::new(&proj.repository_root))
+                })
+                .map(|auto| auto.verification_commands),
+        },
         None => None,
     };
     match project_commands {
@@ -1076,6 +1446,11 @@ fn execute_run_with_gate_and_review(
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
     let worker_settings = ledger.get_project_worker_settings(&project.id)?;
+    let auto_worker_settings = if worker_settings.is_none() {
+        detect_global_project_worker_settings(Path::new(&project.repository_root))
+    } else {
+        None
+    };
     let project_guide = if request.include_project_guide {
         ledger.get_project_worker_guide(&project.id)?
     } else {
@@ -1089,10 +1464,17 @@ fn execute_run_with_gate_and_review(
     let allowed_paths: Vec<String> = worker_settings
         .as_ref()
         .map(|settings| settings.allowed_paths.clone())
+        .or_else(|| {
+            auto_worker_settings
+                .as_ref()
+                .map(|a| a.allowed_paths.clone())
+        })
         .unwrap_or_else(|| vec![DEFAULT_WORKER_ALLOWED_PATH.to_string()]);
     let requested_scope = allowed_paths.join(",");
     let verification_tool_name = if worker_settings.is_some() {
         "project_verification_gate"
+    } else if auto_worker_settings.is_some() {
+        "global_auto_verification_gate"
     } else {
         "cargo_verification_gate"
     };
@@ -1135,6 +1517,7 @@ fn execute_run_with_gate_and_review(
     let (run, assignment_snapshot) = ledger.create_worker_run(WorkerRunInput {
         task_id: task.id.clone(),
         employee_id: employee.id.clone(),
+        parent_run_id: request.parent_run_id.clone(),
         provider_override: request.provider_override.clone(),
         model_override: request.model_override.clone(),
         reasoning_override: request.reasoning_override.clone(),
@@ -1327,6 +1710,7 @@ fn execute_run_with_gate_and_review(
     // Filled once the Run's commit is recorded. Declared here so that every later stop reports
     // what was found, also when the gate then fails.
     let mut check_weakenings: Vec<WeakeningFinding> = Vec::new();
+    let mut attempted_diff_excerpt: Option<String> = None;
 
     // Every stop after the Worker ran goes through here: record why, clean up, report.
     macro_rules! stop_run {
@@ -1365,6 +1749,7 @@ fn execute_run_with_gate_and_review(
                 reason,
             );
             report.check_weakenings = check_weakenings;
+            report.attempted_diff_excerpt = attempted_diff_excerpt;
             return Ok(report);
         }};
     }
@@ -1526,7 +1911,13 @@ fn execute_run_with_gate_and_review(
     let project_verification_commands: Vec<Vec<String>> = worker_settings
         .as_ref()
         .map(|settings| settings.verification_commands.clone())
+        .or_else(|| {
+            auto_worker_settings
+                .as_ref()
+                .map(|auto| auto.verification_commands.clone())
+        })
         .unwrap_or_default();
+    attempted_diff_excerpt = capture_commit_diff_excerpt(&worktree_path, &recorded_commit, 3_600);
     check_weakenings = scan_commit(
         &worktree_path,
         &base_commit,
@@ -1762,6 +2153,7 @@ fn execute_run_with_gate_and_review(
         independent_review,
         merge_queue_skipped_reason,
         check_weakenings,
+        attempted_diff_excerpt,
     })
 }
 
@@ -1916,6 +2308,7 @@ fn build_failure_report(
         independent_review: None,
         merge_queue_skipped_reason: None,
         check_weakenings: Vec::new(),
+        attempted_diff_excerpt: None,
     }
 }
 
