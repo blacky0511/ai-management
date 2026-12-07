@@ -27,13 +27,13 @@ pub const HANGE_PROVIDER_ID: &str = "inferhub";
 pub const HANGE_MODEL_ID: &str = "kimi-k3.1-pro";
 
 pub const DEFAULT_MAX_SCALAR_CHARS: usize = 512;
-pub const DEFAULT_MAX_DESCRIPTION_CHARS: usize = 1_200;
+pub const DEFAULT_MAX_DESCRIPTION_CHARS: usize = 4_500;
 pub const DEFAULT_MAX_EVIDENCE_SUMMARY_CHARS: usize = 1_200;
 pub const DEFAULT_MAX_INVESTIGATION_SUMMARY_CHARS: usize = 1_200;
 pub const DEFAULT_MAX_LIST_ITEMS: usize = 16;
 pub const DEFAULT_MAX_LIST_ITEM_CHARS: usize = 240;
-pub const DEFAULT_MAX_CONTEXT_PACKET_BYTES: usize = 8_192;
-pub const DEFAULT_MAX_PROMPT_BYTES: usize = 16_384;
+pub const DEFAULT_MAX_CONTEXT_PACKET_BYTES: usize = 20_480;
+pub const DEFAULT_MAX_PROMPT_BYTES: usize = 32_768;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1129,10 +1129,9 @@ pub fn build_bounded_context_packet(
             &mut truncated_fields,
         ),
         task_title: bound_text(&task.title, max_scalar, "task_title", &mut truncated_fields),
-        task_description: bound_text(
+        task_description: bound_task_description(
             &task.description,
             max_desc,
-            "task_description",
             &mut truncated_fields,
         ),
         evidence_summary: bound_text(
@@ -1215,6 +1214,40 @@ fn bound_text(
         return cleaned;
     }
     truncated_fields.push(field_name.to_string());
+    truncate_chars(&cleaned, max_chars)
+}
+
+/// Bounds `task_description` while protecting the newest CEO follow-up block when an older
+/// multi-turn description exceeds `max_chars`.
+fn bound_task_description(
+    raw: &str,
+    max_chars: usize,
+    truncated_fields: &mut Vec<String>,
+) -> String {
+    let cleaned = sanitize_input_text(raw);
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    truncated_fields.push("task_description".to_string());
+    for marker in ["[대표님 답변·추가 지시]", "[대표님 원문]"] {
+        if let Some(pos) = cleaned.rfind(marker) {
+            if pos > 0 {
+                let latest = cleaned[pos..].trim();
+                let latest_chars = latest.chars().count();
+                if latest_chars >= max_chars {
+                    return truncate_chars(latest, max_chars);
+                }
+                let sep = "\n\n[이전 맥락 일부]\n";
+                let sep_chars = sep.chars().count();
+                let remaining = max_chars.saturating_sub(latest_chars + sep_chars);
+                if remaining >= 40 {
+                    let prefix = truncate_chars(cleaned[..pos].trim(), remaining);
+                    return format!("{latest}{sep}{prefix}");
+                }
+                return latest.to_string();
+            }
+        }
+    }
     truncate_chars(&cleaned, max_chars)
 }
 
@@ -2185,6 +2218,74 @@ mod tests {
         assert!(diagnostics
             .truncated_fields
             .contains(&"task_description".to_string()));
+    }
+
+    #[test]
+    fn followup_task_description_preserves_latest_ceo_instruction() {
+        let mut ledger = Ledger::open_in_memory().expect("in-memory db");
+        let project = ledger
+            .init_project(ProjectInput {
+                project_id: Some("tax-project".to_string()),
+                name: "tax".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "tax automation".to_string(),
+                objective: "review tax invoice flow".to_string(),
+                scope: vec!["review".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("project");
+        let goal = ledger.get_active_goal(&project.id).expect("goal");
+
+        let latest_msg =
+            "에고라이트와 보안카드 기억을 바탕으로 홈택스 세금계산서 자동화를 다시 검토해 줘.";
+        let legacy_nested = format!(
+            "[원래 지시 내용]\n{}\n\n[직전 보고·질문 내용]\n{}\n\n[대표님 답변·추가 지시]\n{}",
+            "이전 대화 요약 ".repeat(180),
+            "직전 보고 내용 ".repeat(180),
+            latest_msg
+        );
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "세금계산서 재검토".to_string(),
+                description: legacy_nested,
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+
+        // 1) Under default limits (~3,200 Korean chars), nothing is dropped at all.
+        let (packet_default, _json, diag_default) = build_bounded_context_packet(
+            &project,
+            &goal,
+            &task,
+            None,
+            "system",
+            &CouncilContextLimits::default(),
+        )
+        .expect("default packet");
+        assert!(!diag_default.truncated, "{diag_default:?}");
+        assert!(packet_default.task_description.contains(latest_msg));
+
+        // 2) Even under a tight custom limit, the latest CEO block at the end is prioritized and preserved.
+        let tight_limits = CouncilContextLimits {
+            max_description_chars: 400,
+            ..CouncilContextLimits::default()
+        };
+        let (packet_tight, _json, diag_tight) =
+            build_bounded_context_packet(&project, &goal, &task, None, "system", &tight_limits)
+                .expect("tight packet");
+        assert!(diag_tight.truncated);
+        assert!(packet_tight
+            .task_description
+            .starts_with("[대표님 답변·추가 지시]"));
+        assert!(packet_tight.task_description.contains(latest_msg));
     }
 
     struct RecordingProvider {

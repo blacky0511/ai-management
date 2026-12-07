@@ -8691,17 +8691,59 @@
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
               .join("\n")
           : null;
+        const stExtractCoreRequest = (raw) => {
+          const src = String(raw || "").trim();
+          if (!src) return "";
+          const markers = ["[대표님 답변·추가 지시]", "[대표님 원문]"];
+          let picked = src;
+          for (const mk of markers) {
+            const idx = src.lastIndexOf(mk);
+            if (idx !== -1) {
+              picked = src.slice(idx + mk.length).trim();
+              break;
+            }
+          }
+          // 이전 턴에서 덧붙였던 꼬리 맥락·첨부 헤더는 떼어 내어 러시아 인형 중첩을 막는다.
+          const stopMarkers = [
+            "[이전 대화 맥락",
+            "[원래 지시 내용]",
+            "[직전 보고·질문 내용]",
+            "[직전 멈춤·회의 질문]",
+            "[첨부 ",
+          ];
+          let cutAt = picked.length;
+          for (const sm of stopMarkers) {
+            const pos = picked.indexOf(sm);
+            if (pos > 0 && pos < cutAt) cutAt = pos;
+          }
+          return picked
+            .slice(0, cutAt)
+            .replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "")
+            .trim();
+        };
+        const stBuildFollowupText = (job, latestText, includeConsultReport) => {
+          const blocks = [];
+          const cleanLatest = String(latestText || "").trim();
+          if (cleanLatest) blocks.push(`[대표님 답변·추가 지시]\n${cleanLatest}`);
+          const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(job)}」]`];
+          const prevCore = stExtractCoreRequest(job.description);
+          if (prevCore) ctx.push(`- 직전 요청 핵심: ${prevCore.slice(0, 500)}`);
+          const prevNote = String(
+            (includeConsultReport ? job.consultReport : "") ||
+              job.stopReason ||
+              job.reason ||
+              job.councilReason ||
+              ""
+          ).trim();
+          if (prevNote) {
+            ctx.push(`- 직전 보고·질문 핵심:\n${prevNote.slice(0, 700)}`);
+          }
+          if (ctx.length > 1) blocks.push(ctx.join("\n"));
+          return blocks.join("\n\n");
+        };
         let dispatchText = text;
         if (fromJob) {
-          const prevCtx = [`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`];
-          const prevDesc = String(fromJob.description || "").trim();
-          if (prevDesc) prevCtx.push(`[원래 지시 내용]\n${prevDesc.slice(0, 1000)}`);
-          const prevNote = String(
-            fromJob.consultReport || fromJob.stopReason || fromJob.reason || fromJob.councilReason || ""
-          ).trim();
-          if (prevNote) prevCtx.push(`[직전 보고·질문 내용]\n${prevNote.slice(0, 1000)}`);
-          if (text) prevCtx.push(`[대표님 답변·추가 지시]\n${text}`);
-          dispatchText = prevCtx.join("\n\n");
+          dispatchText = stBuildFollowupText(fromJob, text, true);
         }
         const payload = JSON.stringify({
           text: dispatchText,
@@ -8777,20 +8819,31 @@
       );
       const parts = [];
       if (fromJob) {
-        const prevCtx = [`[「${stPlainTitle(fromJob)}」 건에 대한 대표 의견]`];
-        const prevDesc = String(fromJob.description || "").trim();
-        if (prevDesc) {
-          prevCtx.push(`[원래 지시 내용]\n${prevDesc.slice(0, 1200)}`);
+        if (text) parts.push(`[대표님 답변·추가 지시]\n${text}`);
+        const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(fromJob)}」]`];
+        const rawPrev = String(fromJob.description || "").trim();
+        let prevCore = rawPrev;
+        for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
+          const idx = rawPrev.lastIndexOf(mk);
+          if (idx !== -1) {
+            prevCore = rawPrev.slice(idx + mk.length).trim();
+            break;
+          }
         }
+        for (const sm of ["[이전 대화 맥락", "[원래 지시 내용]", "[직전 보고·질문 내용]", "[직전 멈춤·회의 질문]", "[첨부 "]) {
+          const pos = prevCore.indexOf(sm);
+          if (pos > 0) prevCore = prevCore.slice(0, pos);
+        }
+        prevCore = prevCore.replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "").trim();
+        if (prevCore) ctx.push(`- 직전 요청 핵심: ${prevCore.slice(0, 500)}`);
         const prevQuestion = String(
           fromJob.stopReason || fromJob.reason || fromJob.councilReason || ""
         ).trim();
-        if (prevQuestion) {
-          prevCtx.push(`[직전 멈춤·회의 질문]\n${prevQuestion.slice(0, 600)}`);
-        }
-        parts.push(prevCtx.join("\n\n"));
+        if (prevQuestion) ctx.push(`- 직전 멈춤·회의 질문:\n${prevQuestion.slice(0, 600)}`);
+        if (ctx.length > 1) parts.push(ctx.join("\n"));
+      } else if (text) {
+        parts.push(text);
       }
-      if (text) parts.push(fromJob ? `[대표님 답변·추가 지시]\n${text}` : text);
       if (saved.length) {
         parts.push([`[첨부 ${saved.length}개]`]
           .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
