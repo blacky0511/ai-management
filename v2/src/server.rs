@@ -1306,6 +1306,112 @@ fn dispatch_api(
                 }),
             ))
         }
+        ("GET", ["api", "v1", "stage"]) => {
+            let projects = ledger.list_projects()?;
+            let employees = ledger.list_employees()?;
+            let assignments = ledger.list_project_assignments(None)?;
+            let merge_queue = ledger.list_merge_queue(None)?;
+            let outbox = ledger.list_telegram_outbox(50)?;
+            let handovers = ledger.list_handovers(None)?;
+            let acked_task_ids = ledger.list_acked_task_ids()?;
+            let acked_tasks: std::collections::HashSet<&str> =
+                acked_task_ids.iter().map(String::as_str).collect();
+            let mut blocked_runs = Vec::new();
+            let mut total_tasks = 0usize;
+            let mut total_runs = 0usize;
+            let mut tasks_by_project = serde_json::Map::with_capacity(projects.len());
+            let mut runs_by_project = serde_json::Map::with_capacity(projects.len());
+            let mut active_run_details = serde_json::Map::new();
+            for p in &projects {
+                let tasks = ledger.list_tasks_for_project(&p.id)?;
+                let runs = ledger.list_runs_for_project(&p.id)?;
+                total_tasks += tasks.len();
+                total_runs += runs.len();
+                for r in &runs {
+                    if (r.state == "blocked" || r.policy_state == "blocked")
+                        && !acked_tasks.contains(r.task_id.as_str())
+                    {
+                        blocked_runs.push(r.clone());
+                    }
+                    if r.state == "queued" || r.state == "running" {
+                        let artifacts = ledger.list_artifacts_for_run(&r.id)?;
+                        let reviews = ledger.list_reviews_for_run(&r.id)?;
+                        let tool_executions = ledger.list_tool_executions(Some(&r.id), 50)?;
+                        let merge_item = ledger.get_merge_queue_by_run(&r.id)?;
+                        let independent_review = ledger.independent_review_status(&r.id)?;
+                        let live_worktree = inspect_live_worktree_progress(r);
+                        active_run_details.insert(
+                            r.id.clone(),
+                            json!({
+                                "run": { "id": r.id, "created_at": r.created_at, "state": r.state },
+                                "artifacts": artifacts,
+                                "reviews": reviews,
+                                "tool_executions": tool_executions,
+                                "merge_queue_item": merge_item,
+                                "independent_review": independent_review,
+                                "live_worktree": live_worktree
+                            }),
+                        );
+                    }
+                }
+                tasks_by_project.insert(p.id.clone(), json!(tasks));
+                runs_by_project.insert(p.id.clone(), json!(runs));
+            }
+            let mut enriched_employees = Vec::with_capacity(employees.len());
+            for emp in &employees {
+                let emp_runs = ledger.list_runs_for_employee(&emp.id)?;
+                enriched_employees.push(json!({
+                    "id": emp.id,
+                    "display_name": emp.display_name,
+                    "default_provider": emp.default_provider,
+                    "default_model_id": emp.default_model_id,
+                    "default_reasoning_effort": emp.default_reasoning_effort,
+                    "capabilities": emp.capabilities,
+                    "availability": emp.availability,
+                    "active_run_count": emp_runs.iter().filter(|r| r.state == "running" || r.state == "queued").count(),
+                    "total_run_count": emp_runs.len()
+                }));
+            }
+            let mut autopilot_out = json!(autopilot::status());
+            autopilot_out["auto_merge"] = json!(autopilot::auto_merge_from_env());
+            autopilot_out["recent"] = json!(autopilot::latest_by_task(ledger)?);
+            let pending_outbox_count = outbox
+                .iter()
+                .filter(|o| o.status == "pending_approval")
+                .count();
+            let pending_handovers_count = handovers
+                .iter()
+                .filter(|h| h.status == "pending_acceptance")
+                .count();
+            let server_time_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "server_time_ms": server_time_ms,
+                    "dashboard": {
+                        "default_concept": "shiganshina",
+                        "projects": projects,
+                        "employee_count": employees.len(),
+                        "task_count": total_tasks,
+                        "run_count": total_runs,
+                        "merge_queue_count": merge_queue.len(),
+                        "pending_outbox_count": pending_outbox_count,
+                        "pending_handovers_count": pending_handovers_count,
+                        "blocked_runs": blocked_runs
+                    },
+                    "employees": enriched_employees,
+                    "assignments": assignments,
+                    "autopilot": autopilot_out,
+                    "acked_task_ids": acked_task_ids,
+                    "tasks_by_project": tasks_by_project,
+                    "runs_by_project": runs_by_project,
+                    "active_run_details": active_run_details
+                }),
+            ))
+        }
         ("GET", ["api", "v1", "projects"]) => {
             Ok(HttpResponse::json(200, &json!(ledger.list_projects()?)))
         }
@@ -4279,5 +4385,92 @@ mod tests {
         let j1: Value = serde_json::from_slice(&r1.body).expect("json");
         assert_eq!(j1["cached"], true);
         assert_eq!(j1["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stage_snapshot_endpoint_aggregates_dashboard_tasks_runs_and_active_details() {
+        let mut ledger = Ledger::open_in_memory().expect("mem");
+        let proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("stage-proj".to_string()),
+                name: "무대 프로젝트".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "stage test".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["v2".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "sasha".to_string(),
+                display_name: "사샤".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec!["implement".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("emp");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "실시간 스냅샷 작업".to_string(),
+                description: "단일 API 테스트".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("task");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        let token = "stage-tok";
+
+        let unauth = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/stage", None, &[]),
+            token,
+        );
+        assert_eq!(unauth.status, 401);
+
+        let ok = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/stage", Some(token), &[]),
+            token,
+        );
+        assert_eq!(ok.status, 200);
+        let body: Value = serde_json::from_slice(&ok.body).expect("json");
+        assert_eq!(body["dashboard"]["task_count"].as_u64(), Some(1));
+        assert_eq!(body["dashboard"]["run_count"].as_u64(), Some(1));
+        assert_eq!(body["employees"].as_array().unwrap().len(), 1);
+        assert_eq!(body["employees"][0]["active_run_count"].as_u64(), Some(1));
+        assert_eq!(
+            body["tasks_by_project"][&proj.id].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            body["runs_by_project"][&proj.id].as_array().unwrap().len(),
+            1
+        );
+        assert!(body["active_run_details"][&run.id].is_object());
+        assert_eq!(
+            body["active_run_details"][&run.id]["run"]["state"].as_str(),
+            Some("queued")
+        );
+        assert!(body["autopilot"].is_object());
+        assert!(body["acked_task_ids"].is_array());
     }
 }

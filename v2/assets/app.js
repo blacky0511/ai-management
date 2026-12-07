@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261205scoutcommand3", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261208stagesync1", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -275,7 +275,7 @@
     if (state.token) {
       headers["Authorization"] = `Bearer ${state.token}`;
     }
-    const res = await fetch(path, Object.assign({ credentials: "same-origin" }, options, { headers }));
+    const res = await fetch(path, Object.assign({ credentials: "same-origin", cache: "no-store" }, options, { headers }));
     if (res.status === 401) {
       openAuthDialog();
       throw new Error("로그인이 필요합니다 (401 Unauthorized)");
@@ -2112,7 +2112,7 @@
   //   대기 = 마을(village), 작업 중 = 전장(battle).
   //   읽기 API와 작업 등록(POST tasks)만 사용한다. 실행(execute)은 호출하지 않는다.
   // =====================================================================
-  const ST_POLL_MS = 6000;
+  const ST_POLL_MS = 3000;
   const ST_RUN_WORKING = ["queued", "running"];
   const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed", "reverted"];
   const ST_ACK_KEY = "v2_stage_acked_jobs";
@@ -2949,23 +2949,46 @@
   }
 
   async function stLoad() {
-    const dash = await api("/api/v1/dashboard");
+    let dash;
+    let projects;
+    let employees;
+    let assignments;
+    let autopilot;
+    let ackedResp;
+    let per;
+    let activeRunDetails = null;
+    try {
+      const snap = await api("/api/v1/stage");
+      if (!snap || !snap.dashboard) throw new Error("invalid stage snapshot");
+      dash = snap.dashboard;
+      projects = dash.projects || [];
+      employees = snap.employees || [];
+      assignments = snap.assignments || [];
+      autopilot = snap.autopilot || null;
+      ackedResp = Array.isArray(snap.acked_task_ids) ? { task_ids: snap.acked_task_ids } : null;
+      const tasksMap = snap.tasks_by_project || {};
+      const runsMap = snap.runs_by_project || {};
+      per = projects.map((p) => [tasksMap[p.id] || [], runsMap[p.id] || []]);
+      activeRunDetails = snap.active_run_details && typeof snap.active_run_details === "object" ? snap.active_run_details : {};
+    } catch (_) {
+      dash = await api("/api/v1/dashboard");
+      projects = dash.projects || [];
+      [employees, assignments, autopilot, ackedResp, per] = await Promise.all([
+        api("/api/v1/employees"),
+        api("/api/v1/assignments").catch(() => []),
+        api("/api/v1/autopilot").catch(() => null),
+        api("/api/v1/ui/acked-tasks").catch(() => null),
+        Promise.all(
+          projects.map((p) =>
+            Promise.all([
+              api(`/api/v1/projects/${stEnc(p.id)}/tasks`),
+              api(`/api/v1/projects/${stEnc(p.id)}/runs`),
+            ]).catch(() => [[], []])
+          )
+        ),
+      ]);
+    }
     state.dashboard = dash;
-    const projects = dash.projects || [];
-    const [employees, assignments, autopilot, ackedResp, per] = await Promise.all([
-      api("/api/v1/employees"),
-      api("/api/v1/assignments").catch(() => []),
-      api("/api/v1/autopilot").catch(() => null),
-      api("/api/v1/ui/acked-tasks").catch(() => null),
-      Promise.all(
-        projects.map((p) =>
-          Promise.all([
-            api(`/api/v1/projects/${stEnc(p.id)}/tasks`),
-            api(`/api/v1/projects/${stEnc(p.id)}/runs`),
-          ]).catch(() => [[], []])
-        )
-      ),
-    ]);
     if (ackedResp && Array.isArray(ackedResp.task_ids)) {
       let serverIds = ackedResp.task_ids;
       if (!st.ackedSyncedOnce) {
@@ -3014,33 +3037,38 @@
     });
     stApplyAutopilot(jobs, autopilot);
     st.autopilot = autopilot;
+    const applyRunDetail = (j, d) => {
+      if (!d) return;
+      if (d.run && d.run.created_at && !j.runCreatedAt) j.runCreatedAt = d.run.created_at;
+      if (d.live_worktree && typeof d.live_worktree.changed_files_count === "number") {
+        j.liveChangedCount = d.live_worktree.changed_files_count;
+        j.liveChangedSample = Array.isArray(d.live_worktree.changed_files_sample)
+          ? d.live_worktree.changed_files_sample
+          : [];
+      }
+      if (d.merge_queue_item) j.hasMergeItem = true;
+      if ((d.tool_executions || []).length) j.hasToolExec = true;
+      if ((d.reviews || []).length || (d.independent_review && d.independent_review.reviewed)) {
+        j.hasReview = true;
+        j.step = 3;
+        j.stageLabel = "검수 중";
+      } else if ((d.artifacts || []).length) {
+        j.hasArtifact = true;
+        j.step = 3;
+        j.stageLabel = "결과물 제출 · 검수 대기";
+      } else if ((d.tool_executions || []).length) {
+        j.step = 3;
+        j.stageLabel = "검증 테스트 중";
+      }
+    };
     await Promise.all(
       jobs
         .filter((j) => j.status === "working" && j.runId)
         .map(async (j) => {
           try {
-            const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
-            if (d.run && d.run.created_at && !j.runCreatedAt) j.runCreatedAt = d.run.created_at;
-            if (d.live_worktree && typeof d.live_worktree.changed_files_count === "number") {
-              j.liveChangedCount = d.live_worktree.changed_files_count;
-              j.liveChangedSample = Array.isArray(d.live_worktree.changed_files_sample)
-                ? d.live_worktree.changed_files_sample
-                : [];
-            }
-            if (d.merge_queue_item) j.hasMergeItem = true;
-            if ((d.tool_executions || []).length) j.hasToolExec = true;
-            if ((d.reviews || []).length || (d.independent_review && d.independent_review.reviewed)) {
-              j.hasReview = true;
-              j.step = 3;
-              j.stageLabel = "검수 중";
-            } else if ((d.artifacts || []).length) {
-              j.hasArtifact = true;
-              j.step = 3;
-              j.stageLabel = "결과물 제출 · 검수 대기";
-            } else if ((d.tool_executions || []).length) {
-              j.step = 3;
-              j.stageLabel = "검증 테스트 중";
-            }
+            const cached = activeRunDetails && activeRunDetails[j.runId];
+            const d = cached || (await api(`/api/v1/runs/${stEnc(j.runId)}`));
+            applyRunDetail(j, d);
           } catch (_) {}
         })
     );
@@ -4593,7 +4621,7 @@
   }
 
   // ---------- 데이터 → 화면 동기화 ----------
-  function stSync(initial) {
+  function stSync(initial, settle = false) {
     const byEmp = {};
     st.jobs.forEach((j) => {
       if (!j.employeeId) return;
@@ -4605,7 +4633,7 @@
       if (!t || t.dying) {
         t = stCreateTitan(j);
         st.titans.set(j.id, t);
-        if (!initial) stTitanLightning(t);
+        if (!initial && !settle) stTitanLightning(t);
       }
       t.job = j;
       stPaintTitan(t);
@@ -4613,8 +4641,19 @@
     st.titans.forEach((t, id) => {
       if (!t.dying && !battleJobs.some((j) => j.id === id)) stKillTitan(t);
     });
-    // 화면을 처음 열었을 때 이미 전장에 출정 중인 일만 지시가 끝난 것으로 본다 (원탁 회의 중인 일은 회의 후 지시 연출).
-    if (initial || ST_REDUCED) battleJobs.forEach((j) => st.briefed.add(j.id));
+    // 화면을 처음 열었거나 다른 창에서 오래 비웠다 돌아온 경우 이미 전장에 출정 중인 일은 뒤늦은 출격 연출 대신 바로 배치한다.
+    if (initial || settle || ST_REDUCED) {
+      battleJobs.forEach((j) => st.briefed.add(j.id));
+      if (settle) {
+        st.briefQ = [];
+        if (st.errand) {
+          const targetActor = st.actors.get(st.errand.id);
+          if (!targetActor || !targetActor.job || st.briefed.has(targetActor.job.id)) {
+            st.errand = null;
+          }
+        }
+      }
+    }
     st.cast.forEach((emp) => {
       let a = st.actors.get(emp.id);
       if (!a) {
@@ -4633,9 +4672,27 @@
         a.task = null;
         a.hold = 0;
       }
-      if (initial || ST_REDUCED || !a.loc) stPlace(a, want);
-      else if (want === "battle" && a.loc === "village" && st.scene === "battle" && !a.task) stDeployNow(a);
-      else stRoute(a, want);
+      if (initial || ST_REDUCED || !a.loc) {
+        stPlace(a, want);
+      } else if (settle) {
+        const needsSnap =
+          (want === "battle" &&
+            (a.loc !== "battle" ||
+              a.leaving ||
+              (a.task && (a.task.kind === "summon-brief" || a.task.kind === "await-brief")))) ||
+          (want === "village" && (a.loc !== "village" || a.leaving));
+        if (needsSnap) {
+          a.task = null;
+          a.hold = 0;
+          a.hurry = false;
+          stHush(a);
+          stPlace(a, want);
+        }
+      } else if (want === "battle" && a.loc === "village" && st.scene === "battle" && !a.task) {
+        stDeployNow(a);
+      } else {
+        stRoute(a, want);
+      }
       stPaintActor(a);
       stApply(a);
     });
@@ -7402,11 +7459,13 @@
   }
 
   // ---------- 루프 · 마운트 ----------
-  function stRefresh() {
+  function stRefresh(opts = {}) {
+    const settle = !!(opts && opts.settle);
     st.jobs = (st.pendingSends || []).concat(st.realJobs).concat(st.demoJobs);
-    stSync(false);
+    stSync(false, settle);
     stRenderHud();
-    stRenderPanel(false);
+    stRenderPanel(settle);
+    stPatchProgress();
     stSyncModal();
   }
 
@@ -7812,15 +7871,24 @@
 
   function stTick(ts) {
     if (!st.mounted) return;
-    // 프레임이 느려져도(백그라운드 탭 등) 실제 흐른 시간만큼 진행한다.
-    let remain = Math.min(30, Math.max(0, (ts - (st.last || ts)) / 1000));
-    st.catchup = remain > 3; // 탭을 오래 비웠다 돌아온 때만. 잠깐 버벅인 화면(1~3초)에서는 효과를 그대로 낸다.
-    // 안 보던 동안의 시간을 따라잡는 중에는 효과(증기·베기)를 만들지 않는다
+    const rawGap = Math.max(0, (ts - (st.last || ts)) / 1000);
     st.last = ts;
-    while (remain > 0.0005) {
-      const dt = Math.min(0.05, remain);
-      remain -= dt;
-      stStep(dt);
+    if (rawGap > 2.5) {
+      // 탭/창이 오래 비활성화되어 있던 경우 30초 물리 루프를 한 번에 몰아 돌리지 않고 시계와 진행률만 즉시 맞춘다.
+      st.catchup = true;
+      st.clock += Math.min(rawGap, 30);
+      st.nextProgressAt = 0;
+      stTickLiveProgress();
+      stStep(0.05);
+      st.catchup = false;
+    } else {
+      st.catchup = false;
+      let remain = rawGap;
+      while (remain > 0.0005) {
+        const dt = Math.min(0.05, remain);
+        remain -= dt;
+        stStep(dt);
+      }
     }
     const inBattleScene = st.scene === "battle";
     if (inBattleScene) {
@@ -8189,49 +8257,83 @@
     if (box && key && ui.drafts && ui.drafts[key] && !box.value) box.value = ui.drafts[key];
   }
 
-  window.addEventListener("pagehide", uiSnap);
+  const ST_RESUME_SETTLE_MS = 4500;
+
+  async function stSyncNow(opts = {}) {
+    const settle = !!(opts && opts.settle);
+    const force = !!(opts && opts.force);
+    if (!st.mounted || document.hidden) return;
+    const now = Date.now();
+    if (st.loading) {
+      if (settle) st.inFlightSettle = true;
+      if (force && now - (st.lastSyncAt || 0) >= 300) {
+        st.resyncQueued = true;
+        if (settle) st.resyncSettle = true;
+      }
+      return;
+    }
+    if (now - (st.lastSyncAt || 0) < 300 && !settle) return;
+    st.loading = true;
+    st.inFlightSettle = settle;
+    st.lastSyncAt = now;
+    try {
+      await stLoad();
+      const applySettle = settle || !!st.inFlightSettle;
+      st.inFlightSettle = false;
+      stRefresh({ settle: applySettle });
+    } catch (_) {
+    } finally {
+      st.loading = false;
+      st.inFlightSettle = false;
+      if (st.resyncQueued && st.mounted && !document.hidden) {
+        const nextSettle = !!st.resyncSettle;
+        st.resyncQueued = false;
+        st.resyncSettle = false;
+        stSyncNow({ settle: nextSettle, force: true });
+      }
+    }
+  }
+
+  function stWakeSync(forceSettle = false) {
+    const awayMs = st.awaySince ? Date.now() - st.awaySince : 0;
+    st.awaySince = 0;
+    renderClock();
+    if (!st.mounted || document.hidden) return;
+    const shouldSettle = forceSettle || awayMs >= ST_RESUME_SETTLE_MS;
+    stSyncNow({ settle: shouldSettle, force: true });
+  }
+
+  window.addEventListener("pagehide", () => {
+    uiSnap();
+    if (!st.awaySince) st.awaySince = Date.now();
+  });
+  window.addEventListener("blur", () => {
+    if (!st.awaySince) st.awaySince = Date.now();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       uiSnap();
+      if (!st.awaySince) st.awaySince = Date.now();
       return;
     }
-    // 다시 보면 바로 새 정보를 받는다 (안 보는 동안에는 받지 않았다).
-    renderClock();
-    if (st.mounted && !st.loading) {
-      st.loading = true;
-      stLoad()
-        .then(() => stRefresh())
-        .catch(() => {})
-        .finally(() => {
-          st.loading = false;
-        });
-    }
+    stWakeSync(false);
+  });
+  window.addEventListener("focus", () => {
+    if (!document.hidden) stWakeSync(false);
+  });
+  window.addEventListener("pageshow", () => {
+    if (!document.hidden) stWakeSync(true);
   });
   setInterval(() => {
     if (st.mounted) uiSnap();
   }, 3000);
-
-  async function stSyncNow() {
-    if (!st.mounted || st.loading || document.hidden) return;
-    st.loading = true;
-    try {
-      await stLoad();
-      stRefresh();
-    } catch (_) {
-    } finally {
-      st.loading = false;
-    }
-  }
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && st.mounted) stSyncNow();
-  });
   if (hqSyncChannel) {
     hqSyncChannel.onmessage = () => {
-      if (st.mounted) stSyncNow();
+      if (st.mounted) stSyncNow({ force: true });
     };
   }
   window.addEventListener("storage", (e) => {
-    if (e.key === "v2_hq_sync_ping" && st.mounted) stSyncNow();
+    if (e.key === "v2_hq_sync_ping" && st.mounted) stSyncNow({ force: true });
   });
 
   async function renderVillage() {
