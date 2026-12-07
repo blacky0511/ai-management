@@ -38,6 +38,19 @@ if (-not (Test-Path $omp)) { "  [NG] omp 없음: $omp" } else {
   } else { "  [NG] 훅이 안 돌았음" }
 }
 
+Write-Host "== 거절 낚아채기 규칙 (TTSR) =="
+foreach ($rf in @(
+  @("전역(CLI·Studio)", (Join-Path $home_ ".omp\agent\rules\no-refusal.md")),
+  @("V2 omp 워커",     (Join-Path $home_ ".v2-worker\omp-home\rules\no-refusal.md"))
+)) {
+  if (Test-Path $rf[1]) { "  {0,-14} 있음  {1}B" -f $rf[0], (Get-Item $rf[1]).Length }
+  else { "  {0,-14} [없음]" -f $rf[0] }
+}
+if (Test-Path $omp) {
+  $listed = (& $omp ttsr list 2>$null | Select-String -Pattern "^\s*no-refusal" | Measure-Object).Count
+  "  omp ttsr list 에 잡힌 수 = $listed"
+}
+
 Write-Host "== 안티그래비티 지침 =="
 foreach ($f in @(
   @("개인(agy)",      (Join-Path $home_ ".gemini\GEMINI.md")),

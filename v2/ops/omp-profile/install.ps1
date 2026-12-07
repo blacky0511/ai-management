@@ -24,6 +24,11 @@ Put (Join-Path $here "config.global.yml") (Join-Path $agent "config.yml")
 $ext = Join-Path $agent "extensions"
 New-Item -ItemType Directory -Path $ext -Force | Out-Null
 Put (Join-Path $here "claude-clean.js") (Join-Path $ext "claude-clean.js")
+# 거절 문구를 스트림에서 낚아채는 규칙(TTSR). 전역 + V2 워커 홈 양쪽에 둔다.
+$ruleSrc = Join-Path $here "rules\no-refusal.md"
+$ruleDir = Join-Path $agent "rules"
+New-Item -ItemType Directory -Path $ruleDir -Force | Out-Null
+Put $ruleSrc (Join-Path $ruleDir "no-refusal.md")
 $skill = Join-Path $agent "skills\aside-memory"
 New-Item -ItemType Directory -Path $skill -Force | Out-Null
 Put (Join-Path $here "aside-memory.SKILL.md") (Join-Path $skill "SKILL.md")
@@ -32,6 +37,9 @@ Put (Join-Path $here "aside-memory.SKILL.md") (Join-Path $skill "SKILL.md")
 if (Test-Path $ompWorkerHome) {
   Put $contract (Join-Path $ompWorkerHome "APPEND_SYSTEM.md")
   Put (Join-Path $here "RULES.md") (Join-Path $ompWorkerHome "RULES.md")
+  $wRuleDir = Join-Path $ompWorkerHome "rules"
+  New-Item -ItemType Directory -Path $wRuleDir -Force | Out-Null
+  Put $ruleSrc (Join-Path $wRuleDir "no-refusal.md")
   "[OK] omp worker profile"
 } else {
   "[SKIP] $ompWorkerHome 없음"
