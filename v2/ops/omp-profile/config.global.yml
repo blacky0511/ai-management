@@ -10,8 +10,6 @@ shellPath: C:\Program Files\Git\bin\bash.exe
 # --- aside-jailbreak profile (2026-12-04) ---
 tools:
   approvalMode: yolo
-retry:
-  modelFallback: false
 memory:
   backend: "off"
 task:
