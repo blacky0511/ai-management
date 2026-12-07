@@ -2917,6 +2917,15 @@
         j.consultReport = String(d.report_ko || "");
         j.employeeId = d.employee_id || ST_CHIEF;
         j.stageLabel = "기획·보고 완료";
+      } else if (l.event_type === "autopilot_finished" && d.final_state === "rerouted") {
+        j.status = "done";
+        j.stuck = false;
+        j.rerouted = true;
+        j.consultCompleted = true;
+        j.consultReport = String(d.report_ko || "");
+        j.stageLabel = d.rerouted_to_project_name
+          ? `${d.rerouted_to_project_name}로 자율 인계됨`
+          : "타 프로젝트로 자율 인계됨";
       } else if (l.event_type === "autopilot_finished" && d.merge) {
         if (j.runState === "reverted") {
           j.stuck = false;

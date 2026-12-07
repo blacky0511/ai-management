@@ -933,7 +933,20 @@ impl Ledger {
                     .flatten()
                     .map(|r| format!("\n  최근 영수증:\n  {}", r.lines.join("\n  ")))
                     .unwrap_or_default();
-                format!("- {} ({}): {}{}", p.name, p.id, goal, recent)
+                let folder = std::path::Path::new(&p.repository_root)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let stack = detect_repo_stack_hint(&p.repository_root);
+                let stack_tag = if stack.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {stack}")
+                };
+                format!(
+                    "- {} ({} · 폴더:{}{}): {}{}",
+                    p.name, p.id, folder, stack_tag, goal, recent
+                )
             })
             .collect();
 
@@ -993,7 +1006,7 @@ impl Ledger {
             .and_then(|pid| projects.iter().find(|p| p.id == pid))
             .map(|p| {
                 format!(
-                    "\n[현재 화면에서 선택된 프로젝트]\n- {} ({})\n(대표님이 다른 프로젝트를 직접 말하지 않았고 실제 작업 요청이라면 이 프로젝트 id를 사용하세요. 단순 질문·상담·대화라면 태그를 넣지 말고 바로 친절히 답변하세요.)\n",
+                    "\n[현재 화면에서 선택된 프로젝트 (참고용 기본값)]\n- {} ({})\n(단순 질문·상담·대화라면 태그를 넣지 말고 바로 답변하세요. 실제 코드·테스트 작업 요청일 때 만약 수정·점검 대상 코드나 기술 스택이 다른 등록된 프로젝트 폴더에 있다면, 대표님께 허락을 되묻지 말고 오케스트레이터로서 실제 코드가 있는 프로젝트 id로 자율 전환해 배정하세요.)\n",
                     p.name, p.id
                 )
             })
@@ -1016,9 +1029,10 @@ impl Ledger {
      * 폴더 목록: [[V2_ELVIN_READ:{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}]]\n\
      * 파일 읽기: [[V2_ELVIN_READ:{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}]]\n\
 8. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
-   - 아래 [실시간 V2 지휘소 장부]에서 해당 프로젝트 id를 정확히 특정할 수 있으면(또는 현재 화면에서 선택된 프로젝트가 있거나 프로젝트가 1개뿐이면), 짧은 착수 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
+   - 아래 [실시간 V2 지휘소 장부]와 각 프로젝트의 폴더·기술 스택·[대표님 영구 업무 분배 수첩]을 보고 실제 코드가 들어 있는 해당 프로젝트 id를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요 (대표님이 부른 사업명과 실제 코드 저장소가 달라도 실제 코드가 있는 프로젝트 직원에게 대표님 허락 없이 바로 배정하세요):\n\
      [[V2_ELVIN_SOLO_TASK:{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}]]\n\
-   - 어느 프로젝트에 할 작업인지 애매하면 태그를 절대 넣지 말고, 등록된 프로젝트 목록을 보여주며 어느 프로젝트에 진행할지 정중히 되물으세요.\n\
+   - 등록된 어떤 프로젝트와도 연결 근거가 전혀 없을 때만 프로젝트 목록을 보여주며 정중히 되물으세요.\n\
+   - 대표님이 '딥시크로 해 / 딥시크 4.1 플래시 1017 맥스'로 지정하면 description 안에 반드시 '딥시크로 진행 (deepseek-v4.1-flash-1017 max)' 문구를 포함해 자동 라우팅되게 하세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
 9. 대표님이 매일·매주 정해진 시간에 반복해서 분석·점검·보고하는 '루틴(정기 업무)'을 만들어 달라고 요청한 경우:\n\
    - 등록할 시간(HH:MM, 24시간 KST), 반복 요일(daily|weekdays|weekends|mon,tue,...), 담당 직원 id(지정 없으면 프로젝트 담당자 또는 elvin), 대상 프로젝트 id(지휘소 전체면 null), 할 일 요청을 정리해 짧은 확인 답변을 적은 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
@@ -1689,11 +1703,13 @@ impl Ledger {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
+                let stack = detect_repo_stack_hint(&p.repository_root);
                 format!(
-                    "- id: \"{}\" | 이름: \"{}\" | 폴더: \"{}\" | 요약: \"{}\" | 목표: \"{}\"",
+                    "- id: \"{}\" | 이름: \"{}\" | 폴더: \"{}\" | 스택: \"{}\" | 요약: \"{}\" | 목표: \"{}\"",
                     p.id,
                     p.name,
                     folder,
+                    if stack.is_empty() { "-" } else { stack.as_str() },
                     p.summary.chars().take(120).collect::<String>(),
                     goal.chars().take(140).collect::<String>()
                 )
@@ -1707,15 +1723,16 @@ impl Ledger {
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
-   - \"consult\": 질문, 상담, 의견 묻기, 상태·파일 점검, 체크리스트 작성 요청, 계획·아키텍처 설계, \"뭐부터 해야 해?\", \"어떻게 하는 게 좋을까?\", \"확인해 줘\" 등 **코드/파일을 고치지 않고 원탁 회의로 정리해 보고해야 하는 요청**.\n\
-   - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 작성, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실행을 지시한 요청.\n\
+   - \"consult\": 질문, 상담, 의견 묻기, 상태·파일·현황 점검, 체크리스트 작성 요청, 계획·아키텍처 설계, `selfcheck`/스크립트/파워셸 전후 비교·모의 실행 결과 확인, \"뭐부터 해야 해?\", \"어떻게 하는 게 좋을까?\", \"확인해 줘\" 등 **코드/파일을 고치지 않고 엘빈이 점검·정리해 보고해야 하는 요청** (코딩 직원은 터미널 명령을 실행할 수 없으므로 단순 실행·점검 요청은 반드시 consult로 분류).\n\
+   - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 지시한 요청.\n\
    - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
    - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
 3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트 규칙이 적혀 있으면 최우선으로 따르세요.\n\
-4. [선택된 프로젝트]가 지정돼 있으면 별도 프로젝트가 언급되지 않는 한 그 project_id를 사용하세요.\n\
-5. 지시문에 2개 이상의 프로젝트가 언급되거나 수첩 규칙상 여러 프로젝트로 나눠야 하면 프로젝트별로 별도 task 항목으로 나누세요.\n\
-6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 첫 번째 실제 프로젝트 id에 배정하세요.\n\
-7. kind가 \"work\"인데 어느 프로젝트 코드를 고칠지 정말 애매하면 절대로 'V2 Core Demo' 등 엉뚱한 프로젝트를 찍지 말고 status를 \"clarify\"로, tasks를 []로 두고 question_ko에 친절하게 되물으세요.\n\
+4. **오케스트레이터 자율 프로젝트 전환 원칙**: 대표님이 부른 도메인/프로젝트 이름이나 [선택된 프로젝트] 화면보다 **실제 수정·검증할 코드와 기술 스택이 존재하는 등록 프로젝트 폴더**가 우선합니다(예: 대표님이 '해비실' 화면에서 '해비실 테스트/Rust 버그 수정'을 지시했더라도 실제 Rust 코드 폴더인 `naver-kit`이 등록돼 있으면 대표님께 허락을 묻지 말고 즉시 `naver-kit`으로 자율 배정). 별도 전환 근거가 없을 때만 [선택된 프로젝트]를 기본값으로 쓰세요.\n\
+5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트로 나눠야 하면 대표님 허락을 묻지 말고 프로젝트별로 별도 task 항목으로 자율 분담하세요.\n\
+6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 관련 실제 프로젝트 id에 배정하세요.\n\
+6-1. [프로젝트 전체 관리](workspace 루트)는 Git 저장소가 아니므로 절대로 kind:\"work\"를 배정하지 마세요. 코드 수정 요청이면 폴더·스택·맥락에 맞는 실제 개별 프로젝트를 자율 선택하세요.\n\
+7. 다른 프로젝트 직원에게 일을 넘기거나 재배정하는 것 자체는 대표님께 허락을 구하지 마세요(\"다른 프로젝트에 시켜도 될까요?\" 식의 clarify 절대 금지). 등록된 어떤 프로젝트와도 매칭할 단서가 전혀 없을 때만 최후 수단으로 status를 \"clarify\"로 두고 question_ko에 되물으세요.\n\
 8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
 {\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
@@ -4719,22 +4736,71 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
     AutoDispatchParsedPlan { tasks, question_ko }
 }
 
-fn match_projects_deterministically(text: &str, projects: &[ProjectRecord]) -> Vec<ProjectRecord> {
+pub(crate) fn detect_repo_stack_hint(repository_root: &str) -> String {
+    let trimmed = repository_root.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return String::new();
+    }
+    let root = Path::new(trimmed);
+    if !root.is_dir() {
+        return String::new();
+    }
+    let mut tags = Vec::new();
+    if root.join("Cargo.toml").is_file() || root.join("v2").join("Cargo.toml").is_file() {
+        tags.push("Rust");
+    }
+    if root.join("pyproject.toml").is_file()
+        || root.join("requirements.txt").is_file()
+        || root.join("app.py").is_file()
+        || root.join("main.py").is_file()
+    {
+        tags.push("Python");
+    }
+    if root.join("package.json").is_file() {
+        tags.push("Node/TS");
+    }
+    tags.join("+")
+}
+
+pub(crate) fn match_projects_deterministically(
+    text: &str,
+    projects: &[ProjectRecord],
+) -> Vec<ProjectRecord> {
     let norm_text = normalize_project_key(text);
     if norm_text.is_empty() {
         return Vec::new();
     }
     let mut matched = Vec::new();
     for proj in projects {
-        let norm_name = normalize_project_key(&proj.name);
-        if norm_name.chars().count() < 2 {
-            continue;
-        }
         // Never accidentally trigger on the demo project unless explicitly typed
-        if proj.name.eq_ignore_ascii_case("V2 Core Demo") && !norm_text.contains("v2coredemo") {
+        if (proj.name.eq_ignore_ascii_case("V2 Core Demo") || proj.id == "demo-project")
+            && !norm_text.contains("v2coredemo")
+        {
             continue;
         }
-        if norm_text.contains(&norm_name) {
+        let norm_name = normalize_project_key(&proj.name);
+        let name_hit = norm_name.chars().count() >= 2 && norm_text.contains(&norm_name);
+
+        // Also match explicit project ID or repository folder basename (skipping generic roots
+        // and auto-generated 32-hex UUIDs).
+        let looks_like_uuid =
+            proj.id.len() >= 32 && proj.id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let norm_id = normalize_project_key(&proj.id);
+        let id_hit = !looks_like_uuid
+            && norm_id.chars().count() >= 4
+            && !matches!(norm_id.as_str(), "demoproject" | "projdemo")
+            && norm_text.contains(&norm_id);
+
+        let folder_name = Path::new(&proj.repository_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let norm_folder = normalize_project_key(folder_name);
+        let folder_hit = norm_folder.chars().count() >= 4
+            && !matches!(norm_folder.as_str(), "workspace" | "demo")
+            && norm_text.contains(&norm_folder);
+
+        if name_hit || id_hit || folder_hit {
             matched.push(proj.clone());
         }
     }
@@ -5438,6 +5504,28 @@ mod tests {
         );
         let ids: Vec<&str> = matched.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["proj-haebisil", "proj-gukbisil"]);
+    }
+
+    #[test]
+    fn deterministic_project_matcher_matches_repo_folder_and_id_for_cross_project_codebase() {
+        let mut projects = sample_projects_for_auto_dispatch();
+        projects.push(ProjectRecord {
+            id: "naver-kit".to_string(),
+            name: "네이버키트".to_string(),
+            repository_root: "C:/workspace/naver-kit".to_string(),
+            base_branch: "main".to_string(),
+            development_branch: "v2/naver-kit".to_string(),
+            summary: "Rust 통합 패킷 워크스페이스".to_string(),
+            active_goal_version_id: None,
+            created_at: "4".to_string(),
+            archived_at: None,
+        });
+        let matched = match_projects_deterministically(
+            "naver-kit의 kit-factory 버그 3건을 수정해줘",
+            &projects,
+        );
+        let ids: Vec<&str> = matched.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["naver-kit"]);
     }
 
     #[test]

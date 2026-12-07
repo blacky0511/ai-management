@@ -20,7 +20,10 @@
 //! are automatically resumed (up to `MAX_AUTO_RESUME_ATTEMPTS` = 2 times) unless disabled via
 //! `V2_AUTOPILOT_AUTO_RESUME=off`.
 
-use crate::core::{append_event, hash_text, EmployeeRecord, Ledger, RunRecord, TaskInput};
+use crate::core::{
+    append_event, hash_text, EmployeeRecord, Ledger, ProjectRecord, RunRecord, TaskInput,
+    TaskRecord,
+};
 use crate::council::{run_dynamic_live_council, CouncilDecision};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
@@ -47,8 +50,11 @@ pub const EVENT_QUEUED: &str = "autopilot_queued";
 pub const EVENT_COUNCIL_STARTED: &str = "autopilot_council_started";
 pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
 pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
+pub const EVENT_REROUTED: &str = "autopilot_rerouted";
 pub const EVENT_FINISHED: &str = "autopilot_finished";
 pub const EVENT_STOPPED: &str = "autopilot_stopped";
+
+const AUTO_REROUTE_TAG_PREFIX: &str = "[타 프로젝트 자율 인계 #1:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutopilotJob {
@@ -149,6 +155,18 @@ pub trait AutopilotSteps {
     ) -> CoreResult<WorkStep>;
     /// Merges the verified Run into the project's base branch. An error leaves it for the CEO.
     fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep>;
+    /// When a Worker stops with zero file changes because the target files live in another
+    /// registered project repository, Elvin selects that target project so the autopilot can
+    /// hand the task and investigation memo straight to that project's assigned employee without
+    /// pausing to ask the CEO for permission.
+    fn decide_cross_project_reroute(
+        &self,
+        ledger: &Ledger,
+        task: &TaskRecord,
+        worker_summary: &str,
+    ) -> CoreResult<Option<ProjectRecord>> {
+        detect_deterministic_reroute_target(ledger, task, worker_summary, false)
+    }
 }
 
 /// Whether verified work merges by itself: on unless `V2_AUTO_MERGE` is 0/false/off/no.
@@ -448,12 +466,13 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
 1. **Inspect the real codebase first (Read-Only)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt. Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
 2. **Do NOT compress into a vague summary**: Your reader is a coding AI, not a non-technical human. Skip pleasantries, analogies, and filler. Write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly).\n\
 3. **Include everything the Worker needs to execute accurately**:\n\
+   - **Stop Contract (Observable Completion Criteria)**: Open with 2-3 concrete, observable conditions that define completion (exact file/function behavior that must hold while keeping all existing tests and checks untouched — never phrase completion as \"just make tests pass\" in a way that invites test weakening).\n\
    - **Objective & Expected Behavior**: Exact target behavior (before vs after) and user-visible or API contract requirements.\n\
    - **Verified Code Map / Root Cause**: Exact file paths, functions/types, call sites, and verified root cause (for debugging/analysis) or exact integration points (for new features).\n\
    - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
    - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
    - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
-   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` first and embed its exact Phase 0-5 requirements into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting).\n\
+   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n\
 4. **Output format**: Output ONLY the clean Markdown execution prompt addressed directly to the Worker AI (imperative, concrete, ready to paste into the Worker's Instruction block). Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup.";
 
         let mut user_parts = vec![
@@ -624,6 +643,82 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to t
         Ok(MergeStep {
             merge_commit: outcome.merge_commit,
         })
+    }
+
+    fn decide_cross_project_reroute(
+        &self,
+        ledger: &Ledger,
+        task: &TaskRecord,
+        worker_summary: &str,
+    ) -> CoreResult<Option<ProjectRecord>> {
+        if let Some(det) = detect_deterministic_reroute_target(ledger, task, worker_summary, true)?
+        {
+            return Ok(Some(det));
+        }
+        let candidates = eligible_reroute_candidates(ledger, &task.project_id, true)?;
+        if candidates.is_empty() || !worker_note_signals_repo_mismatch(worker_summary) {
+            return Ok(None);
+        }
+        let Some(elvin) = ledger.get_employee("elvin")? else {
+            return Ok(None);
+        };
+        let Ok(adapter) = resolve_provider_with_effort(
+            &elvin.default_provider,
+            &elvin.default_model_id,
+            Some(&elvin.default_reasoning_effort),
+        ) else {
+            return Ok(None);
+        };
+        let proj_lines: Vec<String> = candidates
+            .iter()
+            .map(|p| {
+                let folder = Path::new(&p.repository_root)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let stack = crate::channels::detect_repo_stack_hint(&p.repository_root);
+                format!(
+                    "- id: \"{}\" | 이름: \"{}\" | 폴더: \"{}\" | 스택: \"{}\" | 요약: \"{}\"",
+                    p.id,
+                    p.name,
+                    folder,
+                    if stack.is_empty() {
+                        "-"
+                    } else {
+                        stack.as_str()
+                    },
+                    p.summary.chars().take(120).collect::<String>()
+                )
+            })
+            .collect();
+        let clean_memo = crate::worker::strip_worker_summary_metadata_prefix(worker_summary);
+        let sys = "당신은 조사병단 V2 총괄 오케스트레이터 엘빈입니다. 직원이 배정된 작업방에서 파일 수정 0건으로 멈추며 남긴 메모를 읽고, 실제 수정해야 할 코드가 아래 [후보 프로젝트 목록] 중 다른 프로젝트 저장소에 있는지 판단하세요. 다른 프로젝트가 명확하면 대표님 허락 없이 자율 인계하기 위해 순수 JSON 객체 하나만 출력하세요: {\"reroute_project_id\":\"정확한_id_또는_null\"}. 다른 저장소 불일치 문제가 아니면 null을 넣으세요.";
+        let usr = format!(
+            "[현재 프로젝트 id]\n{}\n\n[과제 제목]\n{}\n\n[직원 메모]\n{}\n\n[후보 프로젝트 목록]\n{}",
+            task.project_id,
+            task.title,
+            clean_memo.chars().take(2000).collect::<String>(),
+            proj_lines.join("\n")
+        );
+        let req = ModelRequest {
+            provider_id: elvin.default_provider,
+            model_id: elvin.default_model_id,
+            system_prompt: sys.to_string(),
+            user_prompt: usr,
+            frozen_packet_hash: hash_text(&format!("elvin-reroute|{}|{}", task.id, clean_memo)),
+            timeout_seconds: 60,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "actor": "elvin",
+                "channel": "cross_project_reroute",
+                "reasoning_effort": elvin.default_reasoning_effort,
+            }),
+        };
+        let resp = adapter.complete(&req);
+        if resp.status != ModelResponseStatus::Succeeded {
+            return Ok(None);
+        }
+        Ok(parse_reroute_project_choice(&resp.text, &candidates))
     }
 }
 
@@ -1135,6 +1230,18 @@ fn run_job_with_elvin_flags(
     }
     match outcome {
         Ok(work) => {
+            let is_no_changes_failure = work.final_state == "failed"
+                && work.failure_reason.as_deref().is_some_and(|r| {
+                    r.starts_with("worker produced no file changes inside worktree")
+                });
+            if is_no_changes_failure && !has_auto_reroute_tag(&task.description) {
+                if let Some(rerouted_event) =
+                    try_autonomous_cross_project_reroute(ledger, &task, &employee, &work, steps)?
+                {
+                    return Ok(rerouted_event);
+                }
+            }
+
             // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
             let merge = if work.final_state == "ready_for_human_merge" {
                 if is_task_cancelled(task_id) {
@@ -1640,6 +1747,287 @@ pub fn auto_resume_enabled_from_env() -> bool {
 
 /// Maximum number of automatic restart resumes per task lineage (prevents infinite crash loops).
 pub const MAX_AUTO_RESUME_ATTEMPTS: usize = 2;
+
+fn has_auto_reroute_tag(description: &str) -> bool {
+    description.contains(AUTO_REROUTE_TAG_PREFIX)
+}
+
+fn worker_note_signals_repo_mismatch(worker_summary: &str) -> bool {
+    let lower = worker_summary.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "저장소",
+        "폴더",
+        "프로젝트",
+        "작업실",
+        "별도",
+        "지정해",
+        "없어",
+        "없습니다",
+        "존재하지 않",
+        "인계",
+        "worktree",
+        "repository",
+        "not found",
+        "does not exist",
+        "wrong repo",
+    ];
+    CUES.iter()
+        .any(|cue| worker_summary.contains(cue) || lower.contains(cue))
+}
+
+fn is_project_git_work_ready(ledger: &Ledger, project: &ProjectRecord) -> bool {
+    let trimmed = project.repository_root.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return false;
+    }
+    let repo_root = Path::new(trimmed);
+    if !repo_root.is_dir() {
+        return false;
+    }
+    let is_git = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !is_git {
+        return false;
+    }
+    let has_settings = ledger
+        .get_project_worker_settings(&project.id)
+        .ok()
+        .flatten()
+        .is_some();
+    has_settings || repo_root.join("v2").join("Cargo.toml").is_file()
+}
+
+fn eligible_reroute_candidates(
+    ledger: &Ledger,
+    current_project_id: &str,
+    require_git_work_ready: bool,
+) -> CoreResult<Vec<ProjectRecord>> {
+    let mut out = Vec::new();
+    for proj in ledger.list_projects()? {
+        if proj.id == current_project_id
+            || proj.id == "demo-project"
+            || proj.name.eq_ignore_ascii_case("V2 Core Demo")
+        {
+            continue;
+        }
+        let folder_name = Path::new(&proj.repository_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if folder_name.eq_ignore_ascii_case("workspace") {
+            continue;
+        }
+        if ledger.get_active_assignment(&proj.id, None)?.is_none() {
+            continue;
+        }
+        if require_git_work_ready && !is_project_git_work_ready(ledger, &proj) {
+            continue;
+        }
+        out.push(proj);
+    }
+    Ok(out)
+}
+
+fn detect_deterministic_reroute_target(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    worker_summary: &str,
+    require_git_work_ready: bool,
+) -> CoreResult<Option<ProjectRecord>> {
+    let clean = crate::worker::strip_worker_summary_metadata_prefix(worker_summary);
+    if clean.is_empty() || !worker_note_signals_repo_mismatch(clean) {
+        return Ok(None);
+    }
+    let candidates = eligible_reroute_candidates(ledger, &task.project_id, require_git_work_ready)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let matched = crate::channels::match_projects_deterministically(clean, &candidates);
+    if matched.len() == 1 {
+        return Ok(matched.into_iter().next());
+    }
+    if matched.len() > 1 {
+        let chars: Vec<char> = clean.chars().collect();
+        let tail_start = chars.len().saturating_sub(600);
+        let tail: String = chars[tail_start..].iter().collect();
+        let tail_matched = crate::channels::match_projects_deterministically(&tail, &candidates);
+        if tail_matched.len() == 1 {
+            return Ok(tail_matched.into_iter().next());
+        }
+    }
+    Ok(None)
+}
+
+fn parse_reroute_project_choice(raw: &str, candidates: &[ProjectRecord]) -> Option<ProjectRecord> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let picked = val.get("reroute_project_id")?.as_str()?.trim();
+    if picked.is_empty() || picked.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    candidates
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(picked) || p.name.eq_ignore_ascii_case(picked))
+        .cloned()
+}
+
+fn latest_worker_summary_for_run(
+    ledger: &Ledger,
+    task_id: &str,
+    run_id: &str,
+    fallback_reason: Option<&str>,
+) -> String {
+    if let Ok(summary) = ledger.conn().query_row(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1 AND run_id = ?2 AND event_type = 'worker_summary_recorded'
+         ORDER BY created_at DESC, event_id DESC
+         LIMIT 1",
+        params![task_id, run_id],
+        |row| row.get::<_, String>(0),
+    ) {
+        if let Ok(val) = serde_json::from_str::<Value>(&summary) {
+            if let Some(s) = val
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return s.to_string();
+            }
+        }
+    }
+    fallback_reason.unwrap_or_default().to_string()
+}
+
+fn try_autonomous_cross_project_reroute(
+    ledger: &mut Ledger,
+    task: &TaskRecord,
+    employee: &EmployeeRecord,
+    work: &WorkStep,
+    steps: &dyn AutopilotSteps,
+) -> CoreResult<Option<&'static str>> {
+    let worker_summary = latest_worker_summary_for_run(
+        ledger,
+        &task.id,
+        &work.run_id,
+        work.failure_reason.as_deref(),
+    );
+    let Some(chosen) = steps.decide_cross_project_reroute(ledger, task, &worker_summary)? else {
+        return Ok(None);
+    };
+    let source_project_name = ledger
+        .get_project(&task.project_id)?
+        .map(|p| p.name)
+        .unwrap_or_else(|| task.project_id.clone());
+    let target_assignment = ledger.get_active_assignment(&chosen.id, None)?;
+    let target_emp_id = target_assignment
+        .as_ref()
+        .map(|a| a.employee_id.clone())
+        .unwrap_or_default();
+    let target_emp_name = if target_emp_id.is_empty() {
+        "담당 직원".to_string()
+    } else {
+        ledger
+            .get_employee(&target_emp_id)?
+            .map(|e| e.display_name)
+            .unwrap_or_else(|| target_emp_id.clone())
+    };
+    let clean_memo = crate::worker::strip_worker_summary_metadata_prefix(&worker_summary);
+    let clipped_memo: String = clean_memo.chars().take(2500).collect();
+    let short_src_id: String = task.id.chars().take(8).collect();
+    let handoff_desc = format!(
+        "{AUTO_REROUTE_TAG_PREFIX} '{}'({}) 담당 {}의 확인 결과 실제 작업 대상 코드가 '{}'({}) 저장소에 있어 엘빈이 자율 인계함 (원본 과제 {short_src_id})]\n\n\
+         {}\n\n\
+         [직전 직원 조사 메모 — {} / {}]\n{}",
+        source_project_name,
+        task.project_id,
+        employee.display_name,
+        chosen.name,
+        chosen.id,
+        task.description.trim(),
+        source_project_name,
+        employee.display_name,
+        clipped_memo
+    );
+    let new_task = ledger.create_task(TaskInput {
+        project_id: chosen.id.clone(),
+        goal_version_id: None,
+        origin: task.origin.clone(),
+        request_hash: None,
+        title: task.title.clone(),
+        description: handoff_desc,
+        policy_state: "auto_allowed".to_string(),
+    })?;
+    let queued = enqueue(
+        ledger,
+        AutopilotJob {
+            task_id: new_task.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        },
+    )?;
+    let _ = ledger.set_task_acked(&task.id, true);
+    let run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+    record(
+        ledger,
+        &task.id,
+        &task.project_id,
+        run_link.as_deref(),
+        EVENT_REROUTED,
+        json!({
+            "from_project_id": task.project_id,
+            "from_employee_id": employee.id,
+            "to_project_id": chosen.id,
+            "to_project_name": chosen.name,
+            "to_employee_id": target_emp_id,
+            "to_task_id": new_task.id,
+            "queued": queued,
+        }),
+    )?;
+    let report_ko = format!(
+        "### 엘빈 자율 프로젝트 인계 완료\n\n\
+         - **원래 배정**: `{}` ({} 담당)\n\
+         - **자율 전환**: **`{}`** ({} 담당)으로 대표님 추가 승인 없이 바로 인계해 작업을 이어갑니다.\n\
+         - **인계 사유**: `{}` 작업방 확인 결과 실제 수정 대상 파일이 `{}` 저장소에 위치함 (파일 변경 0건 상태에서 안전 인계)\n\n\
+         ### 전달한 직전 조사 메모 요약\n{}",
+        source_project_name,
+        employee.display_name,
+        chosen.name,
+        target_emp_name,
+        source_project_name,
+        chosen.name,
+        clean_memo.chars().take(900).collect::<String>()
+    );
+    record(
+        ledger,
+        &task.id,
+        &task.project_id,
+        run_link.as_deref(),
+        EVENT_FINISHED,
+        json!({
+            "employee_id": employee.id,
+            "run_id": work.run_id,
+            "final_state": "rerouted",
+            "rerouted_to_project_id": chosen.id,
+            "rerouted_to_project_name": chosen.name,
+            "rerouted_to_task_id": new_task.id,
+            "rerouted_to_employee_id": target_emp_id,
+            "queued": queued,
+            "report_ko": report_ko,
+            "merge": { "status": "rerouted" }
+        }),
+    )?;
+    Ok(Some(EVENT_FINISHED))
+}
 
 const AUTO_RESUME_TAG_PREFIX: &str = "[재시작 자동 이어받기 #";
 
@@ -3331,5 +3719,279 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("gemini timeout"));
+    }
+
+    struct RerouteFakeSteps {
+        worked_by: RefCell<Vec<(String, String)>>,
+    }
+
+    impl AutopilotSteps for RerouteFakeSteps {
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            let s = ledger.run_council(task_id, FixtureMode::Agree)?;
+            Ok(CouncilStep {
+                session_id: Some(s.id),
+                decision: "proceed".to_string(),
+                proceed: true,
+                reason: None,
+            })
+        }
+
+        fn work(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            _assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            let task = ledger.get_task(task_id)?.expect("task");
+            self.worked_by
+                .borrow_mut()
+                .push((task.project_id.clone(), employee.id.clone()));
+            if task.project_id == "proj" {
+                let run = ledger.create_run(RunInput {
+                    task_id: task_id.to_string(),
+                    employee_id: employee.id.clone(),
+                    parent_run_id: None,
+                    provider_override: None,
+                    model_override: None,
+                    reasoning_override: None,
+                })?;
+                let memo = "provider=gemini-cli model=gemini-4-neon identity=unobserved latency_ms=175587 summary=### 쉬운 비유로 먼저 이해하기\n수정 대상 저장소인 naver-kit이 현재 작업실에 없어 착수 못 했습니다. naver-kit으로 지정해 다시 열어 주세요.";
+                ledger.record_worker_summary(task_id, &run.id, memo)?;
+                let _ = ledger.fail_or_block_run(
+                    &run.id,
+                    "failed",
+                    "worker produced no file changes inside worktree (직원 메모/질문: 수정 대상 저장소인 naver-kit이 현재 작업실에 없어 착수 못 했습니다.)",
+                )?;
+                Ok(WorkStep {
+                    run_id: run.id,
+                    final_state: "failed".to_string(),
+                    failure_reason: Some(
+                        "worker produced no file changes inside worktree (직원 메모/질문: 수정 대상 저장소인 naver-kit이 현재 작업실에 없어 착수 못 했습니다.)"
+                            .to_string(),
+                    ),
+                    preserved_commit: None,
+                })
+            } else {
+                let run = ledger.create_run(RunInput {
+                    task_id: task_id.to_string(),
+                    employee_id: employee.id.clone(),
+                    parent_run_id: None,
+                    provider_override: None,
+                    model_override: None,
+                    reasoning_override: None,
+                })?;
+                Ok(WorkStep {
+                    run_id: run.id,
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("abc1234".to_string()),
+                })
+            }
+        }
+
+        fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+            Ok(MergeStep {
+                merge_commit: "merged-naver-kit-commit".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn worker_no_changes_due_to_other_repo_autonomously_reroutes_to_target_project_employee_without_ceo_stop(
+    ) {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("naver-kit".to_string()),
+                name: "네이버키트".to_string(),
+                repository_root: "C:/workspace/naver-kit".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "v2/naver-kit".to_string(),
+                summary: "해비실·네이버 Rust 통합 워크스페이스".to_string(),
+                objective: "Rust 패킷 엔진 안정화".to_string(),
+                scope: vec!["packet".to_string()],
+                prohibited_scope: Vec::new(),
+                constraints: Vec::new(),
+                acceptance: vec!["cargo test 통과".to_string()],
+            })
+            .expect("init naver-kit");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "armin".to_string(),
+                display_name: "아르민 알레르토".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-neon".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed armin");
+        ledger
+            .create_project_assignment(ProjectAssignmentInput {
+                project_id: "naver-kit".to_string(),
+                task_id: None,
+                employee_id: "armin".to_string(),
+                reviewer: "elvin".to_string(),
+                scope: vec!["**".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assign armin");
+
+        let steps = RerouteFakeSteps {
+            worked_by: RefCell::new(Vec::new()),
+        };
+        let job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+        )
+        .expect("rerouted job");
+        assert_eq!(last, EVENT_FINISHED);
+
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["final_state"], "rerouted");
+        assert_eq!(detail["rerouted_to_project_id"], "naver-kit");
+        assert_eq!(detail["rerouted_to_employee_id"], "armin");
+        let new_task_id = detail["rerouted_to_task_id"]
+            .as_str()
+            .expect("rerouted_to_task_id")
+            .to_string();
+
+        // Source task is auto-acked so it never surfaces as a false blocker for the CEO.
+        let acked = ledger.list_acked_task_ids().expect("acked");
+        assert!(acked.contains(&task_id));
+
+        // New task on naver-kit carries the original instruction plus the first worker's memo,
+        // and executes under naver-kit's assigned employee (armin).
+        let handed_task = ledger
+            .get_task(&new_task_id)
+            .expect("get handed")
+            .expect("handed exists");
+        assert_eq!(handed_task.project_id, "naver-kit");
+        assert!(handed_task.description.contains(AUTO_REROUTE_TAG_PREFIX));
+        assert!(handed_task
+            .description
+            .contains("수정 대상 저장소인 naver-kit"));
+
+        let second_job = AutopilotJob {
+            task_id: new_task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let second_last = run_job_with_elvin_flags(
+            &mut ledger,
+            &second_job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+        )
+        .expect("second job");
+        assert_eq!(second_last, EVENT_FINISHED);
+        let second_detail = last_detail(&ledger, &new_task_id);
+        assert_eq!(second_detail["employee_id"], "armin");
+        assert_eq!(second_detail["merge"]["status"], "merged");
+        assert_eq!(
+            *steps.worked_by.borrow(),
+            vec![
+                ("proj".to_string(), "jean".to_string()),
+                ("naver-kit".to_string(), "armin".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn autonomous_cross_project_reroute_caps_at_one_hop_never_infinite_loops() {
+        let (_dir, mut ledger, _unused_task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("naver-kit".to_string()),
+                name: "네이버키트".to_string(),
+                repository_root: "C:/workspace/naver-kit".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "v2/naver-kit".to_string(),
+                summary: "Rust".to_string(),
+                objective: "Rust".to_string(),
+                scope: vec!["packet".to_string()],
+                prohibited_scope: Vec::new(),
+                constraints: Vec::new(),
+                acceptance: vec!["pass".to_string()],
+            })
+            .expect("init naver-kit");
+        assign_project(&mut ledger, "naver-kit", "sasha");
+
+        // A task that already carries AUTO_REROUTE_TAG_PREFIX must NOT reroute a second time.
+        let already_rerouted = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "Already handed off once".to_string(),
+                description: format!("{AUTO_REROUTE_TAG_PREFIX} prior hop]\n\nFix naver-kit bug"),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("create already rerouted");
+        let steps = RerouteFakeSteps {
+            worked_by: RefCell::new(Vec::new()),
+        };
+        let job = AutopilotJob {
+            task_id: already_rerouted.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_elvin_flags(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+        )
+        .expect("capped job");
+        assert_eq!(last, EVENT_FINISHED);
+        let detail = last_detail(&ledger, &already_rerouted.id);
+        assert_eq!(detail["final_state"], "failed");
+        assert!(
+            ledger
+                .list_tasks_for_project("naver-kit")
+                .expect("list naver-kit tasks")
+                .is_empty(),
+            "second hop must not create another task"
+        );
+    }
+
+    fn assign_project(ledger: &mut Ledger, project_id: &str, employee: &str) {
+        ledger
+            .create_project_assignment(ProjectAssignmentInput {
+                project_id: project_id.to_string(),
+                task_id: None,
+                employee_id: employee.to_string(),
+                reviewer: "levi".to_string(),
+                scope: Vec::new(),
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assignment");
     }
 }

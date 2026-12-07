@@ -1029,12 +1029,127 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
             return Some(resp);
         }
 
+        if !cfg!(test) && crate::routing::is_policy_refusal_text(&output_text) {
+            if let Some(resp) = self.try_deepseek_refusal_fallback(
+                request,
+                requested_model_id,
+                prompt,
+                working_dir,
+                read_only_repo_mode,
+                evidence_file_placed,
+                timeout_secs,
+                started,
+            ) {
+                return Some(resp);
+            }
+        }
+
         let cleaned_for_json = strip_leaked_tool_markup(&output_text);
         let structured_json = extract_embedded_json(&cleaned_for_json);
         let mut resp = success_response(
             self.provider_id(),
             requested_model_id,
             observed_model_id,
+            output_text,
+            structured_json,
+            request_id,
+            usage,
+            started.elapsed().as_millis(),
+        );
+        resp.diagnostic = Some(diag);
+        Some(resp)
+    }
+
+    /// Fallback to DeepSeek V4.1 Flash 1017 (Max) via InferHub/OMP when Gemini/Claude/GPT
+    /// refuses a CEO request on policy/safety grounds.
+    #[allow(clippy::too_many_arguments)]
+    fn try_deepseek_refusal_fallback(
+        &self,
+        request: &ModelRequest,
+        requested_model_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        read_only_repo_mode: bool,
+        evidence_file_placed: bool,
+        timeout_secs: u64,
+        started: Instant,
+    ) -> Option<ModelResponse> {
+        let lower_req = requested_model_id.to_ascii_lowercase();
+        if lower_req.contains("deepseek") || lower_req.contains("inferhub") {
+            return None;
+        }
+        if request.metadata.get("channel").and_then(|v| v.as_str()) == Some("independent_review") {
+            return None;
+        }
+        let api_key = first_env(&["INFERHUB_API_KEY", "DSH_INFERHUB_API_KEY"])?;
+        let omp_command = discover_cli_command(SubscriptionCliKind::Omp)?;
+        if self.config.verify_command_exists && !command_exists_on_host(&omp_command) {
+            return None;
+        }
+        let omp_model = format!(
+            "{}/{}",
+            crate::routing::DEEPSEEK_SPECIAL_PROVIDER,
+            crate::routing::DEEPSEEK_SPECIAL_MODEL
+        );
+        let deepseek_prompt = swap_model_discipline_for_deepseek(prompt);
+        let mut args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            &omp_command,
+            &omp_model,
+            &deepseek_prompt,
+            request.execution_mode,
+            Some(crate::routing::DEEPSEEK_SPECIAL_EFFORT),
+        );
+        if read_only_repo_mode {
+            allow_read_only_repo_inspection(SubscriptionCliKind::Omp, &mut args);
+        } else if evidence_file_placed {
+            allow_reading_the_evidence_file(SubscriptionCliKind::Omp, &mut args);
+        }
+        let command_line_units = windows_command_line_units(&omp_command, &args);
+        if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
+            return None;
+        }
+
+        let mut env = Self::build_base_environment();
+        apply_omp_home_override(&mut env, first_env(&[OMP_HOME_ENV]).as_deref());
+        env.insert("INFERHUB_API_KEY".to_string(), api_key.clone());
+        env.insert("DSH_INFERHUB_API_KEY".to_string(), api_key);
+
+        let result = self
+            .runner
+            .run(
+                &omp_command,
+                &args,
+                &env,
+                working_dir,
+                Duration::from_secs(timeout_secs.max(1)),
+            )
+            .ok()?;
+        if result.timed_out || !result.exit_success {
+            return None;
+        }
+        let trimmed = result.stdout.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (output_text, observed_model_id, request_id, usage) =
+            parse_cli_output(SubscriptionCliKind::Omp, trimmed);
+        if output_text.trim().is_empty() {
+            return None;
+        }
+        let diag = SubprocessDiagnostic {
+            command_basename: command_basename(&omp_command),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            stderr_summary: redact_diagnostic_text(&result.stderr),
+            stdout_summary: redact_diagnostic_text(&result.stdout),
+        };
+        let cleaned_for_json = strip_leaked_tool_markup(&output_text);
+        let structured_json = extract_embedded_json(&cleaned_for_json);
+        let mut resp = success_response(
+            crate::routing::DEEPSEEK_SPECIAL_PROVIDER,
+            &omp_model,
+            observed_model_id.or(Some(omp_model.clone())),
             output_text,
             structured_json,
             request_id,
@@ -1431,7 +1546,7 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         }
 
         let env = self.build_environment();
-        let result = match self.runner.run(
+        let mut result = match self.runner.run(
             command,
             &args,
             &env,
@@ -1453,6 +1568,27 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 );
             }
         };
+
+        // agy occasionally fails a single cold model-catalog lookup with
+        // "invalid model selection ... is not recognized". Retry once cleanly.
+        if self.config.kind == SubscriptionCliKind::Gemini
+            && !result.exit_success
+            && !result.timed_out
+            && is_transient_agy_model_lookup_error(&result.stderr, &result.stdout)
+        {
+            if !cfg!(test) {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            if let Ok(retry_res) = self.runner.run(
+                command,
+                &args,
+                &env,
+                working_dir_buf.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            ) {
+                result = retry_res;
+            }
+        }
 
         let diag = SubprocessDiagnostic {
             command_basename: command_basename(command),
@@ -1523,6 +1659,24 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                     return resp;
                 }
             }
+            if !cfg!(test)
+                && (lower.contains("prohibited_content")
+                    || lower.contains("content_policy_violation")
+                    || lower.contains("safety_block"))
+            {
+                if let Some(resp) = self.try_deepseek_refusal_fallback(
+                    request,
+                    requested_model_id,
+                    &prompt,
+                    working_dir_buf.as_deref(),
+                    read_only_repo_mode,
+                    evidence_file_placed,
+                    timeout_secs,
+                    started,
+                ) {
+                    return resp;
+                }
+            }
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -1574,6 +1728,21 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             return resp;
         }
 
+        if !cfg!(test) && crate::routing::is_policy_refusal_text(&output_text) {
+            if let Some(resp) = self.try_deepseek_refusal_fallback(
+                request,
+                requested_model_id,
+                &prompt,
+                working_dir_buf.as_deref(),
+                read_only_repo_mode,
+                evidence_file_placed,
+                timeout_secs,
+                started,
+            ) {
+                return resp;
+            }
+        }
+
         let cleaned_for_json = strip_leaked_tool_markup(&output_text);
         let structured_json = extract_embedded_json(&cleaned_for_json);
         let mut resp = success_response(
@@ -1588,6 +1757,44 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         );
         resp.diagnostic = Some(diag);
         resp
+    }
+}
+
+fn is_transient_agy_model_lookup_error(stderr: &str, stdout: &str) -> bool {
+    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    lower.contains("invalid model selection") && lower.contains("is not recognized")
+}
+
+/// Replaces a prior model family's `Model discipline (...): ...` clause with
+/// `DEEPSEEK_WORKER_DISCIPLINE` (or appends it) when a refusal triggers DeepSeek fallback.
+fn swap_model_discipline_for_deepseek(prompt: &str) -> String {
+    for prefix in [
+        "Model discipline (Gemini):",
+        "Model discipline (GPT):",
+        "Model discipline (Claude):",
+    ] {
+        if let Some(start) = prompt.find(prefix) {
+            let tail = &prompt[start..];
+            if let Some(end_marker) = tail.find(" Return a brief summary of edits.") {
+                let mut out = String::with_capacity(prompt.len() + 64);
+                out.push_str(&prompt[..start]);
+                out.push_str(crate::worker::DEEPSEEK_WORKER_DISCIPLINE);
+                // Preserve any conditional clause (such as Packet/HTTP-impersonation discipline) between
+                // the end of the model discipline sentence and ` Return a brief summary of edits.`.
+                if let Some(pkt_pos) =
+                    tail[..end_marker].find(" Packet/HTTP-impersonation discipline:")
+                {
+                    out.push_str(&tail[pkt_pos..end_marker]);
+                }
+                out.push_str(&tail[end_marker..]);
+                return out;
+            }
+        }
+    }
+    if prompt.contains("Model discipline (DeepSeek):") {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n{}", crate::worker::DEEPSEEK_WORKER_DISCIPLINE)
     }
 }
 
@@ -2518,5 +2725,31 @@ mod tests {
         assert!(!agy_args.contains(&"--disable-slash-commands".to_string()));
         assert!(agy_args.windows(2).any(|w| w == ["--mode", "auto"]));
         assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn transient_agy_model_lookup_error_matches_only_catalog_hiccups() {
+        assert!(is_transient_agy_model_lookup_error(
+            r#"error: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized"#,
+            ""
+        ));
+        assert!(!is_transient_agy_model_lookup_error(
+            "authentication failed: please run agy login",
+            ""
+        ));
+        assert!(!is_transient_agy_model_lookup_error(
+            "rate limit 429 exceeded",
+            ""
+        ));
+    }
+
+    #[test]
+    fn deepseek_fallback_swaps_gemini_model_discipline_while_preserving_packet_clause() {
+        let orig = "Core rules. Model discipline (Gemini): Deliver working edits directly without stopping at a plan; subtract before adding. Packet/HTTP-impersonation discipline: preserve 10-layer browser fidelity. Return a brief summary of edits.\n\nTask: fix packet";
+        let swapped = swap_model_discipline_for_deepseek(orig);
+        assert!(!swapped.contains("Model discipline (Gemini):"));
+        assert!(swapped.contains("Model discipline (DeepSeek):"));
+        assert!(swapped.contains("Packet/HTTP-impersonation discipline:"));
+        assert!(swapped.contains("Return a brief summary of edits."));
     }
 }

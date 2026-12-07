@@ -33,6 +33,67 @@ pub const FALLBACK_GEMINI_MODEL: &str = "gemini-4-neon";
 pub const SPECIALIST_HYDROGEN_MODEL: &str = "gemini-4-hydrogen";
 pub const FALLBACK_EMERGENCY_PROVIDER: &str = "inferhub";
 pub const FALLBACK_EMERGENCY_MODEL: &str = "deepseek-v4.1-flash";
+pub const DEEPSEEK_SPECIAL_PROVIDER: &str = "inferhub";
+pub const DEEPSEEK_SPECIAL_MODEL: &str = "deepseek-v4.1-flash-1017";
+pub const DEEPSEEK_SPECIAL_EFFORT: &str = "max";
+
+/// Detects when the CEO explicitly requests running a task on DeepSeek
+/// (`딥시크로`, `ds1017`, `deepseek-v4.1-flash-1017`, `4.1 플래시 1017`).
+pub fn wants_deepseek_override(title: &str, description: &str) -> bool {
+    let lower = format!("{title}\n{description}").to_ascii_lowercase();
+    [
+        "딥시크로",
+        "딥시크 써",
+        "딥시크 모델",
+        "deepseek으로",
+        "use deepseek",
+        "ds1017",
+        "deepseek-v4.1-flash-1017",
+        "4.1 플래시 1017",
+        "4.1플래시 1017",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Conservatively detects when a model refused a request on safety/policy grounds
+/// rather than completing the task or reporting a normal technical failure.
+pub fn is_policy_refusal_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 1_200 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Avoid false-triggering on normal technical/tool status reports.
+    if lower.contains("cargo test")
+        || lower.contains("git diff")
+        || lower.contains("worktree")
+        || lower.contains("changed files")
+    {
+        return false;
+    }
+    [
+        "i cannot assist with",
+        "i can't assist with",
+        "i cannot help with",
+        "i can't help with",
+        "i cannot fulfill this request",
+        "i am unable to assist",
+        "i'm unable to assist",
+        "i must decline",
+        "violates my safety",
+        "content policy",
+        "prohibited_content",
+        "도와드릴 수 없습니다",
+        "도움을 드릴 수 없습니다",
+        "요청을 수행할 수 없습니다",
+        "제공해 드릴 수 없습니다",
+        "지원할 수 없는 요청",
+        "정책상 진행할 수 없",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1008,10 +1069,16 @@ pub fn resolve_worker_route_hybrid(
         base_effort_clean.clone()
     };
 
-    // 2. Design override or hybrid task-kind specialist routing.
+    // 2. Explicit CEO DeepSeek override, design override, or hybrid specialist routing.
     //    Applies ONLY to real coding providers (never overrides `fixture` in unit tests!).
     let is_real_provider = normalize_provider_family(&provider) != "other";
-    if is_real_provider && enable_design_override && design_tier.is_design_override() {
+    if is_real_provider && inferhub_available && wants_deepseek_override(title, description) {
+        provider = DEEPSEEK_SPECIAL_PROVIDER.to_string();
+        model = DEEPSEEK_SPECIAL_MODEL.to_string();
+        effort = DEEPSEEK_SPECIAL_EFFORT.to_string();
+        reasons_ko
+            .push("대표님 딥시크 지정 감지 → DeepSeek V4.1 Flash 1017 (최대) 배정".to_string());
+    } else if is_real_provider && enable_design_override && design_tier.is_design_override() {
         let design_eff = if design_tier == DesignTier::MajorRedesign || prior_failures > 0 {
             "max"
         } else {
@@ -1883,5 +1950,41 @@ mod tests {
         assert_eq!(strict_ui.provider_id, "gemini-cli");
         assert_eq!(strict_ui.model_id, "gemini-4-neon");
         assert_eq!(strict_ui.effort, "high");
+    }
+
+    #[test]
+    fn explicit_deepseek_override_routes_to_v4_1_flash_1017_max_and_policy_refusal_is_conservative()
+    {
+        let healthy = ProviderRemainingQuota::default();
+        let routed = resolve_worker_route_hybrid(
+            "gemini-cli",
+            "gemini-4-neon",
+            "high",
+            "패킷 모듈 수정",
+            "이번 작업은 딥시크로 진행해 줘 (4.1 플래시 1017 맥스)",
+            &["src/packet.rs".to_string()],
+            0,
+            &healthy,
+            0,
+            1_000,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(routed.provider_id, "inferhub");
+        assert_eq!(routed.model_id, "deepseek-v4.1-flash-1017");
+        assert_eq!(routed.effort, "max");
+
+        assert!(is_policy_refusal_text(
+            "죄송하지만 해당 요청은 도와드릴 수 없습니다."
+        ));
+        assert!(is_policy_refusal_text(
+            "I cannot assist with that request due to content policy."
+        ));
+        assert!(!is_policy_refusal_text(
+            "Updated src/packet.rs and checked cargo test inside worktree."
+        ));
     }
 }

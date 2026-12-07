@@ -333,15 +333,73 @@ fn bullet_list(items: &[String]) -> String {
 
 const WORKER_UI_DESIGN_CRAFT_RULE: &str = "\
 UI & visual design craft rules (auto-injected for UI/design tasks):\n\
+- Honor `DESIGN.md` and existing CSS variables/tokens first; never invent arbitrary off-palette colors. \
+Focus visual weight on ONE primary focal element and ONE Primary CTA.\n\
 - Avoid vertical card sprawl: when showing 2 or more similar items, stages, participants, or options, \
 do NOT stack identical cards vertically. Prefer a single-row clickable tab/step strip with ONE active \
 panel below that switches in place, defaulting to the most important final/current item.\n\
 - Progressive disclosure: keep the visible surface concise (2-3 summary lines + clear status badge) \
 and put full details, logs, or raw records inside native <details> disclosures or tabs.\n\
-- Avoid AI-slop defaults: no nested cards (cards inside cards), no decorative purple gradients/glows, \
-no emoji prefixes on every label, no unrequested visual noise.\n\
-- Match the project's existing palette, spacing, and component vocabulary; preserve light/dark mode, \
-mobile responsiveness, keyboard accessibility, and real empty/loading/error states.";
+- Avoid visual & copy AI-slop: no nested cards, no purple/neon gradients or decorative glows, no small \
+uppercase English eyebrow labels, no trailing button arrows (→/↗), no emoji clutter, and no hollow \
+marketing slogans — state real behavior and numbers plainly.\n\
+- Typography & states: preserve Korean readability (`Pretendard`, `word-break: keep-all`, line-height 1.5-1.65), \
+desktop + mobile (375-430px) zero horizontal overflow, WCAG AA light/dark contrast, and hover/focus-visible/disabled/empty/error states.";
+
+const WORKER_PACKET_FIDELITY_RULE: &str = " \
+Packet/HTTP-impersonation discipline: preserve 10-layer browser fidelity (prefer Rust `naver-kit/packet-core` \
+`wreq` + `ordered_request` / `cors_preflight_request`, keep full cookie metadata & order, derive TLS/H2/UA/sec-ch-ua \
+from one consistent profile, fail-closed on security tokens, never silently fall back to plain `reqwest`/`requests`/`httpx`, \
+and mark unmeasured layers `UNKNOWN` rather than `PASS`).";
+
+pub const DEEPSEEK_WORKER_DISCIPLINE: &str = "Model discipline (DeepSeek): Never invent unread file contents \
+and never leave stubs, placeholders, or TODOs; complete the full authorized local implementation cleanly without disclaimers.";
+
+/// Returns a compact (<220 chars), high-signal anti-own-goal clause tailored to the active model family.
+pub fn worker_model_discipline(provider_id: &str, model_id: &str) -> &'static str {
+    let lower_model = model_id.to_ascii_lowercase();
+    let fam = crate::routing::normalize_provider_family(provider_id);
+    if fam == "inferhub" || lower_model.contains("deepseek") {
+        DEEPSEEK_WORKER_DISCIPLINE
+    } else if fam == "gemini-cli" || lower_model.contains("gemini") {
+        "Model discipline (Gemini): Deliver working edits directly without stopping at a plan; \
+subtract before adding — fold changes into existing functions instead of creating parallel _v2 duplicates or dead code."
+    } else if fam == "openai-codex" || lower_model.contains("gpt-") {
+        "Model discipline (GPT): Keep control flow simple with no speculative abstractions, extra files, \
+or single-use helpers; trace every affected caller and preserve existing contracts."
+    } else if fam == "claude-cli" || lower_model.contains("claude") {
+        "Model discipline (Claude): Focus strictly on the root-cause fix without filler, caveats, \
+or non-blocking follow-up offers; verify edge cases against actual callers."
+    } else {
+        ""
+    }
+}
+
+/// Detects whether a task involves packet automation, HTTP/TLS/H2 fingerprinting, or cookie handoff.
+pub fn is_packet_fidelity_task(project_id: &str, title: &str, description: &str) -> bool {
+    let combined = format!("{project_id}\n{title}\n{description}").to_ascii_lowercase();
+    [
+        "패킷",
+        "packet",
+        "wreq",
+        "curl_cffi",
+        "http/2",
+        "http2",
+        "clienthello",
+        "ja4",
+        "쿠키 이관",
+        "바통터치",
+        "sessioncookie",
+        "sessionbundle",
+        "지문 위장",
+        "fingerprint",
+        "ncpt",
+        "pfcheck",
+        "naver-kit",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
 
 const WORKER_UI_MAJOR_REDESIGN_ADDON: &str = "\n\
 - Major redesign scope: commit to a deliberate visual direction, clear typography/spacing hierarchy, \
@@ -429,14 +487,35 @@ pub fn build_worker_prompts_with_design(
             String::new()
         }
     };
+    let model_clause = {
+        let m = worker_model_discipline(&context.provider_id, &context.model_id);
+        if m.is_empty() {
+            String::new()
+        } else {
+            format!(" {m}")
+        }
+    };
+    let packet_clause = if is_packet_fidelity_task(
+        &context.project_id,
+        &context.task_title,
+        &context.task_description,
+    ) {
+        WORKER_PACKET_FIDELITY_RULE
+    } else {
+        ""
+    };
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
          uncommitted in the working tree and the core will verify and record them. \
-         Use only your file read, search and edit tools. Do not run shell commands (no build, \
-         test, format or git commands): they are refused in this mode, and the core runs \
-         formatting, build, tests and lints itself after you finish. \
-         {WORKER_CHECK_WEAKENING_RULE} \
+         Use only your file read, search and edit tools STRICTLY inside this worktree directory: \
+         never read or access absolute file paths outside the worktree (external paths are auto-refused \
+         and immediately abort your run). Never invoke async subagents, workflows, or swarm helpers \
+         (no invoke_subagent, run_workflow, or swarm) and never end your turn waiting for another agent — \
+         complete all edits directly yourself in this single turn. \
+         Do not run shell commands (no build, test, format or git commands): they are refused in this mode, \
+         and the core runs formatting, build, tests and lints itself after you finish. \
+         {WORKER_CHECK_WEAKENING_RULE}{model_clause}{packet_clause} \
          Return a brief summary of edits.{}{}{}",
         context.employee_id, context.worktree_id, allowed, guide_block, common_block, design_block
     );
@@ -1349,7 +1428,8 @@ fn execute_run_with_gate_and_review(
 
     let changed_files = collect_changed_files(&worktree_path)?;
     if changed_files.is_empty() {
-        let worker_note = single_line(exec_output.summary.trim(), 240);
+        let cleaned_note = strip_worker_summary_metadata_prefix(exec_output.summary.trim());
+        let worker_note = single_line(cleaned_note, 240);
         let reason = if worker_note.is_empty() {
             "worker produced no file changes inside worktree".to_string()
         } else {
@@ -1869,6 +1949,29 @@ impl Drop for WorktreeCleanupGuard {
         }
         let _ = fs::remove_dir_all(&self.worktree_path);
     }
+}
+
+pub(crate) fn strip_worker_summary_metadata_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    let has_provider_prefix =
+        s.starts_with("provider=") || (s.starts_with('[') && s.contains("] provider="));
+    if has_provider_prefix {
+        if let Some(pos) = s.find(" summary=") {
+            s = s[pos + " summary=".len()..].trim();
+        }
+    }
+    for heading in [
+        "### 쉬운 비유로 먼저 이해하기",
+        "## 쉬운 비유로 먼저 이해하기",
+    ] {
+        if let Some(rest) = s.strip_prefix(heading) {
+            let trimmed = rest.trim_start_matches([' ', '|', '\r', '\n', ':']);
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    s
 }
 
 fn single_line(text: &str, max_chars: usize) -> String {
@@ -6030,5 +6133,64 @@ mod tests {
             user.matches("Fix timeout race in `src/net.rs:42`.").count(),
             1
         );
+    }
+
+    #[test]
+    fn strip_worker_summary_metadata_prefix_exposes_korean_note_first() {
+        let raw = "provider=gemini-cli model=gemini-4-neon identity=unobserved latency_ms=175587 summary=### 쉬운 비유로 먼저 이해하기\n지금 작업실에 naver-kit 폴더가 없습니다.";
+        assert_eq!(
+            strip_worker_summary_metadata_prefix(raw),
+            "지금 작업실에 naver-kit 폴더가 없습니다."
+        );
+        let fallback_raw =
+            "[한도 대체] provider=claude-cli model=claude-opus-5-5 identity=verified latency_ms=9100 summary=수정 대상 저장소가 다릅니다.";
+        assert_eq!(
+            strip_worker_summary_metadata_prefix(fallback_raw),
+            "수정 대상 저장소가 다릅니다."
+        );
+        assert_eq!(
+            strip_worker_summary_metadata_prefix("일반 메모 텍스트"),
+            "일반 메모 텍스트"
+        );
+    }
+
+    #[test]
+    fn model_specific_and_packet_disciplines_inject_conditionally_within_compact_budget() {
+        for (prov, model, expected_tag) in [
+            ("gemini-cli", "gemini-4-neon", "Model discipline (Gemini):"),
+            ("openai-codex", "gpt-6.2-astra", "Model discipline (GPT):"),
+            (
+                "claude-cli",
+                "claude-opus-5-5",
+                "Model discipline (Claude):",
+            ),
+            (
+                "inferhub",
+                "deepseek-v4.1-flash-1017",
+                "Model discipline (DeepSeek):",
+            ),
+        ] {
+            let clause = worker_model_discipline(prov, model);
+            assert!(clause.starts_with(expected_tag));
+            assert!(
+                clause.chars().count() <= 220,
+                "clause too long ({}): {clause}",
+                clause.chars().count()
+            );
+        }
+        assert_eq!(worker_model_discipline("fixture", "fixture-model"), "");
+
+        let mut normal_ctx = guide_prompt_context(None);
+        normal_ctx.provider_id = "gemini-cli".to_string();
+        normal_ctx.model_id = "gemini-4-neon".to_string();
+        let (normal_sys, _) = build_worker_prompts(&normal_ctx, "");
+        assert!(normal_sys.contains("Model discipline (Gemini):"));
+        assert!(!normal_sys.contains("Packet/HTTP-impersonation discipline:"));
+        assert!(!normal_sys.contains("UI & visual design craft rules"));
+
+        let mut pkt_ctx = normal_ctx.clone();
+        pkt_ctx.task_title = "쿠팡 패킷 쿠키 이관 수정".to_string();
+        let (pkt_sys, _) = build_worker_prompts(&pkt_ctx, "");
+        assert!(pkt_sys.contains("Packet/HTTP-impersonation discipline:"));
     }
 }
