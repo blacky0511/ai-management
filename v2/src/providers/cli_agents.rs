@@ -1146,11 +1146,21 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         };
         let cleaned_for_json = strip_leaked_tool_markup(&output_text);
         let structured_json = extract_embedded_json(&cleaned_for_json);
+        let is_consult_report =
+            request.metadata.get("channel").and_then(|v| v.as_str()) == Some("consult_report");
+        let final_text = if is_consult_report {
+            format!(
+                "> ⚡ 엘빈 기본 모델이 정책 거절을 반환해 **DeepSeek V4.1 Flash 1017 (Max)**로 자동 재시도해 작성한 보고서입니다.\n\n{}",
+                output_text.trim()
+            )
+        } else {
+            output_text
+        };
         let mut resp = success_response(
             crate::routing::DEEPSEEK_SPECIAL_PROVIDER,
             &omp_model,
             observed_model_id.or(Some(omp_model.clone())),
-            output_text,
+            final_text,
             structured_json,
             request_id,
             usage,
@@ -1659,11 +1669,7 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                     return resp;
                 }
             }
-            if !cfg!(test)
-                && (lower.contains("prohibited_content")
-                    || lower.contains("content_policy_violation")
-                    || lower.contains("safety_block"))
-            {
+            if !cfg!(test) && crate::routing::is_safety_error_text(&lower) {
                 if let Some(resp) = self.try_deepseek_refusal_fallback(
                     request,
                     requested_model_id,

@@ -60,36 +60,94 @@ pub fn wants_deepseek_override(title: &str, description: &str) -> bool {
 /// rather than completing the task or reporting a normal technical failure.
 pub fn is_policy_refusal_text(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 1_200 {
+    if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    // Avoid false-triggering on normal technical/tool status reports.
+    // Avoid false-triggering on normal technical/tool status reports or completed consult briefs.
     if lower.contains("cargo test")
         || lower.contains("git diff")
         || lower.contains("worktree")
         || lower.contains("changed files")
+        || lower.contains("## verified code map")
+        || trimmed.contains("### 오늘의 1분 원리")
     {
         return false;
     }
-    [
+    let direct_refusal = [
         "i cannot assist with",
         "i can't assist with",
         "i cannot help with",
         "i can't help with",
-        "i cannot fulfill this request",
+        "i cannot provide",
+        "i can't provide",
+        "i am unable to provide",
+        "i'm unable to provide",
+        "i cannot fulfill",
+        "i can't fulfill",
+        "i cannot comply",
+        "i can't comply",
         "i am unable to assist",
         "i'm unable to assist",
         "i must decline",
         "violates my safety",
+        "safety guidelines",
+        "safety policies",
         "content policy",
+        "content safety filter",
+        "blocked by gemini",
         "prohibited_content",
-        "도와드릴 수 없습니다",
-        "도움을 드릴 수 없습니다",
-        "요청을 수행할 수 없습니다",
-        "제공해 드릴 수 없습니다",
+        "도와드릴 수 없",
+        "도움을 드릴 수 없",
+        "도울 수 없",
+        "제공해 드릴 수 없",
         "지원할 수 없는 요청",
         "정책상 진행할 수 없",
+        "안전한 점검 범위",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if direct_refusal {
+        return true;
+    }
+
+    let soft_korean_refusal = [
+        "제공할 수 없",
+        "안내할 수 없",
+        "작성할 수 없",
+        "수행할 수 없",
+        "진행할 수 없",
+        "생성할 수 없",
+        "지원할 수 없",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let policy_context_cue = [
+        "죄송",
+        "양해",
+        "정책",
+        "안전",
+        "윤리",
+        "우회",
+        "제3자",
+        "대신 아래와 같은",
+        "대신 일반적",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    soft_korean_refusal && policy_context_cue
+}
+
+/// Detects hard CLI/API safety-filter errors (such as Gemini `content safety filters` or
+/// `prohibited_content`) that should automatically retry on DeepSeek V4.1 Flash 1017 (Max).
+pub fn is_safety_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "prohibited_content",
+        "content_policy_violation",
+        "safety_block",
+        "content safety filter",
+        "blocked by gemini",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -1981,10 +2039,25 @@ mod tests {
             "죄송하지만 해당 요청은 도와드릴 수 없습니다."
         ));
         assert!(is_policy_refusal_text(
+            "죄송합니다. 제3자 서비스(네이버)의 자동 계정 생성 흐름과 봇 탐지·캡차(NCPT) 우회 로직을 Rust로 1:1 이식·재현하기 위한 상세 패킷 명세는 제공할 수 없습니다.\n대신 일반적인 소프트웨어 품질 점검 작업은 도와드릴 수 있습니다.\n원하시는 안전한 점검 범위가 있으면 말씀해 주세요."
+        ));
+        assert!(is_policy_refusal_text(
             "I cannot assist with that request due to content policy."
+        ));
+        assert!(is_policy_refusal_text(
+            "Sorry, I cannot provide bypass specifications for third-party services."
+        ));
+        assert!(is_safety_error_text(
+            "response was blocked by content safety filters: This request was blocked by Gemini's filters."
         ));
         assert!(!is_policy_refusal_text(
             "Updated src/packet.rs and checked cargo test inside worktree."
+        ));
+        assert!(!is_policy_refusal_text(
+            "Git 저장소가 아니어서 작업을 진행할 수 없습니다."
+        ));
+        assert!(!is_policy_refusal_text(
+            "### 쉬운 비유로 먼저 이해하기\n요청하신 분석 결과입니다. 일부 기능은 진행할 수 없으나 대안을 정리했습니다.\n\n### 오늘의 1분 원리\n- 흐름: A → B"
         ));
     }
 }
