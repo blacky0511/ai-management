@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261208stagesync1", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261208faildetail2", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -5302,14 +5302,12 @@
       return `${whoGa} 작업을 마쳤습니다.${revSay}`;
     }
     if (j.stuck && j.runId) {
-      if (/timeout|timed out/i.test(String(j.failureReason || ""))) {
-        return `${whoGa} 작업 제한 시간을 초과해 멈췄습니다. 큰 작업은 단계를 나눠서 다시 맡겨 주세요.`;
-      }
-      return `${whoGa} 작업하다가 멈췄습니다. ${ST_RUN_STATE_KO[j.runState] || `기록된 상태는 "${j.runState}"입니다.`}`;
+      const fd = stExtractFailureDetail(j, x && x.detail, x);
+      return `${whoGa} 작업하다가 막혔습니다 — ${fd.headline}`;
     }
     if (j.stuck) {
-      const why = x && stBlockReason(x.fin);
-      return `${why || "원탁 회의 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다."}`;
+      const fd = stExtractFailureDetail(j, x && x.detail, x);
+      return fd.headline || "원탁 회의 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
     }
     return "지시가 접수됐습니다. 아직 원탁 회의와 작업은 시작되지 않았습니다.";
   }
@@ -5962,6 +5960,69 @@
   }
 
   // ③ 엘빈의 요청 · 컨펌할 내용: 대표님이 무엇을 결정하고 ④번에 무엇을 적으면 좋을지 정리한다.
+  function stExtractFailureDetail(j, detail, x) {
+    const rawDetailReason = String((detail && detail.failure_reason) || "").trim();
+    const rawJobReason = String((j && j.failureReason) || "").trim();
+    const rawStopReason = String((j && j.autoStop && j.autoStop.reason) || "").trim();
+    const fullReason = rawDetailReason || rawJobReason || rawStopReason;
+
+    const arts = detail && Array.isArray(detail.artifacts) ? detail.artifacts : [];
+    const lastArt = arts[arts.length - 1] || null;
+    const payload = lastArt ? stParse(lastArt.fixture_payload_json) : null;
+    const checks = payload && Array.isArray(payload.verification_checks) ? payload.verification_checks : [];
+    const failedCheck = checks.find((c) => c && !c.passed) || null;
+
+    let headline = "";
+    let logTitle = "";
+    let logBody = "";
+
+    if (/timeout|timed out/i.test(fullReason)) {
+      headline = "작업 제한 시간을 초과해 멈췄습니다. 범위가 큰 작업은 단계를 나눠서 맡기시면 훨씬 잘 통과합니다.";
+      if (fullReason) {
+        logTitle = "상세 오류";
+        logBody = fullReason;
+      }
+    } else if (/worker verification gate failed:/i.test(fullReason) || failedCheck) {
+      const cmd = (failedCheck && failedCheck.command) || fullReason.replace(/^.*?worker verification gate failed:\s*/i, "").trim();
+      const exitCode = failedCheck && failedCheck.exit_code != null ? ` (종료 코드 ${failedCheck.exit_code})` : "";
+      headline = `자동 검증 테스트를 통과하지 못해 멈췄습니다 — ${cmd}${exitCode}`;
+      if (failedCheck && failedCheck.output_tail) {
+        logTitle = "실패한 테스트 · 컴파일 로그";
+        logBody = String(failedCheck.output_tail).trim();
+      } else if (fullReason) {
+        logTitle = "실패 원인 기록";
+        logBody = fullReason;
+      }
+    } else if (/worker produced no file changes inside worktree/i.test(fullReason)) {
+      headline = "직원이 파일을 수정하지 못한 채 작업을 멈췄습니다.";
+      const memoMatch = fullReason.match(/직원 메모\/질문:\s*([\s\S]+)\)?$/);
+      const memo = memoMatch ? memoMatch[1].replace(/\)\s*$/, "").trim() : "";
+      if (memo) {
+        logTitle = "직원이 남긴 메모 · 멈춘 이유";
+        logBody = memo;
+      } else {
+        logTitle = "상세 원인";
+        logBody = fullReason;
+      }
+    } else if (j.autoStop) {
+      headline = stAutoStopKo(j.autoStop);
+      if (fullReason && fullReason.length > 90) {
+        logTitle = "상세 오류 기록";
+        logBody = fullReason;
+      }
+    } else if (fullReason) {
+      headline = fullReason.length > 160 ? `${fullReason.slice(0, 159)}…` : fullReason;
+      if (fullReason.length > 160) {
+        logTitle = "전체 오류 기록";
+        logBody = fullReason;
+      }
+    } else {
+      headline = (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
+    }
+
+    return { headline, logTitle, logBody };
+  }
+
   function stElvinBriefHtml(j, detail, x) {
     const chief = esc(stName(ST_CHIEF));
     const cw = (detail && detail.check_weakenings) || {};
@@ -5979,6 +6040,7 @@
     let ask = "";
     let options = [];
     let chips = [];
+    let errLogHtml = "";
 
     if (j.demo) {
       tag = "시연용";
@@ -6085,13 +6147,11 @@
     } else if (j.stuck || j.autoStop) {
       tag = "막힘 · 대표님 판단 필요";
       tone = "warn";
-      const isTimeout = /timeout|timed out/i.test(String(j.failureReason || ""));
-      const why = isTimeout
-        ? "작업 제한 시간을 초과해 멈췄습니다. 범위가 큰 작업은 단계를 나눠서 맡기시면 훨씬 잘 통과합니다."
-        : j.autoStop
-          ? stAutoStopKo(j.autoStop)
-          : (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
-      ask = `진행이 멈춘 이유: ${why}`;
+      const fd = stExtractFailureDetail(j, detail, x);
+      ask = `진행이 멈춘 이유: ${fd.headline}`;
+      if (fd.logBody && !detail) {
+        errLogHtml = `<div class="st-err-box"><div class="st-err-box-head">${esc(fd.logTitle || "상세 실패 로그")}</div><pre class="st-err-log">${esc(fd.logBody)}</pre></div>`;
+      }
       options = [
         `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
         "아래 추천 문구(숫자 <b>1·2·3</b> 또는 클릭)를 고르거나 입력창에 새 방향을 적어 보내 주세요.",
@@ -6162,7 +6222,7 @@
     return `<div class="st-elvin-brief st-elvin-${tone}">
       <div class="st-elvin-head"><span class="st-elvin-tag">${esc(tag)}</span>${hasAiReplies ? `<span class="st-elvin-src">실제 작업 내용 기반</span>` : ""}</div>
       <p class="st-elvin-ask">${esc(ask)}</p>
-      ${revertErr}${gateHtml}
+      ${errLogHtml}${revertErr}${gateHtml}
       ${options.length ? `<ul class="st-elvin-opts">${options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}
       ${chipHtml}
     </div>`;
@@ -6296,6 +6356,24 @@
     return { note: "엘빈 · 리바이 · 한지", html: `<p class="st-hint">원탁 회의 기록을 불러오는 중입니다...</p>` };
   }
 
+  function stSplitBriefingForCeo(rawText) {
+    const src = String(rawText || "").trim();
+    if (!src) return { ceoKo: "", techPrompt: "" };
+    const m = src.match(/\[\[V2_CEO_SUMMARY_START\]\]([\s\S]*?)\[\[V2_CEO_SUMMARY_END\]\]/);
+    if (m) {
+      const ceoKo = m[1].trim();
+      const techPrompt = src.replace(m[0], "").trim();
+      return { ceoKo, techPrompt };
+    }
+    const koChars = (src.match(/[가-힣]/g) || []).length;
+    const latinChars = (src.match(/[A-Za-z]/g) || []).length;
+    const looksTechnicalOrLong = src.length > 260 || latinChars > koChars || /^#\s*Execution Prompt/i.test(src);
+    if (looksTechnicalOrLong) {
+      return { ceoKo: "", techPrompt: src };
+    }
+    return { ceoKo: src, techPrompt: "" };
+  }
+
   function stCouncilSectionHtml(j, session) {
     if (j.demo) return stCouncilPendingHtml(j);
     if (!session) {
@@ -6323,16 +6401,25 @@
     if (session.mode === "elvin_solo" || fin.mode === "elvin_solo") {
       const hasBriefing = Boolean(fin.briefing && String(fin.briefing).trim());
       if (hasBriefing) {
+        const split = stSplitBriefingForCeo(fin.briefing);
+        const emp = stEmp(j.employeeId);
+        const empName = emp ? stShortName(emp) : "담당 직원";
+        const ceoBlock = split.ceoKo
+          ? `<div class="st-council-say">${stRich(split.ceoKo)}</div>`
+          : `<p class="st-council-lead">${esc(stJosa(stName("elvin"), "이", "가"))} 관련 코드를 먼저 점검한 뒤, <b>${esc(empName)}</b> AI가 바로 실행할 수 있도록 작업 지시서를 작성해 전달했습니다.</p>`;
+        const techFold = split.techPrompt
+          ? stFold("직원 AI에게 넘긴 상세 프롬프트 보기 <i>개발자용 원문</i>", `<div class="st-council-say">${stRich(split.techPrompt)}</div>`)
+          : "";
         return {
-          note: `${stName("elvin")} 실행 프롬프트`,
+          note: `${stName("elvin")} 실행 지시 요약`,
           html: `<div class="st-council-summary st-council-tone-${dMeta.tone}">
             <div class="st-council-solo-head">
               ${stAvatar("elvin", 34, 26, "st-council-av")}
-              <div><b>${esc(stName("elvin"))} 실행 프롬프트</b><span class="st-crole">사전 코드 점검 · 직원 AI용 프롬프트</span></div>
+              <div><b>${esc(stName("elvin"))} 판단 요약</b><span class="st-crole">사전 코드 점검 완료 · ${esc(empName)}에게 전달</span></div>
               <span class="st-cbadge st-cbadge-${dMeta.tone}">${esc(dMeta.label)}</span>
             </div>
-            <p class="st-council-lead">${esc(stJosa(stName("elvin"), "이", "가"))} 코드를 먼저 확인하고 담당 직원 AI가 정확히 실행할 수 있는 작업 프롬프트를 작성했습니다.</p>
-            <div class="st-council-say">${stRich(fin.briefing)}</div>
+            ${ceoBlock}
+            ${techFold}
           </div>`,
         };
       }
@@ -7187,9 +7274,16 @@
         const mq = detail.merge_queue_item;
         const run = detail.run || {};
         x.review = rev;
+        x.detail = detail;
         payload = art ? stParse(art.fixture_payload_json) : null;
         workspace = stParse(run.workspace_metadata_json);
         raw["실행 기록"] = Object.assign({}, detail, { run: Object.assign({}, run, { workspace_metadata_json: workspace }), artifacts: arts.map((a) => Object.assign({}, a, { fixture_payload_json: stParse(a.fixture_payload_json) })) });
+        if (j.stuck || j.autoStop || run.state === "failed" || run.state === "blocked") {
+          const fd = stExtractFailureDetail(j, detail, x);
+          if (fd.logBody) {
+            html += `<div class="st-err-box"><div class="st-err-box-head">${esc(fd.logTitle || "왜 실패했는지 · 상세 원인")}</div><pre class="st-err-log">${esc(fd.logBody)}</pre></div>`;
+          }
+        }
         const receiptHtml = stReceiptHtml(detail);
         html += receiptHtml;
         if (payload && payload.summary) {
@@ -7202,7 +7296,18 @@
         if (checks.length) {
           const ok = checks.filter((c) => c.passed).length;
           facts.push(`<b>확인 테스트</b> — ${checks.length}개 중 ${ok}개 통과${ok === checks.length ? "" : " (통과하지 못한 테스트가 있습니다)"}`);
-          more.push(`<h4>돌린 테스트</h4><ul class="st-list">${checks.map((c) => `<li>${c.passed ? "통과" : `실패 (종료 코드 ${esc(c.exit_code)})`} — <code>${esc(c.command)}</code></li>`).join("")}</ul>`);
+          more.push(
+            `<h4>돌린 테스트</h4><ul class="st-list">${checks
+              .map(
+                (c) =>
+                  `<li>${c.passed ? "통과" : `실패 (종료 코드 ${esc(c.exit_code)})`} — <code>${esc(c.command)}</code>${
+                    !c.passed && c.output_tail
+                      ? `<pre class="st-err-log st-err-log-sm">${esc(String(c.output_tail).trim())}</pre>`
+                      : ""
+                  }</li>`
+              )
+              .join("")}</ul>`
+          );
         } else if (art) {
           facts.push(`<b>확인 테스트</b> — ${Number(art.test_exit_code) === 0 ? "통과" : `통과하지 못함 (종료 코드 ${esc(art.test_exit_code)})`}`);
           if (art.test_command) more.push(`<h4>돌린 테스트</h4><p><code>${esc(art.test_command)}</code></p>`);

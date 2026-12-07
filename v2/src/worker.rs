@@ -828,6 +828,79 @@ fn verification_output_tail(combined: &str) -> Option<String> {
     Some(lines[start..].join("\n")).filter(|tail| !tail.is_empty())
 }
 
+fn is_build_progress_noise(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("Compiling ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Downloaded ")
+        || t.starts_with("Updating ")
+        || t.starts_with("Locking ")
+        || t.starts_with("Fresh ")
+        || t.starts_with("warning: in the working copy of ")
+}
+
+/// Preserves both stdout test failure details (e.g., `cargo test` `failures:` block) and
+/// stderr compiler/runtime errors without letting `Compiling ...` lines crowd out the real cause.
+fn verification_output_tail_streams(stdout: &str, stderr: &str, passed: bool) -> Option<String> {
+    let mask_lines = |src: &str| -> Vec<String> {
+        src.lines()
+            .filter_map(redact_secrets_in_text)
+            .map(|line| clip_chars(&line, VERIFICATION_OUTPUT_TAIL_LINE_MAX_CHARS))
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    };
+    let out_lines = mask_lines(stdout);
+    let err_lines = mask_lines(stderr);
+    if passed {
+        let mut all = out_lines;
+        all.extend(err_lines);
+        let start = all.len().saturating_sub(VERIFICATION_OUTPUT_TAIL_MAX_LINES);
+        return Some(all[start..].join("\n")).filter(|s| !s.is_empty());
+    }
+
+    let picked_out: Vec<String> = if out_lines.is_empty() {
+        Vec::new()
+    } else if let Some(fail_idx) = out_lines
+        .iter()
+        .position(|l| l.trim() == "failures:" || l.contains("FAILED") || l.contains("panicked at"))
+    {
+        let tail = &out_lines[fail_idx..];
+        let keep = tail.len().min(28);
+        tail[tail.len() - keep..].to_vec()
+    } else {
+        let start = out_lines.len().saturating_sub(18);
+        out_lines[start..].to_vec()
+    };
+
+    let filtered_err: Vec<String> = {
+        let cleaned: Vec<String> = err_lines
+            .iter()
+            .filter(|l| !is_build_progress_noise(l))
+            .cloned()
+            .collect();
+        let src = if cleaned.is_empty() {
+            &err_lines
+        } else {
+            &cleaned
+        };
+        let start = src.len().saturating_sub(24);
+        src[start..].to_vec()
+    };
+
+    let mut combined = Vec::new();
+    if !picked_out.is_empty() {
+        combined.extend(picked_out);
+    }
+    if !filtered_err.is_empty() {
+        combined.extend(filtered_err);
+    }
+    let start = combined
+        .len()
+        .saturating_sub(VERIFICATION_OUTPUT_TAIL_MAX_LINES + 8);
+    Some(combined[start..].join("\n")).filter(|s| !s.is_empty())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkerRunReport {
     pub project_id: String,
@@ -1285,16 +1358,16 @@ impl VerificationGate for ProjectCommandGate {
                 .output()
             {
                 Ok(output) => {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    );
+                    let code = i64::from(output.status.code().unwrap_or(1));
+                    let passed = output.status.success();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let combined = format!("{stdout}\n{stderr}");
                     (
-                        i64::from(output.status.code().unwrap_or(1)),
-                        output.status.success(),
+                        code,
+                        passed,
                         sha256_hex(&combined),
-                        verification_output_tail(&combined),
+                        verification_output_tail_streams(&stdout, &stderr, passed),
                     )
                 }
                 // A command that cannot start is a failed check, not an error of the core.
@@ -1814,7 +1887,10 @@ fn execute_run_with_gate_and_review(
     let changed_files = collect_changed_files(&worktree_path)?;
     if changed_files.is_empty() {
         let cleaned_note = strip_worker_summary_metadata_prefix(exec_output.summary.trim());
-        let worker_note = single_line(cleaned_note, 240);
+        let worker_note = clip_chars(
+            &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
+            1200,
+        );
         let reason = if worker_note.is_empty() {
             "worker produced no file changes inside worktree".to_string()
         } else {
@@ -2866,7 +2942,10 @@ fn run_v2_cargo_verification_gate(
     let steps: [(&str, &[&str]); 4] = [
         ("cargo fmt --check", &["fmt", "--check"]),
         ("cargo check --locked", &["check", "--locked"]),
-        ("cargo test --locked", &["test", "--locked"]),
+        (
+            "cargo test --locked",
+            &["test", "--locked", "--", "--test-threads=1"],
+        ),
         (
             "cargo clippy --locked --all-targets -- -D warnings",
             &[
@@ -2893,11 +2972,9 @@ fn run_v2_cargo_verification_gate(
         let output = cmd.output()?;
         let code = i64::from(output.status.code().unwrap_or(1));
         let passed = output.status.success();
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}\n{stderr}");
         let output_hash = sha256_hex(&combined);
         summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
         results.push(VerificationCommandResult {
@@ -2905,7 +2982,7 @@ fn run_v2_cargo_verification_gate(
             exit_code: code,
             passed,
             output_hash,
-            output_tail: verification_output_tail(&combined),
+            output_tail: verification_output_tail_streams(&stdout, &stderr, passed),
         });
         if !passed {
             all_passed = false;
@@ -6340,6 +6417,21 @@ mod tests {
         assert!(!tail.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"));
         assert!(!tail.contains("case_0 "));
         assert!(verification_output_tail("\n  \n").is_none());
+    }
+
+    #[test]
+    fn verification_output_tail_streams_preserves_stdout_failures_over_stderr_compile_noise() {
+        let stdout = "running 10 tests\ntest ok_a ... ok\ntest broken_case ... FAILED\n\nfailures:\n\n---- broken_case stdout ----\nthread 'broken_case' panicked at src/lib.rs:42: assertion failed\n\nfailures:\n    broken_case\n\ntest result: FAILED. 9 passed; 1 failed\n";
+        let mut stderr = String::new();
+        for i in 0..50 {
+            stderr.push_str(&format!("   Compiling crate-{i} v0.1.0\n"));
+        }
+        stderr.push_str("error: test failed, to rerun pass `--bin v2-core`\n");
+        let tail = verification_output_tail_streams(stdout, &stderr, false).expect("tail");
+        assert!(tail.contains("broken_case"));
+        assert!(tail.contains("assertion failed"));
+        assert!(tail.contains("error: test failed"));
+        assert!(!tail.contains("Compiling crate-0"));
     }
 
     #[test]

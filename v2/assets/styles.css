@@ -2728,6 +2728,40 @@ button, input, select, textarea, dialog { font-family: inherit; }
 }
 .st-elvin-need { border-color: var(--brass); background: #fffbf0; }
 .st-elvin-warn { border-color: var(--crimson); background: #fff6f2; }
+.st-err-box {
+  margin: 0.5rem 0 0.65rem;
+  border: 1px solid rgba(166, 44, 43, 0.32);
+  border-radius: 8px;
+  background: rgba(166, 44, 43, 0.05);
+  overflow: hidden;
+}
+.st-err-box-head {
+  padding: 0.3rem 0.65rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--crimson);
+  background: rgba(166, 44, 43, 0.09);
+  border-bottom: 1px solid rgba(166, 44, 43, 0.18);
+}
+.st-err-log {
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  max-height: 11rem;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Malgun Gothic", monospace;
+  font-size: 0.76rem;
+  line-height: 1.48;
+  color: #3a1615;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.st-err-log-sm {
+  margin-top: 0.35rem;
+  max-height: 9rem;
+  border: 1px solid rgba(166, 44, 43, 0.25);
+  border-radius: 6px;
+  background: rgba(166, 44, 43, 0.05);
+}
 .st-elvin-ok { border-color: var(--scout-green); background: #f6fbf7; }
 .st-elvin-info { border-color: #4b6b7a; background: #f5f9fb; }
 .st-elvin-head { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; }

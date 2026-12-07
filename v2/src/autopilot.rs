@@ -919,7 +919,14 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
    - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
    - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
    - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n\
-4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR ONLY the clean Markdown execution prompt addressed directly to the Worker AI. Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup."
+4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR a Worker execution prompt that ALWAYS opens with a short plain-Korean CEO summary block followed by the detailed technical Worker AI prompt:\n\
+   ```\n\
+   [[V2_CEO_SUMMARY_START]]\n\
+   - **무엇을 바꾸나**: (비개발자 대표님이 5초 만에 이해할 쉬운 한글 1줄)\n\
+   - **어떻게 진행하나**: (핵심 방향과 안전장치 쉬운 한글 1줄)\n\
+   [[V2_CEO_SUMMARY_END]]\n\
+   ```\n\
+   Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup."
     );
 
     let mut user_parts = vec![

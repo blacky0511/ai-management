@@ -91,7 +91,7 @@ fn format_files_brief(files: &[String]) -> String {
     }
 }
 
-fn run_failure_reason(ledger: &Ledger, run_id: &str) -> Option<String> {
+fn run_failure_reason_raw(ledger: &Ledger, run_id: &str) -> Option<String> {
     let events = ledger.list_events(Some(run_id), 50).ok()?;
     for ev in events.iter().rev() {
         if matches!(
@@ -104,11 +104,15 @@ fn run_failure_reason(ledger: &Ledger, run_id: &str) -> Option<String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                return Some(clean_single_line(reason, 120));
+                return redact_secrets_in_text(reason);
             }
         }
     }
     None
+}
+
+fn run_failure_reason(ledger: &Ledger, run_id: &str) -> Option<String> {
+    run_failure_reason_raw(ledger, run_id).map(|r| clean_single_line(&r, 160))
 }
 
 fn blocked_stop_label_ko(reason: Option<&str>) -> &'static str {
@@ -173,6 +177,22 @@ fn independent_review_brief(latest: Option<&IndependentReviewRecord>) -> String 
 }
 
 impl Ledger {
+    /// Returns the full secret-masked failure or block reason recorded for a run (bounded to 2000 chars).
+    pub fn latest_run_failure_reason(&self, run_id: &str) -> Option<String> {
+        let raw = run_failure_reason_raw(self, run_id)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let max_chars = 2000usize;
+        if trimmed.chars().count() <= max_chars {
+            Some(trimmed.to_string())
+        } else {
+            let kept: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+            Some(format!("{kept}…"))
+        }
+    }
+
     /// Builds a 3-line plain-Korean receipt for a Run strictly from core-held evidence (D-037).
     pub fn build_run_receipt(&self, run_id: &str) -> CoreResult<RunReceipt> {
         let run = self

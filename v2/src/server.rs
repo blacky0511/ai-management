@@ -2237,6 +2237,7 @@ fn dispatch_api(
             let check_weakenings = ledger.check_weakening_status(run_id)?;
             let independent_review = ledger.independent_review_status(run_id)?;
             let receipt = ledger.build_run_receipt(run_id)?;
+            let failure_reason = ledger.latest_run_failure_reason(run_id);
             let live_worktree = inspect_live_worktree_progress(&run);
             Ok(HttpResponse::json(
                 200,
@@ -2250,6 +2251,7 @@ fn dispatch_api(
                     "check_weakenings": check_weakenings,
                     "independent_review": independent_review,
                     "receipt": receipt,
+                    "failure_reason": failure_reason,
                     "live_worktree": live_worktree
                 }),
             ))
