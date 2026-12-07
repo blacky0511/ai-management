@@ -5675,9 +5675,9 @@ dialog.st-modal {
   }
 }
 
-/* 엘빈 대화형 마크다운 보고서 (근접성 리듬: 본문 행간 1.54 쫀쫀 + 제목 위 여백 넉넉 + 읽기 전용 고딕) */
+/* 엘빈 대화형 마크다운 보고서 (페이퍼로지 유지 + 근접성 리듬: 본문 행간 1.54 쫀쫀 + 제목 위 여백 넉넉) */
 .st-md {
-  font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-ui);
   font-size: 0.96rem;
   line-height: 1.54;
   letter-spacing: -0.005em;
@@ -5697,11 +5697,9 @@ dialog.st-modal {
 .st-md-jump {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 0.38rem;
-  overflow-x: auto;
-  scrollbar-width: thin;
-  margin: 0 0 0.9rem;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0 0 0.85rem;
   padding: 0 0 0.55rem;
   border-bottom: 1px solid rgba(29, 59, 44, 0.14);
 }
