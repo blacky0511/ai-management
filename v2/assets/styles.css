@@ -1900,6 +1900,38 @@ button.st-pill:hover { background: rgba(60, 44, 20, 0.96); }
 
 .st-rows { flex: 1; min-height: 0; margin: 0; padding: 0.3rem; list-style: none; overflow: auto; overscroll-behavior: contain; }
 .st-rows-inline { flex: none; padding: 0; max-height: 15rem; border: 1px solid rgba(90, 62, 40, 0.2); border-radius: 8px; }
+.st-row-item {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.st-row-item > .st-row {
+  flex: 1;
+  min-width: 0;
+}
+.st-row-cancel {
+  flex: none;
+  padding: 0.28rem 0.52rem;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--crimson);
+  background: rgba(166, 44, 43, 0.08);
+  border: 1px solid rgba(166, 44, 43, 0.32);
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.st-row-cancel:hover {
+  color: #fff;
+  background: var(--crimson);
+  border-color: var(--crimson);
+}
+.st-row-cancel:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
 .st-row {
   display: flex;
   align-items: center;
@@ -3444,6 +3476,18 @@ button, input, select, textarea, dialog { font-family: inherit; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-row:hover {
   background: rgba(212, 168, 79, 0.14);
   border-color: rgba(212, 168, 79, 0.45);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-row-cancel {
+  color: #f49b99;
+  background: rgba(200, 55, 45, 0.16);
+  border-color: rgba(244, 155, 153, 0.36);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-row-cancel:hover {
+  color: #fff;
+  background: #c8372d;
+  border-color: #c8372d;
 }
 
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-direct-check {

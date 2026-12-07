@@ -4972,11 +4972,16 @@
 
   function stRowHtml(j) {
     const meta = stRowMetaText(j, Date.now());
-    return `<li><button type="button" class="st-row is-${stStateKind(j)}" data-st="open" data-job="${esc(j.id)}" title="눌러서 내용 보기">
+    const showQuickCancel =
+      !j.demo &&
+      !j.cancelled &&
+      j.runState !== "cancelled" &&
+      (j.pending || stBucket(j) === "given");
+    return `<li class="st-row-item${showQuickCancel ? " has-cancel" : ""}"><button type="button" class="st-row is-${stStateKind(j)}" data-st="open" data-job="${esc(j.id)}" title="눌러서 내용 보기">
       ${stAvatar(j.employeeId || ST_CHIEF, 34, 25, "st-row-av")}
       <span class="st-row-main"><b class="st-row-title">${esc(stPlainTitle(j))}</b><small class="st-row-meta">${esc(meta)}</small></span>
       <span class="st-row-side">${stRowSide(j)}</span>
-    </button></li>`;
+    </button>${showQuickCancel ? `<button type="button" class="st-row-cancel" data-st="cancel-task" data-job="${esc(j.id)}" title="이 맡긴 일 취소" aria-label="이 맡긴 일 취소">취소</button>` : ""}</li>`;
   }
 
   function stRenderPanel(force) {
@@ -5217,6 +5222,9 @@
     const rev = x && x.review;
     const revSay = rev ? ` ${stJosa(stReviewer(rev.reviewer), "이", "가")} 검수해서 ${ST_VERDICT_SAY[rev.verdict] || `"${rev.verdict}"로 판정했습니다`}.` : "";
     const chief = stName(ST_CHIEF);
+    if (j.pending) {
+      return `${stJosa(chief, "이", "가")} 방금 보내신 요청을 분류해 알맞은 프로젝트와 담당 대원에게 접수하는 중입니다. 원치 않으시면 아래 [작업 취소]로 바로 취소할 수 있습니다.`;
+    }
     if (j.autoStage === "queued") return `${stJosa(chief, "이", "가")} 다른 일을 먼저 처리하고 있어서, 이 일은 차례를 기다리는 중입니다.`;
     if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
     if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
@@ -6083,6 +6091,12 @@
     if (j.demo) {
       return { note: "시연용", html: `<p class="st-hint">시연용 가상 작업이라 실제 원탁 회의 기록이 없습니다.</p>` };
     }
+    if (j.pending) {
+      return {
+        note: "접수·분류 중",
+        html: `<div class="st-council-empty"><p>${esc(stJosa(stName(ST_CHIEF), "이", "가"))} 요청을 읽고 담당 프로젝트를 분류·접수 중입니다. 접수가 끝나면 원탁 판단과 진행 기록이 자동으로 채워집니다.</p></div>`,
+      };
+    }
     if (j.autoStage === "council") {
       const flow = `
         <ol class="st-council-flow" aria-label="원탁 회의 진행 순서">
@@ -6887,7 +6901,7 @@
     const did = `
       <p class="st-lead st-lead-${kind}" id="stModalLead">${esc(stLeadText(j, null))}</p>
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
-      <div id="stModalExtra">${j.demo ? "" : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
+      <div id="stModalExtra">${j.demo ? "" : j.pending ? `<p class="st-hint">분류·접수가 끝나는 대로 상세 진행 기록이 자동으로 연결됩니다.</p>` : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     const isConsultCard = Boolean(j.consultCompleted && !j.runId);
     const parsedConsult = isConsultCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
@@ -6913,7 +6927,9 @@
         ${sec(3, "귀환 보고", "핵심 요약", did)}
         ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
       `;
-    const composerHtml = `
+    const composerHtml = j.pending
+      ? ""
+      : `
       <div class="st-modal-composer" id="stModalComposer">
         <div class="st-composer-top">
           ${
@@ -6958,7 +6974,7 @@
     if (dockedBox) stAutoSizeDockInput(dockedBox);
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
-    if (!j.demo) stLoadModalExtra(j);
+    if (!j.demo && !j.pending) stLoadModalExtra(j);
   }
 
   async function stLoadModalExtra(j) {
@@ -7085,10 +7101,6 @@
   function stOpenJob(jobId) {
     const j = st.jobs.find((x) => x.id === jobId);
     if (!j) return;
-    if (j.pending) {
-      showToast("엘빈이 요청을 분류·접수 중입니다. 잠시 후 상세 기록이 열립니다.");
-      return;
-    }
     st.openEmpId = "";
     st.openJobId = jobId;
     stRenderModal();
@@ -8412,6 +8424,23 @@
           return;
         }
       } else if (act === "cancel-task") {
+        if (j.pending) {
+          const pendingConfirm =
+            "엘빈이 분류·접수 중인 이 요청을 취소할까요?\n서버에 방금 접수된 작업이 있더라도 즉시 자동 취소됩니다.";
+          if (!window.confirm(pendingConfirm)) {
+            btn.disabled = false;
+            return;
+          }
+          st.cancelledPendingIds = st.cancelledPendingIds || new Set();
+          st.cancelledPendingIds.add(j.id);
+          st.pendingSends = (st.pendingSends || []).filter((p) => p.id !== j.id);
+          st.progressTrack.delete(j.id);
+          if (st.openJobId === j.id) stCloseModal();
+          showToast("접수 중인 맡긴 일을 취소했습니다.");
+          stRefresh();
+          stRenderPanel(true);
+          return;
+        }
         const confirmMsg =
           j.status === "working"
             ? "진행 중인 이 작업을 취소할까요?\n실행 중인 AI 작업이 즉시 중단되고 임시 작업 폴더만 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)"
@@ -8769,6 +8798,22 @@
               body: payload,
               keepalive: payload.length < 55000,
             });
+            if (st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId)) {
+              st.cancelledPendingIds.delete(pendingId);
+              const createdIds = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
+              for (const cid of createdIds) {
+                try {
+                  await api(`/api/v1/tasks/${stEnc(cid)}/cancel`, {
+                    method: "POST",
+                    body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
+                  });
+                  st.acked.add(cid);
+                  await stSaveAcked(cid, true);
+                } catch (_) {}
+              }
+              if (createdIds.length) await stLoad();
+              return;
+            }
             if (!autoRes || autoRes.status === "clarify") {
               const msg = (autoRes && (autoRes.question_ko || autoRes.summary_ko))
                 || "어느 프로젝트에서 진행할지 프로젝트 이름을 함께 적어 주시거나 드롭다운에서 직접 골라 주세요.";
@@ -8780,14 +8825,21 @@
               return;
             }
             showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 자동 분류해 접수했습니다.`);
+            const firstCreatedId = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).find(Boolean);
             await stLoad();
+            if (firstCreatedId && st.openJobId === pendingId) {
+              st.openJobId = firstCreatedId;
+            }
           } catch (bgErr) {
-            showToast(`자동 분류 실패: ${bgErr.message}`, true);
+            if (!(st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId))) {
+              showToast(`자동 분류 실패: ${bgErr.message}`, true);
+            }
           } finally {
             st.pendingSends = st.pendingSends.filter((p) => p.id !== pendingId);
             st.progressTrack.delete(pendingId);
             stRefresh();
             stRenderPanel(true);
+            stSyncModal();
           }
         })();
         return;
@@ -8861,19 +8913,40 @@
       const taskPayload = JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null });
       void (async () => {
         try {
-          await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
+          const createdTask = await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {
             method: "POST",
             body: taskPayload,
             keepalive: taskPayload.length < 55000,
           });
+          if (st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId)) {
+            st.cancelledPendingIds.delete(pendingId);
+            if (createdTask && createdTask.id) {
+              try {
+                await api(`/api/v1/tasks/${stEnc(createdTask.id)}/cancel`, {
+                  method: "POST",
+                  body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
+                });
+                st.acked.add(createdTask.id);
+                await stSaveAcked(createdTask.id, true);
+              } catch (_) {}
+            }
+            await stLoad();
+            return;
+          }
           await stLoad();
+          if (createdTask && createdTask.id && st.openJobId === pendingId) {
+            st.openJobId = createdTask.id;
+          }
         } catch (bgErr) {
-          showToast(`작업 전달 실패: ${bgErr.message}`, true);
+          if (!(st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId))) {
+            showToast(`작업 전달 실패: ${bgErr.message}`, true);
+          }
         } finally {
           st.pendingSends = st.pendingSends.filter((p) => p.id !== pendingId);
           st.progressTrack.delete(pendingId);
           stRefresh();
           stRenderPanel(true);
+          stSyncModal();
         }
       })();
       return;

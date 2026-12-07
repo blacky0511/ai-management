@@ -411,6 +411,7 @@ impl AutopilotSteps for LiveSteps {
    - 선택이 필요하면: **추천 결론 1줄 → 5초 비교표(장점 / 단점 / 추천)** 순서로 보여 주세요.\n\
    - 맨 마지막에 `### 지금 바로 하실 일` 섹션으로 대표님이 다음에 할 행동 1~3가지를 깔끔하게 적어 주세요.\n\
    - **`### 오늘의 1분 원리` 자동 포함 (3~4줄)**: 기술 보고·설계·점검·분석 답변에서는 `### 지금 바로 하실 일` 바로 아래(선택지 태그 직전)에 대표님의 개발 감각이 매일 쌓이도록 딱 3~4줄로 **① 중간 흐름 1줄 (`A → B → C`) + ② 오늘 다룬 핵심 개발 개념 1개 (`개념명 (일상 비유)`)**를 자연스럽게 덧붙이세요. (단순 인사·짧은 확인에서는 생략)\n\
+   - **외부 사이트 브라우저 조회·로그인 안전 규칙 (에고라이트 우선 & 최대 2회 한도)**: 외부 웹사이트 조회·로그인 요청은 `ego-browser (에고라이트)`를 우선 사용하고, 로그인 폼에 입력하기 전 실제 입력칸(`input[name]` 등)을 먼저 확인하세요. 1차 시도가 실패하면 무작정 반복 제출하지 말고 먼저 서버 응답·알림창(`alert`)·입력칸 값을 확인하세요: ① `비밀번호 불일치·오류횟수 초과·캡차·본인인증`이 확인되면 즉시 멈춰 보고하고, ② 단순 입력칸 오작동이나 일시적 로딩 오류일 때만 방식을 고쳐 **1회만 추가 재시도(총 최대 2회)**한 뒤, 그래도 안 되면 계정 잠금(보통 5회) 전에 멈춰 실패 화면과 메시지를 그대로 보고하세요.\n\
    - **패킷·HTTP 위장·크롤링 요청 시 `PACKET_GUIDE.md` 최우선 준수**: 대표님이 패킷 따기·패킷 자동화·HTTP/TLS/HTTP2 지문 위장·쿠키 이관·브라우저→패킷 바통터치를 요청하면 어느 프로젝트에서든 반드시 `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md`와 `packet-guide` 스킬을 직접 읽고 **모드 판정(순수 패킷/하이브리드/실브라우저+OS입력) → 정품 캡처(`packet-console`, 프록시 TLS 측정 금지) → 10층 정합성 체크리스트 → 신규는 Rust `naver-kit/packet-core` (`wreq`) 우선** 기준으로 설계·보고하세요.\n\
    - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하고, 추가 작업이 불필요하면 '그대로 유지하기'처럼 상황에 맞게 쓰세요):\n\
      `[[V2_NEXT_CHOICES:[{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"},{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}]]]`\n\
@@ -447,7 +448,7 @@ impl AutopilotSteps for LiveSteps {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 60)
-            .unwrap_or(600);
+            .unwrap_or(1800);
 
         let req = ModelRequest {
             provider_id: elvin_emp.default_provider.clone(),
@@ -671,7 +672,7 @@ impl AutopilotSteps for LiveSteps {
             system_prompt: sys.to_string(),
             user_prompt: usr,
             frozen_packet_hash: hash_text(&format!("elvin-reroute|{}|{}", task.id, clean_memo)),
-            timeout_seconds: 60,
+            timeout_seconds: 180,
             execution_mode: ExecutionMode::CouncilReview,
             metadata: json!({
                 "actor": "elvin",
@@ -908,7 +909,7 @@ Before writing an execution prompt, judge objectively after reading the actual r
 You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to inspect the real repository read-only, catch flawed or ambiguous instructions before any code is mutated, and otherwise produce a high-precision, ready-to-execute engineering prompt for the coding Worker AI (and Council).\n\
 {gate_clause}\n\
 ## Rules for Writing an Effective AI-to-AI Execution Prompt\n\
-1. **Inspect the real codebase first (Read-Only)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt. Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
+1. **Inspect the real codebase first (Read-Only, Focused)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt (keep reconnaissance focused on the key target files — avoid exhaustive 50-step crawls across unrelated repositories). Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets.\n\
 2. **Do NOT compress into a vague summary**: When proceeding, your reader is a coding AI. Skip pleasantries, analogies, and filler. Write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly).\n\
 3. **Include everything the Worker needs to execute accurately**:\n\
    - **Stop Contract (Observable Completion Criteria)**: Open with 2-3 concrete, observable conditions that define completion (exact file/function behavior that must hold while keeping all existing tests and checks untouched — never phrase completion as \"just make tests pass\" in a way that invites test weakening).\n\
@@ -975,7 +976,7 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v >= 30)
-        .unwrap_or(300);
+        .unwrap_or(1200);
 
     let req = ModelRequest {
         provider_id: elvin_emp.default_provider,
