@@ -1960,14 +1960,20 @@ fn execute_run_with_gate_and_review(
     // The gate must not change what it verifies.
     let tracked_changes_after_gate = run_git(
         &worktree_path,
-        &["status", "--porcelain", "--untracked-files=no"],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--no-renames",
+        ],
     )
     .unwrap_or_else(|err| format!("status failed: {err}"));
     if !tracked_changes_after_gate.trim().is_empty() {
         stop_run!(
             "blocked",
-            "verification changed tracked files, so the verified tree no longer matches the recorded commit"
-                .to_string(),
+            format_verification_tracked_changes_reason(&tracked_changes_after_gate),
             changed_files,
             None,
             verification_checks
@@ -2773,6 +2779,57 @@ fn collect_changed_files(worktree_path: &Path) -> CoreResult<Vec<String>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn format_verification_tracked_changes_reason(porcelain: &str) -> String {
+    const BASE: &str =
+        "verification changed tracked files, so the verified tree no longer matches the recorded commit";
+    const MAX_LISTED: usize = 8;
+
+    let trimmed = porcelain.trim();
+    if trimmed.is_empty() {
+        return BASE.to_string();
+    }
+    if trimmed.starts_with("status failed:") {
+        let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        return format!("{BASE} ({single_line})");
+    }
+
+    let mut entries = Vec::new();
+    for line in porcelain.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() >= 4 {
+            let status = line[..2].trim();
+            let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+            if !raw_path.is_empty() {
+                if status.is_empty() {
+                    entries.push(raw_path);
+                } else {
+                    entries.push(format!("{status} {raw_path}"));
+                }
+                continue;
+            }
+        }
+        entries.push(line.trim().to_string());
+    }
+
+    if entries.is_empty() {
+        return BASE.to_string();
+    }
+
+    let total = entries.len();
+    let shown = entries.into_iter().take(MAX_LISTED).collect::<Vec<_>>();
+    if total > MAX_LISTED {
+        format!(
+            "{BASE} (changed: {}, +{} more)",
+            shown.join(", "),
+            total - MAX_LISTED
+        )
+    } else {
+        format!("{BASE} (changed: {})", shown.join(", "))
+    }
 }
 
 fn compute_worktree_patch_hash(
@@ -4927,6 +4984,11 @@ mod tests {
         .expect("run");
 
         assert_eq!(report.final_state, "blocked");
+        let reason = report.failure_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("(changed: M v2/src/providers/mod.rs)"),
+            "expected changed tracked file in failure_reason, got: {reason}"
+        );
         assert!(report.preserved_commit.is_none());
         assert!(run_git(&repo, &["rev-parse", "--verify", &report.branch_name]).is_err());
     }
@@ -6585,5 +6647,31 @@ mod tests {
         pkt_ctx.task_title = "쿠팡 패킷 쿠키 이관 수정".to_string();
         let (pkt_sys, _) = build_worker_prompts(&pkt_ctx, "");
         assert!(pkt_sys.contains("Packet/HTTP-impersonation discipline:"));
+    }
+
+    #[test]
+    fn format_verification_tracked_changes_reason_lists_changed_files_compactly() {
+        let single = format_verification_tracked_changes_reason(" M Cargo.lock\n");
+        assert_eq!(
+            single,
+            "verification changed tracked files, so the verified tree no longer matches the recorded commit (changed: M Cargo.lock)"
+        );
+
+        let quoted =
+            format_verification_tracked_changes_reason(" M \"sub dir\\Cargo.lock\"\n D old.txt\n");
+        assert!(quoted.contains("(changed: M sub dir/Cargo.lock, D old.txt)"));
+
+        let many = (1..=10)
+            .map(|i| format!(" M file_{i}.rs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = format_verification_tracked_changes_reason(&many);
+        assert!(capped.contains("M file_1.rs"));
+        assert!(capped.contains("M file_8.rs"));
+        assert!(!capped.contains("M file_9.rs"));
+        assert!(capped.ends_with(", +2 more)"));
+
+        let err = format_verification_tracked_changes_reason("status failed: git exited 128\n");
+        assert!(err.ends_with("(status failed: git exited 128)"));
     }
 }
