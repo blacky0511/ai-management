@@ -5775,6 +5775,135 @@
     return `<div class="st-receipt"><h4>핵심 요약 3줄 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${rcpt.lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
   }
 
+  function stDetectTargetProjectFromText(text, currentProjectId) {
+    const src = String(text || "");
+    if (!src.trim()) return "";
+    const candidates = (st.projects || []).filter((p) => p && p.id && p.id !== currentProjectId && p.name && p.name !== "V2 Core Demo");
+    for (const p of candidates) {
+      if (p.name.length >= 2 && src.includes(p.name)) return p.name;
+      const folder = String(p.repository_root || "").split(/[\\/]/).pop() || "";
+      if (folder.length >= 4 && folder.toLowerCase() !== "workspace" && src.toLowerCase().includes(folder.toLowerCase())) {
+        return p.name;
+      }
+      if (p.id.length >= 4 && !/^[0-9a-f-]{32,}$/i.test(p.id) && src.toLowerCase().includes(p.id.toLowerCase())) {
+        return p.name;
+      }
+    }
+    const knownArchived = [
+      ["네이버웹사이트", /네이버\s*웹사이트|andgivemarketing_website|naver-website/i],
+      ["네이버키트", /네이버\s*키트|naver-kit/i],
+      ["플레이스 트래픽", /플레이스\s*트래픽|naver-place-picture/i],
+      ["네이버쇼핑", /네이버\s*쇼핑|naver_shopping_traffic/i],
+      ["해비실", /해비실|adspower-global/i],
+      ["국비실", /국비실|adspower[_-]packet/i],
+    ];
+    const curProj = (st.projects || []).find((p) => p && p.id === currentProjectId);
+    const curName = curProj ? curProj.name : "";
+    for (const [label, rx] of knownArchived) {
+      if (label !== curName && rx.test(src)) return label;
+    }
+    return "";
+  }
+
+  function stBuildStuckRecommendationChips(j, detail, x) {
+    const stopReason = String((j.autoStop && j.autoStop.reason) || "");
+    const failReason = String(j.failureReason || "");
+    const artSummary = String(
+      (detail &&
+        Array.isArray(detail.artifacts) &&
+        detail.artifacts.length &&
+        stParse(detail.artifacts[detail.artifacts.length - 1].fixture_payload_json)?.summary) ||
+        ""
+    );
+    const evSummary = String(
+      (detail &&
+        Array.isArray(detail.events) &&
+        detail.events
+          .filter((e) => e && e.event_type === "worker_summary_recorded")
+          .map((e) => stParse(e.payload_json)?.summary)
+          .filter(Boolean)
+          .pop()) ||
+        ""
+    );
+    const finRisks = String(
+      (x &&
+        x.fin &&
+        Array.isArray(x.fin.risks) &&
+        x.fin.risks.map((r) => r && r.statement).filter(Boolean).join(" ")) ||
+        ""
+    );
+    const combined = [stopReason, failReason, evSummary, artSummary, finRisks].filter(Boolean).join("\n");
+
+    // 1) AI가 직접 [[V2_NEXT_CHOICES:...]]를 남긴 경우(예: 착수 전 확인 질문) 우선 표시
+    if (/\[\[V2_NEXT_CHOICES:/.test(combined)) {
+      const parsed = stParseConsultReportAndChoices(combined);
+      if (parsed.choices && parsed.choices.length) return parsed.choices;
+    }
+
+    // 2) 저장소·프로젝트 불일치 / 보관 상태 때문에 멈춘 경우
+    const isRepoMismatch =
+      (/worker produced no file changes/i.test(combined) || /과제가 아닙니다|워크트리|저장소|대상 코드|대상 파일/i.test(combined)) &&
+      /저장소|워크트리|프로젝트|보관|과제가 아닙니다|없어|없습니다|아닌|not found/i.test(combined);
+    if (isRepoMismatch) {
+      const targetName = stDetectTargetProjectFromText(combined, j.projectId);
+      if (targetName) {
+        return [
+          [`${targetName}로 옮겨 진행 (추천)`, `이 작업은 현재 프로젝트가 아니라 ${targetName} 저장소 과제야. 보관 상태라면 먼저 해제하고 ${targetName} 프로젝트로 넘겨서 바로 진행해 줘.`],
+          ["보관·폴더 상태 먼저 점검", `${targetName} 프로젝트가 보관 중인지, 폴더·검증 설정이 바로 실행 가능한지 먼저 확인해서 보고해 줘.`],
+          ["다른 대안 2가지 제안", "이 막힘을 해결할 가장 빠른 방법 2가지를 장단점과 함께 제안해 줘."],
+        ];
+      }
+      return [
+        ["맞는 프로젝트로 옮겨 진행 (추천)", "현재 프로젝트 저장소에 대상 파일이 없어 막혔어. 실제 코드가 있는 프로젝트로 옮겨서 바로 이어서 진행해 줘."],
+        ["대상 폴더·프로젝트 먼저 확인", "수정할 파일이 실제로 어느 프로젝트 폴더에 있는지 먼저 확인해서 보고해 줘."],
+        ["다른 대안 2가지 제안", "이 막힘을 해결할 다른 대안 2가지를 장단점과 함께 제안해 줘."],
+      ];
+    }
+
+    // 3) 시간 초과
+    if (/timeout|timed out|시간 초과/i.test(combined)) {
+      return [
+        ["1단계 핵심만 나눠 재시도 (추천)", "한 번에 범위가 커서 시간이 초과됐어. 가장 핵심인 1단계만 먼저 끝내고 보고해 줘."],
+        ["그대로 다시 시도", "일시적인 지연이었을 수 있으니 같은 내용으로 한 번 더 진행해 줘."],
+        ["2~3단계로 먼저 쪼개기", "코드 수정하지 말고 이 작업을 빠르게 끝낼 수 있게 2~3단계로 먼저 쪼개서 제안해 줘."],
+      ];
+    }
+
+    // 4) 자동 검증(테스트·빌드) 실패
+    if (/verification|cargo test|clippy|pytest|vitest|compile|exit\s*[1-9]|테스트|빌드 실패/i.test(combined)) {
+      return [
+        ["실패 테스트 고쳐 재시도 (추천)", "자동 검증(테스트·빌드) 실패 원인을 정확히 확인해서, 기존 테스트를 약화시키지 말고 코드 오류를 고쳐 다시 통과시켜 줘."],
+        ["실패 이유 3줄 쉽게 설명", "왜 테스트·빌드가 실패했는지 비개발자 눈높이로 핵심 원인만 3줄로 설명해 줘."],
+        ["핵심만 줄여서 재시도", "테스트가 깨지는 부가 변경은 빼고 안전하게 통과하는 핵심 수정부터 먼저 반영해 줘."],
+      ];
+    }
+
+    // 5) 모델 한도·환경 설정·외부 로그인 막힘
+    if (/quota|429|한도|검증 명령|담당 직원|missing_configuration|오류횟수|로그인|인증/i.test(combined)) {
+      return [
+        ["막힌 원인 해결 후 재시도 (추천)", "막힌 설정·환경·계정 원인을 먼저 점검하고 해결한 뒤 이 작업을 다시 진행해 줘."],
+        ["다른 AI 모델로 재시도", "현재 모델 한도·오류 때문에 막혔으니 사용 가능한 다른 AI 모델로 바꿔서 다시 진행해 줘."],
+        ["수정 없이 점검만 먼저", "바로 실행하지 말고 지금 막힌 원인과 필요한 준비 사항만 체크리스트로 정리해 줘."],
+      ];
+    }
+
+    // 6) 파일 변경 0건 (직원이 질문/메모를 남기고 종료)
+    if (/worker produced no file changes/i.test(combined)) {
+      return [
+        ["직원 메모 반영해 바로 진행 (추천)", "직원이 남긴 메모·질문을 확인했어. 이 방향으로 바로 코드 수정 진행해 줘: "],
+        ["결정할 점만 3줄 요약", "직원이 파일을 수정하지 않고 멈춘 핵심 이유와 내가 결정해야 할 항목만 3줄로 정리해 줘."],
+        ["다른 대안 2가지 제안", "이 방식이 막혔으니 다른 대안 2가지를 장단점과 함께 제안해 줘."],
+      ];
+    }
+
+    // 7) 일반 막힘 기본 추천
+    return [
+      ["원인 해결 후 재시도 (추천)", "막힌 원인을 먼저 점검하고 해결한 뒤 다시 진행해 줘."],
+      ["범위 줄여서 재시도", "한 번에 바꾸지 말고 가장 핵심 부분부터 작게 나눠서 다시 해 줘: "],
+      ["다른 대안 2가지 제안", "이 방식이 막혔으니 다른 대안 2가지를 장단점과 함께 제안해 줘."],
+    ];
+  }
+
   // ③ 엘빈의 요청 · 컨펌할 내용: 대표님이 무엇을 결정하고 ④번에 무엇을 적으면 좋을지 정리한다.
   function stElvinBriefHtml(j, detail, x) {
     const chief = esc(stName(ST_CHIEF));
@@ -5901,20 +6030,16 @@
       tone = "warn";
       const isTimeout = /timeout|timed out/i.test(String(j.failureReason || ""));
       const why = isTimeout
-        ? "작업 제한 시간(최대 30분)을 초과해 멈췄습니다. 범위가 큰 작업은 단계를 나눠서 맡기시면 훨씬 잘 통과합니다."
+        ? "작업 제한 시간을 초과해 멈췄습니다. 범위가 큰 작업은 단계를 나눠서 맡기시면 훨씬 잘 통과합니다."
         : j.autoStop
           ? stAutoStopKo(j.autoStop)
           : (x && stBlockReason(x.fin)) || ST_RUN_STATE_KO[j.runState] || "진행 중 문제가 생겨 멈췄습니다.";
       ask = `진행이 멈춘 이유: ${why}`;
       options = [
         `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
-        "작업 범위나 조건을 바꿔야 한다면 5번 칸에 새 방향을 적어 보내 주세요.",
+        "아래 추천 문구(숫자 <b>1·2·3</b> 또는 클릭)를 고르거나 입력창에 새 방향을 적어 보내 주세요.",
       ];
-      chips = [
-        ["범위 줄여서 재시도", "한 번에 바꾸지 말고 가장 핵심 부분부터 작게 나눠서 다시 해 줘: "],
-        ["원인 해결 후 재시도", "막힌 원인을 먼저 점검하고 해결한 뒤 다시 진행해 줘."],
-        ["다른 대안 2가지 제안", "이 방식이 막혔으니 다른 대안 2가지를 장단점과 함께 제안해 줘."],
-      ];
+      chips = [];
     } else if (j.status === "working" || ["queued", "council", "waiting", "merge"].includes(j.autoStage)) {
       tag = "진행 중";
       tone = "info";
@@ -6903,10 +7028,13 @@
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
       <div id="stModalExtra">${j.demo ? "" : j.pending ? `<p class="st-hint">분류·접수가 끝나는 대로 상세 진행 기록이 자동으로 연결됩니다.</p>` : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     const isConsultCard = Boolean(j.consultCompleted && !j.runId);
+    const isStuckCard = Boolean(!isConsultCard && (j.stuck || j.autoStop));
     const parsedConsult = isConsultCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
       : { markdown: "", choices: [] };
-    const consultQuickChips = stRenderConsultChipsHtml(parsedConsult.choices, j.id);
+    const stuckChoices = isStuckCard ? stBuildStuckRecommendationChips(j, null, {}) : [];
+    const composerChoices = isConsultCard ? parsedConsult.choices : stuckChoices;
+    const composerQuickChips = composerChoices.length ? stRenderConsultChipsHtml(composerChoices, j.id) : "";
     const modalBodyHtml = isConsultCard
       ? `
         ${sec(
@@ -6933,8 +7061,8 @@
       <div class="st-modal-composer" id="stModalComposer">
         <div class="st-composer-top">
           ${
-            isConsultCard
-              ? `<div id="stModalConsultChips" class="st-quick-chips st-composer-chips">${consultQuickChips}</div>`
+            composerQuickChips
+              ? `<div id="stModalConsultChips" class="st-quick-chips st-composer-chips">${composerQuickChips}</div>`
               : `<span class="st-composer-label">이어서 말하기 · 바로 지시 <small>Enter 전송 · Shift+Enter 줄바꿈</small></span>`
           }
           <button type="button" class="st-composer-toggle" data-st="toggle-composer" aria-expanded="true" title="입력창 접기/펼치기">입력창 접기</button>
@@ -6945,8 +7073,8 @@
             projectId: j.projectId,
             pickProject: false,
             label: isConsultCard ? "이어서 말하기" : "작전 의견",
-            placeholder: isConsultCard
-              ? "위 보고서를 읽으면서 바로 답변을 적으세요 · 숫자 1·2·3 빠른 입력 · Enter 전송 · Shift+Enter 줄바꿈"
+            placeholder: composerQuickChips
+              ? "위 추천 문구(숫자 1·2·3 또는 클릭)를 고르거나 바로 답변을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈"
               : "위 보고를 보면서 바로 수정 지시나 다음 방향을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈",
             submit: `${stName(ST_CHIEF)}에게 보내기`,
           })}
@@ -7067,6 +7195,13 @@
       if (st.openJobId !== j.id) return;
       const elvinHost = document.getElementById("stModalElvin");
       if (elvinHost) elvinHost.innerHTML = stElvinBriefHtml(j, detailObj, x);
+      if (!j.consultCompleted && (j.stuck || j.autoStop)) {
+        const chipHost = document.getElementById("stModalConsultChips");
+        if (chipHost) {
+          const upgraded = stBuildStuckRecommendationChips(j, detailObj, x);
+          if (upgraded.length) chipHost.innerHTML = stRenderConsultChipsHtml(upgraded, j.id);
+        }
+      }
     } catch (err) {
       html = `<p class="st-hint st-stuck">자세한 내용을 불러오지 못했습니다: ${esc(err.message)}</p>`;
       councilView = { note: "불러오기 실패", html: `<p class="st-hint st-stuck">원탁 회의 기록을 불러오지 못했습니다: ${esc(err.message)}</p>` };
