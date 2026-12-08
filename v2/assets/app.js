@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261208escrestore1", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261208thread1", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -5779,7 +5779,12 @@
     String(desc || "").split("\n").forEach((line) => {
       const m = ST_ATT_LINE.exec(line.trim());
       if (m) atts.push({ name: m[1], url: m[2] });
-      else if (!/^\[첨부 \d+개\]$/.test(line.trim())) lines.push(line);
+      else if (
+        !/^\[첨부 \d+개\]$/.test(line.trim()) &&
+        !/^\[이전 작업 ID:\s*[0-9a-f-]+\]$/i.test(line.trim())
+      ) {
+        lines.push(line);
+      }
     });
     const text = lines.join("\n").trim();
     const pics = atts.filter((a) => ST_ATT_IMG.test(a.name));
@@ -6286,12 +6291,19 @@
       if (parsed.choices && parsed.choices.length) return parsed.choices;
     }
 
-    // 2) 저장소·프로젝트 불일치 / 보관 상태 때문에 멈춘 경우
+    // 2) 저장소·프로젝트 불일치 / 보관 상태 때문에 멈춘 경우 (실제 저장소 불일치 문구 또는 타 프로젝트 감지 시에만!)
+    const targetName = stDetectTargetProjectFromText(combined, j.projectId);
+    const hasExplicitMismatchCue =
+      /다른 프로젝트|다른 저장소|과제가 아닙니다|저장소 불일치|저장소가 다르|현재 작업실에 없|이 저장소에 없|보관 상태|archived|wrong repo/i.test(
+        combined
+      );
     const isRepoMismatch =
-      (/worker produced no file changes/i.test(combined) || /과제가 아닙니다|워크트리|저장소|대상 코드|대상 파일/i.test(combined)) &&
-      /저장소|워크트리|프로젝트|보관|과제가 아닙니다|없어|없습니다|아닌|not found/i.test(combined);
+      hasExplicitMismatchCue ||
+      Boolean(
+        targetName &&
+          (/worker produced no file changes/i.test(combined) || /저장소|워크트리|대상 코드|대상 파일/i.test(combined))
+      );
     if (isRepoMismatch) {
-      const targetName = stDetectTargetProjectFromText(combined, j.projectId);
       if (targetName) {
         return [
           [`${targetName}로 옮겨 진행 (추천)`, `이 작업은 현재 프로젝트가 아니라 ${targetName} 저장소 과제야. 보관 상태라면 먼저 해제하고 ${targetName} 프로젝트로 넘겨서 바로 진행해 줘.`],
@@ -6303,6 +6315,20 @@
         ["맞는 프로젝트로 옮겨 진행 (추천)", "현재 프로젝트 저장소에 대상 파일이 없어 막혔어. 실제 코드가 있는 프로젝트로 옮겨서 바로 이어서 진행해 줘."],
         ["대상 폴더·프로젝트 먼저 확인", "수정할 파일이 실제로 어느 프로젝트 폴더에 있는지 먼저 확인해서 보고해 줘."],
         ["다른 대안 2가지 제안", "이 막힘을 해결할 다른 대안 2가지를 장단점과 함께 제안해 줘."],
+      ];
+    }
+
+    // 2-1) 이미 해결됨 / 수정 불필요로 0건 종료된 경우
+    if (
+      /worker produced no file changes/i.test(combined) &&
+      /이미 맞춰져|이미 해결|이미 수정|이미 정상|고장 난 곳|수정할 필요|수정이 필요한 코드 오류|0개 파일 수정|already fixed|no changes needed/i.test(
+        combined
+      )
+    ) {
+      return [
+        ["자동 검증만 다시 돌려 확인 (추천)", "이미 수정된 상태라면 코드 변경 없이 최신 상태에서 자동 검증(빌드·테스트)만 돌려 합격 여부를 최종 확인해 줘."],
+        ["추가로 수정할 내용 지시하기", "현재 코드는 정상인 것 확인했어. 이어서 아래 내용을 추가로 수정해 줘: "],
+        ["다른 대안 2가지 제안", "이 작업에서 추가로 점검하거나 개선할 점 2가지를 장단점과 함께 제안해 줘."],
       ];
     }
 
@@ -7480,6 +7506,336 @@
     return parts.join("\n\n");
   }
 
+  // ---------- 연속 티키타카 대화 실타래 (1차 ~ 현재 회차 요약 + 전체 대화 이어보기) ----------
+  function stExtractCorePromptClean(desc, fallbackTitle) {
+    const src = String(desc || "").trim();
+    if (!src) return String(fallbackTitle || "").trim();
+    let picked = src;
+    for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
+      const idx = src.lastIndexOf(mk);
+      if (idx !== -1) {
+        picked = src.slice(idx + mk.length).trim();
+        break;
+      }
+    }
+    for (const sm of [
+      "[이전 대화 맥락",
+      "[이전 작업 ID:",
+      "[원래 지시 내용]",
+      "[직전 보고·질문 내용]",
+      "[직전 멈춤·회의 질문]",
+      "[첨부 ",
+    ]) {
+      const pos = picked.indexOf(sm);
+      if (pos > 0) picked = picked.slice(0, pos);
+    }
+    const cleaned = picked
+      .replace(/^\[(?:기획·상담·체크리스트 전용|재시작 자동 이어받기|타 프로젝트 자율 인계|다시 맡김)[^\]]*\]\s*/g, "")
+      .replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "")
+      .trim();
+    return cleaned || String(fallbackTitle || "").trim();
+  }
+
+  function stBuildJobThread(targetJob) {
+    if (!targetJob || targetJob.demo) return { chain: targetJob ? [targetJob] : [], currentIndex: 0, rootId: targetJob ? targetJob.id : "" };
+    const all = (st.jobs || [])
+      .filter((x) => x && !x.demo)
+      .slice()
+      .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    const byId = new Map();
+    const coreById = new Map();
+    const plainById = new Map();
+    all.forEach((x) => {
+      byId.set(x.id, x);
+      coreById.set(x.id, stExtractCorePromptClean(x.description, stPlainTitle(x)));
+      plainById.set(x.id, stPlainTitle(x));
+    });
+
+    // Also link pending job directly via st.sentOriginByTaskId if available
+    const findParent = (job) => {
+      if (!job) return null;
+      const origin = st.sentOriginByTaskId && st.sentOriginByTaskId.get(job.id);
+      if (origin && origin.fromJobId && byId.has(origin.fromJobId) && origin.fromJobId !== job.id) {
+        return byId.get(origin.fromJobId);
+      }
+      const d = String(job.description || "");
+      if (!d) return null;
+      const jCat = Number(job.createdAt || 0);
+
+      const mFull = d.match(/\[이전 작업 ID:\s*([0-9a-f-]{20,64})\]/i);
+      if (mFull && byId.has(mFull[1]) && mFull[1] !== job.id) {
+        return byId.get(mFull[1]);
+      }
+
+      const mPref = d.match(/(?:이전 작업|원본 과제)[\s(]+([0-9a-f]{8})\b/i);
+      if (mPref) {
+        const pref = mPref[1].toLowerCase();
+        const cands = all.filter((x) => x.id !== job.id && x.id.toLowerCase().startsWith(pref) && Number(x.createdAt || 0) < jCat);
+        if (cands.length) return cands[cands.length - 1];
+      }
+
+      const mPrevReq = d.match(/-\s*직전 요청 핵심:\s*(.+)/);
+      const prevSnippet = mPrevReq ? mPrevReq[1].trim().slice(0, 36) : "";
+      if (prevSnippet && prevSnippet.length >= 6) {
+        const byCore = all.filter(
+          (x) => x.id !== job.id && Number(x.createdAt || 0) < jCat && (coreById.get(x.id) || "").startsWith(prevSnippet)
+        );
+        const sameProj = byCore.filter((x) => x.projectId === job.projectId);
+        if (sameProj.length) return sameProj[sameProj.length - 1];
+        if (byCore.length) return byCore[byCore.length - 1];
+      }
+
+      const mCtx = d.match(/이전 대화 맥락(?:\s*·\s*|\()「([^」]+)」/);
+      if (mCtx) {
+        const targetTitle = mCtx[1].trim();
+        if (targetTitle && targetTitle !== "[대표님 답변·추가 지시]") {
+          const exact = all.filter(
+            (x) =>
+              x.id !== job.id &&
+              Number(x.createdAt || 0) < jCat &&
+              (plainById.get(x.id) === targetTitle || String(x.title || "").trim() === targetTitle)
+          );
+          const sameProj = exact.filter((x) => x.projectId === job.projectId);
+          if (sameProj.length) return sameProj[sameProj.length - 1];
+          if (exact.length) return exact[exact.length - 1];
+          if (targetTitle.length >= 8) {
+            const pref24 = targetTitle.slice(0, 24);
+            const prefM = all.filter((x) => {
+              if (x.id === job.id || Number(x.createdAt || 0) >= jCat) return false;
+              const xp = plainById.get(x.id) || "";
+              return xp.startsWith(pref24) || (xp.length >= 12 && targetTitle.startsWith(xp.slice(0, 24)));
+            });
+            const sameP2 = prefM.filter((x) => x.projectId === job.projectId);
+            if (sameP2.length) return sameP2[sameP2.length - 1];
+            if (prefM.length) return prefM[prefM.length - 1];
+          }
+        }
+      }
+      return null;
+    };
+
+    const parentOf = new Map();
+    const childrenOf = new Map();
+    all.forEach((x) => {
+      const p = findParent(x);
+      if (p && p.id !== x.id) {
+        parentOf.set(x.id, p);
+        if (!childrenOf.has(p.id)) childrenOf.set(p.id, []);
+        childrenOf.get(p.id).push(x);
+      }
+    });
+
+    const ancestors = [targetJob];
+    const seen = new Set([targetJob.id]);
+    let cur = targetJob;
+    while (true) {
+      const p = parentOf.get(cur.id) || findParent(cur);
+      if (!p || seen.has(p.id)) break;
+      seen.add(p.id);
+      ancestors.push(p);
+      cur = p;
+    }
+    ancestors.reverse();
+
+    // Walk forward along latest child chain if viewing an older turn
+    let tail = targetJob;
+    while (true) {
+      const kids = childrenOf.get(tail.id) || [];
+      if (!kids.length) break;
+      const nextKid = kids[kids.length - 1];
+      if (!nextKid || seen.has(nextKid.id)) break;
+      seen.add(nextKid.id);
+      ancestors.push(nextKid);
+      tail = nextKid;
+    }
+
+    const currentIndex = Math.max(0, ancestors.findIndex((x) => x.id === targetJob.id));
+    const rootId = ancestors[0] ? ancestors[0].id : targetJob.id;
+    return { chain: ancestors, currentIndex, rootId };
+  }
+
+  function stFirstCleanSentence(raw, maxLen = 84) {
+    const lines = String(raw || "")
+      .split("\n")
+      .map((l) => l.replace(/^[#>*•\-\d.)\s]+/, "").replace(/\*\*/g, "").replace(/`/g, "").trim())
+      .filter((l) => l && !/^쉬운 비유로 먼저 이해하기$/.test(l) && !/^핵심 요약/.test(l) && !/^\|/.test(l));
+    const picked = lines[0] || "";
+    if (!picked) return "";
+    return picked.length > maxLen ? `${picked.slice(0, maxLen - 1)}…` : picked;
+  }
+
+  function stSummarizeThreadTurn(turnJob) {
+    const ceoFull = stExtractCorePromptClean(turnJob.description, stPlainTitle(turnJob));
+    const ceoShort = stFirstCleanSentence(ceoFull, 74) || stPlainTitle(turnJob);
+    const emp = stEmp(turnJob.employeeId);
+    const actorName = emp ? stShortName(emp) : stName(ST_CHIEF);
+    const cachedDetail = st.threadRunCache && turnJob.runId ? st.threadRunCache.get(turnJob.runId) : null;
+
+    let replyShort = "";
+    let replyTone = "info";
+    let replyFullHtml = "";
+
+    if (turnJob.consultCompleted && turnJob.consultReport) {
+      const parsed = stParseConsultReportAndChoices(turnJob.consultReport);
+      replyShort = stFirstCleanSentence(parsed.markdown, 84) || `${actorName} 보고 완료`;
+      replyTone = "ok";
+      replyFullHtml = `<div class="st-md st-thread-md">${stMarkdownHtml(parsed.markdown, { withJump: false })}</div>`;
+    } else if (turnJob.stuck || turnJob.autoStop) {
+      const fd = stExtractFailureDetail(turnJob, cachedDetail, {});
+      replyShort = `막힘 — ${stFirstCleanSentence(fd.headline, 72)}`;
+      replyTone = "warn";
+      replyFullHtml = `<p class="st-thread-status is-warn">${esc(fd.headline)}</p>${
+        fd.logBody ? `<pre class="st-err-log st-err-log-sm">${esc(fd.logBody)}</pre>` : ""
+      }`;
+    } else if (turnJob.status === "done") {
+      replyTone = "ok";
+      const rcpt1 =
+        cachedDetail && cachedDetail.receipt && cachedDetail.receipt.line1_what
+          ? String(cachedDetail.receipt.line1_what).replace(/^①\s*무엇을 바꿨나:\s*/, "").trim()
+          : "";
+      replyShort = rcpt1 ? stFirstCleanSentence(rcpt1, 84) : `${actorName} 작업 및 검증 완료`;
+      replyFullHtml =
+        cachedDetail && cachedDetail.receipt
+          ? stReceiptHtml(cachedDetail)
+          : `<p class="st-thread-status is-ok">${esc(stLeadText(turnJob, null))}</p>`;
+    } else {
+      replyTone = "info";
+      replyShort = `${turnJob.stageLabel || "진행 중"} (${Math.floor(turnJob.progress || 0)}%)`;
+      replyFullHtml = `<p class="st-thread-status">${esc(stLeadText(turnJob, null))}</p>`;
+    }
+
+    return {
+      ceoFull,
+      ceoShort,
+      actorId: turnJob.employeeId || ST_CHIEF,
+      actorName,
+      timeAgo: stTimeAgo(turnJob.createdAt),
+      replyShort,
+      replyTone,
+      replyFullHtml,
+    };
+  }
+
+  async function stHydrateThreadRuns(chain) {
+    if (!Array.isArray(chain) || !chain.length) return;
+    if (!st.threadRunCache) st.threadRunCache = new Map();
+    const missing = chain.filter((t) => t && t.runId && !st.threadRunCache.has(t.runId));
+    if (!missing.length) return;
+    await Promise.all(
+      missing.map(async (t) => {
+        try {
+          const d = await api(`/api/v1/runs/${stEnc(t.runId)}`);
+          if (d) st.threadRunCache.set(t.runId, d);
+        } catch (_) {}
+      })
+    );
+    const host = document.getElementById("stThreadHost");
+    const curJob = st.openJobId ? st.jobs.find((x) => x.id === st.openJobId) : null;
+    if (host && curJob) {
+      const nextThread = stBuildJobThread(curJob);
+      if (nextThread.chain.length >= 2) {
+        host.innerHTML = stRenderThreadInnerHtml(curJob, nextThread);
+      }
+    }
+  }
+
+  function stRenderThreadInnerHtml(curJob, threadInfo) {
+    const { chain, currentIndex, rootId } = threadInfo;
+    if (!chain || chain.length < 2) return "";
+    if (!st.threadExpandedRoots) st.threadExpandedRoots = new Set();
+    const isExpanded = st.threadExpandedRoots.has(rootId);
+    const digests = chain.map((t, idx) => ({ job: t, idx, sum: stSummarizeThreadTurn(t) }));
+
+    // 컴팩트 요약 행 선택 (4회 이하면 전체, 5회 이상이면 1차 · 중간 경과 요약 · 직전 · 최신)
+    let summaryRowsHtml = "";
+    if (digests.length <= 4) {
+      summaryRowsHtml = digests
+        .map(({ job: tj, idx, sum }) => {
+          const isCur = tj.id === curJob.id;
+          return `<li class="st-th-sum-item${isCur ? " is-current" : ""}">
+            <button type="button" class="st-th-sum-jump" data-st="${isCur ? "toggle-thread-full" : "thread-jump"}" data-root="${esc(rootId)}" data-job="${esc(tj.id)}" title="${isCur ? "현재 보고 있는 회차 (누르면 전체 대화 펼침)" : "이 회차 카드로 바로 이동"}">
+              <span class="st-th-turn-badge">${idx + 1}차${isCur ? " · 현재" : ""}</span>
+              <span class="st-th-sum-q"><b>대표님</b> ${esc(sum.ceoShort)}</span>
+              <span class="st-th-sum-a is-${sum.replyTone}"><b>${esc(sum.actorName)}</b> ${esc(sum.replyShort)}</span>
+            </button>
+          </li>`;
+        })
+        .join("");
+    } else {
+      const first = digests[0];
+      const midSlice = digests.slice(1, digests.length - 2);
+      const prev = digests[digests.length - 2];
+      const last = digests[digests.length - 1];
+      const midTopics = midSlice
+        .map((d) => `${d.idx + 1}차 ${d.sum.ceoShort.slice(0, 22)}${d.sum.ceoShort.length > 22 ? "…" : ""}`)
+        .join(" · ");
+      const renderRow = (d, labelSuffix = "") => {
+        const isCur = d.job.id === curJob.id;
+        return `<li class="st-th-sum-item${isCur ? " is-current" : ""}">
+          <button type="button" class="st-th-sum-jump" data-st="${isCur ? "toggle-thread-full" : "thread-jump"}" data-root="${esc(rootId)}" data-job="${esc(d.job.id)}">
+            <span class="st-th-turn-badge">${d.idx + 1}차${labelSuffix}${isCur ? " · 현재" : ""}</span>
+            <span class="st-th-sum-q"><b>대표님</b> ${esc(d.sum.ceoShort)}</span>
+            <span class="st-th-sum-a is-${d.sum.replyTone}"><b>${esc(d.sum.actorName)}</b> ${esc(d.sum.replyShort)}</span>
+          </button>
+        </li>`;
+      };
+      summaryRowsHtml = [
+        renderRow(first, " 시작"),
+        `<li class="st-th-sum-item is-mid">
+          <button type="button" class="st-th-sum-jump" data-st="toggle-thread-full" data-root="${esc(rootId)}">
+            <span class="st-th-turn-badge">2~${digests.length - 2}차 경과</span>
+            <span class="st-th-sum-mid">${esc(midTopics)} <i>(눌러서 전체 ${digests.length}회 대화 펼치기)</i></span>
+          </button>
+        </li>`,
+        renderRow(prev, ""),
+        renderRow(last, " 최신"),
+      ].join("");
+    }
+
+    const streamHtml = isExpanded
+      ? `<div class="st-th-stream">
+          ${digests
+            .map(({ job: tj, idx, sum }) => {
+              const isCur = tj.id === curJob.id;
+              return `<article class="st-th-turn${isCur ? " is-current" : ""}">
+                <header class="st-th-turn-head">
+                  <span class="st-th-turn-badge">${idx + 1}차 대화${isCur ? " · 현재 열람 중" : ""}</span>
+                  <span class="st-th-turn-time">${esc(sum.timeAgo)}</span>
+                  ${
+                    isCur
+                      ? ""
+                      : `<button type="button" class="st-th-open-card" data-st="thread-jump" data-job="${esc(tj.id)}">이 회차 카드 열기</button>`
+                  }
+                </header>
+                <div class="st-th-msg st-th-msg-ceo">
+                  <div class="st-th-who">대표님 지시</div>
+                  <div class="st-th-bubble">${stRich(sum.ceoFull)}</div>
+                </div>
+                <div class="st-th-msg st-th-msg-ai">
+                  <div class="st-th-who">${stAvatar(sum.actorId, 24, 18, "st-th-av")}<span>${esc(sum.actorName)} 답변 · 결과</span></div>
+                  <div class="st-th-bubble is-${sum.replyTone}">${sum.replyFullHtml}</div>
+                </div>
+              </article>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    return `<section class="st-thread-box${isExpanded ? " is-expanded" : ""}" aria-label="연속 대화 요약 및 전체 기록">
+      <div class="st-thread-head">
+        <div class="st-thread-title">
+          <span class="st-thread-pill">연속 대화 ${chain.length}회 중 ${currentIndex + 1}차</span>
+          <strong>지금까지의 대화 흐름 요약</strong>
+        </div>
+        <button type="button" class="st-thread-toggle" data-st="toggle-thread-full" data-root="${esc(rootId)}" aria-expanded="${isExpanded}">
+          ${isExpanded ? "요약만 보기 ▴" : `처음~끝 대화 전체 펼치기 (${chain.length}건) ▾`}
+        </button>
+      </div>
+      <ul class="st-th-sum-list">${summaryRowsHtml}</ul>
+      ${streamHtml}
+    </section>`;
+  }
+
   function stRenderModal() {
     const m = st.dom.modal;
     if (!m) return;
@@ -7571,8 +7927,14 @@
     const stuckChoices = isStuckCard ? stBuildStuckRecommendationChips(j, null, {}) : [];
     const composerChoices = isConsultCard ? parsedConsult.choices : stuckChoices;
     const composerQuickChips = composerChoices.length ? stRenderConsultChipsHtml(composerChoices, j.id) : "";
+    const threadInfo = stBuildJobThread(j);
+    const hasThread = threadInfo.chain.length >= 2;
+    const threadBoxHtml = hasThread
+      ? `<div id="stThreadHost" data-sec="thread">${stRenderThreadInnerHtml(j, threadInfo)}</div>`
+      : `<div id="stThreadHost" data-sec="thread" hidden></div>`;
     const modalBodyHtml = isConsultCard
       ? `
+        ${threadBoxHtml}
         ${sec(
           1,
           `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
@@ -7586,6 +7948,7 @@
         )}
       `
       : `
+        ${threadBoxHtml}
         ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
         ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
         ${sec(3, "귀환 보고", "핵심 요약", did)}
@@ -7619,8 +7982,9 @@
     const mobileTabBarHtml = isConsultCard
       ? ""
       : `
-      <nav class="st-mobile-modal-tabs" role="tablist" aria-label="보고 구역 전환">
+      <nav class="st-mobile-modal-tabs${hasThread ? " has-thread-tab" : ""}" role="tablist" aria-label="보고 구역 전환">
         <button type="button" role="tab" class="st-mm-tab is-active" data-st="mobile-modal-tab" data-mtab="result" aria-selected="true">결과 · 원인</button>
+        ${hasThread ? `<button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="thread" data-root="${esc(threadInfo.rootId)}" aria-selected="false">대화 (${threadInfo.chain.length})</button>` : ""}
         <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="council" aria-selected="false">원탁 요약</button>
         <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="order" aria-selected="false">작전 명령</button>
       </nav>`;
@@ -7647,6 +8011,9 @@
     if (dockedBox) stAutoSizeDockInput(dockedBox);
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
+    if (hasThread && st.threadExpandedRoots && st.threadExpandedRoots.has(threadInfo.rootId)) {
+      void stHydrateThreadRuns(threadInfo.chain);
+    }
     if (!j.demo && !j.pending) stLoadModalExtra(j);
   }
 
@@ -7668,6 +8035,8 @@
       // 결과: 요약(3줄 영수증)만 먼저 보여 주고, 세부 항목은 "자세히 보기" 안에 넣는다.
       if (detail) {
         detailObj = detail;
+        if (!st.threadRunCache) st.threadRunCache = new Map();
+        if (j.runId) st.threadRunCache.set(j.runId, detail);
         const arts = detail.artifacts || [];
         const art = arts[arts.length - 1] || null;
         const revs = detail.reviews || [];
@@ -8955,6 +9324,17 @@
       const m = st.dom.modal;
       const targetTab = t.dataset.mtab || "result";
       if (m) {
+        if (targetTab === "thread" && t.dataset.root) {
+          if (!st.threadExpandedRoots) st.threadExpandedRoots = new Set();
+          st.threadExpandedRoots.add(t.dataset.root);
+          const curJob = st.openJobId ? st.jobs.find((x) => x.id === st.openJobId) : null;
+          const host = document.getElementById("stThreadHost");
+          if (host && curJob) {
+            const th = stBuildJobThread(curJob);
+            host.innerHTML = stRenderThreadInnerHtml(curJob, th);
+            void stHydrateThreadRuns(th.chain);
+          }
+        }
         const body = m.querySelector(".st-modal-body");
         if (body) {
           body.dataset.mobileTab = targetTab;
@@ -8965,6 +9345,25 @@
           btn.classList.toggle("is-active", on);
           btn.setAttribute("aria-selected", String(on));
         });
+      }
+    } else if (act === "toggle-thread-full") {
+      const rootId = t.dataset.root || "";
+      if (!rootId) return;
+      if (!st.threadExpandedRoots) st.threadExpandedRoots = new Set();
+      const willOpen = !st.threadExpandedRoots.has(rootId);
+      if (willOpen) st.threadExpandedRoots.add(rootId);
+      else st.threadExpandedRoots.delete(rootId);
+      const curJob = st.openJobId ? st.jobs.find((x) => x.id === st.openJobId) : null;
+      const host = document.getElementById("stThreadHost");
+      if (host && curJob) {
+        const th = stBuildJobThread(curJob);
+        host.innerHTML = stRenderThreadInnerHtml(curJob, th);
+        if (willOpen) void stHydrateThreadRuns(th.chain);
+      }
+    } else if (act === "thread-jump") {
+      const jumpId = t.dataset.job || "";
+      if (jumpId && st.jobs.some((x) => x.id === jumpId)) {
+        stOpenJob(jumpId);
       }
     } else if (act === "tab") {
       stShowPanel();
@@ -9180,6 +9579,7 @@
     }
     for (const sm of [
       "[이전 대화 맥락",
+      "[이전 작업 ID:",
       "[원래 지시 내용]",
       "[직전 보고·질문 내용]",
       "[직전 멈춤·회의 질문]",
@@ -9782,6 +10182,7 @@
           // 이전 턴에서 덧붙였던 꼬리 맥락·첨부 헤더는 떼어 내어 러시아 인형 중첩을 막는다.
           const stopMarkers = [
             "[이전 대화 맥락",
+            "[이전 작업 ID:",
             "[원래 지시 내용]",
             "[직전 보고·질문 내용]",
             "[직전 멈춤·회의 질문]",
@@ -9801,7 +10202,7 @@
           const blocks = [];
           const cleanLatest = String(latestText || "").trim();
           if (cleanLatest) blocks.push(`[대표님 답변·추가 지시]\n${cleanLatest}`);
-          const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(job)}」]`];
+          const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(job)}」]\n[이전 작업 ID: ${job.id}]`];
           const prevCore = stExtractCoreRequest(job.description);
           if (prevCore) ctx.push(`- 직전 요청 핵심: ${prevCore.slice(0, 500)}`);
           const prevNote = String(
@@ -9928,7 +10329,7 @@
       const parts = [];
       if (fromJob) {
         if (text) parts.push(`[대표님 답변·추가 지시]\n${text}`);
-        const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(fromJob)}」]`];
+        const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(fromJob)}」]\n[이전 작업 ID: ${fromJob.id}]`];
         const rawPrev = String(fromJob.description || "").trim();
         let prevCore = rawPrev;
         for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
@@ -9938,7 +10339,7 @@
             break;
           }
         }
-        for (const sm of ["[이전 대화 맥락", "[원래 지시 내용]", "[직전 보고·질문 내용]", "[직전 멈춤·회의 질문]", "[첨부 "]) {
+        for (const sm of ["[이전 대화 맥락", "[이전 작업 ID:", "[원래 지시 내용]", "[직전 보고·질문 내용]", "[직전 멈춤·회의 질문]", "[첨부 "]) {
           const pos = prevCore.indexOf(sm);
           if (pos > 0) prevCore = prevCore.slice(0, pos);
         }

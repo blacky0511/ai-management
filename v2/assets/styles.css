@@ -6437,3 +6437,410 @@ dialog.st-modal {
     color: #191306;
   }
 }
+
+/* =====================================================================
+   연속 티키타카 대화 실타래 (지금까지의 대화 요약 + 처음~끝 전체 대화 펼치기)
+   ===================================================================== */
+.st-thread-box {
+  margin-bottom: 0.85rem;
+  border-radius: 11px;
+  border: 1.5px solid rgba(194, 150, 66, 0.48);
+  background: rgba(255, 250, 238, 0.92);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+.st-thread-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.58rem 0.85rem;
+  background: rgba(29, 59, 44, 0.08);
+  border-bottom: 1px solid rgba(194, 150, 66, 0.28);
+}
+.st-thread-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.st-thread-title strong {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.st-thread-pill {
+  display: inline-block;
+  padding: 0.14rem 0.55rem;
+  border-radius: 999px;
+  background: var(--scout-green);
+  color: #f6efe0;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+.st-thread-toggle {
+  padding: 0.28rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid rgba(29, 59, 44, 0.32);
+  background: #fff;
+  color: var(--scout-green);
+  font-family: var(--font-ui);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.st-thread-toggle:hover {
+  background: var(--scout-green);
+  color: #fff;
+}
+
+.st-th-sum-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.45rem 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+.st-th-sum-item {
+  margin: 0;
+}
+.st-th-sum-jump {
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.15fr);
+  align-items: baseline;
+  gap: 0.55rem;
+  padding: 0.36rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: 0.81rem;
+  line-height: 1.42;
+  color: var(--ink);
+  cursor: pointer;
+}
+.st-th-sum-jump:hover {
+  background: rgba(194, 150, 66, 0.12);
+  border-color: rgba(194, 150, 66, 0.32);
+}
+.st-th-sum-item.is-current .st-th-sum-jump {
+  background: rgba(29, 59, 44, 0.09);
+  border-color: rgba(29, 59, 44, 0.28);
+}
+.st-th-sum-item.is-mid .st-th-sum-jump {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.st-th-turn-badge {
+  display: inline-block;
+  padding: 0.1rem 0.48rem;
+  border-radius: 6px;
+  background: rgba(90, 62, 40, 0.12);
+  color: #46311f;
+  font-size: 0.73rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.st-th-sum-item.is-current .st-th-turn-badge,
+.st-th-turn.is-current .st-th-turn-badge {
+  background: var(--brass);
+  color: #1e1506;
+}
+.st-th-sum-q,
+.st-th-sum-a,
+.st-th-sum-mid {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-th-sum-q b,
+.st-th-sum-a b {
+  margin-right: 0.28rem;
+  font-weight: 700;
+}
+.st-th-sum-a {
+  color: var(--ink-muted);
+}
+.st-th-sum-a.is-ok {
+  color: #1d5439;
+}
+.st-th-sum-a.is-warn {
+  color: var(--crimson);
+}
+.st-th-sum-mid {
+  color: var(--ink-muted);
+}
+.st-th-sum-mid i {
+  font-style: normal;
+  color: var(--scout-green);
+  font-weight: 600;
+  margin-left: 0.25rem;
+}
+
+.st-th-stream {
+  border-top: 1px dashed rgba(90, 62, 40, 0.25);
+  padding: 0.7rem 0.85rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  max-height: 58vh;
+  overflow-y: auto;
+  background: rgba(245, 237, 220, 0.55);
+}
+.st-th-turn {
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.st-th-turn:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.st-th-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.st-th-turn-time {
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+}
+.st-th-open-card {
+  margin-left: auto;
+  padding: 0.16rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid rgba(90, 62, 40, 0.26);
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.st-th-open-card:hover {
+  background: var(--scout-green);
+  border-color: var(--scout-green);
+  color: #fff;
+}
+.st-th-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+.st-th-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.st-th-av {
+  display: inline-block;
+  vertical-align: middle;
+}
+.st-th-bubble {
+  padding: 0.58rem 0.78rem;
+  border-radius: 10px;
+  font-size: 0.86rem;
+  line-height: 1.56;
+  background: #fff;
+  border: 1px solid rgba(90, 62, 40, 0.18);
+  color: var(--ink);
+}
+.st-th-msg-ceo .st-th-bubble {
+  background: rgba(29, 59, 44, 0.08);
+  border-color: rgba(29, 59, 44, 0.24);
+}
+.st-th-bubble.is-warn {
+  background: #fff6f4;
+  border-color: rgba(166, 44, 43, 0.32);
+}
+.st-thread-md {
+  font-size: 0.85rem;
+}
+.st-thread-status {
+  margin: 0;
+}
+.st-thread-status.is-warn {
+  color: var(--crimson);
+  font-weight: 600;
+}
+.st-thread-status.is-ok {
+  color: #1d5439;
+  font-weight: 600;
+}
+
+/* 다크모드 연속 대화 박스 */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-box {
+  background: #1a231e;
+  border-color: rgba(224, 186, 108, 0.38);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-head {
+  background: rgba(224, 186, 108, 0.1);
+  border-bottom-color: rgba(224, 186, 108, 0.22);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-title strong {
+  color: #f3dfb0;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-toggle {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(224, 186, 108, 0.35);
+  color: #f3dfb0;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-jump {
+  color: #efe7d5;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-item.is-current .st-th-sum-jump {
+  background: rgba(224, 186, 108, 0.14);
+  border-color: rgba(224, 186, 108, 0.35);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-turn-badge {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e6dcc7;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-a,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-mid,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-turn-time,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-who {
+  color: #b7c2ba;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-a.is-ok,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-status.is-ok,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-mid i {
+  color: #8be0b0;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-sum-a.is-warn,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-status.is-warn {
+  color: #ff9f9d;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-stream {
+  background: rgba(14, 19, 16, 0.65);
+  border-top-color: rgba(224, 186, 108, 0.22);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-turn {
+  border-bottom-color: rgba(255, 255, 255, 0.09);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-bubble {
+  background: #222d27;
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #f4efe3;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-msg-ceo .st-th-bubble {
+  background: rgba(45, 106, 79, 0.26);
+  border-color: rgba(139, 224, 176, 0.3);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-bubble.is-warn {
+  background: rgba(166, 44, 43, 0.2);
+  border-color: rgba(240, 128, 126, 0.4);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-open-card {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(224, 186, 108, 0.3);
+  color: #f3dfb0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-box {
+    background: #1a231e;
+    border-color: rgba(224, 186, 108, 0.38);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-head {
+    background: rgba(224, 186, 108, 0.1);
+    border-bottom-color: rgba(224, 186, 108, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-title strong {
+    color: #f3dfb0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-toggle {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(224, 186, 108, 0.35);
+    color: #f3dfb0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-jump {
+    color: #efe7d5;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-item.is-current .st-th-sum-jump {
+    background: rgba(224, 186, 108, 0.14);
+    border-color: rgba(224, 186, 108, 0.35);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-turn-badge {
+    background: rgba(255, 255, 255, 0.1);
+    color: #e6dcc7;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-a,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-mid,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-turn-time,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-who {
+    color: #b7c2ba;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-a.is-ok,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-status.is-ok,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-mid i {
+    color: #8be0b0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-sum-a.is-warn,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-status.is-warn {
+    color: #ff9f9d;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-stream {
+    background: rgba(14, 19, 16, 0.65);
+    border-top-color: rgba(224, 186, 108, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-turn {
+    border-bottom-color: rgba(255, 255, 255, 0.09);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-bubble {
+    background: #222d27;
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #f4efe3;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-msg-ceo .st-th-bubble {
+    background: rgba(45, 106, 79, 0.26);
+    border-color: rgba(139, 224, 176, 0.3);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-bubble.is-warn {
+    background: rgba(166, 44, 43, 0.2);
+    border-color: rgba(240, 128, 126, 0.4);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-open-card {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(224, 186, 108, 0.3);
+    color: #f3dfb0;
+  }
+}
+
+/* 폴드 접힘 화면(<=600px) 연속 대화 최적화 */
+@media (max-width: 600px) {
+  .st-mobile-modal-tabs.has-thread-tab {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .st-mobile-modal-tabs.has-thread-tab .st-mm-tab {
+    font-size: 0.76rem;
+    padding: 7px 3px;
+  }
+  .st-modal-body[data-mobile-tab="council"] > #stThreadHost,
+  .st-modal-body[data-mobile-tab="order"] > #stThreadHost {
+    display: none;
+  }
+  .st-modal-body[data-mobile-tab="thread"] > section.st-box {
+    display: none;
+  }
+  .st-modal-body[data-mobile-tab="thread"] .st-th-stream {
+    max-height: none;
+  }
+  .st-th-sum-jump {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .st-th-sum-a {
+    grid-column: 1 / -1;
+    padding-left: 2px;
+  }
+}
