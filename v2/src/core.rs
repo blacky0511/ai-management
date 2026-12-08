@@ -345,6 +345,8 @@ pub struct TaskRecord {
     pub description: String,
     pub state: String,
     pub policy_state: String,
+    pub parent_task_id: Option<String>,
+    pub task_kind: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -775,6 +777,8 @@ impl Ledger {
                 description TEXT NOT NULL,
                 state TEXT NOT NULL,
                 policy_state TEXT NOT NULL,
+                parent_task_id TEXT REFERENCES tasks(id),
+                task_kind TEXT NOT NULL DEFAULT 'standard',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1575,6 +1579,31 @@ impl Ledger {
         self.ensure_independent_review_reply_columns()?;
         self.ensure_project_archive_column()?;
         self.ensure_employee_archive_column()?;
+        self.ensure_task_hierarchy_columns()?;
+        Ok(())
+    }
+
+    fn ensure_task_hierarchy_columns(&self) -> CoreResult<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(tasks)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !existing.iter().any(|c| c == "parent_task_id") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id)",
+                [],
+            )?;
+        }
+        if !existing.iter().any(|c| c == "task_kind") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'standard'",
+                [],
+            )?;
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, created_at)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1893,7 +1922,42 @@ impl Ledger {
     }
 
     pub fn create_task(&mut self, input: TaskInput) -> CoreResult<TaskRecord> {
+        self.create_task_with_hierarchy(input, None, "standard")
+    }
+
+    pub fn create_master_task(&mut self, input: TaskInput) -> CoreResult<TaskRecord> {
+        let task = self.create_task_with_hierarchy(input, None, "master")?;
+        if task.state == "received" {
+            self.set_task_state(&task.id, "active")?;
+            return self
+                .get_task(&task.id)?
+                .ok_or_else(|| CoreError::NotFound(format!("master task {}", task.id)));
+        }
+        Ok(task)
+    }
+
+    pub fn create_task_with_hierarchy(
+        &mut self,
+        input: TaskInput,
+        parent_task_id: Option<&str>,
+        task_kind: &str,
+    ) -> CoreResult<TaskRecord> {
         validate_policy_state(&input.policy_state)?;
+        let clean_parent = parent_task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref pid) = clean_parent {
+            if self.get_task(pid)?.is_none() {
+                return Err(CoreError::NotFound(format!("parent task {pid}")));
+            }
+        }
+        let clean_kind = match task_kind.trim().to_ascii_lowercase().as_str() {
+            "master" => "master",
+            "child" => "child",
+            _ if clean_parent.is_some() => "child",
+            _ => "standard",
+        };
         let goal_version_id = match input.goal_version_id.clone() {
             Some(value) => value,
             None => self.get_active_goal(&input.project_id)?.id,
@@ -1901,8 +1965,12 @@ impl Ledger {
         let explicit_request_hash = input.request_hash.is_some();
         let mut request_hash = input.request_hash.clone().unwrap_or_else(|| {
             hash_text(&format!(
-                "{}|{}|{}",
-                input.origin, input.title, input.description
+                "{}|{}|{}|{}|{}",
+                input.origin,
+                clean_parent.as_deref().unwrap_or(""),
+                clean_kind,
+                input.title,
+                input.description
             ))
         });
         if let Some(existing) = self.get_task_by_request_hash(&request_hash)? {
@@ -1920,7 +1988,7 @@ impl Ledger {
         let timestamp = now();
         let tx = self.immediate_transaction()?;
         tx.execute(
-            "INSERT INTO tasks (id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)",
+            "INSERT INTO tasks (id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, ?)",
             params![
                 id,
                 input.project_id,
@@ -1930,6 +1998,8 @@ impl Ledger {
                 input.title,
                 input.description,
                 input.policy_state,
+                clean_parent,
+                clean_kind,
                 timestamp,
                 timestamp
             ],
@@ -1942,11 +2012,82 @@ impl Ledger {
             None,
             "task_created",
             "gateway",
-            json!({ "request_hash": request_hash }),
+            json!({
+                "request_hash": request_hash,
+                "parent_task_id": clean_parent,
+                "task_kind": clean_kind
+            }),
         )?;
         tx.commit()?;
         self.get_task(&id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {id} after creation")))
+    }
+
+    pub fn set_task_state(&mut self, task_id: &str, state: &str) -> CoreResult<()> {
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?",
+            params![state, timestamp, task_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_child_tasks(&self, parent_task_id: &str) -> CoreResult<Vec<TaskRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE parent_task_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([parent_task_id], task_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn latest_autopilot_event_for_task(
+        &self,
+        task_id: &str,
+    ) -> CoreResult<Option<(String, String, Value)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT event_id, event_type, payload_json FROM events
+                 WHERE task_id = ? AND event_type LIKE 'autopilot_%'
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(eid, etype, payload)| {
+            let detail = serde_json::from_str::<Value>(&payload)
+                .ok()
+                .and_then(|v| v.get("detail").cloned())
+                .unwrap_or(Value::Null);
+            (eid, etype, detail)
+        }))
+    }
+
+    pub fn list_master_tasks_pending_aggregation(&self) -> CoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM tasks WHERE task_kind = 'master' ORDER BY created_at, id")?;
+        let master_ids: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pending = Vec::new();
+        for mid in master_ids {
+            match self.latest_autopilot_event_for_task(&mid)? {
+                Some((_, etype, _))
+                    if etype == "autopilot_finished" || etype == "autopilot_stopped" => {}
+                _ => pending.push(mid),
+            }
+        }
+        Ok(pending)
     }
 
     pub fn run_council(
@@ -4193,7 +4334,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE id = ?",
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE id = ?",
                 [id],
                 task_from_row,
             )
@@ -4591,7 +4732,7 @@ impl Ledger {
 
     pub fn list_tasks_for_project(&self, project_id: &str) -> CoreResult<Vec<TaskRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE project_id = ? ORDER BY created_at, id",
+            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE project_id = ? ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([project_id], task_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -4828,7 +4969,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, created_at, updated_at FROM tasks WHERE request_hash = ?",
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE request_hash = ?",
                 [request_hash],
                 task_from_row,
             )
@@ -4995,8 +5136,12 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         description: row.get(6)?,
         state: row.get(7)?,
         policy_state: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        parent_task_id: row.get(9)?,
+        task_kind: row
+            .get::<_, Option<String>>(10)?
+            .unwrap_or_else(|| "standard".to_string()),
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 

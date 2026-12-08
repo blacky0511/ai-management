@@ -6859,3 +6859,367 @@ dialog.st-modal {
     font-size: 0.78rem;
   }
 }
+
+/* ---------- 엘빈 마스터 묶음 주문 · 취합 보고 탭 UI ---------- */
+@property --st-mt-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --st-mt-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.st-master-host {
+  display: flex;
+  flex-direction: column;
+}
+
+.st-master-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 0.25rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 2rem;
+  scrollbar-width: none;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.24);
+  margin-bottom: 0.85rem;
+}
+
+.st-master-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+@supports (animation-timeline: scroll(self inline)) {
+  .st-master-tabs {
+    --st-mt-fade-size: 2.5rem;
+    mask:
+      linear-gradient(black, black) no-clip subtract,
+      linear-gradient(to right, black, transparent) 0 0 / var(--st-mt-fade-start) 100% no-repeat no-clip,
+      linear-gradient(to right, transparent, black) 100% 0 / var(--st-mt-fade-end) 100% no-repeat no-clip;
+    animation: st-mt-reveal-start linear both, st-mt-hide-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--st-mt-fade-size), calc(100% - var(--st-mt-fade-size)) 100%;
+  }
+}
+
+@supports not (animation-timeline: scroll(self inline)) {
+  .st-master-tabs {
+    --st-mt-fade-size: 2.5rem;
+    mask:
+      linear-gradient(black, black) no-clip subtract,
+      linear-gradient(to right, black, transparent) 0 0 / var(--st-mt-fade-start) 100% no-repeat no-clip,
+      linear-gradient(to right, transparent, black) 100% 0 / var(--st-mt-fade-end) 100% no-repeat no-clip;
+    transition: --st-mt-fade-start 0.2s, --st-mt-fade-end 0.2s;
+  }
+  .st-master-tabs.more-start {
+    --st-mt-fade-start: var(--st-mt-fade-size);
+  }
+  .st-master-tabs.more-end {
+    --st-mt-fade-end: var(--st-mt-fade-size);
+  }
+}
+
+@keyframes st-mt-reveal-start {
+  to {
+    --st-mt-fade-start: var(--st-mt-fade-size);
+  }
+}
+
+@keyframes st-mt-hide-end {
+  from {
+    --st-mt-fade-end: var(--st-mt-fade-size);
+  }
+}
+
+.st-master-tab {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.56rem 0.82rem;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  scroll-snap-align: start;
+}
+
+.st-master-tab:hover {
+  color: var(--scout-green);
+}
+
+.st-master-tab[aria-selected="true"] {
+  color: var(--scout-green);
+}
+
+.st-master-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--brass);
+}
+
+.st-master-tab .st-mt-ic {
+  font-size: 0.82rem;
+  line-height: 1;
+}
+
+.st-master-tab.is-stuck .st-mt-ic {
+  color: #b52b27;
+}
+
+.st-master-tab.is-done .st-mt-ic {
+  color: #1f6b43;
+}
+
+.st-master-tab.is-need .st-mt-ic {
+  color: #9e6500;
+}
+
+.st-master-panels {
+  display: grid;
+}
+
+.st-master-panel {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.st-master-panel-in {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.st-master-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.58rem 0.82rem;
+  background: rgba(194, 150, 66, 0.12);
+  border-radius: 9px;
+}
+
+.st-master-stat {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--scout-green);
+  font-variant-numeric: tabular-nums;
+}
+
+.st-master-action-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.st-master-strip {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid rgba(90, 62, 40, 0.16);
+}
+
+.st-master-strip > li {
+  border-bottom: 1px solid rgba(90, 62, 40, 0.14);
+}
+
+.st-master-strip-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(7.5rem, 11rem) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.48rem 0.55rem;
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.st-master-strip-btn:hover {
+  background: rgba(194, 150, 66, 0.11);
+}
+
+.st-ms-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.st-ms-who b {
+  font-size: 0.85rem;
+  color: var(--scout-green);
+}
+
+.st-ms-who small {
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-ms-brief {
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-master-child-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.18);
+}
+
+.st-master-child-who {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.st-master-child-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.94rem;
+}
+
+.st-master-child-sub {
+  font-size: 0.83rem;
+  color: var(--ink-muted);
+  margin-top: 0.12rem;
+}
+
+.st-master-child-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.st-master-waiting {
+  padding: 0.9rem 1rem;
+  background: rgba(194, 150, 66, 0.1);
+  border-radius: 10px;
+}
+
+.st-master-waiting p {
+  margin: 0;
+}
+
+.st-master-waiting p + p {
+  margin-top: 0.35rem;
+}
+
+.st-master-retry-opt {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.25rem 0 0.4rem;
+  padding: 0.36rem 0.62rem;
+  font-size: 0.82rem;
+  color: #7d1d1d;
+  background: rgba(200, 55, 45, 0.1);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.st-master-retry-opt input {
+  accent-color: var(--crimson);
+}
+
+.st-master-retry-opt small {
+  color: var(--ink-muted);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-tabs {
+    border-bottom-color: rgba(224, 186, 108, 0.24);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-tab {
+    color: #b7c2ba;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-tab:hover,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-tab[aria-selected="true"] {
+    color: #f3dfb0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-tab[aria-selected="true"]::after {
+    border-block-end-color: #d9b25f;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-action-bar,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-waiting {
+    background: rgba(224, 186, 108, 0.12);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-stat,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-ms-who b {
+    color: #f3dfb0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-strip,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-strip > li,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-child-head {
+    border-color: rgba(224, 186, 108, 0.2);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-strip-btn:hover {
+    background: rgba(224, 186, 108, 0.1);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-master-retry-opt {
+    color: #ffb0ae;
+    background: rgba(200, 55, 45, 0.2);
+  }
+}
+
+@media (max-width: 600px) {
+  .st-modal-head.st-modal-head-emp {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .st-modal-head.st-modal-head-emp > .st-modal-title {
+    order: 1;
+    flex: 1 1 calc(100% - 46px);
+    min-width: 0;
+  }
+  .st-modal-head.st-modal-head-emp > .st-modal-x {
+    order: 2;
+    margin-left: auto;
+  }
+  .st-modal-head.st-modal-head-emp > .st-ai-pop {
+    order: 3;
+    flex: 0 0 auto;
+  }
+  .st-master-tab {
+    padding: 0.48rem 0.64rem;
+    font-size: 0.8rem;
+  }
+  .st-master-strip-btn {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0.45rem;
+  }
+  .st-ms-brief {
+    display: none;
+  }
+}

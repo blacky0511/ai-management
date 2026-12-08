@@ -1247,14 +1247,45 @@ impl Ledger {
             }
 
             if let Some(multi) = multi_intent {
+                let valid_items: Vec<(usize, &ProjectRecord)> = multi
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let proj = projects.iter().find(|p| {
+                            p.id.eq_ignore_ascii_case(item.project_id.trim())
+                                || p.name.eq_ignore_ascii_case(item.project_id.trim())
+                        })?;
+                        Some((idx, proj))
+                    })
+                    .collect();
+                let master_record = if valid_items.len() >= 2 {
+                    let master_proj_id = default_consult_project(&projects)
+                        .map(|p| p.id)
+                        .unwrap_or_else(|| valid_items[0].1.id.clone());
+                    let master_title = derive_master_order_title(user_text, valid_items.len());
+                    self.create_master_task(TaskInput {
+                        project_id: master_proj_id,
+                        goal_version_id: None,
+                        origin: if dispatch_via_http {
+                            "telegram".to_string()
+                        } else {
+                            "pwa".to_string()
+                        },
+                        request_hash: None,
+                        title: master_title,
+                        description: user_text.trim().to_string(),
+                        policy_state: "auto_allowed".to_string(),
+                    })
+                    .ok()
+                } else {
+                    None
+                };
+                let master_id_ref = master_record.as_ref().map(|m| m.id.as_str());
                 let mut dispatched_lines: Vec<String> = Vec::new();
-                for item in multi.tasks {
-                    let Some(proj) = projects.iter().find(|p| {
-                        p.id.eq_ignore_ascii_case(item.project_id.trim())
-                            || p.name.eq_ignore_ascii_case(item.project_id.trim())
-                    }) else {
-                        continue;
-                    };
+                let mut child_ids: Vec<String> = Vec::new();
+                for (idx, proj) in valid_items {
+                    let item = &multi.tasks[idx];
                     let title = if item.title.trim().is_empty() {
                         user_text
                             .lines()
@@ -1298,19 +1329,31 @@ impl Ledger {
                             &description,
                             assign_emp.as_deref(),
                             false,
+                            master_id_ref,
                         )
                         .map(|id| (id, "queued"))
                     } else {
-                        self.create_task(TaskInput {
-                            project_id: proj.id.clone(),
-                            goal_version_id: None,
-                            origin: "pwa".to_string(),
-                            request_hash: None,
-                            title: title.clone(),
-                            description: description.clone(),
-                            policy_state: "auto_allowed".to_string(),
-                        })
+                        self.create_task_with_hierarchy(
+                            TaskInput {
+                                project_id: proj.id.clone(),
+                                goal_version_id: None,
+                                origin: "pwa".to_string(),
+                                request_hash: None,
+                                title: title.clone(),
+                                description: description.clone(),
+                                policy_state: "auto_allowed".to_string(),
+                            },
+                            master_id_ref,
+                            if master_id_ref.is_some() {
+                                "child"
+                            } else {
+                                "standard"
+                            },
+                        )
                         .and_then(|task| {
+                            if master_id_ref.is_some() {
+                                let _ = self.set_task_acked(&task.id, true);
+                            }
                             let queued = autopilot::enqueue(
                                 self,
                                 autopilot::AutopilotJob {
@@ -1329,7 +1372,8 @@ impl Ledger {
                             let short_id: String = task_id.chars().take(8).collect();
                             dispatched_lines
                                 .push(format!("- [{}] {} (ID: {})", proj.name, title, short_id));
-                            if launched_task.is_none() {
+                            child_ids.push(task_id.clone());
+                            if launched_task.is_none() && master_record.is_none() {
                                 launched_project_id = Some(proj.id.clone());
                                 launched_task = Some(ElvinLaunchedTask {
                                     id: task_id,
@@ -1345,14 +1389,43 @@ impl Ledger {
                         }
                     }
                 }
+                if let Some(ref master) = master_record {
+                    if !child_ids.is_empty() {
+                        let _ = autopilot::record(
+                            self,
+                            &master.id,
+                            &master.project_id,
+                            None,
+                            autopilot::EVENT_MASTER_DISPATCHED,
+                            json!({
+                                "employee_id": "elvin",
+                                "master": true,
+                                "child_task_ids": child_ids,
+                                "child_count": child_ids.len(),
+                            }),
+                        );
+                        launched_project_id = Some(master.project_id.clone());
+                        launched_task = Some(ElvinLaunchedTask {
+                            id: master.id.clone(),
+                            project_id: master.project_id.clone(),
+                            project_name: projects
+                                .iter()
+                                .find(|p| p.id == master.project_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "엘빈 총괄".to_string()),
+                            title: master.title.clone(),
+                            autopilot: "queued".to_string(),
+                        });
+                    }
+                }
                 if !dispatched_lines.is_empty() {
                     if visible_reply.is_empty() {
                         visible_reply =
-                            "알겠습니다, 대표님! 프로젝트별 담당 직원에게 나눠 맡겼습니다."
+                            "알겠습니다, 대표님! 프로젝트별 담당 직원에게 나눠 맡겼고, 완료되면 엘빈이 한 장으로 취합해 보고드리겠습니다."
                                 .to_string();
                     }
                     visible_reply.push_str(&format!(
-                        "\n\n🚀 [프로젝트별 자동 분배 완료 ({}건)]\n{}",
+                        "\n\n🚀 [엘빈 묶음 분배 완료 ({}건 · 완료 시 1장 취합 보고)]\n{}",
                         dispatched_lines.len(),
                         dispatched_lines.join("\n")
                     ));
@@ -1665,6 +1738,7 @@ impl Ledger {
         if projects.is_empty() && archived_projects.is_empty() {
             return Ok(ElvinAutoDispatchResult {
                 status: "clarify".to_string(),
+                master_task_id: None,
                 tasks: Vec::new(),
                 summary_ko: "등록된 프로젝트가 없습니다.".to_string(),
                 question_ko: Some(
@@ -1693,6 +1767,7 @@ impl Ledger {
             );
             return Ok(ElvinAutoDispatchResult {
                 status: "clarify".to_string(),
+                master_task_id: None,
                 tasks: Vec::new(),
                 summary_ko: msg.clone(),
                 question_ko: Some(msg),
@@ -1704,6 +1779,7 @@ impl Ledger {
         if projects.is_empty() {
             return Ok(ElvinAutoDispatchResult {
                 status: "clarify".to_string(),
+                master_task_id: None,
                 tasks: Vec::new(),
                 summary_ko: "활성 프로젝트가 없습니다.".to_string(),
                 question_ko: Some(
@@ -1884,6 +1960,7 @@ impl Ledger {
                 );
                 return Ok(ElvinAutoDispatchResult {
                     status: "clarify".to_string(),
+                    master_task_id: None,
                     tasks: Vec::new(),
                     summary_ko: msg.clone(),
                     question_ko: Some(msg),
@@ -1982,6 +2059,7 @@ impl Ledger {
                 .unwrap_or(default_q);
             return Ok(ElvinAutoDispatchResult {
                 status: "clarify".to_string(),
+                master_task_id: None,
                 tasks: Vec::new(),
                 summary_ko: question.clone(),
                 question_ko: Some(question),
@@ -2009,6 +2087,7 @@ impl Ledger {
                 .collect();
             return Ok(ElvinAutoDispatchResult {
                 status: "dry_run".to_string(),
+                master_task_id: None,
                 summary_ko: format!(
                     "{}개 프로젝트로 자동 분류 예정: {}",
                     items.len(),
@@ -2035,6 +2114,7 @@ impl Ledger {
             if self.is_elvin_dispatch_cancelled(key)? {
                 return Ok(ElvinAutoDispatchResult {
                     status: "cancelled".to_string(),
+                    master_task_id: None,
                     tasks: Vec::new(),
                     summary_ko: "대표님이 접수 중 작업을 취소했습니다.".to_string(),
                     question_ko: None,
@@ -2043,6 +2123,42 @@ impl Ledger {
                 });
             }
         }
+
+        let create_master = planned_items.len() >= 2 && clean_assign.is_none();
+        let master_task = if create_master {
+            let master_project_id = default_consult_project(&projects)
+                .map(|p| p.id)
+                .unwrap_or_else(|| planned_items[0].project_id.clone());
+            let master_title = derive_master_order_title(cleaned, planned_items.len());
+            let mut master_desc = cleaned.to_string();
+            if let Some(att) = att_block {
+                if !master_desc.contains("[첨부 ") {
+                    if !master_desc.is_empty() {
+                        master_desc.push_str("\n\n");
+                    }
+                    master_desc.push_str(att);
+                }
+            }
+            let master_req_hash =
+                idempotency_key.map(|k| hash_text(&format!("elvin-auto-dispatch-master|{k}")));
+            Some(self.create_master_task(TaskInput {
+                project_id: master_project_id,
+                goal_version_id: None,
+                origin: clean_origin.to_string(),
+                request_hash: master_req_hash,
+                title: master_title,
+                description: master_desc,
+                policy_state: "auto_allowed".to_string(),
+            })?)
+        } else {
+            None
+        };
+        let parent_id_ref = master_task.as_ref().map(|m| m.id.as_str());
+        let child_kind = if parent_id_ref.is_some() {
+            "child"
+        } else {
+            "standard"
+        };
 
         let mut created: Vec<ElvinAutoDispatchTaskItem> = Vec::new();
         for (item_idx, item) in planned_items.into_iter().enumerate() {
@@ -2113,18 +2229,25 @@ impl Ledger {
                             "정기 루틴 「{}」을 등록했습니다. ({} {} · 담당: {})\n상단 [루틴] 탭에서 언제든 수정하거나 지금 실행해 볼 수 있습니다.",
                             saved_rt.title, saved_rt.schedule_days, saved_rt.schedule_time, saved_rt.employee_id
                         );
-                        let task = self.create_task(TaskInput {
-                            project_id: item.project_id.clone(),
-                            goal_version_id: None,
-                            origin: clean_origin.to_string(),
-                            request_hash: task_request_hash.clone(),
-                            title: format!("루틴 등록: {}", saved_rt.title)
-                                .chars()
-                                .take(80)
-                                .collect(),
-                            description: full_desc.clone(),
-                            policy_state: "auto_allowed".to_string(),
-                        })?;
+                        let task = self.create_task_with_hierarchy(
+                            TaskInput {
+                                project_id: item.project_id.clone(),
+                                goal_version_id: None,
+                                origin: clean_origin.to_string(),
+                                request_hash: task_request_hash.clone(),
+                                title: format!("루틴 등록: {}", saved_rt.title)
+                                    .chars()
+                                    .take(80)
+                                    .collect(),
+                                description: full_desc.clone(),
+                                policy_state: "auto_allowed".to_string(),
+                            },
+                            parent_id_ref,
+                            child_kind,
+                        )?;
+                        if parent_id_ref.is_some() {
+                            let _ = self.set_task_acked(&task.id, true);
+                        }
                         let _ = self.complete_consult_task(&task.id, &report_ko)?;
                         let _ = autopilot::record(
                             self,
@@ -2194,18 +2317,25 @@ impl Ledger {
                             })
                     };
                     if let Some(report_ko) = saved_msg {
-                        let task = self.create_task(TaskInput {
-                            project_id: item.project_id.clone(),
-                            goal_version_id: None,
-                            origin: clean_origin.to_string(),
-                            request_hash: task_request_hash.clone(),
-                            title: format!("기억 저장: {}", item.title)
-                                .chars()
-                                .take(80)
-                                .collect(),
-                            description: full_desc.clone(),
-                            policy_state: "auto_allowed".to_string(),
-                        })?;
+                        let task = self.create_task_with_hierarchy(
+                            TaskInput {
+                                project_id: item.project_id.clone(),
+                                goal_version_id: None,
+                                origin: clean_origin.to_string(),
+                                request_hash: task_request_hash.clone(),
+                                title: format!("기억 저장: {}", item.title)
+                                    .chars()
+                                    .take(80)
+                                    .collect(),
+                                description: full_desc.clone(),
+                                policy_state: "auto_allowed".to_string(),
+                            },
+                            parent_id_ref,
+                            child_kind,
+                        )?;
+                        if parent_id_ref.is_some() {
+                            let _ = self.set_task_acked(&task.id, true);
+                        }
                         let _ = self.complete_consult_task(&task.id, &report_ko)?;
                         let _ = autopilot::record(
                             self,
@@ -2253,15 +2383,22 @@ impl Ledger {
                 full_desc.clone()
             };
 
-            let task = self.create_task(TaskInput {
-                project_id: item.project_id.clone(),
-                goal_version_id: None,
-                origin: clean_origin.to_string(),
-                request_hash: task_request_hash,
-                title: item.title.clone(),
-                description: final_desc.clone(),
-                policy_state: "auto_allowed".to_string(),
-            })?;
+            let task = self.create_task_with_hierarchy(
+                TaskInput {
+                    project_id: item.project_id.clone(),
+                    goal_version_id: None,
+                    origin: clean_origin.to_string(),
+                    request_hash: task_request_hash,
+                    title: item.title.clone(),
+                    description: final_desc.clone(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                parent_id_ref,
+                child_kind,
+            )?;
+            if parent_id_ref.is_some() {
+                let _ = self.set_task_acked(&task.id, true);
+            }
             let queued = run_autopilot
                 && autopilot::enqueue(
                     self,
@@ -2295,6 +2432,29 @@ impl Ledger {
             });
         }
 
+        let master_task_id = if let Some(ref master) = master_task {
+            let child_ids: Vec<&str> = created.iter().map(|t| t.id.as_str()).collect();
+            let _ = autopilot::record(
+                self,
+                &master.id,
+                &master.project_id,
+                None,
+                autopilot::EVENT_MASTER_DISPATCHED,
+                json!({
+                    "employee_id": "elvin",
+                    "master": true,
+                    "child_task_ids": child_ids,
+                    "child_count": created.len(),
+                }),
+            );
+            if created.iter().all(|t| t.autopilot == "done") {
+                let _ = autopilot::maybe_aggregate_master_task(self, &master.id, false);
+            }
+            Some(master.id.clone())
+        } else {
+            None
+        };
+
         let labels: Vec<String> = created
             .iter()
             .map(|t| {
@@ -2305,10 +2465,19 @@ impl Ledger {
                 }
             })
             .collect();
-        let summary_ko = format!("{}건 접수 완료: {}", created.len(), labels.join(" · "));
+        let summary_ko = if master_task_id.is_some() {
+            format!(
+                "엘빈이 {}명에게 분담 접수했습니다 (완료 시 엘빈이 1장으로 취합 보고): {}",
+                created.len(),
+                labels.join(" · ")
+            )
+        } else {
+            format!("{}건 접수 완료: {}", created.len(), labels.join(" · "))
+        };
 
         Ok(ElvinAutoDispatchResult {
             status: "dispatched".to_string(),
+            master_task_id,
             tasks: created,
             summary_ko,
             question_ko: None,
@@ -2525,7 +2694,7 @@ impl Ledger {
         let mut statement = self.conn().prepare(
             "SELECT o.id FROM telegram_outbox o
              INNER JOIN telegram_messages m ON m.id = o.inbound_message_id
-             WHERE o.status = 'pending_approval' AND m.command_name = 'run_receipt'
+             WHERE o.status = 'pending_approval' AND m.command_name IN ('run_receipt', 'master_report')
              ORDER BY o.created_at ASC, o.id ASC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
@@ -2736,6 +2905,122 @@ impl Ledger {
                     "chat_id": chat_id,
                     "stage": stage,
                     "outbox_id": outbox_id,
+                    "policy_state": "approval_pending"
+                }),
+            )?;
+            tx.commit()?;
+            if let Some(rec) = self.get_telegram_outbox(&outbox_id)? {
+                created.push(rec);
+            }
+        }
+        Ok(created)
+    }
+
+    /// Enqueues ONE consolidated Telegram report (and syncs to shared Elvin chat) when Elvin
+    /// finishes aggregating all child tasks of a Master Order. Deduplicated per `(chat_id, master_task_id, fingerprint)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_master_report_notifications(
+        &mut self,
+        master_task_id: &str,
+        report_ko: &str,
+        succeeded_count: usize,
+        failed_count: usize,
+        total_count: usize,
+        fingerprint: &str,
+        chat_ids: &[String],
+    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
+        let Some(master) = self.get_task(master_task_id)? else {
+            return Ok(Vec::new());
+        };
+        let status_tag = if failed_count > 0 {
+            format!("{succeeded_count}건 성공 · {failed_count}건 오류")
+        } else {
+            format!("{succeeded_count}/{total_count}건 완료")
+        };
+        let header = format!("[엘빈 취합 보고 · {status_tag}] {}", master.title);
+        let stripped_report = report_ko
+            .split("[[V2_NEXT_CHOICES:")
+            .next()
+            .unwrap_or(report_ko)
+            .trim();
+        let body = format!("{header}\n\n{stripped_report}");
+        let safe_body = redact_multiline_reply(&body, 3800);
+        let body_hash = hash_text(&safe_body);
+        let short_fp: String = fingerprint.chars().take(12).collect();
+        let origin_message_id = format!("master-report:{master_task_id}:{short_fp}");
+
+        let mut created = Vec::new();
+        for raw_chat in chat_ids {
+            let chat_id = raw_chat.trim();
+            if chat_id.is_empty() {
+                continue;
+            }
+            let request_hash = hash_text(&format!(
+                "telegram-master-report|{chat_id}|{master_task_id}|{short_fp}"
+            ));
+            if self
+                .find_telegram_message(chat_id, &origin_message_id, &request_hash)?
+                .is_some()
+            {
+                continue;
+            }
+            let msg_id = new_id();
+            let outbox_id = new_id();
+            let timestamp = now();
+            let summary = redact_diagnostic_text(&header).unwrap_or_else(|| "master_report".into());
+            let tx = self.immediate_transaction()?;
+            tx.execute(
+                "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, NULL, 'elvin', ?, 'master_report', ?, ?, ?, ?, 'processed', ?)",
+                params![
+                    msg_id,
+                    chat_id,
+                    origin_message_id,
+                    master.project_id,
+                    body_hash,
+                    summary,
+                    request_hash,
+                    master.id,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+                params![
+                    outbox_id,
+                    msg_id,
+                    chat_id,
+                    master.project_id,
+                    safe_body,
+                    body_hash,
+                    timestamp,
+                    timestamp
+                ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
+                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, ?4, ?5)",
+                params![
+                    format!("tg-master:{outbox_id}"),
+                    safe_body,
+                    master.project_id,
+                    master.id,
+                    timestamp
+                ],
+            )?;
+            append_event(
+                &tx,
+                "telegram_outbox",
+                &outbox_id,
+                Some(&master.id),
+                None,
+                "telegram_master_report_enqueued",
+                "elvin",
+                json!({
+                    "chat_id": chat_id,
+                    "outbox_id": outbox_id,
+                    "succeeded_count": succeeded_count,
+                    "failed_count": failed_count,
+                    "total_count": total_count,
                     "policy_state": "approval_pending"
                 }),
             )?;
@@ -4962,6 +5247,8 @@ pub struct ElvinAutoDispatchTaskItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElvinAutoDispatchResult {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_task_id: Option<String>,
     pub tasks: Vec<ElvinAutoDispatchTaskItem>,
     pub summary_ko: String,
     pub question_ko: Option<String>,
@@ -5353,12 +5640,35 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
     }
 }
 
+fn derive_master_order_title(raw: &str, count: usize) -> String {
+    let mut candidate = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("[대표님 답변·추가 지시]")
+            || t.starts_with("[대표님 원문]")
+            || t.starts_with("[이전 대화 맥락")
+            || t.starts_with("[이전 작업 ID:")
+            || t.starts_with("[첨부 ")
+        {
+            continue;
+        }
+        candidate = t.to_string();
+        break;
+    }
+    if candidate.is_empty() {
+        format!("엘빈 묶음 작전 ({count}건)")
+    } else {
+        candidate.chars().take(64).collect()
+    }
+}
+
 fn dispatch_elvin_solo_task_to_local_server(
     project_id: &str,
     title: &str,
     description: &str,
 ) -> Result<String, String> {
-    dispatch_task_to_local_server(project_id, title, description, Some("elvin"), true)
+    dispatch_task_to_local_server(project_id, title, description, Some("elvin"), true, None)
 }
 
 fn dispatch_task_to_local_server(
@@ -5367,6 +5677,7 @@ fn dispatch_task_to_local_server(
     description: &str,
     assign_to: Option<&str>,
     solo: bool,
+    parent_task_id: Option<&str>,
 ) -> Result<String, String> {
     let base = std::env::var("V2_LOCAL_API_URL")
         .ok()
@@ -5378,14 +5689,19 @@ fn dispatch_task_to_local_server(
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("http client error: {e}"))?;
-    let mut req = client.post(&url).json(&json!({
+    let mut payload = json!({
         "title": title,
         "description": description,
         "origin": "telegram",
         "assign_to": assign_to,
         "solo": solo,
         "autopilot": true,
-    }));
+    });
+    if let Some(pid) = parent_task_id {
+        payload["parent_task_id"] = json!(pid);
+        payload["task_kind"] = json!("child");
+    }
+    let mut req = client.post(&url).json(&payload);
     if let Ok(token) = std::env::var("V2_API_TOKEN") {
         if !token.trim().is_empty() {
             req = req.bearer_auth(token.trim());

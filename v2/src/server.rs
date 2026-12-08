@@ -426,6 +426,12 @@ struct TaskCreateBody {
     /// Skip Levi/Hange council and execute solo directly with the assigned employee (e.g. Elvin).
     #[serde(default)]
     solo: bool,
+    /// Optional parent Master Order task id when delegating a child task under a master bundle.
+    #[serde(default)]
+    parent_task_id: Option<String>,
+    /// Optional task kind (`standard`, `master`, `child`).
+    #[serde(default)]
+    task_kind: Option<String>,
 }
 
 fn default_pwa_origin() -> String {
@@ -1525,15 +1531,37 @@ fn dispatch_api(
         )),
         ("POST", ["api", "v1", "projects", project_id, "tasks"]) => {
             let parsed: TaskCreateBody = serde_json::from_slice(body)?;
-            let task = ledger.create_task(TaskInput {
-                project_id: (*project_id).to_string(),
-                goal_version_id: parsed.goal_version_id.filter(|s| !s.trim().is_empty()),
-                origin: parsed.origin,
-                request_hash: parsed.request_hash.filter(|s| !s.trim().is_empty()),
-                title: parsed.title,
-                description: parsed.description,
-                policy_state: parsed.policy_state,
-            })?;
+            let parent_id = parsed
+                .parent_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kind = parsed
+                .task_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if parent_id.is_some() {
+                    "child"
+                } else {
+                    "standard"
+                });
+            let task = ledger.create_task_with_hierarchy(
+                TaskInput {
+                    project_id: (*project_id).to_string(),
+                    goal_version_id: parsed.goal_version_id.filter(|s| !s.trim().is_empty()),
+                    origin: parsed.origin,
+                    request_hash: parsed.request_hash.filter(|s| !s.trim().is_empty()),
+                    title: parsed.title,
+                    description: parsed.description,
+                    policy_state: parsed.policy_state,
+                },
+                parent_id,
+                kind,
+            )?;
+            if parent_id.is_some() {
+                let _ = ledger.set_task_acked(&task.id, true);
+            }
             let queued = parsed.autopilot
                 && autopilot::enqueue(
                     ledger,
@@ -1590,6 +1618,36 @@ fn dispatch_api(
             let outcome = autopilot::cancel_task(ledger, task_id, parsed.reason.as_deref())?;
             Ok(HttpResponse::json(200, &json!(outcome)))
         }
+        ("GET", ["api", "v1", "tasks", task_id, "master"]) => {
+            let view = autopilot::build_master_task_view(ledger, task_id)?;
+            Ok(HttpResponse::json(200, &json!(view)))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "retry-failed"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                child_task_id: Option<String>,
+                instruction: Option<String>,
+                #[serde(default = "default_true")]
+                autopilot: bool,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body {
+                    child_task_id: None,
+                    instruction: None,
+                    autopilot: true,
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let outcome = autopilot::retry_master_failed_children(
+                ledger,
+                task_id,
+                parsed.child_task_id.as_deref(),
+                parsed.instruction.as_deref(),
+                parsed.autopilot,
+            )?;
+            Ok(HttpResponse::json(200, &json!(outcome)))
+        }
         ("GET", ["api", "v1", "tasks", task_id, "study"]) => {
             let _ = ledger
                 .get_task(task_id)?
@@ -1642,7 +1700,15 @@ fn dispatch_api(
             let ids = if !parsed.merge_task_ids.is_empty() {
                 ledger.merge_acked_task_ids(&parsed.merge_task_ids)?
             } else if let Some(tid) = parsed.task_id.filter(|s| !s.trim().is_empty()) {
-                ledger.set_task_acked(&tid, parsed.acked.unwrap_or(true))?
+                let flag = parsed.acked.unwrap_or(true);
+                if flag {
+                    if let Ok(children) = ledger.list_child_tasks(&tid) {
+                        for child in children {
+                            let _ = ledger.set_task_acked(&child.id, true);
+                        }
+                    }
+                }
+                ledger.set_task_acked(&tid, flag)?
             } else {
                 ledger.list_acked_task_ids()?
             };
@@ -4994,5 +5060,149 @@ mod tests {
             ledger.list_tasks_for_project(&web_proj.id).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn multi_project_auto_dispatch_creates_master_order_and_master_api_retries_failed_only() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        let proj_a_id = seed_auto_dispatch_fixture(&mut ledger);
+        let proj_b = ledger
+            .init_project(ProjectInput {
+                project_id: Some("selfpost-py".to_string()),
+                name: "셀프배포".to_string(),
+                repository_root: "selfpost_py".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "셀프배포".to_string(),
+                objective: "자동 발행".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj b");
+        let token = "master-tok";
+
+        // 1. Multi-project prompt spawns 1 Master Order + 2 Child Tasks.
+        let body = serde_json::to_vec(&json!({
+            "text": "네이버키트와 셀프배포 둘 다 안전 차단기 적용해 줘",
+            "origin": "pwa",
+            "autopilot": false,
+            "idempotency_key": "multi-master-1"
+        }))
+        .unwrap();
+        let resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            token,
+        );
+        assert_eq!(resp.status, 200);
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["status"].as_str(), Some("dispatched"));
+        let master_id = parsed["master_task_id"]
+            .as_str()
+            .expect("master_task_id must be created for multi-task dispatch")
+            .to_string();
+        let tasks_arr = parsed["tasks"].as_array().expect("tasks");
+        assert_eq!(tasks_arr.len(), 2);
+
+        let child1_id = tasks_arr[0]["id"].as_str().unwrap().to_string();
+        let child2_id = tasks_arr[1]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            ledger
+                .get_task(&child1_id)
+                .unwrap()
+                .unwrap()
+                .parent_task_id
+                .as_deref(),
+            Some(master_id.as_str())
+        );
+        assert_eq!(
+            ledger
+                .get_task(&child2_id)
+                .unwrap()
+                .unwrap()
+                .parent_task_id
+                .as_deref(),
+            Some(master_id.as_str())
+        );
+
+        // Simulate child1 completed, child2 stopped with error -> triggers aggregation.
+        let c1_proj = ledger.get_task(&child1_id).unwrap().unwrap().project_id;
+        let c2_proj = ledger.get_task(&child2_id).unwrap().unwrap().project_id;
+        assert_ne!(c1_proj, c2_proj);
+        assert!(c1_proj == proj_a_id || c1_proj == proj_b.id);
+        autopilot::record(
+            &mut ledger,
+            &child1_id,
+            &c1_proj,
+            None,
+            autopilot::EVENT_FINISHED,
+            json!({ "employee_id": "armin", "final_state": "completed", "merge": { "status": "merged" } }),
+        )
+        .unwrap();
+        autopilot::record(
+            &mut ledger,
+            &child2_id,
+            &c2_proj,
+            None,
+            autopilot::EVENT_STOPPED,
+            json!({ "stage": "work", "reason": "빌드 테스트 실패" }),
+        )
+        .unwrap();
+        assert!(autopilot::maybe_aggregate_master_task(&mut ledger, &master_id, false).unwrap());
+
+        // 2. GET /api/v1/tasks/{master_id}/master returns unified master view.
+        let view_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/tasks/{master_id}/master"),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(view_resp.status, 200);
+        let view_json: Value = serde_json::from_slice(&view_resp.body).unwrap();
+        assert_eq!(view_json["total_count"], 2);
+        assert_eq!(view_json["succeeded_count"], 1);
+        assert_eq!(view_json["failed_count"], 1);
+        assert!(view_json["report_ko"]
+            .as_str()
+            .unwrap_or("")
+            .contains("빌드 테스트 실패"));
+
+        // 3. POST /api/v1/tasks/{master_id}/retry-failed retries ONLY child2.
+        let retry_body = serde_json::to_vec(&json!({
+            "instruction": "Cargo.toml 경로 수정해서 다시 돌려줘",
+            "autopilot": false
+        }))
+        .unwrap();
+        let retry_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/tasks/{master_id}/retry-failed"),
+                Some(token),
+                &retry_body,
+            ),
+            token,
+        );
+        assert_eq!(retry_resp.status, 200);
+        let retry_json: Value = serde_json::from_slice(&retry_resp.body).unwrap();
+        assert_eq!(retry_json["retried_count"], 1);
+        assert_eq!(
+            retry_json["retried"][0]["old_task_id"].as_str(),
+            Some(child2_id.as_str())
+        );
+
+        // 4. Embedded UI assets include the new master tabs and retry-failed endpoint.
+        let app_js = String::from_utf8_lossy(
+            &route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token).body,
+        )
+        .to_string();
+        assert!(app_js.contains("st-master-tabs"));
+        assert!(app_js.contains("/retry-failed"));
     }
 }

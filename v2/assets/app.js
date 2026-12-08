@@ -1659,7 +1659,7 @@
         : "확인 대기 알림·소리 꺼짐 (클릭해서 켜기)";
     }
     function checkTransitions(jobs) {
-      const list = jobs || [];
+      const list = (jobs || []).filter((j) => !(j && j.parentTaskId));
       if (!initialized) {
         list.forEach((j) => prevStatus.set(j.id, j.status));
         initialized = true;
@@ -3017,8 +3017,12 @@
     return Promise.resolve();
   }
 
+  function stIsChildJob(j) {
+    return Boolean(j && j.parentTaskId);
+  }
+
   function stIsPreDeploy(j) {
-    if (!j || j.stuck || j.status === "done") return false;
+    if (!j || j.stuck || j.status === "done" || j.isMaster) return false;
     return (
       j.autoStage === "submitting" ||
       j.autoStage === "council" ||
@@ -3028,7 +3032,7 @@
   }
 
   function stIsBattleJob(j) {
-    return !!(j && j.status === "working" && !stIsPreDeploy(j));
+    return !!(j && !j.isMaster && j.status === "working" && !stIsPreDeploy(j));
   }
 
   function stSnap5(pct) {
@@ -3146,6 +3150,7 @@
   }
 
   function stMakeJob(project, task, run, ownerId) {
+    const isMaster = task.task_kind === "master";
     const job = {
       id: task.id,
       demo: false,
@@ -3153,17 +3158,20 @@
       projectName: project.name,
       title: task.title || "(제목 없음)",
       description: task.description || "",
-      employeeId: (run && run.employee_id) || ownerId || "",
+      parentTaskId: task.parent_task_id || "",
+      taskKind: task.task_kind || "standard",
+      isMaster,
+      employeeId: isMaster ? ST_CHIEF : (run && run.employee_id) || ownerId || "",
       runId: run ? run.id : "",
       runState: run ? run.state : "",
       runCreatedAt: run ? run.created_at || "" : "",
       taskState: task.state,
       createdAt: task.created_at,
-      status: "waiting",
+      status: isMaster && task.state === "active" ? "working" : "waiting",
       stuck: false,
-      progress: 0,
-      step: 0,
-      stageLabel: "출격 대기",
+      progress: isMaster ? 10 : 0,
+      step: isMaster ? 2 : 0,
+      stageLabel: isMaster ? "엘빈이 직원들에게 분담 지휘 중" : "출격 대기",
     };
     if (run && ST_RUN_WORKING.includes(run.state)) {
       job.status = "working";
@@ -3279,13 +3287,46 @@
       }
       if (!l) return;
       if (l && d.failure_reason) j.failureReason = String(d.failure_reason);
-      if (l.event_type === "autopilot_stopped") {
+      if (l.event_type === "autopilot_master_dispatched" || l.event_type === "autopilot_master_progress" || l.event_type === "autopilot_master_aggregating" || l.event_type === "autopilot_master_retrying") {
+        j.isMaster = true;
+        j.employeeId = ST_CHIEF;
+        j.status = "working";
+        j.stuck = false;
+        j.masterMeta = d;
+        j.autoStage = l.event_type === "autopilot_master_aggregating" ? "merge" : "work";
+        if (l.event_type === "autopilot_master_aggregating") {
+          j.stageLabel = "엘빈이 결과 취합 중";
+          j.progress = 95;
+        } else if (l.event_type === "autopilot_master_retrying") {
+          j.stageLabel = `오류 ${d.retried_count || 1}건 재시도 지휘 중`;
+        } else if (typeof d.done_count === "number" && typeof d.total_count === "number") {
+          j.stageLabel = `${d.total_count}명 지휘 중 (${d.done_count}/${d.total_count} 완료)`;
+        } else {
+          j.stageLabel = `${d.child_count || ""}명 병렬 지휘 중`;
+        }
+      } else if (l.event_type === "autopilot_stopped") {
         // 서버 재시작·취소 등으로 멈춘 작업은 run 상태가 잠시 남아 있더라도 더 이상 "진행 중"으로 묶어 두지 않는다.
         if (j.status === "working") j.status = "waiting";
         j.stuck = true;
         j.autoStop = d;
         j.cancelled = d.stage === "cancelled" || j.runState === "cancelled";
+        j.superseded = d.stage === "restart_resumed" || d.stage === "superseded_retry";
         j.stageLabel = j.cancelled ? "취소됨" : "막힘";
+      } else if (l.event_type === "autopilot_finished" && (d.master || d.final_state === "master_completed" || d.final_state === "master_partial_failed")) {
+        j.isMaster = true;
+        j.employeeId = ST_CHIEF;
+        j.status = "done";
+        j.masterCompleted = true;
+        j.masterMeta = d;
+        j.consultReport = String(d.report_ko || "");
+        j.stuck = d.final_state === "master_partial_failed" || Number(d.failed_count || 0) > 0;
+        if (Number(d.failed_count || 0) > 0) {
+          j.stageLabel = `취합 완료 · ${d.succeeded_count || 0}성공 ${d.failed_count}오류`;
+        } else if (Number(d.needs_merge_count || 0) > 0) {
+          j.stageLabel = `취합 완료 · 합병 대기 ${d.needs_merge_count}건`;
+        } else {
+          j.stageLabel = `취합 완료 · ${d.total_count || d.succeeded_count || 0}건 완료`;
+        }
       } else if (l.event_type === "autopilot_finished" && d.final_state === "consult_completed") {
         j.status = "done";
         j.stuck = false;
@@ -3450,12 +3491,13 @@
     );
     const nowMs = Date.now();
     jobs.forEach((j) => {
-      if (j.status === "working") {
+      if (j.status === "working" && !j.isMaster) {
         j.progress = stComputeProgress5(j, nowMs);
-      } else {
+      } else if (!j.isMaster) {
         st.progressTrack.delete(j.id);
       }
     });
+    stLinkMasterChildren(jobs);
     st.projects = projects;
     st.employees = employees || [];
     st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id)); // 마을·전장에 실제로 서는 대원
@@ -5047,9 +5089,9 @@
       a.emp = emp;
       const list = byEmp[emp.id] || [];
       // 출정 확정된(원탁 회의 완료 후) 작업을 우선 잡고, 회의 전/중에는 마을에서 평소처럼 대기한다.
-      a.job = list.find((j) => stIsBattleJob(j)) || list.find((j) => stBucket(j) === "working") || null;
-      a.flagJob = list.find((j) => stBucket(j) === "approval" && !j.stuck) || null;
-      a.stuckJob = list.find((j) => stBucket(j) === "approval" && j.stuck) || null;
+      a.job = list.find((j) => stIsBattleJob(j)) || list.find((j) => !stIsChildJob(j) && stBucket(j) === "working") || null;
+      a.flagJob = list.find((j) => !stIsChildJob(j) && stBucket(j) === "approval" && !j.stuck) || null;
+      a.stuckJob = list.find((j) => !stIsChildJob(j) && stBucket(j) === "approval" && j.stuck) || null;
       const want = stIsBattleJob(a.job) ? "battle" : "village";
       if (a.task && (a.task.kind === "await-brief" || a.task.kind === "summon-brief") && want !== "battle") {
         a.task = null;
@@ -5089,6 +5131,67 @@
     st.dom.battleEmpty.hidden = battleJobs.length > 0;
   }
 
+  // 부모 마스터 주문서에 자식 직원 작업들을 연결하고 실시간 진행률·합병 대기 수를 계산한다.
+  function stLinkMasterChildren(jobs) {
+    const byId = new Map();
+    const childrenByParent = new Map();
+    jobs.forEach((j) => {
+      byId.set(j.id, j);
+      if (j.parentTaskId) {
+        if (!childrenByParent.has(j.parentTaskId)) childrenByParent.set(j.parentTaskId, []);
+        childrenByParent.get(j.parentTaskId).push(j);
+      }
+    });
+    jobs.forEach((j) => {
+      if (!j.isMaster) return;
+      const all = (childrenByParent.get(j.id) || []).slice().sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+      const active = [];
+      const superseded = [];
+      all.forEach((c) => {
+        if (c.rerouted || c.superseded) superseded.push(c);
+        else active.push(c);
+      });
+      j.childJobs = active;
+      j.supersededChildJobs = superseded;
+      const totalCount = active.length;
+      if (!totalCount) return;
+      let doneCount = 0;
+      let succeededCount = 0;
+      let failedCount = 0;
+      let needsMergeCount = 0;
+      let pctSum = 0;
+      active.forEach((c) => {
+        const isTerminal = c.status === "done" || c.stuck || c.cancelled;
+        if (isTerminal) {
+          doneCount += 1;
+          pctSum += 100;
+          const hasErr = Boolean(
+            (c.stuck && !c.cancelled && !(c.merge && c.merge.status === "needs_ceo" && c.merge.kind === "auto_merge_off")) ||
+            (c.merge && c.merge.status === "needs_ceo" && ["conflict", "branch_moved", "review_failed"].includes(c.merge.kind))
+          );
+          if (hasErr) {
+            failedCount += 1;
+          } else if (!c.cancelled && c.runState !== "reverted") {
+            succeededCount += 1;
+            if (c.runState === "ready_for_human_merge") needsMergeCount += 1;
+          }
+        } else {
+          pctSum += Math.max(10, Math.min(90, Number(c.progress || 15)));
+        }
+      });
+      j.masterLive = { totalCount, doneCount, succeededCount, failedCount, needsMergeCount };
+      if (j.status === "working") {
+        const isAgg = j.autoStage === "merge";
+        j.progress = isAgg ? 95 : Math.max(10, Math.min(90, stSnap5(pctSum / totalCount)));
+        if (!isAgg) {
+          j.stageLabel = `${totalCount}명 지휘 중 (${doneCount}/${totalCount} 완료)`;
+        }
+      } else if (j.masterCompleted) {
+        j.stuck = failedCount > 0;
+      }
+    });
+  }
+
   // ---------- 상태 분류 ----------
   // 대표 지시 2026-12-03: 맡긴 일 · 진행 중 · 확인 대기 · 완료 순서로 흘러간다.
   // 맡긴 일(given): 엘빈에게 맡겼고 아직 시작하지 않은 일.
@@ -5111,6 +5214,7 @@
   function stCounts() {
     const c = { waiting: 0, working: 0, done: 0, given: 0, approval: 0, active: 0, closed: 0 };
     st.jobs.forEach((j) => {
+      if (stIsChildJob(j)) return;
       c[j.status] += 1;
       const b = stBucket(j);
       if (b === "approval") c.approval += 1;
@@ -5187,7 +5291,7 @@
     const leadOrder = { elvin: 0, levi: 1, hange: 2 };
     const leadRole = { elvin: "총괄", levi: "원탁", hange: "원탁" };
     const workingIds = new Set(st.jobs.filter((j) => stIsBattleJob(j) && j.employeeId).map((j) => j.employeeId));
-    const approvalIds = new Set(st.jobs.filter((j) => stBucket(j) === "approval" && j.employeeId).map((j) => j.employeeId));
+    const approvalIds = new Set(st.jobs.filter((j) => !stIsChildJob(j) && stBucket(j) === "approval" && j.employeeId).map((j) => j.employeeId));
     const workingJobByEmp = new Map();
     st.jobs.forEach((j) => {
       if (stIsBattleJob(j) && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
@@ -5339,7 +5443,7 @@
 
   // ---------- 상태창 ----------
   function stRowsFor(tab) {
-    const rows = st.jobs.filter((j) => stBucket(j) === tab);
+    const rows = st.jobs.filter((j) => !stIsChildJob(j) && stBucket(j) === tab);
     const ts = (j) => Number(j.createdAt) || 0;
     if (tab === "working") rows.sort((a, b) => Number(b.status === "working") - Number(a.status === "working") || b.progress - a.progress || ts(b) - ts(a));
     else rows.sort((a, b) => ts(b) - ts(a));
@@ -5348,6 +5452,19 @@
 
   // 한 줄 상태 설명 (목록 오른쪽 · 모달 머리 공용)
   function stStateText(j) {
+    if (j.isMaster) {
+      if (j.status === "working") return j.stageLabel || "엘빈 지휘 중";
+      const ackedM = st.acked.has(j.id);
+      if (j.cancelled) return "취소됨";
+      const ls = j.masterLive || {};
+      const errN = Number(ls.failedCount ?? (j.masterMeta && j.masterMeta.failed_count) ?? 0);
+      const okN = Number(ls.succeededCount ?? (j.masterMeta && j.masterMeta.succeeded_count) ?? 0);
+      const mergeN = Number(ls.needsMergeCount ?? (j.masterMeta && j.masterMeta.needs_merge_count) ?? 0);
+      const totN = Number(ls.totalCount ?? (j.masterMeta && j.masterMeta.total_count) ?? 0);
+      if (errN > 0) return ackedM ? `취합 · ${okN}성공 ${errN}오류` : `취합 · ${okN}성공 ${errN}오류`;
+      if (mergeN > 0) return ackedM ? `완료 · 합병 대기 ${mergeN}건` : `엘빈 취합 · 합병 ${mergeN}건`;
+      return ackedM ? `취합 완료 (${totN || okN}건)` : `엘빈 취합 · ${totN || okN}건 완료`;
+    }
     if (j.status === "working") return j.autoStage && j.autoStage !== "work" ? j.stageLabel : "진행 중";
     const acked = st.acked.has(j.id);
     if (j.consultCompleted) return acked ? "보고 완료" : "기획·보고 확인 필요";
@@ -5397,6 +5514,24 @@
   }
 
   function stRowMetaText(j, nowMs) {
+    if (j.isMaster) {
+      const ls = j.masterLive || {};
+      const tot = Number(ls.totalCount || (j.childJobs && j.childJobs.length) || (j.masterMeta && j.masterMeta.total_count) || 0);
+      const done = Number(ls.doneCount || (j.masterMeta && j.masterMeta.done_count) || 0);
+      const names = (j.childJobs || [])
+        .map((c) => {
+          const ce = stEmp(c.employeeId);
+          return ce ? stShortName(ce) : "";
+        })
+        .filter(Boolean);
+      const uniqueNames = Array.from(new Set(names));
+      const teamLabel = uniqueNames.length ? uniqueNames.slice(0, 3).join("·") + (uniqueNames.length > 3 ? ` 외 ${uniqueNames.length - 3}` : "") : `${tot}명`;
+      if (j.status === "working") {
+        const elapsed = stFormatElapsedKo(j.createdAt, nowMs) || stTimeAgo(j.createdAt);
+        return `엘빈 총괄 · ${teamLabel} (${done}/${tot || "?"} 완료) · ${elapsed}`;
+      }
+      return `엘빈 취합 · ${teamLabel} (${tot}건) · ${stTimeAgo(j.createdAt)}`;
+    }
     const emp = stEmp(j.employeeId);
     if (stIsPreDeploy(j)) {
       const elapsed = stFormatElapsedKo(j.createdAt, nowMs) || stTimeAgo(j.createdAt);
@@ -5460,7 +5595,7 @@
     }[st.tab];
     st.dom.panel.innerHTML = `
       <div class="st-panel-in">
-        <header class="st-panel-head"><h2>작전 상태창</h2><span>전체 ${st.jobs.length}건</span><button type="button" class="st-panel-close" data-st="panel-toggle" title="상태창을 접고 마을을 넓게 봅니다">접기 ›</button></header>
+        <header class="st-panel-head"><h2>작전 상태창</h2><span>전체 ${st.jobs.filter((j) => !stIsChildJob(j)).length}건</span><button type="button" class="st-panel-close" data-st="panel-toggle" title="상태창을 접고 마을을 넓게 봅니다">접기 ›</button></header>
         <div class="st-tabs" role="tablist" aria-label="작업 상태">
           ${tabBtn("given", "맡긴 일", c.given)}
           ${tabBtn("working", "진행 중", c.active)}
@@ -6028,6 +6163,11 @@
 
   // ---------- 가운데 창 (일 내용 · 대원 정보) ----------
   function stModalSig(j) {
+    if (j && j.isMaster) {
+      const ls = j.masterLive || {};
+      const childSig = (j.childJobs || []).map((c) => `${c.id}:${c.status}:${c.runState}:${c.stuck ? 1 : 0}`).join(",");
+      return [j.id, j.status, j.stuck, st.acked.has(j.id), j.stageLabel, ls.doneCount, ls.needsMergeCount, ls.failedCount, childSig].join("|");
+    }
     return [j.id, j.status, j.stuck, st.acked.has(j.id), j.runId, j.runState, j.step].join("|");
   }
 
@@ -7067,9 +7207,17 @@
         const arr = JSON.parse(jsonStr);
         if (Array.isArray(arr)) {
           choices = arr
-            .filter((item) => item && typeof item.label === "string" && typeof item.prompt === "string")
-            .map((item) => [item.label.trim().slice(0, 44), item.prompt.trim()])
-            .filter(([l, p]) => l && p)
+            .map((item) => {
+              if (typeof item === "string" && item.trim()) {
+                const s = item.trim();
+                return [s.slice(0, 44), s];
+              }
+              if (item && typeof item.label === "string" && typeof item.prompt === "string") {
+                return [item.label.trim().slice(0, 44), item.prompt.trim()];
+              }
+              return null;
+            })
+            .filter((pair) => pair && pair[0] && pair[1])
             .slice(0, 4);
         }
       } catch (_) {}
@@ -8112,41 +8260,60 @@
       <p class="st-lead st-lead-${kind}" id="stModalLead">${esc(stLeadText(j, null))}</p>
       ${j.status === "working" ? `<div class="st-progress"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
       <div id="stModalExtra">${j.demo ? "" : j.pending ? `<p class="st-hint">분류·접수가 끝나는 대로 상세 진행 기록이 자동으로 연결됩니다.</p>` : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
-    const isConsultCard = Boolean(j.consultCompleted && !j.runId);
-    const isStuckCard = Boolean(!isConsultCard && (j.stuck || j.autoStop));
+    const isMasterCard = Boolean(j.isMaster);
+    const isConsultCard = Boolean(!isMasterCard && j.consultCompleted && !j.runId);
+    const isStuckCard = Boolean(!isMasterCard && !isConsultCard && (j.stuck || j.autoStop));
+    const parsedMaster = isMasterCard
+      ? stParseConsultReportAndChoices(j.consultReport || "")
+      : { markdown: "", choices: [] };
     const parsedConsult = isConsultCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
       : { markdown: "", choices: [] };
     const stuckChoices = isStuckCard ? stBuildStuckRecommendationChips(j, null, {}) : [];
-    const composerChoices = isConsultCard ? parsedConsult.choices : stuckChoices;
+    const composerChoices = isMasterCard
+      ? parsedMaster.choices
+      : isConsultCard
+        ? parsedConsult.choices
+        : stuckChoices;
     const composerQuickChips = composerChoices.length ? stRenderConsultChipsHtml(composerChoices, j.id) : "";
     const threadInfo = stBuildJobThread(j);
-    const hasThread = threadInfo.chain.length >= 2;
+    const hasThread = !isMasterCard && threadInfo.chain.length >= 2;
     const threadBoxHtml = hasThread
       ? `<div id="stThreadHost" data-sec="thread">${stRenderThreadInnerHtml(j, threadInfo)}</div>`
       : `<div id="stThreadHost" data-sec="thread" hidden></div>`;
-    const modalBodyHtml = isConsultCard
-      ? `
-        ${threadBoxHtml}
-        ${sec(
-          1,
-          `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
-          "읽기 전용 확인 · 파일 수정 없음",
-          `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...", { withJump: true })}</div>`
-        )}
-        <div id="stStudyDrawer" class="st-study-drawer" hidden></div>
-        ${stFold(
-          "내가 보낸 질문 원문 · 세부 기록 보기",
-          `${stDescHtml(j.description, { collapsible: false, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`}<div id="stModalExtra"></div><div id="stModalCouncil"></div>`
-        )}
-      `
-      : `
-        ${threadBoxHtml}
-        ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
-        ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
-        ${sec(3, "귀환 보고", "핵심 요약", did)}
-        ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
-      `;
+    const masterLive = (j.masterLive || {});
+    const masterFailedN = Number(masterLive.failedCount ?? (j.masterMeta && j.masterMeta.failed_count) ?? 0);
+    const masterOkN = Number(masterLive.succeededCount ?? (j.masterMeta && j.masterMeta.succeeded_count) ?? 0);
+    const modalBodyHtml = isMasterCard
+      ? `<div id="stMasterHost" class="st-master-host">${stBuildMasterInitialHtml(j, parsedMaster)}</div>`
+      : isConsultCard
+        ? `
+          ${threadBoxHtml}
+          ${sec(
+            1,
+            `${esc(stName(ST_CHIEF))}의 답변 · 보고서`,
+            "읽기 전용 확인 · 파일 수정 없음",
+            `<div id="stModalConsultBody" class="st-md">${stMarkdownHtml(parsedConsult.markdown || "보고 내용을 불러오는 중입니다...", { withJump: true })}</div>`
+          )}
+          <div id="stStudyDrawer" class="st-study-drawer" hidden></div>
+          ${stFold(
+            "내가 보낸 질문 원문 · 세부 기록 보기",
+            `${stDescHtml(j.description, { collapsible: false, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`}<div id="stModalExtra"></div><div id="stModalCouncil"></div>`
+          )}
+        `
+        : `
+          ${threadBoxHtml}
+          ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
+          ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
+          ${sec(3, "귀환 보고", "핵심 요약", did)}
+          ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
+        `;
+    const masterRetryModeBar = isMasterCard && masterFailedN > 0 && j.status !== "working"
+      ? `<label class="st-master-retry-opt" for="stMasterRetryOnly">
+           <input type="checkbox" id="stMasterRetryOnly" checked>
+           <span><b>오류 난 ${masterFailedN}건만</b> 엘빈에게 추가 해결 지시 <small>(성공한 ${masterOkN}건은 유지)</small></span>
+         </label>`
+      : "";
     const composerHtml = j.pending
       ? ""
       : `
@@ -8159,20 +8326,23 @@
           }
           <button type="button" class="st-composer-toggle" data-st="toggle-composer" aria-expanded="true" title="입력창 접기/펼치기">입력창 접기</button>
         </div>
+        ${masterRetryModeBar}
         <div class="st-composer-body" id="stComposerBody">
           ${stOpinionForm({
             docked: true,
             projectId: j.projectId,
             pickProject: false,
-            label: isConsultCard ? "이어서 말하기" : "작전 의견",
-            placeholder: composerQuickChips
-              ? "Tab 키로 위 추천 문구 순환(1→2→3) 또는 바로 답변 입력 · Enter 전송 · Shift+Enter 줄바꿈"
-              : "위 보고를 보면서 바로 수정 지시나 다음 방향을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈",
+            label: isMasterCard ? "엘빈에게 추가 지시" : isConsultCard ? "이어서 말하기" : "작전 의견",
+            placeholder: isMasterCard && masterFailedN > 0
+              ? "오류 난 작업의 해결 방향을 적어 보내면 성공한 작업은 두고 오류 건만 다시 돌립니다 · Enter 전송"
+              : composerQuickChips
+                ? "Tab 키로 위 추천 문구 순환(1→2→3) 또는 바로 답변 입력 · Enter 전송 · Shift+Enter 줄바꿈"
+                : "위 보고를 보면서 바로 수정 지시나 다음 방향을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈",
             submit: `${stName(ST_CHIEF)}에게 보내기`,
           })}
         </div>
       </div>`;
-    const mobileTabBarHtml = isConsultCard
+    const mobileTabBarHtml = isMasterCard || isConsultCard
       ? ""
       : `
       <nav class="st-mobile-modal-tabs${hasThread ? " has-thread-tab" : ""}" role="tablist" aria-label="보고 구역 전환">
@@ -8181,15 +8351,18 @@
         <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="council" aria-selected="false">원탁 요약</button>
         <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="order" aria-selected="false">작전 명령</button>
       </nav>`;
+    const modalHeadSub = isMasterCard
+      ? `${stAvatar(ST_CHIEF, 30, 22, "st-row-av")} 엘빈 총괄 취합 · 직원 ${(j.childJobs || []).length || (j.masterMeta && j.masterMeta.total_count) || "?"}명 분담 · ${esc(stTimeAgo(j.createdAt))}에 시킨 일`
+      : `${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일`;
     m.innerHTML = `
       <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
         <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
-          <p>${stAvatar(j.employeeId, 30, 22, "st-row-av")} ${esc(emp ? `${stShortName(emp)} 담당` : `담당은 ${stName(ST_CHIEF)}이 정합니다`)} · ${esc(j.projectName)} · ${esc(stTimeAgo(j.createdAt))}에 시킨 일</p></div>
+          <p>${modalHeadSub}</p></div>
         ${emp ? stAiForm(emp) : ""}
         ${closeBtn}
       </header>
       ${mobileTabBarHtml}
-      <div class="st-modal-body" data-mobile-tab="${isConsultCard ? "all" : "result"}">
+      <div class="st-modal-body" data-mobile-tab="${isMasterCard || isConsultCard ? "all" : "result"}">
         ${modalBodyHtml}
       </div>
       ${composerHtml}
@@ -8204,10 +8377,438 @@
     if (dockedBox) stAutoSizeDockInput(dockedBox);
     m.querySelector(".st-modal-body").scrollTop = 0;
     stHydrateAtts(m);
-    if (hasThread) {
-      void stHydrateThreadRuns(threadInfo.chain);
+    if (isMasterCard) {
+      stBindMasterTabs(m);
+      if (!j.demo && !j.pending) void stLoadMasterModal(j);
+    } else {
+      if (hasThread) {
+        void stHydrateThreadRuns(threadInfo.chain);
+      }
+      if (!j.demo && !j.pending) stLoadModalExtra(j);
     }
-    if (!j.demo && !j.pending) stLoadModalExtra(j);
+  }
+
+  function stMasterStatusMeta(c) {
+    switch (c.status) {
+      case "merged": return { badge: "합병 완료", cls: "done", icon: "✓" };
+      case "ready_to_merge":
+        if (c.has_error) return { badge: "합병 보류", cls: "stuck", icon: "!" };
+        if (c.weakening_approval_blocked) return { badge: "테스트 확인 필요", cls: "need", icon: "!" };
+        return { badge: "합병 대기", cls: "need", icon: "✓" };
+      case "completed":
+      case "consult_completed":
+        return { badge: "완료", cls: "done", icon: "✓" };
+      case "failed":
+      case "stopped":
+        return { badge: "오류", cls: "stuck", icon: "✕" };
+      case "cancelled":
+        return { badge: "취소됨", cls: "closed", icon: "–" };
+      case "reverted":
+        return { badge: "되돌림", cls: "closed", icon: "↩" };
+      default:
+        return { badge: "진행 중", cls: "work", icon: "…" };
+    }
+  }
+
+  function stBuildMasterInitialHtml(j, parsedMaster) {
+    const pct = Math.floor(j.progress || 0);
+    const body = parsedMaster && parsedMaster.markdown
+      ? `<div class="st-md">${stMarkdownHtml(parsedMaster.markdown, { withJump: true })}</div>`
+      : `<p class="st-hint">엘빈의 취합 현황과 직원별 결과를 불러오는 중입니다...</p>`;
+    return `
+      ${j.status === "working" ? `<div class="st-progress" style="margin-bottom:0.8rem;"><i class="st-bar st-bar-big"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>` : ""}
+      ${body}`;
+  }
+
+  function stRenderMasterChildPanel(masterId, c) {
+    const stInfo = stMasterStatusMeta(c);
+    const empShort = stName(c.employee_id) || c.employee_name || c.employee_id;
+    const actions = [];
+    if (c.status === "ready_to_merge" && c.merge_queue_id && !["conflict", "branch_moved"].includes(c.merge_problem_kind || "")) {
+      actions.push(`<button type="button" class="btn btn-brass btn-sm" data-st="master-merge-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-run="${esc(c.run_id || "")}" data-queue="${esc(c.merge_queue_id)}">합병하기</button>`);
+    }
+    if (c.status === "merged" && c.merge_queue_id) {
+      actions.push(`<button type="button" class="btn btn-danger btn-sm" data-st="master-revert-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-queue="${esc(c.merge_queue_id)}">되돌리기</button>`);
+    }
+    if (c.status !== "running" && c.status !== "queued" && c.status !== "merged" && c.status !== "reverted") {
+      actions.push(`<button type="button" class="btn ${c.has_error ? "btn-brass" : "btn-quiet"} btn-sm" data-st="master-retry-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}">${c.has_error ? "이 오류만 다시 시키기" : "이 작업 다시 시키기"}</button>`);
+    }
+
+    const receiptHtml = Array.isArray(c.receipt_lines) && c.receipt_lines.length
+      ? `<div class="st-receipt"><h4>핵심 요약 3줄 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${c.receipt_lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>`
+      : "";
+    const errText = c.failure_reason || (c.has_error && c.merge_reason) || "";
+    const errHtml = errText
+      ? `<div class="st-err-box"><div class="st-err-box-head">왜 멈췄는지 · 오류 원인${c.self_repair_attempts ? ` (자가 수리 ${c.self_repair_attempts}회 시도)` : ""}</div><pre class="st-err-log">${esc(String(errText).slice(0, 1200))}</pre></div>`
+      : "";
+
+    let gateHtml = "";
+    if (c.check_weakenings || c.independent_review) {
+      gateHtml = stGateHtml(
+        { id: c.task_id, runState: c.run_state || "", merge: c.merge_problem_kind ? { status: "needs_ceo", kind: c.merge_problem_kind } : null },
+        { check_weakenings: c.check_weakenings || {}, independent_review: c.independent_review || {} }
+      );
+      if (gateHtml) {
+        gateHtml = gateHtml.replace(/id="stAckNote"/g, `id="stAckNote-${esc(c.task_id)}" data-master-ack-for="${esc(c.task_id)}"`);
+      }
+    }
+
+    const consultHtml = c.consult_report && !receiptHtml
+      ? `<div class="st-md">${stMarkdownHtml(stParseConsultReportAndChoices(c.consult_report).markdown || c.consult_report, { withJump: false })}</div>`
+      : "";
+
+    const more = [];
+    if (Array.isArray(c.changed_files) && c.changed_files.length) {
+      more.push(`<h4>바뀐 파일 (${c.changed_files.length}개)</h4><p>${c.changed_files.map((f) => `<code>${esc(f)}</code>`).join(", ")}</p>`);
+    }
+    if (Array.isArray(c.verification_checks) && c.verification_checks.length) {
+      more.push(`<h4>돌린 검증 명령</h4><ul class="st-list">${c.verification_checks.map((ck) => `<li>${ck.passed ? "통과" : `실패 (${esc(ck.exit_code)})`} — <code>${esc(ck.command || "")}</code></li>`).join("")}</ul>`);
+    }
+    if (c.worker_summary) {
+      more.push(`<h4>직원이 적은 메모 (참고용)</h4><p class="st-say">${stRich(c.worker_summary)}</p>`);
+    }
+    more.push(`<h4>엘빈이 ${esc(empShort)}에게 전달한 세부 지시</h4><div class="st-text">${stRich(c.description || c.title)}</div>`);
+
+    return `<div class="st-master-panel-in">
+      <div class="st-master-child-head">
+        <div class="st-master-child-who">
+          ${stAvatar(c.employee_id, 34, 25, "st-row-av")}
+          <div>
+            <div class="st-master-child-title"><b>${esc(c.project_name)}</b> · ${esc(empShort)} <span class="st-chip st-chip-${stInfo.cls}">${esc(stInfo.badge)}</span></div>
+            <div class="st-master-child-sub">${esc(c.title)}</div>
+          </div>
+        </div>
+        ${actions.length ? `<div class="st-master-child-acts">${actions.join("")}</div>` : ""}
+      </div>
+      ${errHtml}
+      ${receiptHtml}
+      ${gateHtml}
+      ${consultHtml}
+      ${!errHtml && !receiptHtml && !consultHtml ? `<p class="st-hint">${c.status === "running" || c.status === "queued" ? `${esc(empShort)}이(가) 전장에서 작업 중입니다.` : "표시할 세부 결과가 아직 없습니다."}</p>` : ""}
+      ${stFold("세부 기록 보기 <i>바뀐 파일 · 검증 · 엘빈의 분담 지시문</i>", more.join(""))}
+    </div>`;
+  }
+
+  function stRenderMasterViewHtml(j, view) {
+    if (!st.masterTabByJob) st.masterTabByJob = new Map();
+    const children = Array.isArray(view.children) ? view.children : [];
+    const savedTab = st.masterTabByJob.get(j.id) || "summary";
+    const activeTab = savedTab === "summary" || children.some((c) => c.task_id === savedTab) ? savedTab : "summary";
+    st.masterTabByJob.set(j.id, activeTab);
+
+    const parsedReport = stParseConsultReportAndChoices(view.report_ko || j.consultReport || "");
+    const mergeableClean = children.filter(
+      (c) =>
+        c.status === "ready_to_merge" &&
+        c.merge_queue_id &&
+        !c.weakening_approval_blocked &&
+        !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+    );
+
+    const topActions = [];
+    if (mergeableClean.length >= 1) {
+      topActions.push(
+        `<button type="button" class="btn btn-brass btn-sm" data-st="master-bulk-merge" data-master="${esc(j.id)}">${mergeableClean.length > 1 ? `성공한 ${mergeableClean.length}건 한 번에 합병` : "성공한 1건 바로 합병"}</button>`
+      );
+    }
+    if (view.failed_count > 0 && view.running_count === 0) {
+      topActions.push(
+        `<button type="button" class="btn btn-sm" data-st="master-retry-all" data-master="${esc(j.id)}">오류 ${view.failed_count}건만 다시 시키기</button>`
+      );
+    }
+
+    const tabButtons = [
+      `<button type="button" role="tab" id="stMasterTab-summary" class="st-master-tab" data-st="master-tab" data-master="${esc(j.id)}" data-mtab="summary" aria-selected="${activeTab === "summary" ? "true" : "false"}"${activeTab === "summary" ? " focusgroupstart" : ""}>엘빈 종합 보고</button>`,
+      ...children.map((c) => {
+        const info = stMasterStatusMeta(c);
+        const empShort = stName(c.employee_id) || c.employee_name || c.employee_id;
+        const isSel = activeTab === c.task_id;
+        return `<button type="button" role="tab" id="stMasterTab-${esc(c.task_id)}" class="st-master-tab is-${info.cls}" data-st="master-tab" data-master="${esc(j.id)}" data-mtab="${esc(c.task_id)}" aria-selected="${isSel ? "true" : "false"}"${isSel ? " focusgroupstart" : ""}><span class="st-mt-ic" aria-hidden="true">${info.icon}</span><span class="st-mt-label">${esc(empShort)} · ${esc(c.project_name)}</span></button>`;
+      }),
+    ];
+
+    const overviewStrip = children.length
+      ? `<ul class="st-master-strip">${children.map((c) => {
+          const info = stMasterStatusMeta(c);
+          const empShort = stName(c.employee_id) || c.employee_name || c.employee_id;
+          const brief =
+            (c.receipt_lines && c.receipt_lines[0] && c.receipt_lines[0].replace(/^①\s*무엇을 바꿨나:\s*/, "")) ||
+            (c.failure_reason && String(c.failure_reason).split("\n")[0]) ||
+            c.title;
+          return `<li><button type="button" class="st-master-strip-btn is-${info.cls}" data-st="master-tab" data-master="${esc(j.id)}" data-mtab="${esc(c.task_id)}" title="눌러서 ${esc(empShort)} 상세 결과 보기">
+            ${stAvatar(c.employee_id, 24, 18, "st-row-av")}
+            <span class="st-ms-who"><b>${esc(empShort)}</b> <small>${esc(c.project_name)}</small></span>
+            <span class="st-ms-brief">${esc(String(brief || "").slice(0, 72))}</span>
+            <span class="st-chip st-chip-${info.cls}">${esc(info.badge)}</span>
+          </button></li>`;
+        }).join("")}</ul>`
+      : "";
+
+    const summaryBody = parsedReport.markdown
+      ? `<div class="st-md">${stMarkdownHtml(parsedReport.markdown, { withJump: true })}</div>`
+      : `<div class="st-master-waiting">
+           <p><b>${view.aggregating ? "엘빈이 전원의 결과를 취합해 보고서를 쓰고 있습니다..." : `직원 ${view.total_count}명 중 ${view.done_count}명 완료 (${view.running_count}명 작업 중)`}</b></p>
+           <p class="st-hint">전원 작업이 끝나면 엘빈이 이곳에 1장 종합 보고서를 자동으로 올려 드립니다. 위 직원 탭을 누르면 개별 진행 상태도 바로 볼 수 있습니다.</p>
+         </div>`;
+
+    const supList = Array.isArray(view.superseded_children) && view.superseded_children.length
+      ? stFold(
+          `이전 시도·자율 인계 기록 (${view.superseded_children.length}건)`,
+          `<ul class="st-list">${view.superseded_children.map((sc) => `<li><b>${esc(sc.project_name)}</b> (${esc(stName(sc.employee_id) || sc.employee_name)}) — ${sc.status === "rerouted" ? "타 프로젝트로 자율 인계됨" : "오류 재시도로 새 작업으로 교체됨"}: ${esc(sc.title)}</li>`).join("")}</ul>`
+        )
+      : "";
+
+    const summaryPanel = `<div role="tabpanel" class="st-master-panel" data-mpanel="summary" aria-labelledby="stMasterTab-summary"${activeTab === "summary" ? ' tabindex="0"' : ' hidden="until-found"'}>
+      <div class="st-master-panel-in">
+        ${topActions.length ? `<div class="st-master-action-bar"><span class="st-master-stat">총 ${view.total_count}건 · 성공 ${view.succeeded_count} · 오류 ${view.failed_count}${view.needs_merge_count ? ` · 합병 대기 ${view.needs_merge_count}` : ""}</span><div class="st-master-action-btns">${topActions.join("")}</div></div>` : ""}
+        ${overviewStrip}
+        ${summaryBody}
+        ${supList}
+        ${stFold("내가 엘빈에게 보낸 원래 지시문 보기", stDescHtml(view.description || j.description, { collapsible: false, jobId: j.id }))}
+      </div>
+    </div>`;
+
+    const childPanels = children.map((c) => {
+      const isSel = activeTab === c.task_id;
+      return `<div role="tabpanel" class="st-master-panel" data-mpanel="${esc(c.task_id)}" aria-labelledby="stMasterTab-${esc(c.task_id)}"${isSel ? ' tabindex="0"' : ' hidden="until-found"'}>${stRenderMasterChildPanel(j.id, c)}</div>`;
+    });
+
+    return `
+      <div class="st-master-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="엘빈 종합 보고 및 직원별 결과">
+        ${tabButtons.join("")}
+      </div>
+      <div class="st-master-panels">
+        ${summaryPanel}
+        ${childPanels.join("")}
+      </div>`;
+  }
+
+  function stSelectMasterTab(masterId, tabKey, focusTab) {
+    if (!st.dom || !st.dom.modal) return;
+    const host = st.dom.modal.querySelector("#stMasterHost");
+    if (!host) return;
+    if (!st.masterTabByJob) st.masterTabByJob = new Map();
+    st.masterTabByJob.set(masterId, tabKey);
+    const tabs = Array.from(host.querySelectorAll('.st-master-tab[role="tab"]'));
+    let pickedTab = null;
+    tabs.forEach((tab) => {
+      const match = tab.dataset.mtab === tabKey;
+      tab.setAttribute("aria-selected", match ? "true" : "false");
+      tab.toggleAttribute("focusgroupstart", match);
+      if (match) pickedTab = tab;
+    });
+    if (pickedTab) {
+      try {
+        pickedTab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+      } catch (_) {
+        pickedTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      if (focusTab) pickedTab.focus();
+    }
+    host.querySelectorAll('.st-master-panel[role="tabpanel"]').forEach((panel) => {
+      const match = panel.dataset.mpanel === tabKey;
+      if (match) {
+        panel.removeAttribute("hidden");
+        panel.setAttribute("tabindex", "0");
+      } else {
+        panel.setAttribute("hidden", "until-found");
+        panel.removeAttribute("tabindex");
+      }
+    });
+  }
+
+  function stBindMasterTabs(modalEl) {
+    const host = modalEl && modalEl.querySelector("#stMasterHost");
+    if (!host || host.dataset.masterTabsBound === "1") return;
+    host.dataset.masterTabsBound = "1";
+    host.addEventListener("keydown", (e) => {
+      const tab = e.target && e.target.closest ? e.target.closest('.st-master-tab[role="tab"]') : null;
+      if (!tab) return;
+      const tabs = Array.from(host.querySelectorAll('.st-master-tab[role="tab"]'));
+      const idx = tabs.indexOf(tab);
+      if (idx < 0) return;
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextTab = tabs[nextIdx];
+        stSelectMasterTab(nextTab.dataset.master, nextTab.dataset.mtab, true);
+      }
+    });
+    host.addEventListener("beforematch", (e) => {
+      const panel = e.target && e.target.closest ? e.target.closest('.st-master-panel[role="tabpanel"]') : null;
+      if (!panel) return;
+      const mtab = panel.dataset.mpanel;
+      if (mtab && st.openJobId) {
+        stSelectMasterTab(st.openJobId, mtab, false);
+      }
+    });
+    const tablist = host.querySelector(".st-master-tabs");
+    if (tablist && typeof IntersectionObserver !== "undefined" && (!window.CSS || !CSS.supports("animation-timeline", "scroll(self inline)"))) {
+      const first = tablist.firstElementChild;
+      const last = tablist.lastElementChild;
+      if (first && last) {
+        const obs = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (entry.target === first) tablist.classList.toggle("more-start", entry.intersectionRatio < 1);
+              if (entry.target === last) tablist.classList.toggle("more-end", entry.intersectionRatio < 1);
+            });
+          },
+          { root: tablist, threshold: 1, rootMargin: "1px" }
+        );
+        obs.observe(first);
+        obs.observe(last);
+      }
+    }
+  }
+
+  async function stLoadMasterModal(j) {
+    try {
+      const view = await api(`/api/v1/tasks/${stEnc(j.id)}/master`);
+      if (st.openJobId !== j.id) return;
+      if (!st.masterViewCache) st.masterViewCache = new Map();
+      st.masterViewCache.set(j.id, view);
+      const host = document.getElementById("stMasterHost");
+      if (host) {
+        host.innerHTML = stRenderMasterViewHtml(j, view);
+        stHydrateAtts(host);
+        stBindMasterTabs(st.dom.modal);
+      }
+      if (view && view.report_ko) {
+        const parsed = stParseConsultReportAndChoices(view.report_ko);
+        const chipHost = document.getElementById("stModalConsultChips");
+        if (chipHost && parsed.choices && parsed.choices.length) {
+          chipHost.innerHTML = stRenderConsultChipsHtml(parsed.choices, j.id);
+        }
+      }
+    } catch (err) {
+      const host = document.getElementById("stMasterHost");
+      if (host) host.innerHTML = `<p class="st-hint st-stuck">묶음 보고를 불러오지 못했습니다: ${esc(err.message)}</p>`;
+    }
+  }
+
+  async function stMasterMergeOne(masterId, childId, runId, queueId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const d = runId ? await api(`/api/v1/runs/${stEnc(runId)}`) : null;
+      const cw = (d && d.check_weakenings) || {};
+      if (cw.approval_blocked && runId) {
+        const box = document.getElementById(`stAckNote-${childId}`);
+        const note = box ? box.value.trim() : "";
+        if (!note) {
+          if (box) box.focus();
+          throw new Error("원래 있던 테스트·검사를 바꾼 부분이 있습니다. '괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
+        }
+        await api(`/api/v1/runs/${stEnc(runId)}/acknowledge-weakening`, {
+          method: "POST",
+          body: JSON.stringify({ actor: "ceo", note }),
+        });
+      }
+      await api(`/api/v1/merge-queue/${stEnc(queueId)}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "ceo" }),
+      });
+      showToast("선택한 직원 작업을 프로젝트에 합쳤습니다.");
+      await stLoad();
+      stRefresh();
+      stRenderPanel(true);
+      const mj = st.jobs.find((x) => x.id === masterId);
+      if (mj && st.openJobId === masterId) await stLoadMasterModal(mj);
+    } catch (err) {
+      showToast(err.message || "합병에 실패했습니다.", true);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function stMasterBulkMerge(masterId, btn) {
+    const view = st.masterViewCache && st.masterViewCache.get(masterId);
+    if (!view || !Array.isArray(view.children)) return;
+    const targets = view.children.filter(
+      (c) =>
+        c.status === "ready_to_merge" &&
+        c.merge_queue_id &&
+        !c.weakening_approval_blocked &&
+        !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+    );
+    if (!targets.length) {
+      showToast("바로 합병할 수 있는 작업이 없습니다.");
+      return;
+    }
+    if (btn) btn.disabled = true;
+    let okCount = 0;
+    const failNames = [];
+    for (const c of targets) {
+      try {
+        await api(`/api/v1/merge-queue/${stEnc(c.merge_queue_id)}/merge`, {
+          method: "POST",
+          body: JSON.stringify({ actor: "ceo" }),
+        });
+        okCount += 1;
+      } catch (err) {
+        failNames.push(`${c.project_name}: ${err.message}`);
+      }
+    }
+    if (failNames.length) {
+      showToast(`${okCount}건 합병 완료 · ${failNames.length}건 실패 (${failNames[0]})`, true);
+    } else {
+      showToast(`성공한 ${okCount}건을 모두 프로젝트에 합쳤습니다!`);
+    }
+    await stLoad();
+    stRefresh();
+    stRenderPanel(true);
+    const mj = st.jobs.find((x) => x.id === masterId);
+    if (mj && st.openJobId === masterId) await stLoadMasterModal(mj);
+  }
+
+  async function stMasterRevertOne(masterId, queueId, btn) {
+    if (!window.confirm("이 직원 작업의 변경을 되돌리는 새 커밋(git revert)을 만듭니다.\n되돌리기를 진행할까요?")) return;
+    if (btn) btn.disabled = true;
+    try {
+      const out = await api(`/api/v1/merge-queue/${stEnc(queueId)}/revert`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "ceo" }),
+      });
+      showToast(`되돌렸습니다 (새 커밋 ${String(out.revert_commit || "").slice(0, 7)}).`);
+      await stLoad();
+      stRefresh();
+      stRenderPanel(true);
+      const mj = st.jobs.find((x) => x.id === masterId);
+      if (mj && st.openJobId === masterId) await stLoadMasterModal(mj);
+    } catch (err) {
+      showToast(err.message || "되돌리지 못했습니다.", true);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function stMasterRetry(masterId, childId, instruction, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const out = await api(`/api/v1/tasks/${stEnc(masterId)}/retry-failed`, {
+        method: "POST",
+        body: JSON.stringify({
+          child_task_id: childId || null,
+          instruction: instruction || null,
+          autopilot: true,
+        }),
+      });
+      showToast(out.summary_ko || "오류 작업만 다시 시작했습니다. 완료되면 엘빈이 다시 취합 보고합니다.");
+      st.tab = "working";
+      st.tabTouched = true;
+      await stLoad();
+      stRefresh();
+      stRenderPanel(true);
+      const mj = st.jobs.find((x) => x.id === masterId);
+      if (mj && st.openJobId === masterId) {
+        stRenderModal();
+      }
+    } catch (err) {
+      showToast(err.message || "오류 재시도에 실패했습니다.", true);
+      if (btn) btn.disabled = false;
+    }
   }
 
   async function stLoadModalExtra(j) {
@@ -8361,6 +8962,14 @@
   function stOpenJob(jobId) {
     const j = st.jobs.find((x) => x.id === jobId);
     if (!j) return;
+    if (j.parentTaskId && st.jobs.some((x) => x.id === j.parentTaskId)) {
+      if (!st.masterTabByJob) st.masterTabByJob = new Map();
+      st.masterTabByJob.set(j.parentTaskId, j.id);
+      st.openEmpId = "";
+      st.openJobId = j.parentTaskId;
+      stRenderModal();
+      return;
+    }
     st.openEmpId = "";
     st.openJobId = jobId;
     stRenderModal();
@@ -9710,6 +10319,20 @@
         box.focus();
         box.setSelectionRange(box.value.length, box.value.length);
       }
+    } else if (act === "master-tab") {
+      if (t.dataset.master && t.dataset.mtab) {
+        stSelectMasterTab(t.dataset.master, t.dataset.mtab, false);
+      }
+    } else if (act === "master-merge-one") {
+      void stMasterMergeOne(t.dataset.master, t.dataset.child, t.dataset.run, t.dataset.queue, t);
+    } else if (act === "master-bulk-merge") {
+      void stMasterBulkMerge(t.dataset.master, t);
+    } else if (act === "master-revert-one") {
+      void stMasterRevertOne(t.dataset.master, t.dataset.queue, t);
+    } else if (act === "master-retry-all") {
+      void stMasterRetry(t.dataset.master, null, null, t);
+    } else if (act === "master-retry-one") {
+      void stMasterRetry(t.dataset.master, t.dataset.child, null, t);
     } else if (act === "demo") {
       stDemoDispatch();
     } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
@@ -10284,6 +10907,29 @@
         for (const f of files) saved.push(await stUpload(f));
       }
 
+      const retryOnlyChk = document.getElementById("stMasterRetryOnly");
+      if (fromJob && fromJob.isMaster && retryOnlyChk && retryOnlyChk.checked) {
+        const retryParts = [];
+        if (text) retryParts.push(text);
+        if (saved.length) {
+          retryParts.push(
+            [`[첨부 ${saved.length}개]`]
+              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
+              .join("\n")
+          );
+        }
+        const retryBox = form.querySelector("#stReorderText");
+        if (retryBox) retryBox.value = "";
+        stClearFiles();
+        if (sentKey && ui.drafts[sentKey]) {
+          delete ui.drafts[sentKey];
+          uiSave();
+        }
+        st.sending = false;
+        await stMasterRetry(fromJob.id, null, retryParts.join("\n\n"), btn);
+        return;
+      }
+
       // 입력칸·임시저장·첨부를 즉시 비워 다음에 다시 열 때 항상 새 대화창으로 뜨게 한다.
       const box = form.querySelector("#stReorderText");
       if (box) box.value = "";
@@ -10503,8 +11149,10 @@
                   body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
                 });
               } catch (_) {}
-              const createdIds = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
-              for (const cid of createdIds) {
+              const cancelTargets = [];
+              if (autoRes && autoRes.master_task_id) cancelTargets.push(autoRes.master_task_id);
+              else cancelTargets.push(...((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean));
+              for (const cid of cancelTargets) {
                 try {
                   await api(`/api/v1/tasks/${stEnc(cid)}/cancel`, {
                     method: "POST",
@@ -10514,7 +11162,7 @@
                   await stSaveAcked(cid, true);
                 } catch (_) {}
               }
-              if (createdIds.length) await stLoad();
+              if (cancelTargets.length) await stLoad();
               return;
             }
             if (autoRes && autoRes.status === "cancelled") {
@@ -10541,7 +11189,7 @@
             }
             showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 자동 분류해 접수했습니다.`);
             const createdIdsAll = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
-            const firstCreatedId = createdIdsAll[0];
+            const firstCreatedId = (autoRes && autoRes.master_task_id) || createdIdsAll[0];
             if (firstCreatedId) stLinkPendingToRealTask(pendingId, firstCreatedId);
             await stLoad();
             if (firstCreatedId && st.openJobId === pendingId) {

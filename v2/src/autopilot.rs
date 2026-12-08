@@ -57,6 +57,10 @@ pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
 pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
 pub const EVENT_SELF_REPAIR: &str = "autopilot_self_repair_started";
 pub const EVENT_REROUTED: &str = "autopilot_rerouted";
+pub const EVENT_MASTER_DISPATCHED: &str = "autopilot_master_dispatched";
+pub const EVENT_MASTER_PROGRESS: &str = "autopilot_master_progress";
+pub const EVENT_MASTER_AGGREGATING: &str = "autopilot_master_aggregating";
+pub const EVENT_MASTER_RETRYING: &str = "autopilot_master_retrying";
 pub const EVENT_FINISHED: &str = "autopilot_finished";
 pub const EVENT_STOPPED: &str = "autopilot_stopped";
 
@@ -774,6 +778,7 @@ fn stop(
     stage: &str,
     reason: String,
 ) -> CoreResult<&'static str> {
+    let parent_task_id = ledger.get_task(task_id)?.and_then(|t| t.parent_task_id);
     record(
         ledger,
         task_id,
@@ -782,7 +787,10 @@ fn stop(
         EVENT_STOPPED,
         json!({ "stage": stage, "reason": reason }),
     )?;
-    if !cfg!(test) && crate::channels::telegram_run_receipt_enabled_from_env() {
+    if parent_task_id.is_none()
+        && !cfg!(test)
+        && crate::channels::telegram_run_receipt_enabled_from_env()
+    {
         let tg_cfg = crate::channels::TelegramBotConfig::from_env();
         if !tg_cfg.allowed_chat_ids.is_empty() {
             let _ = ledger.enqueue_autopilot_stop_notifications(
@@ -791,6 +799,11 @@ fn stop(
                 &reason,
                 &tg_cfg.allowed_chat_ids,
             );
+        }
+    }
+    if let Some(ref master_id) = parent_task_id {
+        if !matches!(stage, "restart_resumed" | "superseded_retry" | "cancelled") {
+            let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
         }
     }
     Ok(EVENT_STOPPED)
@@ -2084,6 +2097,9 @@ fn run_job_with_config(
                     "report_ko": report_ko
                 }),
             )?;
+            if let Some(ref master_id) = task.parent_task_id {
+                let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
+            }
             return Ok(EVENT_FINISHED);
         } else {
             let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
@@ -2189,6 +2205,9 @@ fn run_job_with_config(
                 "report_ko": report_ko
             }),
         )?;
+        if let Some(ref master_id) = task.parent_task_id {
+            let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
+        }
         return Ok(EVENT_FINISHED);
     }
 
@@ -2411,7 +2430,10 @@ fn run_job_with_config(
             )?;
             if let Some(ref linked_run_id) = run_link {
                 let _ = ledger.record_run_receipt_event(linked_run_id, ACTOR);
-                if !cfg!(test) && crate::channels::telegram_run_receipt_enabled_from_env() {
+                if task.parent_task_id.is_none()
+                    && !cfg!(test)
+                    && crate::channels::telegram_run_receipt_enabled_from_env()
+                {
                     let tg_cfg = crate::channels::TelegramBotConfig::from_env();
                     if !tg_cfg.allowed_chat_ids.is_empty() {
                         let _ = ledger.enqueue_run_receipt_notifications(
@@ -2420,6 +2442,9 @@ fn run_job_with_config(
                         );
                     }
                 }
+            }
+            if let Some(ref master_id) = task.parent_task_id {
+                let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
             }
             Ok(EVENT_FINISHED)
         }
@@ -2488,6 +2513,7 @@ pub fn unfinished_tasks(ledger: &Ledger) -> CoreResult<Vec<(String, String)>> {
         "SELECT e.task_id, t.project_id, e.event_type FROM events e
          INNER JOIN tasks t ON t.id = e.task_id
          WHERE e.event_type LIKE 'autopilot_%'
+           AND COALESCE(t.task_kind, 'standard') <> 'master'
          ORDER BY e.created_at, e.event_id",
     )?;
     let rows = statement.query_map(params![], |row| {
@@ -2787,6 +2813,61 @@ pub fn cancel_task(
         .filter(|s| !s.is_empty())
         .unwrap_or("대표님이 작업을 취소했습니다.");
 
+    let mut closed_runs = 0usize;
+    let mut cleaned_worktrees = 0usize;
+    let mut was_queued = false;
+    let mut was_running = false;
+
+    if task.task_kind == "master" {
+        let children = ledger.list_child_tasks(task_id)?;
+        for child in children {
+            let child_runs = ledger.list_runs_for_task(&child.id)?;
+            if child_runs
+                .iter()
+                .any(|r| r.state == "merged" || r.state == "reverted")
+            {
+                continue;
+            }
+            if let Ok(sub) = cancel_single_task(ledger, &child, cancel_reason) {
+                was_queued |= sub.was_queued;
+                was_running |= sub.was_running;
+                closed_runs += sub.closed_runs;
+                cleaned_worktrees += sub.cleaned_worktrees;
+            }
+        }
+        stop(
+            ledger,
+            task_id,
+            &task.project_id,
+            "cancelled",
+            cancel_reason.to_string(),
+        )?;
+        let _ = ledger.set_task_state(task_id, "cancelled");
+        let _ = ledger.set_task_acked(task_id, true);
+        return Ok(CancelTaskOutcome {
+            cancelled: true,
+            task_id: task_id.to_string(),
+            was_queued,
+            was_running,
+            closed_runs,
+            cleaned_worktrees,
+        });
+    }
+
+    let outcome = cancel_single_task(ledger, &task, cancel_reason)?;
+    if let Some(ref master_id) = task.parent_task_id {
+        let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
+    }
+    Ok(outcome)
+}
+
+fn cancel_single_task(
+    ledger: &mut Ledger,
+    task: &TaskRecord,
+    cancel_reason: &str,
+) -> CoreResult<CancelTaskOutcome> {
+    let task_id = task.id.as_str();
+    let runs = ledger.list_runs_for_task(task_id)?;
     mark_task_cancelled(task_id);
 
     let mut was_queued = false;
@@ -3089,15 +3170,19 @@ fn try_autonomous_cross_project_reroute(
         employee.display_name,
         clipped_memo
     );
-    let new_task = ledger.create_task(TaskInput {
-        project_id: chosen.id.clone(),
-        goal_version_id: None,
-        origin: task.origin.clone(),
-        request_hash: None,
-        title: task.title.clone(),
-        description: handoff_desc,
-        policy_state: "auto_allowed".to_string(),
-    })?;
+    let new_task = ledger.create_task_with_hierarchy(
+        TaskInput {
+            project_id: chosen.id.clone(),
+            goal_version_id: None,
+            origin: task.origin.clone(),
+            request_hash: None,
+            title: task.title.clone(),
+            description: handoff_desc,
+            policy_state: "auto_allowed".to_string(),
+        },
+        task.parent_task_id.as_deref(),
+        &task.task_kind,
+    )?;
     let queued = enqueue(
         ledger,
         AutopilotJob {
@@ -3447,16 +3532,20 @@ pub fn prepare_startup_recovery(
             let new_desc = format!(
                 "{AUTO_RESUME_TAG_PREFIX}{next_attempt}: 서버 재시작으로 중단된 이전 작업({short_id})을 최신 코드 기준으로 자동 이어받습니다.]\n\n{base_desc}"
             );
-            let continuation = ledger.create_task(TaskInput {
-                project_id: project_id.clone(),
-                goal_version_id: Some(task.goal_version_id.clone())
-                    .filter(|s| !s.trim().is_empty()),
-                origin: task.origin.clone(),
-                request_hash: None,
-                title: task.title.clone(),
-                description: new_desc,
-                policy_state: "auto_allowed".to_string(),
-            })?;
+            let continuation = ledger.create_task_with_hierarchy(
+                TaskInput {
+                    project_id: project_id.clone(),
+                    goal_version_id: Some(task.goal_version_id.clone())
+                        .filter(|s| !s.trim().is_empty()),
+                    origin: task.origin.clone(),
+                    request_hash: None,
+                    title: task.title.clone(),
+                    description: new_desc,
+                    policy_state: "auto_allowed".to_string(),
+                },
+                task.parent_task_id.as_deref(),
+                &task.task_kind,
+            )?;
             stop(
                 ledger,
                 &task_id,
@@ -3545,6 +3634,18 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
             "AUTOPILOT_AUTO_RESUME=on (resumed {resumed_count} interrupted task(s) after restart)"
         );
     }
+    let agg_db_path = db_path;
+    let _ = std::thread::Builder::new()
+        .name("v2-master-recovery".to_string())
+        .spawn(move || {
+            if let Ok(mut ledger) = Ledger::open(&agg_db_path) {
+                if let Ok(pending_masters) = ledger.list_master_tasks_pending_aggregation() {
+                    for master_id in pending_masters {
+                        let _ = maybe_aggregate_master_task(&mut ledger, &master_id, !cfg!(test));
+                    }
+                }
+            }
+        });
     Ok(())
 }
 
@@ -3712,6 +3813,1148 @@ fn set_stage(task_id: &str, stage: &str, employee_id: Option<&str>) {
             }
         }
     }
+}
+
+// ---- Master Order Fan-In Aggregation & Targeted Error Retry ---------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MasterChildDetailView {
+    pub task_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub description: String,
+    pub task_state: String,
+    pub employee_id: String,
+    pub employee_name: String,
+    pub status: String,
+    pub is_active_child: bool,
+    pub is_terminal: bool,
+    pub has_error: bool,
+    pub run_id: Option<String>,
+    pub run_state: Option<String>,
+    pub merge_queue_id: Option<String>,
+    pub merge_status: Option<String>,
+    pub merge_problem_kind: Option<String>,
+    pub merge_reason: Option<String>,
+    pub weakening_count: usize,
+    pub weakening_approval_blocked: bool,
+    pub check_weakenings: Option<Value>,
+    pub independent_review: Option<Value>,
+    pub receipt_lines: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub verification_checks: Vec<Value>,
+    pub worker_summary: Option<String>,
+    pub failure_reason: Option<String>,
+    pub consult_report: Option<String>,
+    pub self_repair_attempts: usize,
+    pub rerouted_to_task_id: Option<String>,
+    pub superseded_by_task_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MasterTaskDetailView {
+    pub master_task_id: String,
+    pub title: String,
+    pub description: String,
+    pub project_id: String,
+    pub state: String,
+    pub total_count: usize,
+    pub done_count: usize,
+    pub running_count: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub needs_merge_count: usize,
+    pub cancelled_count: usize,
+    pub aggregating: bool,
+    pub report_ko: Option<String>,
+    pub children: Vec<MasterChildDetailView>,
+    pub superseded_children: Vec<MasterChildDetailView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MasterRetryItem {
+    pub old_task_id: String,
+    pub new_task_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub employee_id: String,
+    pub title: String,
+    pub autopilot: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MasterRetryOutcome {
+    pub master_task_id: String,
+    pub retried_count: usize,
+    pub retried: Vec<MasterRetryItem>,
+    pub summary_ko: String,
+}
+
+fn is_superseded_child_event(event_type: &str, detail: &Value) -> bool {
+    if event_type == EVENT_FINISHED {
+        return detail.get("final_state").and_then(Value::as_str) == Some("rerouted");
+    }
+    if event_type == EVENT_STOPPED {
+        return matches!(
+            detail.get("stage").and_then(Value::as_str),
+            Some("restart_resumed" | "superseded_retry")
+        );
+    }
+    false
+}
+
+fn inspect_master_child(
+    ledger: &Ledger,
+    child: &TaskRecord,
+) -> CoreResult<(MasterChildDetailView, String)> {
+    let project_name = ledger
+        .get_project(&child.project_id)?
+        .map(|p| p.name)
+        .unwrap_or_else(|| child.project_id.clone());
+    let latest_ev = ledger.latest_autopilot_event_for_task(&child.id)?;
+    let (ev_id, ev_type, ev_detail) = match latest_ev {
+        Some((id, et, d)) => (id, et, d),
+        None => (String::new(), String::new(), Value::Null),
+    };
+
+    let runs = ledger.list_runs_for_task(&child.id)?;
+    let latest_run = runs
+        .iter()
+        .find(|r| matches!(r.state.as_str(), "queued" | "running" | "review_pending"))
+        .or_else(|| {
+            runs.iter().rev().find(|r| {
+                matches!(
+                    r.state.as_str(),
+                    "merged" | "reverted" | "ready_for_human_merge" | "completed"
+                )
+            })
+        })
+        .or_else(|| runs.last())
+        .cloned();
+
+    let assigned_emp = ledger
+        .get_active_assignment(&child.project_id, Some(&child.id))?
+        .map(|a| a.employee_id);
+    let employee_id = latest_run
+        .as_ref()
+        .map(|r| r.employee_id.clone())
+        .or_else(|| {
+            ev_detail
+                .get("employee_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or(assigned_emp)
+        .unwrap_or_else(|| "elvin".to_string());
+    let employee_name = ledger
+        .get_employee(&employee_id)?
+        .map(|e| e.display_name)
+        .unwrap_or_else(|| employee_id.clone());
+
+    let superseded = is_superseded_child_event(&ev_type, &ev_detail);
+    let is_terminal = ev_type == EVENT_FINISHED || ev_type == EVENT_STOPPED;
+
+    let mut run_id = None;
+    let mut run_state = None;
+    let mut merge_queue_id = None;
+    let mut merge_status = None;
+    let mut weakening_count = 0usize;
+    let mut weakening_approval_blocked = false;
+    let mut check_weakenings_json = None;
+    let mut independent_review_json = None;
+    let mut receipt_lines: Vec<String> = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut verification_checks: Vec<Value> = Vec::new();
+    let mut worker_summary = None;
+
+    if let Some(ref run) = latest_run {
+        run_id = Some(run.id.clone());
+        run_state = Some(run.state.clone());
+        if let Ok(Some(mq)) = ledger.get_merge_queue_by_run(&run.id) {
+            merge_queue_id = Some(mq.id);
+            merge_status = Some(mq.status);
+        }
+        if let Ok(cw) = ledger.check_weakening_status(&run.id) {
+            weakening_count = cw.findings.len();
+            weakening_approval_blocked = cw.approval_blocked;
+            check_weakenings_json = Some(json!(cw));
+        }
+        if let Ok(ir) = ledger.independent_review_status(&run.id) {
+            independent_review_json = Some(json!(ir));
+        }
+        if let Ok(rcpt) = ledger.build_run_receipt(&run.id) {
+            receipt_lines = rcpt.lines.to_vec();
+        }
+        if let Ok(arts) = ledger.list_artifacts_for_run(&run.id) {
+            if let Some(last_art) = arts.last() {
+                if let Ok(payload) = serde_json::from_str::<Value>(&last_art.fixture_payload_json) {
+                    if let Some(arr) = payload.get("changed_files").and_then(Value::as_array) {
+                        changed_files = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                    }
+                    if let Some(arr) = payload.get("verification_checks").and_then(Value::as_array)
+                    {
+                        verification_checks = arr.clone();
+                    }
+                    if let Some(s) = payload
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        worker_summary = Some(s.to_string());
+                    }
+                }
+            }
+        }
+        if worker_summary.is_none() {
+            let memo = latest_worker_summary_for_run(ledger, &child.id, &run.id, None);
+            let clean = crate::worker::strip_worker_summary_metadata_prefix(&memo);
+            if !clean.trim().is_empty() {
+                worker_summary = Some(clean.to_string());
+            }
+        }
+    }
+
+    let merge_obj = ev_detail.get("merge");
+    let merge_problem_kind = merge_obj
+        .and_then(|m| m.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let merge_reason = merge_obj
+        .and_then(|m| m.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let self_repair_attempts = ev_detail
+        .get("self_repair_attempts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let rerouted_to_task_id = ev_detail
+        .get("rerouted_to_task_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let superseded_by_task_id = ev_detail
+        .get("replaced_by_task_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let consult_report = ev_detail
+        .get("report_ko")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let failure_reason = ev_detail
+        .get("failure_reason")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            if ev_type == EVENT_STOPPED {
+                ev_detail.get("reason").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (status, has_error) = if superseded {
+        if ev_type == EVENT_FINISHED {
+            ("rerouted".to_string(), false)
+        } else {
+            ("superseded".to_string(), false)
+        }
+    } else if !is_terminal {
+        if ev_type == EVENT_QUEUED || ev_type.is_empty() {
+            ("queued".to_string(), false)
+        } else {
+            ("running".to_string(), false)
+        }
+    } else if ev_type == EVENT_STOPPED {
+        let stg = ev_detail
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("stopped");
+        if stg == "cancelled" {
+            ("cancelled".to_string(), false)
+        } else {
+            ("stopped".to_string(), true)
+        }
+    } else {
+        let final_st = ev_detail
+            .get("final_state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if final_st == "consult_completed" {
+            ("consult_completed".to_string(), false)
+        } else if run_state.as_deref() == Some("reverted") {
+            ("reverted".to_string(), false)
+        } else if run_state.as_deref() == Some("merged")
+            || merge_status.as_deref() == Some("merged")
+        {
+            ("merged".to_string(), false)
+        } else if run_state.as_deref() == Some("ready_for_human_merge")
+            || final_st == "ready_for_human_merge"
+        {
+            let err_merge = matches!(
+                merge_problem_kind.as_deref(),
+                Some("conflict" | "branch_moved" | "review_failed")
+            );
+            ("ready_to_merge".to_string(), err_merge)
+        } else if run_state.as_deref() == Some("completed") || final_st == "completed" {
+            ("completed".to_string(), false)
+        } else if run_state.as_deref() == Some("cancelled") {
+            ("cancelled".to_string(), false)
+        } else {
+            ("failed".to_string(), true)
+        }
+    };
+
+    let view = MasterChildDetailView {
+        task_id: child.id.clone(),
+        project_id: child.project_id.clone(),
+        project_name,
+        title: child.title.clone(),
+        description: child.description.clone(),
+        task_state: child.state.clone(),
+        employee_id,
+        employee_name,
+        status,
+        is_active_child: !superseded,
+        is_terminal,
+        has_error,
+        run_id,
+        run_state,
+        merge_queue_id,
+        merge_status,
+        merge_problem_kind,
+        merge_reason,
+        weakening_count,
+        weakening_approval_blocked,
+        check_weakenings: check_weakenings_json,
+        independent_review: independent_review_json,
+        receipt_lines,
+        changed_files,
+        verification_checks,
+        worker_summary,
+        failure_reason,
+        consult_report,
+        self_repair_attempts,
+        rerouted_to_task_id,
+        superseded_by_task_id,
+        created_at: child.created_at.clone(),
+    };
+    Ok((view, ev_id))
+}
+
+pub fn build_master_task_view(
+    ledger: &Ledger,
+    master_id: &str,
+) -> CoreResult<MasterTaskDetailView> {
+    let master = ledger
+        .get_task(master_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("master task {master_id}")))?;
+    let all_children = ledger.list_child_tasks(master_id)?;
+    let mut active_children = Vec::new();
+    let mut superseded_children = Vec::new();
+    for child in &all_children {
+        let (view, _) = inspect_master_child(ledger, child)?;
+        if view.is_active_child {
+            active_children.push(view);
+        } else {
+            superseded_children.push(view);
+        }
+    }
+
+    let total_count = active_children.len();
+    let done_count = active_children.iter().filter(|c| c.is_terminal).count();
+    let running_count = total_count.saturating_sub(done_count);
+    let cancelled_count = active_children
+        .iter()
+        .filter(|c| c.status == "cancelled")
+        .count();
+    let failed_count = active_children.iter().filter(|c| c.has_error).count();
+    let needs_merge_count = active_children
+        .iter()
+        .filter(|c| c.status == "ready_to_merge")
+        .count();
+    let succeeded_count = active_children
+        .iter()
+        .filter(|c| {
+            c.is_terminal && !c.has_error && c.status != "cancelled" && c.status != "reverted"
+        })
+        .count();
+
+    let latest_master_ev = ledger.latest_autopilot_event_for_task(master_id)?;
+    let aggregating = matches!(
+        latest_master_ev.as_ref().map(|(_, et, _)| et.as_str()),
+        Some(EVENT_MASTER_AGGREGATING)
+    );
+    let report_ko = latest_master_ev.as_ref().and_then(|(_, et, detail)| {
+        if et == EVENT_FINISHED {
+            detail
+                .get("report_ko")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    });
+
+    Ok(MasterTaskDetailView {
+        master_task_id: master.id,
+        title: master.title,
+        description: master.description,
+        project_id: master.project_id,
+        state: master.state,
+        total_count,
+        done_count,
+        running_count,
+        succeeded_count,
+        failed_count,
+        needs_merge_count,
+        cancelled_count,
+        aggregating,
+        report_ko,
+        children: active_children,
+        superseded_children,
+    })
+}
+
+fn master_has_aggregation_fingerprint(
+    tx: &rusqlite::Transaction<'_>,
+    master_id: &str,
+    fingerprint: &str,
+) -> CoreResult<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1
+           AND event_type IN (?2, ?3)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 20",
+    )?;
+    let rows = stmt.query_map(
+        params![master_id, EVENT_MASTER_AGGREGATING, EVENT_FINISHED],
+        |row| row.get::<_, String>(0),
+    )?;
+    for row in rows {
+        let payload = row?;
+        if let Ok(v) = serde_json::from_str::<Value>(&payload) {
+            if v.get("detail")
+                .and_then(|d| d.get("children_fingerprint"))
+                .and_then(Value::as_str)
+                == Some(fingerprint)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn child_status_ko(c: &MasterChildDetailView) -> &'static str {
+    match c.status.as_str() {
+        "merged" => "완료 · 합병됨",
+        "ready_to_merge" if c.has_error => "합병 보류 · 확인 필요",
+        "ready_to_merge" if c.weakening_approval_blocked => "완료 · 테스트 변경 확인 필요",
+        "ready_to_merge" => "완료 · 합병 대기",
+        "completed" => "완료",
+        "consult_completed" => "기획·점검 완료",
+        "cancelled" => "취소됨",
+        "failed" | "stopped" => "오류 · 확인 필요",
+        "reverted" => "되돌림 완료",
+        _ => "진행 중",
+    }
+}
+
+fn build_master_evidence_packet(master: &TaskRecord, children: &[MasterChildDetailView]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[대표님 원래 지시]\n제목: {}\n내용:\n{}\n\n[직원별 코어 검증 증거 (총 {}건)]\n",
+        master.title,
+        master.description.chars().take(1800).collect::<String>(),
+        children.len()
+    ));
+    for (idx, c) in children.iter().enumerate() {
+        out.push_str(&format!(
+            "\n{}. [{}] {} (담당: {}) — 상태: {}\n",
+            idx + 1,
+            c.project_name,
+            c.title,
+            c.employee_name,
+            child_status_ko(c)
+        ));
+        if !c.receipt_lines.is_empty() {
+            for line in &c.receipt_lines {
+                out.push_str(&format!("   - {line}\n"));
+            }
+        }
+        if !c.changed_files.is_empty() {
+            let sample: Vec<&str> = c.changed_files.iter().take(6).map(String::as_str).collect();
+            out.push_str(&format!(
+                "   - 바뀐 파일({}개): {}\n",
+                c.changed_files.len(),
+                sample.join(", ")
+            ));
+        }
+        if c.self_repair_attempts > 0 {
+            out.push_str(&format!(
+                "   - 자동 자가 수리 시도: {}회\n",
+                c.self_repair_attempts
+            ));
+        }
+        if c.weakening_count > 0 {
+            out.push_str(&format!(
+                "   - [중요 경고] 기존 테스트·검사 약화 감지 {}건 (사람 확인 전 합병 차단)\n",
+                c.weakening_count
+            ));
+        }
+        if let Some(ref reason) = c.failure_reason {
+            let short: String = reason.chars().take(500).collect();
+            out.push_str(&format!("   - [오류·중단 원인]: {short}\n"));
+        }
+        if let Some(ref mr) = c.merge_reason {
+            if c.has_error {
+                let short: String = mr.chars().take(300).collect();
+                out.push_str(&format!("   - [합병 보류 사유]: {short}\n"));
+            }
+        }
+        if let Some(ref cr) = c.consult_report {
+            let short: String = cr.chars().take(700).collect();
+            out.push_str(&format!("   - [기획·점검 요약]: {short}\n"));
+        }
+    }
+    out
+}
+
+fn build_deterministic_master_report_ko(
+    master: &TaskRecord,
+    children: &[MasterChildDetailView],
+    succeeded_count: usize,
+    failed_count: usize,
+    needs_merge_count: usize,
+) -> String {
+    let total = children.len();
+    let analogy = if failed_count == 0 && needs_merge_count > 0 {
+        format!(
+            "대표님이 맡기신 일을 직원 {total}명에게 나눠 시켰고, **전원({succeeded_count}/{total}건) 작업을 마쳐서** 엘빈이 한 장으로 취합해 왔습니다. 지금은 실제 프로젝트에 반영(합병)할 최종 버튼만 기다리는 상태입니다."
+        )
+    } else if failed_count == 0 {
+        format!(
+            "대표님이 맡기신 일을 직원 {total}명에게 나눠 시켰고, **전원({succeeded_count}/{total}건) 이상 없이 끝내서** 엘빈이 한 장으로 정리했습니다."
+        )
+    } else {
+        format!(
+            "대표님이 맡기신 일을 직원 {total}명에게 나눠 시켰는데, **{succeeded_count}건은 끝냈고 {failed_count}건은 자동 재시도 후에도 막혀서** 엘빈이 한 장으로 취합해 보고드립니다. 성공한 작업은 그대로 두고 막힌 {failed_count}건만 골라서 다시 해결할 수 있습니다."
+        )
+    };
+
+    let mut md = String::new();
+    md.push_str("### 쉬운 비유로 먼저 이해하기\n");
+    md.push_str(&analogy);
+    md.push_str("\n\n### 전체 분담 결과 한눈에 보기\n");
+    md.push_str("| 프로젝트 | 담당 직원 | 상태 | 핵심 결과 |\n|---|---|---|---|\n");
+    for c in children {
+        let summary_cell = if let Some(line1) = c.receipt_lines.first() {
+            line1
+                .trim_start_matches("① 무엇을 바꿨나:")
+                .trim()
+                .replace('|', "/")
+                .chars()
+                .take(90)
+                .collect::<String>()
+        } else if let Some(ref err) = c.failure_reason {
+            err.lines()
+                .next()
+                .unwrap_or(err)
+                .replace('|', "/")
+                .chars()
+                .take(90)
+                .collect::<String>()
+        } else if let Some(ref cr) = c.consult_report {
+            cr.lines()
+                .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                .unwrap_or("점검 보고 완료")
+                .replace('|', "/")
+                .chars()
+                .take(90)
+                .collect::<String>()
+        } else {
+            c.title.replace('|', "/")
+        };
+        md.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            c.project_name.replace('|', "/"),
+            c.employee_name.replace('|', "/"),
+            child_status_ko(c),
+            summary_cell
+        ));
+    }
+
+    let errored: Vec<&MasterChildDetailView> = children.iter().filter(|c| c.has_error).collect();
+    if !errored.is_empty() {
+        md.push_str("\n### 오류가 난 작업과 해결 방법\n");
+        for c in &errored {
+            let reason = c
+                .failure_reason
+                .as_deref()
+                .or(c.merge_reason.as_deref())
+                .unwrap_or("세부 원인은 위 담당 직원 탭에서 확인해 주세요.");
+            let short_reason: String = reason.chars().take(260).collect();
+            let repair_note = if c.self_repair_attempts > 0 {
+                format!(" (자가 수리 {}회 시도 후 보고)", c.self_repair_attempts)
+            } else {
+                String::new()
+            };
+            md.push_str(&format!(
+                "- **{} ({}){}**: {}\n",
+                c.project_name, c.employee_name, repair_note, short_reason
+            ));
+        }
+    }
+
+    let weakened: Vec<&MasterChildDetailView> = children
+        .iter()
+        .filter(|c| c.weakening_approval_blocked)
+        .collect();
+    if !weakened.is_empty() {
+        md.push_str("\n### 합병 전 꼭 확인할 주의사항 (코어 자동 감지)\n");
+        for c in &weakened {
+            md.push_str(&format!(
+                "- **{} ({})**: 기존 테스트·검사를 변경한 부분 {}건이 감지되었습니다. 해당 직원 탭에서 이유를 확인한 뒤 합병해 주세요.\n",
+                c.project_name, c.employee_name, c.weakening_count
+            ));
+        }
+    }
+
+    md.push_str("\n### 지금 바로 하실 일\n");
+    if failed_count > 0 && needs_merge_count > 0 {
+        md.push_str(&format!(
+            "1. 위 상단에서 **[성공한 {needs_merge_count}건 일괄 합병]**으로 끝난 작업부터 반영할 수 있습니다.\n\
+             2. 오류가 난 {failed_count}건은 **[오류 {failed_count}건만 다시 시키기]** 버튼을 누르거나 아래 입력칸에 추가 해결 방향을 적어 보내면 성공한 작업은 건드리지 않고 오류 건만 다시 해결합니다.\n"
+        ));
+    } else if failed_count > 0 {
+        md.push_str(&format!(
+            "1. 아래 입력칸에 오류 해결 방향을 적거나 **[오류 {failed_count}건만 다시 시키기]**를 눌러 막힌 작업만 다시 진행해 주세요.\n"
+        ));
+    } else if needs_merge_count > 0 {
+        md.push_str(&format!(
+            "1. 위 각 직원 탭에서 3줄 영수증을 확인하신 뒤 **[성공한 {needs_merge_count}건 일괄 합병]**으로 반영해 주세요.\n"
+        ));
+    } else {
+        md.push_str("1. 전체 결과를 확인하셨다면 아래 **[확인 완료]**를 눌러 마무리해 주세요.\n");
+    }
+
+    md.push_str("\n### 오늘의 1분 원리\n");
+    md.push_str(&format!(
+        "- **중간 흐름**: `대표님 지시 「{}」 → 엘빈 {total}명 병렬 분담 → 코어 검증·자가 수리 → 엘빈 1장 취합 보고`\n",
+        master.title.chars().take(36).collect::<String>()
+    ));
+    md.push_str(
+        "- **핵심 개념 — `Fan-in (결과 취합)`**: 여러 작업자가 각자 끝낸 결과를 대표님께 따로 던지지 않고, 총괄이 한곳에 모아 성공·오류와 기계 검증 증거를 한 장으로 정리하는 구조입니다.\n",
+    );
+
+    if failed_count > 0 {
+        md.push_str(
+            "\n[[V2_NEXT_CHOICES:[{\"label\":\"오류 1건만 원인 해결 후 재시도 (추천)\",\"prompt\":\"오류 난 작업만 원인을 수정해서 다시 진행해 줘\"},{\"label\":\"오류 원인 자세히 설명해 줘\",\"prompt\":\"오류 난 작업의 정확한 원인과 대안을 쉽게 설명해 줘\"},{\"label\":\"성공한 작업만 유지하고 마무리\",\"prompt\":\"성공한 작업만 그대로 유지하고 마무리할게\"}]]]",
+        );
+    } else if needs_merge_count > 0 {
+        md.push_str(
+            "\n[[V2_NEXT_CHOICES:[{\"label\":\"최종 점검 후 다음 단계 계획 (추천)\",\"prompt\":\"전체 변경 사항을 최종 점검하고 다음 단계 계획을 알려줘\"},{\"label\":\"놓친 예외 사항 추가 점검\",\"prompt\":\"이번 작업들 중 놓친 예외 상황이나 보완할 부분을 점검해 줘\"},{\"label\":\"그대로 유지하고 확인 완료\",\"prompt\":\"그대로 유지하고 확인 완료할게\"}]]]",
+        );
+    } else {
+        md.push_str(
+            "\n[[V2_NEXT_CHOICES:[{\"label\":\"다음 단계 작업 추천 (추천)\",\"prompt\":\"다음 단계로 이어서 진행할 작업을 추천해 줘\"},{\"label\":\"놓친 예외 상황 점검\",\"prompt\":\"방금 끝낸 내용 중 놓친 예외 상황을 점검해 줘\"},{\"label\":\"그대로 유지할게\",\"prompt\":\"그대로 유지할게\"}]]]",
+        );
+    }
+    md
+}
+
+fn synthesize_elvin_master_report_ko(
+    ledger: &Ledger,
+    master: &TaskRecord,
+    children: &[MasterChildDetailView],
+    succeeded_count: usize,
+    failed_count: usize,
+    needs_merge_count: usize,
+    allow_live_llm: bool,
+) -> String {
+    let fallback = build_deterministic_master_report_ko(
+        master,
+        children,
+        succeeded_count,
+        failed_count,
+        needs_merge_count,
+    );
+    if !allow_live_llm || cfg!(test) {
+        return fallback;
+    }
+    let Some(elvin) = ledger.get_employee("elvin").ok().flatten() else {
+        return fallback;
+    };
+    if elvin.default_provider == "fixture" {
+        return fallback;
+    }
+    let Ok(adapter) = resolve_provider_with_effort(
+        &elvin.default_provider,
+        &elvin.default_model_id,
+        Some(&elvin.default_reasoning_effort),
+    ) else {
+        return fallback;
+    };
+
+    let system_prompt = "\
+당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다.\n\
+대표님이 맡긴 1건의 지시를 여러 직원에게 나눠 시켰고, 이제 전원의 작업이 끝나 대표님께 **1장짜리 종합 취합 보고서**를 올립니다.\n\
+절대 규칙:\n\
+1. 맨 첫 구역 `### 쉬운 비유로 먼저 이해하기` 2~3줄로 초등학교 5학년도 바로 이해할 수 있게 핵심 결론(몇 건 성공, 몇 건 오류, 지금 상태)을 말하세요.\n\
+2. **코어 검증 증거 왜곡 금지**: 아래 [직원별 코어 검증 증거]에 적힌 오류·실패·테스트 약화 감지·합병 대기를 절대로 숨기거나 '잘 끝났다'고 순화하지 마세요. 있는 그대로 정확히 보고하세요.\n\
+3. `### 전체 분담 결과 한눈에 보기` 표(| 프로젝트 | 담당 직원 | 상태 | 핵심 내용 |)를 넣어 누굴 왜 시켰고 어떻게 끝났는지 한눈에 보이게 하세요.\n\
+4. 오류가 1건이라도 있으면 `### 오류가 난 작업과 해결 방법` 구역을 따로 만들고, 성공한 작업은 유지한 채 오류 난 작업만 어떻게 고칠지 구체적으로 제안하세요.\n\
+5. `### 지금 바로 하실 일`과 `### 오늘의 1분 원리`(중간 흐름 1줄 + 핵심 개념 1개)를 짧게 붙이세요.\n\
+6. 한 문단은 3줄 이하로 짧게 쓰고, 맨 마지막 줄에 맞춤 선택지 태그 1줄을 반드시 붙이세요: `[[V2_NEXT_CHOICES:[{\"label\":\"짧은 버튼명 (추천)\",\"prompt\":\"대표님이 엘빈에게 보낼 전체 지시 문장\"},{\"label\":\"선택2\",\"prompt\":\"...\"}]]]`.\n\
+7. 내부 도구 호출 태그나 영문 로그 원문을 그대로 덤프하지 마세요.";
+
+    let evidence = build_master_evidence_packet(master, children);
+    let req = ModelRequest {
+        provider_id: elvin.default_provider.clone(),
+        model_id: elvin.default_model_id.clone(),
+        system_prompt: system_prompt.to_string(),
+        user_prompt: evidence,
+        frozen_packet_hash: hash_text(&format!("master-agg|{}|{}", master.id, children.len())),
+        timeout_seconds: 180,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "elvin",
+            "channel": "master_aggregation",
+            "reasoning_effort": elvin.default_reasoning_effort,
+        }),
+    };
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        return fallback;
+    }
+    let cleaned = strip_leaked_tool_markup(resp.text.trim());
+    if cleaned.trim().is_empty()
+        || cleaned.chars().count() < 40
+        || crate::routing::is_policy_refusal_text(&cleaned)
+    {
+        return fallback;
+    }
+    let mut final_md: String = redact_secrets_preserving_newlines(&cleaned)
+        .chars()
+        .take(20_000)
+        .collect();
+    // Safety guardrail: if any child has test-weakening blocks or errors, ensure deterministic
+    // core warning lines are never omitted even if the LLM softened them.
+    let weakened: Vec<&MasterChildDetailView> = children
+        .iter()
+        .filter(|c| c.weakening_approval_blocked)
+        .collect();
+    if !weakened.is_empty() && !final_md.contains("약화") && !final_md.contains("테스트") {
+        let mut warn = String::from("\n\n> **코어 자동 경고**: ");
+        let items: Vec<String> = weakened
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}({}) 기존 테스트 변경 {}건",
+                    c.project_name, c.employee_name, c.weakening_count
+                )
+            })
+            .collect();
+        warn.push_str(&items.join(", "));
+        final_md.push_str(&warn);
+    }
+    final_md
+}
+
+/// Checks whether all active children of `master_id` have reached terminal states.
+/// - While some children are still running, records an `autopilot_master_progress` snapshot.
+/// - Once all active children are terminal, atomically claims the aggregation round in SQLite,
+///   synthesizes Elvin's 1-page Master Report from core-verified child evidence, records
+///   `autopilot_finished` on the master task, un-acks the master task (so it enters `확인 대기`),
+///   auto-acks its child tasks (so they never leak individually), and enqueues 1 consolidated
+///   Telegram notification.
+pub fn maybe_aggregate_master_task(
+    ledger: &mut Ledger,
+    master_id: &str,
+    allow_live_llm: bool,
+) -> CoreResult<bool> {
+    let Some(master) = ledger.get_task(master_id)? else {
+        return Ok(false);
+    };
+    if master.task_kind != "master" {
+        return Ok(false);
+    }
+    if master.state == "cancelled" {
+        return Ok(false);
+    }
+    let all_children = ledger.list_child_tasks(master_id)?;
+    if all_children.is_empty() {
+        return Ok(false);
+    }
+
+    let mut active_views: Vec<(MasterChildDetailView, String)> = Vec::new();
+    for child in &all_children {
+        let (view, ev_id) = inspect_master_child(ledger, child)?;
+        if view.is_active_child {
+            active_views.push((view, ev_id));
+        }
+    }
+    if active_views.is_empty() {
+        return Ok(false);
+    }
+
+    let total_count = active_views.len();
+    let done_count = active_views.iter().filter(|(v, _)| v.is_terminal).count();
+    let succeeded_count = active_views
+        .iter()
+        .filter(|(v, _)| {
+            v.is_terminal && !v.has_error && v.status != "cancelled" && v.status != "reverted"
+        })
+        .count();
+    let failed_count = active_views.iter().filter(|(v, _)| v.has_error).count();
+    let needs_merge_count = active_views
+        .iter()
+        .filter(|(v, _)| v.status == "ready_to_merge")
+        .count();
+    let cancelled_count = active_views
+        .iter()
+        .filter(|(v, _)| v.status == "cancelled")
+        .count();
+
+    let compact_children: Vec<Value> = active_views
+        .iter()
+        .map(|(c, _)| {
+            json!({
+                "task_id": c.task_id,
+                "project_id": c.project_id,
+                "project_name": c.project_name,
+                "employee_id": c.employee_id,
+                "employee_name": c.employee_name,
+                "title": c.title,
+                "status": c.status,
+                "has_error": c.has_error,
+                "run_id": c.run_id,
+            })
+        })
+        .collect();
+
+    if done_count < total_count {
+        let _ = record(
+            ledger,
+            master_id,
+            &master.project_id,
+            None,
+            EVENT_MASTER_PROGRESS,
+            json!({
+                "employee_id": "elvin",
+                "master": true,
+                "total_count": total_count,
+                "done_count": done_count,
+                "succeeded_count": succeeded_count,
+                "failed_count": failed_count,
+                "needs_merge_count": needs_merge_count,
+                "children": compact_children
+            }),
+        );
+        return Ok(false);
+    }
+
+    let mut fp_parts: Vec<String> = active_views
+        .iter()
+        .map(|(v, eid)| format!("{}:{eid}", v.task_id))
+        .collect();
+    fp_parts.sort();
+    let fingerprint = hash_text(&fp_parts.join("|"));
+
+    // Atomic concurrency claim inside IMMEDIATE transaction so parallel finishing workers never
+    // run duplicate Elvin aggregations for the same round.
+    {
+        let tx = ledger.immediate_transaction()?;
+        if master_has_aggregation_fingerprint(&tx, master_id, &fingerprint)? {
+            tx.commit()?;
+            return Ok(false);
+        }
+        append_event(
+            &tx,
+            "task",
+            master_id,
+            Some(master_id),
+            None,
+            EVENT_MASTER_AGGREGATING,
+            ACTOR,
+            json!({
+                "project_id": master.project_id,
+                "detail": {
+                    "employee_id": "elvin",
+                    "master": true,
+                    "children_fingerprint": fingerprint,
+                    "total_count": total_count,
+                    "done_count": done_count,
+                    "succeeded_count": succeeded_count,
+                    "failed_count": failed_count,
+                    "needs_merge_count": needs_merge_count,
+                    "children": compact_children
+                }
+            }),
+        )?;
+        tx.commit()?;
+    }
+
+    let views_only: Vec<MasterChildDetailView> = active_views.into_iter().map(|(v, _)| v).collect();
+    let report_ko = synthesize_elvin_master_report_ko(
+        ledger,
+        &master,
+        &views_only,
+        succeeded_count,
+        failed_count,
+        needs_merge_count,
+        allow_live_llm,
+    );
+    let final_state = if failed_count > 0 {
+        "master_partial_failed"
+    } else {
+        "master_completed"
+    };
+    let next_task_state = if failed_count > 0 || needs_merge_count > 0 {
+        "active"
+    } else {
+        "completed"
+    };
+    let _ = ledger.set_task_state(master_id, next_task_state);
+    record(
+        ledger,
+        master_id,
+        &master.project_id,
+        None,
+        EVENT_FINISHED,
+        json!({
+            "employee_id": "elvin",
+            "master": true,
+            "final_state": final_state,
+            "children_fingerprint": fingerprint,
+            "total_count": total_count,
+            "done_count": done_count,
+            "succeeded_count": succeeded_count,
+            "failed_count": failed_count,
+            "needs_merge_count": needs_merge_count,
+            "cancelled_count": cancelled_count,
+            "children": compact_children,
+            "report_ko": report_ko
+        }),
+    )?;
+
+    // Keep child tasks acked so they never clutter top-level `확인 대기`, while waking the master
+    // task into `확인 대기` for the CEO.
+    for child in &all_children {
+        let _ = ledger.set_task_acked(&child.id, true);
+    }
+    let _ = ledger.set_task_acked(master_id, false);
+
+    if !cfg!(test) && crate::channels::telegram_run_receipt_enabled_from_env() {
+        let tg_cfg = crate::channels::TelegramBotConfig::from_env();
+        if !tg_cfg.allowed_chat_ids.is_empty() {
+            let _ = ledger.enqueue_master_report_notifications(
+                master_id,
+                &report_ko,
+                succeeded_count,
+                failed_count,
+                total_count,
+                &fingerprint,
+                &tg_cfg.allowed_chat_ids,
+            );
+        }
+    }
+
+    Ok(true)
+}
+
+const MASTER_RETRY_TAG_PREFIX: &str = "[마스터 오류 부분 재시도";
+
+fn strip_master_retry_prefix(description: &str) -> &str {
+    let trimmed = description.trim_start();
+    if trimmed.starts_with(MASTER_RETRY_TAG_PREFIX) {
+        if let Some(marker) = trimmed.find("\n\n[원래 작업 지시]\n") {
+            return trimmed[marker + "\n\n[원래 작업 지시]\n".len()..].trim_start();
+        }
+        if let Some(idx) = trimmed.find("]\n") {
+            return trimmed[idx + 2..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Retries only the failed/errored child task(s) (or one specific `child_task_id`) under a
+/// Master Order without disturbing any succeeded/merged sibling children.
+/// Spawns fresh retry child tasks under the SAME `master_id`, marks the superseded failed
+/// children as `superseded_retry`, moves the master back into `진행 중`, and triggers a fresh
+/// Elvin aggregation automatically once the retried child(ren) complete.
+pub fn retry_master_failed_children(
+    ledger: &mut Ledger,
+    master_id: &str,
+    child_task_id: Option<&str>,
+    instruction: Option<&str>,
+    enqueue_jobs: bool,
+) -> CoreResult<MasterRetryOutcome> {
+    let master = ledger
+        .get_task(master_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("master task {master_id}")))?;
+    if master.task_kind != "master" {
+        return Err(CoreError::InvalidState(
+            "묶음(마스터) 작업에서만 오류 부분 재시도를 사용할 수 있습니다.".to_string(),
+        ));
+    }
+    let view = build_master_task_view(ledger, master_id)?;
+    let target_child = child_task_id.map(str::trim).filter(|s| !s.is_empty());
+    let targets: Vec<MasterChildDetailView> = if let Some(cid) = target_child {
+        let Some(found) = view.children.into_iter().find(|c| c.task_id == cid) else {
+            return Err(CoreError::NotFound(format!(
+                "하위 작업({cid})을 이 묶음에서 찾을 수 없습니다."
+            )));
+        };
+        if matches!(found.status.as_str(), "running" | "queued") {
+            return Err(CoreError::InvalidState(
+                "이미 진행 중인 작업은 다시 시킬 수 없습니다.".to_string(),
+            ));
+        }
+        if matches!(found.status.as_str(), "merged" | "reverted") {
+            return Err(CoreError::InvalidState(
+                "이미 합병 완료된 작업은 다시 시킬 수 없습니다.".to_string(),
+            ));
+        }
+        vec![found]
+    } else {
+        view.children.into_iter().filter(|c| c.has_error).collect()
+    };
+
+    if targets.is_empty() {
+        return Err(CoreError::InvalidState(
+            "다시 시도할 오류 작업이 없습니다.".to_string(),
+        ));
+    }
+
+    let extra_note = instruction
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut retried: Vec<MasterRetryItem> = Vec::new();
+    for old in targets {
+        let Some(old_task) = ledger.get_task(&old.task_id)? else {
+            continue;
+        };
+        let (orig_assign, orig_solo, orig_plan_only) =
+            latest_queued_job_options(ledger, &old.task_id);
+        let is_consult = orig_plan_only
+            || old_task.description.contains("기획·상담·체크리스트 전용")
+            || old.status == "consult_completed";
+        let short_old: String = old.task_id.chars().take(8).collect();
+        let base_desc = strip_master_retry_prefix(&old_task.description);
+        let prev_err = old
+            .failure_reason
+            .as_deref()
+            .or(old.merge_reason.as_deref())
+            .unwrap_or("직전 시도에서 작업이 완료되지 못했습니다.");
+        let short_err: String = prev_err.chars().take(700).collect();
+
+        let mut next_desc = format!(
+            "{MASTER_RETRY_TAG_PREFIX} — 직전 오류 작업({short_old})만 엘빈이 재지시]\n\
+             - 직전 실패 원인: {short_err}"
+        );
+        if let Some(ref note) = extra_note {
+            next_desc.push_str(&format!("\n- 대표님 추가 해결 지시: {note}"));
+        }
+        next_desc.push_str(&format!("\n\n[원래 작업 지시]\n{base_desc}"));
+
+        let new_child = ledger.create_task_with_hierarchy(
+            TaskInput {
+                project_id: old.project_id.clone(),
+                goal_version_id: Some(old_task.goal_version_id.clone())
+                    .filter(|s| !s.trim().is_empty()),
+                origin: old_task.origin.clone(),
+                request_hash: None,
+                title: old_task.title.clone(),
+                description: next_desc,
+                policy_state: "auto_allowed".to_string(),
+            },
+            Some(master_id),
+            "child",
+        )?;
+
+        // Supersede the old failed child so master tracks only the active retry child.
+        record(
+            ledger,
+            &old.task_id,
+            &old.project_id,
+            None,
+            EVENT_STOPPED,
+            json!({
+                "stage": "superseded_retry",
+                "reason": format!("오류 부분 재시도로 새 작업({})으로 이어받았습니다.", new_child.id.chars().take(8).collect::<String>()),
+                "replaced_by_task_id": new_child.id
+            }),
+        )?;
+        let _ = ledger.set_task_acked(&old.task_id, true);
+
+        let queued = enqueue_jobs
+            && enqueue(
+                ledger,
+                AutopilotJob {
+                    task_id: new_child.id.clone(),
+                    assign_to: orig_assign,
+                    solo: orig_solo,
+                    plan_only: is_consult,
+                },
+            )?;
+        retried.push(MasterRetryItem {
+            old_task_id: old.task_id,
+            new_task_id: new_child.id,
+            project_id: old.project_id,
+            project_name: old.project_name,
+            employee_id: old.employee_id,
+            title: old.title,
+            autopilot: if queued { "queued" } else { "off" }.to_string(),
+        });
+    }
+
+    let _ = ledger.set_task_state(master_id, "active");
+    let _ = ledger.set_task_acked(master_id, false);
+    record(
+        ledger,
+        master_id,
+        &master.project_id,
+        None,
+        EVENT_MASTER_RETRYING,
+        json!({
+            "employee_id": "elvin",
+            "master": true,
+            "retried_count": retried.len(),
+            "retried": retried,
+            "instruction": extra_note
+        }),
+    )?;
+
+    let names: Vec<String> = retried
+        .iter()
+        .map(|r| format!("[{}] {}", r.project_name, r.title))
+        .collect();
+    let summary_ko = format!(
+        "성공한 작업은 유지하고 오류 {}건만 다시 시작했습니다: {}",
+        retried.len(),
+        names.join(" · ")
+    );
+    Ok(MasterRetryOutcome {
+        master_task_id: master_id.to_string(),
+        retried_count: retried.len(),
+        retried,
+        summary_ko,
+    })
 }
 
 #[cfg(test)]
@@ -6112,5 +7355,365 @@ mod tests {
             sixth.is_err(),
             "ledger must reject 5th self-repair (6th run)"
         );
+    }
+
+    #[test]
+    fn master_fan_in_aggregates_partial_failure_and_retries_only_errored_child() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("hq".to_string()),
+                name: "프로젝트 전체 관리".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "HQ".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("hq");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj-a".to_string()),
+                name: "네이버키트".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "A".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj-a");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj-b".to_string()),
+                name: "셀프배포".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "B".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj-b");
+        for (eid, name) in [("elvin", "엘빈 단장"), ("armin", "아르민"), ("jean", "장")] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: eid.to_string(),
+                    display_name: name.to_string(),
+                    default_provider: "fixture".to_string(),
+                    default_model_id: "fixture-model".to_string(),
+                    default_reasoning_effort: "medium".to_string(),
+                    capabilities: vec!["code".to_string()],
+                    availability: "available".to_string(),
+                })
+                .expect("emp");
+        }
+        assign_project(&mut ledger, "proj-a", "armin");
+        assign_project(&mut ledger, "proj-b", "jean");
+
+        let master = ledger
+            .create_master_task(TaskInput {
+                project_id: "hq".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "네이버키트와 셀프배포 ncpt 차단기 동시 연동".to_string(),
+                description: "두 프로젝트에 ncpt 차단기를 동시에 적용해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("master");
+        let child_a = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "proj-a".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "네이버키트 공용 모듈 추가".to_string(),
+                    description: "공용 모듈 추가".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("child a");
+        let child_b = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "proj-b".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "셀프배포 차단기 연결".to_string(),
+                    description: "차단기 연결".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("child b");
+        record(
+            &mut ledger,
+            &master.id,
+            "hq",
+            None,
+            EVENT_MASTER_DISPATCHED,
+            json!({ "employee_id": "elvin", "master": true, "child_count": 2 }),
+        )
+        .expect("master dispatched");
+
+        // Master tasks must NEVER appear in `unfinished_tasks` (startup worker recovery).
+        let unfinished = unfinished_tasks(&ledger).expect("unfinished");
+        assert!(!unfinished.iter().any(|(tid, _)| tid == &master.id));
+
+        struct ScriptedSteps {
+            fail_task_id: String,
+        }
+        impl AutopilotSteps for ScriptedSteps {
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                let s = ledger.record_elvin_solo_approval(task_id)?;
+                Ok(CouncilStep {
+                    session_id: Some(s.id),
+                    decision: "proceed".to_string(),
+                    proceed: true,
+                    reason: None,
+                })
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                if task_id == self.fail_task_id {
+                    Ok(WorkStep {
+                        run_id: format!("run-fail-{task_id}"),
+                        final_state: "failed".to_string(),
+                        failure_reason: Some("API 키 경로 설정 누락".to_string()),
+                        preserved_commit: None,
+                        repair_feedback: None,
+                    })
+                } else {
+                    Ok(WorkStep {
+                        run_id: format!("run-ok-{task_id}"),
+                        final_state: "completed".to_string(),
+                        failure_reason: None,
+                        preserved_commit: Some("abc1234".to_string()),
+                        repair_feedback: None,
+                    })
+                }
+            }
+            fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+                Ok(MergeStep {
+                    merge_commit: "def5678".to_string(),
+                })
+            }
+        }
+
+        let steps = ScriptedSteps {
+            fail_task_id: child_b.id.clone(),
+        };
+
+        // 1. Child A finishes first -> master records progress (1/2), does NOT finish yet.
+        let ev_a = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: child_a.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            0,
+        )
+        .expect("run child a");
+        assert_eq!(ev_a, EVENT_FINISHED);
+        let (_, mid_ev, mid_detail) = ledger
+            .latest_autopilot_event_for_task(&master.id)
+            .expect("ev")
+            .expect("master ev");
+        assert_eq!(mid_ev, EVENT_MASTER_PROGRESS);
+        assert_eq!(mid_detail["done_count"], 1);
+        assert_eq!(mid_detail["total_count"], 2);
+
+        // 2. Child B fails -> master automatically aggregates as `master_partial_failed`.
+        let ev_b = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: child_b.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            0,
+        )
+        .expect("run child b");
+        assert_eq!(ev_b, EVENT_FINISHED);
+        let (_, fin_ev, fin_detail) = ledger
+            .latest_autopilot_event_for_task(&master.id)
+            .expect("ev")
+            .expect("master fin");
+        assert_eq!(fin_ev, EVENT_FINISHED);
+        assert_eq!(fin_detail["final_state"], "master_partial_failed");
+        assert_eq!(fin_detail["succeeded_count"], 1);
+        assert_eq!(fin_detail["failed_count"], 1);
+        let report_ko = fin_detail["report_ko"].as_str().unwrap_or("");
+        assert!(report_ko.contains("네이버키트"));
+        assert!(report_ko.contains("셀프배포"));
+        assert!(report_ko.contains("API 키 경로 설정 누락"));
+
+        // Master is un-acked (in 확인 대기), while child tasks stay acked.
+        let acked = ledger.list_acked_task_ids().expect("acked");
+        assert!(!acked.contains(&master.id));
+        assert!(acked.contains(&child_a.id));
+        assert!(acked.contains(&child_b.id));
+
+        // Duplicate aggregation call for the same fingerprint is a no-op.
+        assert!(!maybe_aggregate_master_task(&mut ledger, &master.id, false).expect("dedup"));
+
+        // 3. CEO retries ONLY the failed child with extra instruction -> Child A untouched!
+        let retry = retry_master_failed_children(
+            &mut ledger,
+            &master.id,
+            None,
+            Some("환경변수 GEMINI_API_KEY_FILE 경로를 사용해서 다시 해결해 줘"),
+            false,
+        )
+        .expect("retry failed");
+        assert_eq!(retry.retried_count, 1);
+        assert_eq!(retry.retried[0].old_task_id, child_b.id);
+        let child_b2_id = retry.retried[0].new_task_id.clone();
+        let child_b2 = ledger.get_task(&child_b2_id).expect("get b2").expect("b2");
+        assert_eq!(child_b2.parent_task_id.as_deref(), Some(master.id.as_str()));
+        assert_eq!(child_b2.task_kind, "child");
+        assert!(child_b2.description.contains("GEMINI_API_KEY_FILE"));
+
+        // 4. Retried Child B2 succeeds -> master re-aggregates as `master_completed` (2/2)!
+        let ev_b2 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: child_b2_id,
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            0,
+        )
+        .expect("run child b2");
+        assert_eq!(ev_b2, EVENT_FINISHED);
+        let view = build_master_task_view(&ledger, &master.id).expect("view");
+        assert_eq!(view.total_count, 2);
+        assert_eq!(view.succeeded_count, 2);
+        assert_eq!(view.failed_count, 0);
+        assert_eq!(view.superseded_children.len(), 1);
+        let (_, fin2_ev, fin2_detail) = ledger
+            .latest_autopilot_event_for_task(&master.id)
+            .expect("ev2")
+            .expect("fin2");
+        assert_eq!(fin2_ev, EVENT_FINISHED);
+        assert_eq!(fin2_detail["final_state"], "master_completed");
+    }
+
+    #[test]
+    fn cancel_master_task_cascades_to_active_children() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("hq".to_string()),
+                name: "프로젝트 전체 관리".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "HQ".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("hq");
+        let master = ledger
+            .create_master_task(TaskInput {
+                project_id: "hq".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "취소 테스트 묶음".to_string(),
+                description: "취소 테스트".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("master");
+        let c1 = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "자식 1".to_string(),
+                    description: "자식 1".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("c1");
+        let c2 = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "자식 2".to_string(),
+                    description: "자식 2".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("c2");
+
+        let outcome = cancel_task(&mut ledger, &master.id, Some("대표님 취소")).expect("cancel");
+        assert!(outcome.cancelled);
+        for cid in [&c1.id, &c2.id] {
+            let (_, et, d) = ledger
+                .latest_autopilot_event_for_task(cid)
+                .expect("ev")
+                .expect("stopped");
+            assert_eq!(et, EVENT_STOPPED);
+            assert_eq!(d["stage"], "cancelled");
+        }
     }
 }
