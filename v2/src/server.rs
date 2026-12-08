@@ -1392,7 +1392,7 @@ fn dispatch_api(
                 }));
             }
             let mut autopilot_out = json!(autopilot::status());
-            autopilot_out["auto_merge"] = json!(autopilot::auto_merge_from_env());
+            autopilot_out["auto_merge"] = json!(autopilot::effective_auto_merge(ledger));
             autopilot_out["recent"] = json!(autopilot::latest_by_task(ledger)?);
             let pending_outbox_count = outbox
                 .iter()
@@ -1648,6 +1648,67 @@ fn dispatch_api(
             )?;
             Ok(HttpResponse::json(200, &json!(outcome)))
         }
+        ("POST", ["api", "v1", "tasks", task_id, "resolve-conflict"]) => {
+            let outcome = autopilot::enqueue_conflict_rebase(ledger, task_id)?;
+            Ok(HttpResponse::json(200, &outcome))
+        }
+        ("GET", ["api", "v1", "tasks", task_id, "elvin-suggestions"]) => {
+            let _ = ledger
+                .get_task(task_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+            let suggestions = ledger.get_task_elvin_suggestions(task_id)?;
+            let expected_fp = autopilot::compute_task_suggestion_fingerprint(ledger, task_id);
+            let fresh = suggestions
+                .as_ref()
+                .map(|s| s.fingerprint == expected_fp)
+                .unwrap_or(false);
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "task_id": task_id,
+                    "fresh": fresh,
+                    "in_flight": autopilot::is_elvin_suggestions_in_flight(task_id),
+                    "suggestions": suggestions
+                }),
+            ))
+        }
+        ("POST", ["api", "v1", "tasks", task_id, "elvin-suggestions"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(default)]
+                refresh: bool,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let _ = ledger
+                .get_task(task_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+            let before = ledger.get_task_elvin_suggestions(task_id)?;
+            let expected_fp = autopilot::compute_task_suggestion_fingerprint(ledger, task_id);
+            let was_fresh = !parsed.refresh
+                && before
+                    .as_ref()
+                    .map(|s| s.fingerprint == expected_fp)
+                    .unwrap_or(false);
+            let suggestions = autopilot::generate_or_get_task_elvin_suggestions(
+                ledger,
+                task_id,
+                parsed.refresh,
+                !cfg!(test),
+            )?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "task_id": task_id,
+                    "cached": was_fresh,
+                    "in_flight": autopilot::is_elvin_suggestions_in_flight(task_id),
+                    "suggestions": suggestions
+                }),
+            ))
+        }
         ("GET", ["api", "v1", "tasks", task_id, "study"]) => {
             let _ = ledger
                 .get_task(task_id)?
@@ -1680,9 +1741,21 @@ fn dispatch_api(
         }
         ("GET", ["api", "v1", "autopilot"]) => {
             let mut out = json!(autopilot::status());
-            out["auto_merge"] = json!(autopilot::auto_merge_from_env());
+            out["auto_merge"] = json!(autopilot::effective_auto_merge(ledger));
             out["recent"] = json!(autopilot::latest_by_task(ledger)?);
             Ok(HttpResponse::json(200, &out))
+        }
+        ("POST", ["api", "v1", "autopilot", "auto-merge"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                enabled: bool,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let enabled = autopilot::set_auto_merge_setting(ledger, parsed.enabled)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "auto_merge": enabled, "source": "runtime_setting" }),
+            ))
         }
         ("GET", ["api", "v1", "ui", "acked-tasks"]) => {
             let ids = ledger.list_acked_task_ids()?;
@@ -2495,6 +2568,7 @@ fn dispatch_api(
             let merge_item = ledger.get_merge_queue_by_run(run_id)?;
             let check_weakenings = ledger.check_weakening_status(run_id)?;
             let independent_review = ledger.independent_review_status(run_id)?;
+            let elvin_suggestions = ledger.get_task_elvin_suggestions(&run.task_id)?;
             let receipt = ledger.build_run_receipt(run_id)?;
             let failure_reason = ledger.latest_run_failure_reason(run_id);
             let live_worktree = inspect_live_worktree_progress(&run);
@@ -2509,6 +2583,7 @@ fn dispatch_api(
                     "merge_queue_item": merge_item,
                     "check_weakenings": check_weakenings,
                     "independent_review": independent_review,
+                    "elvin_suggestions": elvin_suggestions,
                     "receipt": receipt,
                     "failure_reason": failure_reason,
                     "live_worktree": live_worktree
@@ -5204,5 +5279,158 @@ mod tests {
         .to_string();
         assert!(app_js.contains("st-master-tabs"));
         assert!(app_js.contains("/retry-failed"));
+    }
+
+    #[test]
+    fn auto_merge_runtime_toggle_endpoint_persists_and_reflects_in_autopilot_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path().join("ledger.sqlite3")).unwrap();
+        let token = "tok-automerge";
+
+        let off_body = serde_json::to_vec(&json!({ "enabled": false })).unwrap();
+        let off_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/autopilot/auto-merge",
+                Some(token),
+                &off_body,
+            ),
+            token,
+        );
+        assert_eq!(off_resp.status, 200);
+        let off_json: Value = serde_json::from_slice(&off_resp.body).unwrap();
+        assert_eq!(off_json["auto_merge"], false);
+
+        let get1 = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
+            token,
+        );
+        assert_eq!(get1.status, 200);
+        let g1: Value = serde_json::from_slice(&get1.body).unwrap();
+        assert_eq!(g1["auto_merge"], false);
+
+        let on_body = serde_json::to_vec(&json!({ "enabled": true })).unwrap();
+        let on_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/autopilot/auto-merge",
+                Some(token),
+                &on_body,
+            ),
+            token,
+        );
+        assert_eq!(on_resp.status, 200);
+        let get2 = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
+            token,
+        );
+        let g2: Value = serde_json::from_slice(&get2.body).unwrap();
+        assert_eq!(g2["auto_merge"], true);
+
+        let app_js = String::from_utf8_lossy(
+            &route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token).body,
+        )
+        .to_string();
+        assert!(app_js.contains("auto-merge-toggle"));
+        assert!(app_js.contains("/resolve-conflict"));
+        assert!(app_js.contains("/elvin-suggestions"));
+        assert!(app_js.contains("refresh-elvin-suggestions"));
+    }
+
+    #[test]
+    fn elvin_suggestions_endpoints_serve_cached_task_recommendations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path().join("ledger.sqlite3")).unwrap();
+        let token = "tok-elvin-chips";
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj-chips".to_string()),
+                name: "칩테스트".to_string(),
+                repository_root: dir.path().display().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: String::new(),
+                objective: "obj".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .unwrap();
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "proj-chips".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "로그인 헤더 수정".to_string(),
+                description: "헤더 점검".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        autopilot::record(
+            &mut ledger,
+            &task.id,
+            "proj-chips",
+            None,
+            autopilot::EVENT_STOPPED,
+            json!({ "stage": "work", "reason": "test failed" }),
+        )
+        .unwrap();
+        let fp = autopilot::compute_task_suggestion_fingerprint(&ledger, &task.id);
+        ledger
+            .upsert_task_elvin_suggestions(&crate::core::TaskElvinSuggestionsRecord {
+                task_id: task.id.clone(),
+                fingerprint: fp,
+                ceo_request_ko: "로그인 헤더 테스트 실패 원인을 바로 고칠지 선택해 주세요."
+                    .to_string(),
+                suggested_replies: vec![crate::core::ElvinSuggestedReply {
+                    label: "헤더 테스트 수정 (추천)".to_string(),
+                    text: "실패한 로그인 헤더 테스트 원인을 고쳐서 다시 검증해 줘".to_string(),
+                }],
+                source_model: "gemini-cli/gemini-4-neon".to_string(),
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        let get_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/tasks/{}/elvin-suggestions", task.id),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(get_resp.status, 200);
+        let get_json: Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["fresh"], true);
+        assert_eq!(
+            get_json["suggestions"]["suggested_replies"][0]["label"],
+            "헤더 테스트 수정 (추천)"
+        );
+
+        let post_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/tasks/{}/elvin-suggestions", task.id),
+                Some(token),
+                b"{}",
+            ),
+            token,
+        );
+        assert_eq!(post_resp.status, 200);
+        let post_json: Value = serde_json::from_slice(&post_resp.body).unwrap();
+        assert_eq!(post_json["cached"], true);
+        assert_eq!(
+            post_json["suggestions"]["ceo_request_ko"],
+            "로그인 헤더 테스트 실패 원인을 바로 고칠지 선택해 주세요."
+        );
     }
 }

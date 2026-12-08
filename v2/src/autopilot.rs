@@ -21,8 +21,8 @@
 //! `V2_AUTOPILOT_AUTO_RESUME=off`.
 
 use crate::core::{
-    append_event, hash_text, EmployeeRecord, Ledger, ProjectRecord, RunRecord, TaskInput,
-    TaskRecord,
+    append_event, hash_text, ElvinSuggestedReply, EmployeeRecord, Ledger, ProjectRecord, RunRecord,
+    TaskElvinSuggestionsRecord, TaskInput, TaskRecord,
 };
 use crate::council::{
     run_dynamic_live_council, run_dynamic_live_council_with_investigation, CouncilDecision,
@@ -56,6 +56,7 @@ pub const EVENT_COUNCIL_STARTED: &str = "autopilot_council_started";
 pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
 pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
 pub const EVENT_SELF_REPAIR: &str = "autopilot_self_repair_started";
+pub const EVENT_CONFLICT_REBASE: &str = "autopilot_conflict_rebase_started";
 pub const EVENT_REROUTED: &str = "autopilot_rerouted";
 pub const EVENT_MASTER_DISPATCHED: &str = "autopilot_master_dispatched";
 pub const EVENT_MASTER_PROGRESS: &str = "autopilot_master_progress";
@@ -234,6 +235,609 @@ pub fn auto_merge_from_env() -> bool {
     std::env::var("V2_AUTO_MERGE")
         .map(|v| switch_is_on(&v))
         .unwrap_or(true)
+}
+
+/// Effective auto-merge state: respects the CEO's live SQLite runtime toggle (`auto_merge`),
+/// falling back to `V2_AUTO_MERGE` when no runtime toggle has been saved yet.
+pub fn effective_auto_merge(ledger: &Ledger) -> bool {
+    if let Ok(Some(val)) = ledger.get_runtime_setting("auto_merge") {
+        return switch_is_on(&val);
+    }
+    auto_merge_from_env()
+}
+
+/// Persists the CEO's live auto-merge toggle (`on`/`off`) in SQLite.
+pub fn set_auto_merge_setting(ledger: &mut Ledger, enabled: bool) -> CoreResult<bool> {
+    ledger.set_runtime_setting("auto_merge", if enabled { "on" } else { "off" })?;
+    Ok(enabled)
+}
+
+/// Enables automated AI conflict-rebase + re-verification when an auto-merge hits a git
+/// `CONFLICT` against newer commits on the base branch (on by default unless `V2_CONFLICT_REBASE=off`).
+pub fn conflict_rebase_enabled_from_env() -> bool {
+    match std::env::var("V2_CONFLICT_REBASE") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => true,
+    }
+}
+
+/// Maximum automated conflict-rebase attempts per task (default 2, clamped 0..=4).
+pub fn conflict_rebase_max_attempts_from_env() -> usize {
+    std::env::var("V2_CONFLICT_REBASE_MAX_ATTEMPTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(4))
+        .unwrap_or(2)
+}
+
+/// Enables lightweight background Elvin contextual recommendation chips (`ceo_request_ko` +
+/// 3 tailored `suggested_replies`) after worker tasks finish or stop. On by default unless
+/// `V2_ELVIN_NEXT_CHIPS=off`.
+pub fn elvin_next_chips_enabled_from_env() -> bool {
+    match std::env::var("V2_ELVIN_NEXT_CHIPS") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => true,
+    }
+}
+
+fn in_flight_elvin_suggestions() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn is_elvin_suggestions_in_flight(task_id: &str) -> bool {
+    let set = in_flight_elvin_suggestions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set.contains(task_id)
+}
+
+struct ElvinSuggestionFlightGuard(String);
+
+impl Drop for ElvinSuggestionFlightGuard {
+    fn drop(&mut self) {
+        let mut set = in_flight_elvin_suggestions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
+fn try_acquire_elvin_suggestion_flight(task_id: &str) -> Option<ElvinSuggestionFlightGuard> {
+    let mut set = in_flight_elvin_suggestions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.insert(task_id.to_string()) {
+        Some(ElvinSuggestionFlightGuard(task_id.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Computes a stable fingerprint of the task's latest terminal state so cached Elvin suggestions
+/// stay valid across re-opens and automatically refresh after a retry, rebase, or merge.
+pub fn compute_task_suggestion_fingerprint(ledger: &Ledger, task_id: &str) -> String {
+    let runs = ledger.list_runs_for_task(task_id).unwrap_or_default();
+    let latest_run = runs.last();
+    let run_sig = latest_run
+        .map(|r| {
+            let mq_sig = ledger
+                .get_merge_queue_by_run(&r.id)
+                .ok()
+                .flatten()
+                .map(|m| format!("{}:{}", m.status, m.merge_commit.unwrap_or_default()))
+                .unwrap_or_default();
+            format!("{}|{}|{}|{}", r.id, r.state, r.created_at, mq_sig)
+        })
+        .unwrap_or_default();
+    let ev_sig = ledger
+        .latest_autopilot_event_for_task(task_id)
+        .ok()
+        .flatten()
+        .map(|(eid, et, _)| format!("{eid}|{et}"))
+        .unwrap_or_default();
+    hash_text(&format!("elvin-chips|{task_id}|{run_sig}|{ev_sig}"))
+}
+
+/// Parses Elvin's compact JSON response into `(ceo_request_ko, suggested_replies)` (bounded to
+/// at most 3 deduplicated items with secrets redacted).
+pub fn parse_elvin_task_suggestions_json(raw: &str) -> Option<(String, Vec<ElvinSuggestedReply>)> {
+    let cleaned = strip_leaked_tool_markup(raw.trim());
+    if cleaned.trim().is_empty() || crate::routing::is_policy_refusal_text(&cleaned) {
+        return None;
+    }
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(&cleaned[start..=end]).ok()?;
+    let ceo_request_raw = parsed
+        .get("ceo_request_ko")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ceo_request_ko: String = redact_secrets_preserving_newlines(ceo_request_raw)
+        .replace('\n', " ")
+        .trim()
+        .chars()
+        .take(260)
+        .collect();
+
+    let mut replies = Vec::new();
+    let mut seen_labels = HashSet::new();
+    if let Some(arr) = parsed.get("suggested_replies").and_then(Value::as_array) {
+        for item in arr {
+            if replies.len() >= 3 {
+                break;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let label_raw = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text_raw = obj
+                .get("text")
+                .or_else(|| obj.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if label_raw.is_empty() || text_raw.is_empty() {
+                continue;
+            }
+            let label: String = redact_secrets_preserving_newlines(label_raw)
+                .replace('\n', " ")
+                .trim()
+                .chars()
+                .take(42)
+                .collect();
+            let text: String = redact_secrets_preserving_newlines(text_raw)
+                .trim()
+                .chars()
+                .take(450)
+                .collect();
+            if label.is_empty() || text.is_empty() || !seen_labels.insert(label.clone()) {
+                continue;
+            }
+            replies.push(ElvinSuggestedReply { label, text });
+        }
+    }
+    if replies.is_empty() {
+        return None;
+    }
+    Some((ceo_request_ko, replies))
+}
+
+fn build_elvin_suggestion_evidence_packet(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    latest_run: Option<&RunRecord>,
+    latest_ev: Option<&(String, String, Value)>,
+) -> String {
+    let project_name = ledger
+        .get_project(&task.project_id)
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .unwrap_or_else(|| task.project_id.clone());
+    let mut parts = vec![
+        format!("프로젝트: {project_name}"),
+        format!("작업 제목: {}", task.title.trim()),
+    ];
+    let desc_clip: String = redact_secrets_preserving_newlines(task.description.trim())
+        .chars()
+        .take(700)
+        .collect();
+    if !desc_clip.is_empty() {
+        parts.push(format!("[대표님 원래 요청]\n{desc_clip}"));
+    }
+
+    if let Some(run) = latest_run {
+        parts.push(format!(
+            "[실행 상태] employee={}, run_state={}",
+            run.employee_id, run.state
+        ));
+        if let Ok(receipt) = ledger.build_run_receipt(&run.id) {
+            parts.push(format!(
+                "[코어 3줄 영수증]\n- {}\n- {}\n- {}",
+                receipt.line1_what, receipt.line2_verified, receipt.line3_risk
+            ));
+        }
+        if let Ok(arts) = ledger.list_artifacts_for_run(&run.id) {
+            if let Some(last_art) = arts.last() {
+                if let Ok(payload) = serde_json::from_str::<Value>(&last_art.fixture_payload_json) {
+                    if let Some(files) = payload.get("changed_files").and_then(Value::as_array) {
+                        let list: Vec<String> = files
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .take(10)
+                            .map(str::to_string)
+                            .collect();
+                        if !list.is_empty() {
+                            parts.push(format!("[변경된 파일] {}", list.join(", ")));
+                        }
+                    }
+                    if let Some(summary) = payload.get("summary").and_then(Value::as_str) {
+                        let s: String = redact_secrets_preserving_newlines(summary.trim())
+                            .chars()
+                            .take(600)
+                            .collect();
+                        if !s.is_empty() {
+                            parts.push(format!("[직원 요약]\n{s}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(mq)) = ledger.get_merge_queue_by_run(&run.id) {
+            parts.push(format!(
+                "[합병 대기열] status={}, base_branch={}",
+                mq.status, mq.base_branch
+            ));
+        }
+        if let Ok(wk) = ledger.check_weakening_status(&run.id) {
+            if wk.approval_blocked || !wk.findings.is_empty() {
+                parts.push(format!(
+                    "[기존 테스트 변경 감지] {}건 (대표님 확인 필요)",
+                    wk.findings.len()
+                ));
+            }
+        }
+        if let Some(reason) = ledger.latest_run_failure_reason(&run.id) {
+            let r: String = redact_secrets_preserving_newlines(reason.trim())
+                .chars()
+                .take(500)
+                .collect();
+            if !r.is_empty() {
+                parts.push(format!("[실패·오류 원인]\n{r}"));
+            }
+        }
+    }
+
+    if let Some((_, et, detail)) = latest_ev {
+        parts.push(format!("[최신 오토파일럿 이벤트] {et}"));
+        if let Some(merge) = detail.get("merge") {
+            let ms = merge.get("status").and_then(Value::as_str).unwrap_or("");
+            let mk = merge.get("kind").and_then(Value::as_str).unwrap_or("");
+            let mr: String = merge
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    redact_secrets_preserving_newlines(s)
+                        .chars()
+                        .take(320)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ms.is_empty() {
+                parts.push(format!("[합병 결과] status={ms}, kind={mk}, reason={mr}"));
+            }
+        }
+        if let Some(stage) = detail.get("stage").and_then(Value::as_str) {
+            let reason: String = detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    redact_secrets_preserving_newlines(s)
+                        .chars()
+                        .take(420)
+                        .collect()
+                })
+                .unwrap_or_default();
+            parts.push(format!("[멈춤 정보] stage={stage}, reason={reason}"));
+        }
+    }
+
+    parts.join("\n\n")
+}
+
+/// Returns cached Elvin contextual recommendations for a worker task, or invokes Elvin once
+/// (fast read-only JSON summary, `reasoning_effort=low`, 60s timeout) and caches the result in
+/// SQLite `task_elvin_suggestions`. Never fails a task when the LLM is unavailable.
+pub fn generate_or_get_task_elvin_suggestions(
+    ledger: &mut Ledger,
+    task_id: &str,
+    force_refresh: bool,
+    allow_live_llm: bool,
+) -> CoreResult<Option<TaskElvinSuggestionsRecord>> {
+    let Some(task) = ledger.get_task(task_id)? else {
+        return Ok(None);
+    };
+    if task.task_kind == "master" || task.state == "cancelled" {
+        return Ok(None);
+    }
+    let latest_ev = ledger.latest_autopilot_event_for_task(task_id)?;
+    if let Some((_, ref et, ref detail)) = latest_ev {
+        if et == EVENT_FINISHED
+            && matches!(
+                detail.get("final_state").and_then(Value::as_str),
+                Some(
+                    "consult_completed" | "rerouted" | "master_completed" | "master_partial_failed"
+                )
+            )
+        {
+            return Ok(None);
+        }
+        if et == EVENT_STOPPED
+            && matches!(
+                detail.get("stage").and_then(Value::as_str),
+                Some("cancelled" | "restart_resumed" | "superseded_retry")
+            )
+        {
+            return Ok(None);
+        }
+    }
+    let runs = ledger.list_runs_for_task(task_id)?;
+    let latest_run = runs.last();
+    if let Some(r) = latest_run {
+        if matches!(
+            r.state.as_str(),
+            "queued" | "created" | "running" | "in_progress" | "verifying"
+        ) {
+            return Ok(None);
+        }
+    } else if latest_ev.as_ref().map(|(_, et, _)| et.as_str()) != Some(EVENT_STOPPED) {
+        return Ok(None);
+    }
+
+    let fingerprint = compute_task_suggestion_fingerprint(ledger, task_id);
+    if !force_refresh {
+        if let Some(cached) = ledger.get_task_elvin_suggestions(task_id)? {
+            if cached.fingerprint == fingerprint {
+                return Ok(Some(cached));
+            }
+        }
+    }
+    if !allow_live_llm {
+        return ledger.get_task_elvin_suggestions(task_id);
+    }
+
+    let Some(_flight) = try_acquire_elvin_suggestion_flight(task_id) else {
+        return ledger.get_task_elvin_suggestions(task_id);
+    };
+
+    let Some(elvin) = ledger.get_employee("elvin")? else {
+        return Ok(None);
+    };
+    if elvin.default_provider == "fixture" {
+        return Ok(None);
+    }
+    let Ok(adapter) = resolve_provider_with_effort(
+        &elvin.default_provider,
+        &elvin.default_model_id,
+        Some("low"),
+    ) else {
+        return Ok(None);
+    };
+
+    let system_prompt = "\
+당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다.\n\
+직원이 방금 끝내거나 멈춘 작업의 [실제 증거]를 보고, 비개발자 대표님이 바로 클릭해서 다음 지시를 내릴 수 있게 **딱 맞는 한 줄 판단 + 맞춤 추천 멘트 3개**를 JSON으로만 출력하세요.\n\
+절대 규칙:\n\
+1. 반드시 아래 JSON 객체 하나만 출력하세요(마크다운 설명·머리말·꼬리말 금지):\n\
+   {\"ceo_request_ko\":\"지금 상태와 대표님이 결정할 핵심 1~2문장(쉬운 한국어)\",\"suggested_replies\":[{\"label\":\"짧은 버튼명 (추천)\",\"text\":\"엘빈에게 바로 보낼 구체적 지시 문장\"},{\"label\":\"선택 2\",\"text\":\"...\"},{\"label\":\"선택 3\",\"text\":\"...\"}]}\n\
+2. **일반 템플릿 금지**: '이 부분만 수정해 줘', '한 번 더 검수해 줘', '다른 대안 2가지 제안', '원인 해결 후 재시도' 같은 뻔하고 막연한 문구를 절대 쓰지 마세요. 반드시 이 작업의 실제 기능·파일명·오류 내용에 맞춘 구체적 선택지 3개를 만드세요.\n\
+3. **상태 왜곡 금지**:\n\
+   - 작업이 성공·합병 완료되었거나 수동 합병 대기 중(`ready_for_human_merge`, `auto_merge_off`)이면 오류·재시도 멘트를 절대 넣지 말고, 실제 구현된 기능에서 이어갈 다음 단계·실전 테스트·보완 포인트를 제안하세요.\n\
+   - 충돌(`conflict`), 미커밋 파일(`uncommitted_changes`), 테스트 변경 감지(`weakening`), 실패/오류(`failed`/`stopped`)라면 그 실제 원인에 정확히 대응하는 해결 지시 3가지를 제안하세요.\n\
+4. `label`은 24자 안팎의 짧은 한글 버튼명(1번 추천 항목 끝에 `(추천)` 표시), `text`는 대표님이 엘빈에게 바로 보낼 자연스러운 한글 지시문(40~160자)으로 작성하세요.";
+
+    let user_prompt =
+        build_elvin_suggestion_evidence_packet(ledger, &task, latest_run, latest_ev.as_ref());
+    let req = ModelRequest {
+        provider_id: elvin.default_provider.clone(),
+        model_id: elvin.default_model_id.clone(),
+        system_prompt: system_prompt.to_string(),
+        user_prompt,
+        frozen_packet_hash: hash_text(&format!("elvin-next-chips|{task_id}|{fingerprint}")),
+        timeout_seconds: 60,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "elvin",
+            "channel": "task_next_suggestions",
+            "reasoning_effort": "low",
+        }),
+    };
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        return ledger.get_task_elvin_suggestions(task_id);
+    }
+    let Some((ceo_request_ko, suggested_replies)) = parse_elvin_task_suggestions_json(&resp.text)
+    else {
+        return ledger.get_task_elvin_suggestions(task_id);
+    };
+    let record = TaskElvinSuggestionsRecord {
+        task_id: task_id.to_string(),
+        fingerprint,
+        ceo_request_ko,
+        suggested_replies,
+        source_model: format!("{}/{}", elvin.default_provider, elvin.default_model_id),
+        created_at: String::new(),
+    };
+    ledger.upsert_task_elvin_suggestions(&record)?;
+    ledger.get_task_elvin_suggestions(task_id)
+}
+
+/// Spawns a detached background thread right after a standalone worker task finishes or stops so
+/// Elvin's tailored next-step recommendations are ready in SQLite before the CEO opens the card.
+pub fn spawn_background_elvin_suggestions(db_path: PathBuf, task_id: String) {
+    if cfg!(test) || !elvin_next_chips_enabled_from_env() {
+        return;
+    }
+    if is_elvin_suggestions_in_flight(&task_id) {
+        return;
+    }
+    let short: String = task_id.chars().take(8).collect();
+    let _ = std::thread::Builder::new()
+        .name(format!("elvin-chips-{short}"))
+        .spawn(move || {
+            if let Ok(mut ledger) = Ledger::open(&db_path) {
+                let _ = generate_or_get_task_elvin_suggestions(&mut ledger, &task_id, false, true);
+            }
+        });
+}
+
+fn conflict_rebase_targets() -> &'static Mutex<HashMap<String, String>> {
+    static TARGETS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_conflict_rebase_target(task_id: &str, run_id: &str) {
+    let mut map = conflict_rebase_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(task_id.to_string(), run_id.to_string());
+}
+
+fn take_conflict_rebase_target(task_id: &str) -> Option<String> {
+    let mut map = conflict_rebase_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(task_id)
+}
+
+/// Builds a concise, grounded worker instruction for rebasing a previously verified branch onto
+/// the latest `base_branch` when a merge conflict occurs.
+fn build_conflict_rebase_instruction(
+    ledger: &Ledger,
+    task_id: &str,
+    work: &WorkStep,
+    merge_reason: &str,
+    attempt: usize,
+    max_attempts: usize,
+) -> String {
+    let mut lines = vec![
+        format!("[Conflict Auto-Rebase Attempt {attempt}/{max_attempts}]"),
+        "이전 검증 통과 브랜치를 최신 기준 브랜치(main)에 자동 합병하려다 충돌(CONFLICT)이 발생했습니다.".to_string(),
+        "지금 작업실은 최신 기준 브랜치(main) 위에서 새로 열린 격리 워크트리입니다.".to_string(),
+        "반드시 아래 원칙을 지켜 충돌을 해결하고 전체 자동 검증(빌드·테스트)을 통과시켜 주세요:".to_string(),
+        "1. 최신 기준 브랜치(main)에 이미 반영된 변경 사항을 절대 지우거나 되돌리지 마세요.".to_string(),
+        "2. 이번 작업에서 원래 요구된 기능과 이전 브랜치의 검증된 수정 사항을 빠짐없이 최신 코드 위에 깔끔하게 통합하세요.".to_string(),
+        "3. 기존 테스트를 삭제·약화(skip/단언 제거)하지 말고, 전체 테스트·빌드를 통과시키세요.".to_string(),
+    ];
+
+    if let Ok(Some(task)) = ledger.get_task(task_id) {
+        if let Ok(Some(project)) = ledger.get_project(&task.project_id) {
+            let mq = ledger.get_merge_queue_by_run(&work.run_id).ok().flatten();
+            let base_branch = mq
+                .as_ref()
+                .map(|m| m.base_branch.as_str())
+                .unwrap_or(project.base_branch.as_str());
+            let work_branch = mq.as_ref().map(|m| m.branch_name.as_str()).unwrap_or("");
+            if !work_branch.is_empty() || work.preserved_commit.is_some() {
+                if let Some(ref sha) = work.preserved_commit {
+                    lines.push(format!(
+                        "- 참고 커밋(읽기 전용 확인 가능): `git show {}` (브랜치: `{}`)",
+                        &sha[..sha.len().min(12)],
+                        work_branch
+                    ));
+                }
+                let ctx = crate::merge::inspect_merge_conflict_context(
+                    std::path::Path::new(&project.repository_root),
+                    base_branch,
+                    work_branch,
+                    work.preserved_commit.as_deref(),
+                );
+                if !ctx.conflicting_files.is_empty() {
+                    lines.push(format!(
+                        "- 충돌 발생 파일: {}",
+                        ctx.conflicting_files.join(", ")
+                    ));
+                }
+                if !ctx.recent_base_commits.trim().is_empty() {
+                    lines.push(format!(
+                        "- 최신 `{base_branch}` 추가 커밋:\n{}",
+                        ctx.recent_base_commits.trim()
+                    ));
+                }
+                if !ctx.work_diff_stat.trim().is_empty() {
+                    lines.push(format!(
+                        "- 이전 검증 작업 변경 요약:\n{}",
+                        ctx.work_diff_stat.trim()
+                    ));
+                }
+                if !ctx.work_diff_excerpt.trim().is_empty() {
+                    let clip: String = ctx.work_diff_excerpt.chars().take(2_000).collect();
+                    lines.push(format!(
+                        "- 이전 검증 작업 핵심 diff 발췌:\n```diff\n{clip}\n```"
+                    ));
+                }
+            }
+        }
+    }
+
+    let safe_reason: String = merge_reason.trim().chars().take(500).collect();
+    if !safe_reason.is_empty() {
+        lines.push(format!("- 직전 합병 오류 메시지: {safe_reason}"));
+    }
+    lines.join("\n")
+}
+
+/// Queues a 1-click AI conflict-rebase + re-verification + merge pass for an existing task whose
+/// merge item is unmerged (`queued` or `approved_for_human_merge`).
+pub fn enqueue_conflict_rebase(ledger: &mut Ledger, task_id: &str) -> CoreResult<Value> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let runs = ledger.list_runs_for_task(task_id)?;
+    let target_run = runs
+        .iter()
+        .rev()
+        .find(|r| r.state == "ready_for_human_merge")
+        .ok_or_else(|| {
+            CoreError::InvalidState(
+                "자동 리베이스할 합병 대기 실행(ready_for_human_merge)이 없습니다.".to_string(),
+            )
+        })?;
+    let mq = ledger
+        .get_merge_queue_by_run(&target_run.id)?
+        .ok_or_else(|| {
+            CoreError::InvalidState("합병 대기열에서 해당 실행을 찾지 못했습니다.".to_string())
+        })?;
+    if !matches!(mq.status.as_str(), "queued" | "approved_for_human_merge") {
+        return Err(CoreError::InvalidState(format!(
+            "합병 대기 항목이 '{}' 상태라 자동 리베이스할 수 없습니다.",
+            mq.status
+        )));
+    }
+    let weakening = ledger.check_weakening_status(&target_run.id)?;
+    if weakening.approval_blocked {
+        return Err(CoreError::PolicyBlocked(
+            "기존 테스트 변경 감지가 해결되지 않아 자동 리베이스할 수 없습니다. 대표님 확인이 필요합니다."
+                .to_string(),
+        ));
+    }
+    clear_task_cancelled(task_id);
+    if task.state != "ready" {
+        let _ = ledger.set_task_state(task_id, "ready");
+    }
+    let _ = ledger.set_task_acked(task_id, false);
+    register_conflict_rebase_target(task_id, &target_run.id);
+    let enqueued = enqueue(
+        ledger,
+        AutopilotJob {
+            task_id: task_id.to_string(),
+            assign_to: Some(target_run.employee_id.clone()),
+            solo: true,
+            plan_only: false,
+        },
+    )?;
+    if !enqueued {
+        let _ = take_conflict_rebase_target(task_id);
+        return Err(CoreError::InvalidState(
+            "이 작업은 이미 진행 중이거나 자동 실행기가 꺼져 있습니다.".to_string(),
+        ));
+    }
+    Ok(json!({
+        "enqueued": true,
+        "task_id": task_id,
+        "previous_run_id": target_run.id,
+        "employee_id": target_run.employee_id,
+        "summary_ko": "충돌 자동 리베이스 · 재검증을 시작했습니다. 테스트 통과 시 바로 합병됩니다."
+    }))
 }
 
 /// What kind of problem stopped an automatic merge, for the screen.
@@ -618,7 +1222,7 @@ impl AutopilotSteps for LiveSteps {
     }
 
     fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-        if !auto_merge_from_env() {
+        if !effective_auto_merge(ledger) {
             return Err(CoreError::InvalidState(
                 "auto merge is off (V2_AUTO_MERGE); waiting for the CEO".to_string(),
             ));
@@ -1872,6 +2476,7 @@ fn run_job_with_config(
         .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
     let task_id = task.id.as_str();
     let project_id = task.project_id.as_str();
+    let manual_conflict_run_id = take_conflict_rebase_target(task_id);
 
     if task.policy_state != "auto_allowed" {
         return stop(
@@ -1887,8 +2492,10 @@ fn run_job_with_config(
     }
 
     // 0. Pre-flight check before spending tokens on the Council.
-    if let Some(reason) = steps.preflight(ledger, task_id, job)? {
-        return stop(ledger, task_id, project_id, "preflight", reason);
+    if manual_conflict_run_id.is_none() {
+        if let Some(reason) = steps.preflight(ledger, task_id, job)? {
+            return stop(ledger, task_id, project_id, "preflight", reason);
+        }
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
@@ -1896,7 +2503,7 @@ fn run_job_with_config(
     // - `auto_fast_track`: Elvin inspects read-only and writes a grounded AI-to-AI work order
     //   (`solo_briefing`) before dispatching to the assigned employee, skipping 3-way council.
     // - High-risk / long tasks: full 3-way council with Levi and Hange.
-    if task.state != "ready" {
+    if manual_conflict_run_id.is_none() && task.state != "ready" {
         let direct_bypass = direct_autopilot && !job.plan_only;
         let auto_fast_track = !job.solo
             && !direct_bypass
@@ -2266,16 +2873,41 @@ fn run_job_with_config(
     if is_task_cancelled(task_id) {
         return Ok(EVENT_STOPPED);
     }
-    // 3. The employee works, once one of their parallel slots is free.
-    on_stage("waiting", Some(&employee.id));
-    let slot = SlotGuard::take(slots, &employee.id);
-    if is_task_cancelled(task_id) {
+    let outcome = if let Some(existing_run_id) = manual_conflict_run_id {
+        let preserved = ledger
+            .list_artifacts_for_run(&existing_run_id)
+            .ok()
+            .and_then(|arts| {
+                arts.into_iter().rev().find_map(|a| {
+                    serde_json::from_str::<Value>(&a.fixture_payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("preserved_commit")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                })
+            });
+        Ok(WorkStep {
+            run_id: existing_run_id,
+            final_state: "ready_for_human_merge".to_string(),
+            failure_reason: None,
+            preserved_commit: preserved,
+            repair_feedback: None,
+        })
+    } else {
+        // 3. The employee works, once one of their parallel slots is free.
+        on_stage("waiting", Some(&employee.id));
+        let slot = SlotGuard::take(slots, &employee.id);
+        if is_task_cancelled(task_id) {
+            drop(slot);
+            return Ok(EVENT_STOPPED);
+        }
+        on_stage("work", Some(&employee.id));
+        let res = steps.work(ledger, task_id, &employee, route_assignment);
         drop(slot);
-        return Ok(EVENT_STOPPED);
-    }
-    on_stage("work", Some(&employee.id));
-    let outcome = steps.work(ledger, task_id, &employee, route_assignment);
-    drop(slot);
+        res
+    };
     if is_task_cancelled(task_id) {
         for run in ledger.list_runs_for_task(task_id)? {
             if matches!(
@@ -2387,21 +3019,173 @@ fn run_job_with_config(
             }
             let self_repaired = self_repair_attempts > 0;
 
-            // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
+            // 4. Verified work merges by itself; on a git merge conflict against newer commits on
+            //    the base branch, automatically rebase onto latest base, re-verify, supersede the
+            //    old conflicted run, and retry merge (capped at `V2_CONFLICT_REBASE_MAX_ATTEMPTS`).
+            let mut conflict_rebase_attempts = 0usize;
+            let max_conflict_rebase_attempts = if conflict_rebase_enabled_from_env() {
+                conflict_rebase_max_attempts_from_env()
+            } else {
+                0
+            };
             let merge = if work.final_state == "ready_for_human_merge" {
-                if is_task_cancelled(task_id) {
-                    return Ok(EVENT_STOPPED);
-                }
-                on_stage("merge", Some(&employee.id));
-                match steps.merge(ledger, &work.run_id) {
-                    Ok(m) => json!({ "status": "merged", "merge_commit": m.merge_commit }),
-                    Err(err) => {
-                        let reason = err.to_string();
-                        json!({
-                            "status": "needs_ceo",
-                            "kind": merge_problem_kind(&reason),
-                            "reason": reason
-                        })
+                loop {
+                    if is_task_cancelled(task_id) {
+                        return Ok(EVENT_STOPPED);
+                    }
+                    on_stage("merge", Some(&employee.id));
+                    match steps.merge(ledger, &work.run_id) {
+                        Ok(m) => {
+                            break json!({
+                                "status": "merged",
+                                "merge_commit": m.merge_commit,
+                                "conflict_rebased": conflict_rebase_attempts > 0,
+                                "conflict_rebase_attempts": conflict_rebase_attempts
+                            });
+                        }
+                        Err(err) => {
+                            let reason = err.to_string();
+                            let kind = merge_problem_kind(&reason);
+                            if kind == "conflict"
+                                && conflict_rebase_attempts < max_conflict_rebase_attempts
+                                && !is_task_cancelled(task_id)
+                            {
+                                conflict_rebase_attempts += 1;
+                                let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+                                record(
+                                    ledger,
+                                    task_id,
+                                    project_id,
+                                    prev_run_link.as_deref(),
+                                    EVENT_CONFLICT_REBASE,
+                                    json!({
+                                        "attempt": conflict_rebase_attempts,
+                                        "max_attempts": max_conflict_rebase_attempts,
+                                        "employee_id": employee.id,
+                                        "previous_run_id": work.run_id,
+                                        "reason": reason
+                                    }),
+                                )?;
+                                let rebase_instruction = build_conflict_rebase_instruction(
+                                    ledger,
+                                    task_id,
+                                    &work,
+                                    &reason,
+                                    conflict_rebase_attempts,
+                                    max_conflict_rebase_attempts,
+                                );
+                                on_stage("waiting", Some(&employee.id));
+                                let rebase_slot = SlotGuard::take(slots, &employee.id);
+                                if is_task_cancelled(task_id) {
+                                    drop(rebase_slot);
+                                    return Ok(EVENT_STOPPED);
+                                }
+                                on_stage("conflict_rebase", Some(&employee.id));
+                                let rebase_outcome = steps.repair_work(
+                                    ledger,
+                                    task_id,
+                                    &employee,
+                                    route_assignment,
+                                    &work.run_id,
+                                    &rebase_instruction,
+                                );
+                                drop(rebase_slot);
+                                if is_task_cancelled(task_id) {
+                                    return Ok(EVENT_STOPPED);
+                                }
+                                match rebase_outcome {
+                                    Ok(Some(mut rebased_work)) => {
+                                        // Allow 1 bounded self-repair pass if the rebased attempt
+                                        // hit a minor compiler/test mismatch on latest main.
+                                        if rebased_work.final_state != "ready_for_human_merge"
+                                            && worker_self_repair_enabled_from_env()
+                                            && max_repair_attempts > 0
+                                        {
+                                            if let Some(fb) = rebased_work.repair_feedback.take() {
+                                                let fix_instr = format!(
+                                                    "[Conflict Rebase Verification Fix]\n{}",
+                                                    fb.repair_instruction
+                                                );
+                                                on_stage("waiting", Some(&employee.id));
+                                                let fix_slot = SlotGuard::take(slots, &employee.id);
+                                                if is_task_cancelled(task_id) {
+                                                    drop(fix_slot);
+                                                    return Ok(EVENT_STOPPED);
+                                                }
+                                                on_stage("conflict_rebase", Some(&employee.id));
+                                                let fix_res = steps.repair_work(
+                                                    ledger,
+                                                    task_id,
+                                                    &employee,
+                                                    route_assignment,
+                                                    &rebased_work.run_id,
+                                                    &fix_instr,
+                                                );
+                                                drop(fix_slot);
+                                                if is_task_cancelled(task_id) {
+                                                    return Ok(EVENT_STOPPED);
+                                                }
+                                                if let Ok(Some(fixed)) = fix_res {
+                                                    rebased_work = fixed;
+                                                }
+                                            }
+                                        }
+                                        if rebased_work.final_state == "ready_for_human_merge" {
+                                            // Only supersede the old conflicted branch AFTER the
+                                            // new conflict-rebased run has passed verification.
+                                            if ledger.get_run(&work.run_id)?.is_some() {
+                                                let _ = ledger.supersede_run_for_conflict_rebase(
+                                                    &work.run_id,
+                                                    &format!(
+                                                        "superseded by conflict-rebased run {}",
+                                                        rebased_work.run_id
+                                                    ),
+                                                );
+                                            }
+                                            work = rebased_work;
+                                            continue;
+                                        }
+                                        // Rebase did not pass verification; preserve the original
+                                        // verified branch and escalate to the CEO cleanly.
+                                        let rebase_note = rebased_work
+                                            .failure_reason
+                                            .as_deref()
+                                            .unwrap_or("rebased run did not pass verification");
+                                        break json!({
+                                            "status": "needs_ceo",
+                                            "kind": "conflict",
+                                            "reason": format!(
+                                                "{reason} (자동 리베이스 {conflict_rebase_attempts}차 검증 실패: {rebase_note})"
+                                            ),
+                                            "conflict_rebase_attempts": conflict_rebase_attempts
+                                        });
+                                    }
+                                    Ok(None) => {
+                                        break json!({
+                                            "status": "needs_ceo",
+                                            "kind": kind,
+                                            "reason": reason
+                                        });
+                                    }
+                                    Err(rebase_err) => {
+                                        break json!({
+                                            "status": "needs_ceo",
+                                            "kind": "conflict",
+                                            "reason": format!(
+                                                "{reason} (자동 리베이스 실행 오류: {rebase_err})"
+                                            ),
+                                            "conflict_rebase_attempts": conflict_rebase_attempts
+                                        });
+                                    }
+                                }
+                            }
+                            break json!({
+                                "status": "needs_ceo",
+                                "kind": kind,
+                                "reason": reason,
+                                "conflict_rebase_attempts": conflict_rebase_attempts
+                            });
+                        }
                     }
                 }
             } else if work.final_state == "completed" {
@@ -2409,6 +3193,8 @@ fn run_job_with_config(
             } else {
                 json!({ "status": "not_verified" })
             };
+            let conflict_rebased =
+                conflict_rebase_attempts > 0 && merge.get("status") == Some(&json!("merged"));
             // Link the Run column only to a Run the ledger holds (the column is a foreign key).
             let run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
             record(
@@ -2425,6 +3211,8 @@ fn run_job_with_config(
                     "preserved_commit": work.preserved_commit,
                     "self_repaired": self_repaired,
                     "self_repair_attempts": self_repair_attempts,
+                    "conflict_rebased": conflict_rebased,
+                    "conflict_rebase_attempts": conflict_rebase_attempts,
                     "merge": merge
                 }),
             )?;
@@ -3680,6 +4468,9 @@ fn execute_runner_job(db_path: &std::path::Path, runner: &Runner, job: Autopilot
     clear_task_cancelled(&job.task_id);
     if let Ok(mut board) = runner.board.lock() {
         board.running.retain(|r| r.task_id != job.task_id);
+    }
+    if !job.plan_only {
+        spawn_background_elvin_suggestions(db_path.to_path_buf(), job.task_id.clone());
     }
 }
 
@@ -7715,5 +8506,173 @@ mod tests {
             assert_eq!(et, EVENT_STOPPED);
             assert_eq!(d["stage"], "cancelled");
         }
+    }
+
+    #[test]
+    fn conflict_auto_rebase_resolves_and_merges_while_dirty_never_rebases() {
+        use std::cell::{Cell, RefCell};
+
+        struct ConflictRebaseSteps {
+            inner: FakeSteps,
+            first_merge_err: String,
+            merge_calls: Cell<usize>,
+            repair_prompts: RefCell<Vec<String>>,
+        }
+
+        impl AutopilotSteps for ConflictRebaseSteps {
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                self.inner.work(ledger, task_id, employee, assignment)
+            }
+            fn repair_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                self.repair_prompts
+                    .borrow_mut()
+                    .push(repair_instruction.to_string());
+                Ok(Some(WorkStep {
+                    run_id: "rebased-run-2".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("r3bas3d".to_string()),
+                    repair_feedback: None,
+                }))
+            }
+            fn merge(&self, _ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                let n = self.merge_calls.get() + 1;
+                self.merge_calls.set(n);
+                if n == 1 {
+                    return Err(CoreError::InvalidState(self.first_merge_err.clone()));
+                }
+                assert_eq!(run_id, "rebased-run-2");
+                Ok(MergeStep {
+                    merge_commit: "m3rg3d_rebased".to_string(),
+                })
+            }
+        }
+
+        // 1. Conflict triggers AI auto-rebase, re-runs merge on the rebased run, and succeeds.
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = ConflictRebaseSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            first_merge_err:
+                "merge not done: the change conflicts with what is on the base branch now."
+                    .to_string(),
+            merge_calls: Cell::new(0),
+            repair_prompts: RefCell::new(Vec::new()),
+        };
+        let last = run_job(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(steps.merge_calls.get(), 2);
+        assert_eq!(steps.repair_prompts.borrow().len(), 1);
+        assert!(steps.repair_prompts.borrow()[0].contains("[Conflict Auto-Rebase Attempt 1/"));
+        let evs = events(&ledger, &task_id);
+        assert!(evs.iter().any(|(kind, _)| kind == EVENT_CONFLICT_REBASE));
+        let fin = last_detail(&ledger, &task_id);
+        assert_eq!(fin["merge"]["status"], "merged");
+        assert_eq!(fin["merge"]["merge_commit"], "m3rg3d_rebased");
+        assert_eq!(fin["conflict_rebased"], true);
+        assert_eq!(fin["conflict_rebase_attempts"], 1);
+
+        // 2. Dirty uncommitted changes in checkout NEVER trigger conflict-rebase (protecting CEO files).
+        let task2 = new_task(&mut ledger, "dirty checkout guard", "auto_allowed");
+        let dirty_steps = ConflictRebaseSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            first_merge_err:
+                "merge not done: uncommitted changes in the project folder touch the same files (login.rs)."
+                    .to_string(),
+            merge_calls: Cell::new(0),
+            repair_prompts: RefCell::new(Vec::new()),
+        };
+        let last2 = run_job(
+            &mut ledger,
+            &job(&task2, None),
+            &dirty_steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("job2");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(dirty_steps.merge_calls.get(), 1);
+        assert!(dirty_steps.repair_prompts.borrow().is_empty());
+        let fin2 = last_detail(&ledger, &task2);
+        assert_eq!(fin2["merge"]["status"], "needs_ceo");
+        assert_eq!(fin2["merge"]["kind"], "uncommitted_changes");
+
+        // 3. Runtime auto-merge setting persists in SQLite and overrides default.
+        set_auto_merge_setting(&mut ledger, false).expect("off");
+        assert!(!effective_auto_merge(&ledger));
+        set_auto_merge_setting(&mut ledger, true).expect("on");
+        assert!(effective_auto_merge(&ledger));
+    }
+
+    #[test]
+    fn elvin_task_suggestions_parser_bounds_dedups_redacts_and_caches() {
+        // 1. Parser accepts fenced JSON, supports both `text` and `prompt`, dedups labels, caps at 3, and redacts secrets.
+        let raw = "```json\n{\n  \"ceo_request_ko\": \"naver-kit 가입 패킷 1~4단계 구현과 테스트가 통과했습니다. 실전 SMS 차단을 검증할지 결정해 주세요.\",\n  \"suggested_replies\": [\n    {\"label\": \"US 실전 SMS 한도 테스트 (추천)\", \"text\": \"방금 구현한 SMS 소모 장부로 미국 번호 1건 드라이런 테스트 돌려줘\"},\n    {\"label\": \"US 실전 SMS 한도 테스트 (추천)\", \"text\": \"중복 라벨은 제외돼야 함\"},\n    {\"label\": \"비밀번호 2회 검증 엣지 보강\", \"prompt\": \"pw/check 2회 검증 실패 시 재시도 제한 테스트 추가해 줘\"},\n    {\"label\": \"실측 헤더 비교 체크\", \"text\": \"nid.naver.com 헤더가 키 sk-1234567890abcdefghijklmnop 없이 맞는지 확인해 줘\"},\n    {\"label\": \"네 번째 항목은 잘림\", \"text\": \"최대 3개까지만 유지\"}\n  ]\n}\n```";
+        let (ask, replies) = parse_elvin_task_suggestions_json(raw).expect("parsed");
+        assert!(ask.contains("naver-kit"));
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0].label, "US 실전 SMS 한도 테스트 (추천)");
+        assert_eq!(replies[1].label, "비밀번호 2회 검증 엣지 보강");
+        assert!(replies[1].text.contains("pw/check"));
+        assert!(!replies[2].text.contains("sk-1234567890abcdefghijklmnop"));
+
+        // 2. Empty or policy refusal text is rejected cleanly.
+        assert!(parse_elvin_task_suggestions_json("not json").is_none());
+        assert!(parse_elvin_task_suggestions_json(
+            "{\"ceo_request_ko\":\"x\",\"suggested_replies\":[]}"
+        )
+        .is_none());
+
+        // 3. Cached suggestions return immediately when fingerprint matches (0 LLM calls).
+        let (_dir, mut ledger, task_id) = setup();
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_STOPPED,
+            json!({ "stage": "work", "reason": "cargo test failed" }),
+        )
+        .expect("stop ev");
+        let fp = compute_task_suggestion_fingerprint(&ledger, &task_id);
+        let rec = TaskElvinSuggestionsRecord {
+            task_id: task_id.clone(),
+            fingerprint: fp.clone(),
+            ceo_request_ko: ask.clone(),
+            suggested_replies: replies.clone(),
+            source_model: "gemini-cli/gemini-4-neon".to_string(),
+            created_at: String::new(),
+        };
+        ledger.upsert_task_elvin_suggestions(&rec).expect("upsert");
+        let hit = generate_or_get_task_elvin_suggestions(&mut ledger, &task_id, false, false)
+            .expect("get")
+            .expect("cached hit");
+        assert_eq!(hit.fingerprint, fp);
+        assert_eq!(hit.suggested_replies.len(), 3);
+        assert_eq!(hit.ceo_request_ko, ask);
     }
 }

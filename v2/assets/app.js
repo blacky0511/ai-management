@@ -3233,14 +3233,25 @@
   }
 
   const ST_MERGE_KO = {
-    conflict: "먼저 합쳐진 다른 작업과 같은 부분을 고쳐서 자동으로 합치지 못했습니다. 최신 내용으로 다시 작업시키는 것이 안전합니다.",
-    uncommitted_changes: "프로젝트 폴더에 아직 저장(커밋)하지 않은 변경이 같은 파일에 있어서 합치지 않았습니다. 그 변경을 정리한 뒤 '다시 합병'을 눌러 주세요.",
+    conflict: "먼저 합쳐진 다른 작업과 같은 부분을 고쳐서 자동으로 합치지 못했습니다. 아래 [충돌 자동 리베이스 · 재합병] 버튼으로 최신 코드 기준 자동 해결·재검증을 실행할 수 있습니다.",
+    uncommitted_changes: "프로젝트 폴더에 아직 저장(커밋)하지 않은 변경이 같은 파일에 있어서 합치지 않았습니다. 그 변경을 커밋하거나 정리한 뒤 [합병하기]를 눌러 주세요.",
     branch_moved: "검증이 끝난 뒤 작업 내용이 바뀌어서 합치지 않았습니다. 다시 작업시켜 주세요.",
     auto_merge_off: "자동 합병이 꺼져 있어 대표님 승인을 기다립니다.",
     weakening: "원래 있던 테스트나 검사를 바꾼 부분이 있어서 자동으로 합치지 않았습니다. 아래 '합병 전에 확인할 것'을 보고, 괜찮으면 이유를 적고 합병해 주세요.",
     review_failed: "다른 AI가 검수했는데 통과하지 못해서 자동으로 합치지 않았습니다. 아래 검수 의견을 보고 합병하거나 새로 맡겨 주세요.",
     other: "합병하지 못했습니다.",
   };
+
+  function stIsRealStuck(j) {
+    if (!j) return false;
+    if (j.merge && j.merge.status === "needs_ceo" && j.merge.kind === "auto_merge_off") return false;
+    return Boolean(j.stuck || j.autoStop);
+  }
+
+  function stExtractDirtyHint(reason) {
+    const m = String(reason || "").match(/touch the same files \(([^)]+)\)/);
+    return m ? m[1].trim() : "";
+  }
 
   function stApplyAutopilot(jobs, ap) {
     if (!ap) return;
@@ -3267,6 +3278,11 @@
           j.step = 2;
           j.stageLabel = "원탁 회의 완료 · 출격 대기";
           j.autoStage = "waiting";
+        } else if (r.stage === "conflict_rebase") {
+          j.step = 4;
+          j.progress = 88;
+          j.stageLabel = "충돌 자동 리베이스 · 재검증 중";
+          j.autoStage = "conflict_rebase";
         } else if (r.stage === "merge") {
           j.step = 4;
           j.progress = 95;
@@ -3304,6 +3320,13 @@
         } else {
           j.stageLabel = `${d.child_count || ""}명 병렬 지휘 중`;
         }
+      } else if (l.event_type === "autopilot_conflict_rebase_started") {
+        j.status = "working";
+        j.stuck = false;
+        j.step = 4;
+        j.progress = 88;
+        j.autoStage = "conflict_rebase";
+        j.stageLabel = `충돌 자동 리베이스 중 (${d.attempt || 1}/${d.max_attempts || 2})`;
       } else if (l.event_type === "autopilot_stopped") {
         // 서버 재시작·취소 등으로 멈춘 작업은 run 상태가 잠시 남아 있더라도 더 이상 "진행 중"으로 묶어 두지 않는다.
         if (j.status === "working") j.status = "waiting";
@@ -3351,14 +3374,25 @@
         } else if (j.runState === "merged") {
           j.stuck = false;
           j.merge = d.merge.status === "merged" ? d.merge : { status: "merged" };
-          j.stageLabel = d.merge.status === "merged" ? "완료 · 자동 합병됨" : "완료 · 합병됨";
+          j.stageLabel = d.merge.conflict_rebased
+            ? "완료 · 자동 리베이스 합병됨"
+            : d.merge.status === "merged"
+              ? "완료 · 자동 합병됨"
+              : "완료 · 합병됨";
         } else {
           j.merge = d.merge;
           if (d.merge.status === "needs_ceo") {
-            j.stuck = true;
-            j.stageLabel = "합병 확인 필요";
+            if (d.merge.kind === "auto_merge_off") {
+              j.stuck = false;
+              j.status = "done";
+              j.stageLabel = "합병 확인 필요";
+            } else {
+              j.stuck = true;
+              j.stageLabel = d.merge.kind === "conflict" ? "합병 충돌 · 해결 필요" : "합병 확인 필요";
+            }
           } else if (d.merge.status === "merged") {
-            j.stageLabel = "완료 · 자동 합병됨";
+            j.stuck = false;
+            j.stageLabel = d.merge.conflict_rebased ? "완료 · 자동 리베이스 합병됨" : "완료 · 자동 합병됨";
           }
         }
       }
@@ -3444,9 +3478,10 @@
       const [tasks, runs] = per[i];
       (tasks || []).forEach((t) => {
         const mine = (runs || []).filter((r) => r.task_id === t.id);
+        const revMine = mine.slice().reverse();
         const run =
-          mine.find((r) => ST_RUN_WORKING.includes(r.state)) ||
-          mine.find((r) => ST_RUN_DONE.includes(r.state)) ||
+          revMine.find((r) => ST_RUN_WORKING.includes(r.state)) ||
+          revMine.find((r) => ST_RUN_DONE.includes(r.state)) ||
           mine[mine.length - 1] ||
           null;
         jobs.push(stMakeJob(p, t, run, owner[p.id]));
@@ -3454,6 +3489,9 @@
     });
     stApplyAutopilot(jobs, autopilot);
     st.autopilot = autopilot;
+    if (autopilot && typeof autopilot.auto_merge === "boolean") {
+      st.autoMerge = autopilot.auto_merge;
+    }
     const applyRunDetail = (j, d) => {
       if (!d) return;
       if (d.run && d.run.created_at && !j.runCreatedAt) j.runCreatedAt = d.run.created_at;
@@ -5246,8 +5284,10 @@
     const c = stCounts();
     const total = st.cast.length;
     const showProj = stReadShowProjects();
+    const autoMergeOn = st.autoMerge !== false;
     stApplyShowProjects();
     st.dom.sw.innerHTML = `
+      <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 프로젝트명 표시 켜기/끄기">프로젝트명 <b>${showProj ? "ON" : "OFF"}</b></button>
       <span class="st-switch-tabs" role="tablist" aria-label="무대 전환">
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
@@ -5811,13 +5851,24 @@
     if (j.autoStage === "queued") return `${stJosa(chief, "이", "가")} 다른 일을 먼저 처리하고 있어서, 이 일은 차례를 기다리는 중입니다.`;
     if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
     if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
+    if (j.autoStage === "conflict_rebase") return `${whoGa} 최신 코드와 겹친 충돌을 자동으로 리베이스하고 테스트를 다시 검증하는 중입니다.`;
     if (j.autoStage === "merge") return `${whoGa} 작업을 끝냈고 검증을 통과했습니다. 지금 프로젝트에 합치는 중입니다.`;
     if (j.consultCompleted) {
       return `${stJosa(chief, "이", "가")} 원탁 회의를 거쳐 요청하신 기획·체크리스트·질문 내용을 정리해 보고했습니다. (프로젝트 파일은 수정하지 않았습니다.)`;
     }
     if (j.runState === "reverted") return `${whoGa} 작업을 합쳤다가 대표님 요청으로 되돌렸습니다 (새 되돌림 커밋 생성).`;
-    if (j.merge && j.merge.status === "merged") return `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 합쳤습니다.${revSay}`;
-    if (j.merge && j.merge.status === "needs_ceo") return `${whoGa} 작업을 끝냈고 검증도 통과했지만, ${ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other}`;
+    if (j.merge && j.merge.status === "merged") {
+      return j.merge.conflict_rebased
+        ? `${whoGa} 충돌을 최신 코드 기준으로 자동 리베이스·재검증하고 프로젝트에 합쳤습니다.${revSay}`
+        : `${whoGa} 작업을 끝냈고, 검증을 통과해서 프로젝트에 합쳤습니다.${revSay}`;
+    }
+    if (j.merge && j.merge.status === "needs_ceo") {
+      const dirtyFiles = j.merge.kind === "uncommitted_changes" ? stExtractDirtyHint(j.merge.reason) : "";
+      const baseSay = ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other;
+      return dirtyFiles
+        ? `${whoGa} 작업을 끝냈고 검증도 통과했지만, 프로젝트 폴더의 미커밋 파일(${dirtyFiles})과 겹쳐 합치지 않았습니다. 해당 파일을 커밋하거나 정리한 뒤 [합병하기]를 눌러 주세요.`
+        : `${whoGa} 작업을 끝냈고 검증도 통과했지만, ${baseSay}`;
+    }
     if (j.autoStop) return stAutoStopKo(j.autoStop);
     if (j.status === "working") {
       return `${whoGa} 지금 작업하고 있습니다 (${j.stageLabel} · 약 ${Math.floor(j.progress)}%).${revSay}`;
@@ -6282,6 +6333,9 @@
     if (canCancel) {
       out.push(`<button type="button" class="btn btn-danger" data-st="cancel-task" data-job="${esc(j.id)}">작업 취소</button>`);
     }
+    if (m && m.kind === "conflict" && j.runId && j.runState === "ready_for_human_merge") {
+      out.push(`<button type="button" class="btn btn-brass" data-st="resolve-conflict" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">충돌 자동 리베이스 · 재합병</button>`);
+    }
     if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
     }
@@ -6580,10 +6634,23 @@
     return { headline, logTitle, logBody };
   }
 
-  function stElvinBriefHtml(j, detail, x) {
+  function stCanAutoSuggestElvin(j) {
+    if (!j || j.demo || j.pending || j.isMaster || j.consultCompleted) return false;
+    if (j.cancelled || j.superseded) return false;
+    if (j.status === "working" || ["queued", "council", "waiting", "merge", "conflict_rebase"].includes(j.autoStage)) {
+      return false;
+    }
+    return Boolean(j.runId || j.autoStop || j.stuck || j.status === "done");
+  }
+
+  function stComputeElvinBrief(j, detail, x) {
     const chief = esc(stName(ST_CHIEF));
     const cw = (detail && detail.check_weakenings) || {};
     const ir = (detail && detail.independent_review && detail.independent_review.latest) || null;
+    const es =
+      (detail && detail.elvin_suggestions) ||
+      (st.elvinSuggestionsCache && st.elvinSuggestionsCache.get(j.id)) ||
+      null;
     const weak = cw.findings || [];
     const gateHtml = detail ? stGateHtml(j, detail) : "";
     const revertErr = st.revertError && st.revertError[j.id]
@@ -6611,17 +6678,40 @@
       ];
     } else if (isMergeWait) {
       if (m && ["conflict", "branch_moved"].includes(m.kind)) {
-        tag = "재작업 요청";
+        tag = m.kind === "conflict" ? "충돌 · 자동 리베이스 가능" : "재작업 요청";
         tone = "warn";
-        ask = "작업하는 사이 기준 코드가 바뀌어 자동 합병이 막혔습니다. 최신 코드 기준으로 다시 작업해야 합니다.";
-        options = [
-          `조건 변경 없이 다시 하려면 아래 <b>[${chief}에게 새로 맡기기]</b> 버튼을 눌러 주세요.`,
-          "추가로 고치고 싶은 부분이 있으면 5번 칸에 함께 적어 보내 주세요.",
-        ];
+        ask = m.kind === "conflict"
+          ? "작업하는 사이 기준 코드(main)가 먼저 바뀌어 충돌이 났습니다. 직원이 최신 코드 기준으로 충돌을 자동 리베이스하고 테스트를 다시 통과시켜 합병할 수 있습니다."
+          : "작업하는 사이 기준 코드가 바뀌어 자동 합병이 막혔습니다. 최신 코드 기준으로 다시 작업해야 합니다.";
+        options = m.kind === "conflict"
+          ? [
+              "아래 <b>[충돌 자동 리베이스 · 재합병]</b> 버튼을 누르면 직원이 최신 코드 위로 충돌을 풀고 테스트를 다시 통과시켜 합병합니다.",
+              "조건을 바꿔서 다시 시키려면 5번 칸에 적어 보내 주세요.",
+            ]
+          : [
+              `조건 변경 없이 다시 하려면 아래 <b>[${chief}에게 새로 맡기기]</b> 버튼을 눌러 주세요.`,
+              "추가로 고치고 싶은 부분이 있으면 5번 칸에 함께 적어 보내 주세요.",
+            ];
         chips = [
           ["최신 코드로 다시 작업", "최신 코드 기준으로 충돌 없이 다시 작업해 줘."],
           ["조건 추가해 재작업", "최신 코드 기준으로 다시 작업해 줘. 추가 조건: "],
           ["원인·해결안만 먼저", "지금은 바로 고치지 말고 충돌 원인과 해결안만 먼저 정리해 줘."],
+        ];
+      } else if (m && m.kind === "uncommitted_changes") {
+        const dirtyFiles = stExtractDirtyHint(m.reason);
+        tag = "합병 보류 · 폴더 미커밋 파일 겹침";
+        tone = "warn";
+        ask = dirtyFiles
+          ? `프로젝트 폴더에 커밋되지 않은 파일(${dirtyFiles})과 이번 작업이 겹쳐 안전을 위해 합병을 멈췄습니다.`
+          : "프로젝트 폴더에 아직 커밋하지 않은 변경이 같은 파일에 있어 안전을 위해 합병을 멈췄습니다.";
+        options = [
+          "프로젝트 폴더의 미커밋 파일을 먼저 커밋하거나 정리한 뒤 아래 <b>[합병하기]</b> 버튼을 눌러 주세요.",
+          "미커밋 파일이 덮어쓰이면 안 되므로 V2 코어는 강제로 덮어쓰지 않습니다.",
+        ];
+        chips = [
+          ["미커밋 파일 정리 방법 안내", "지금 합병을 막고 있는 미커밋 파일들을 안전하게 커밋하거나 정리하는 방법을 쉽게 알려 줘."],
+          ["충돌 없는 다른 파일만 분리", "미커밋 파일과 겹치지 않게 수정 범위를 나눠서 다시 진행해 줘."],
+          ["한 번 더 검수해 줘", "반영하기 전에 빠진 예외나 위험한 부분이 없는지 한 번 더 검수해 줘."],
         ];
       } else if (cw.approval_blocked || weak.length > 0) {
         tag = "컨펌 필요 · 테스트 변경 감지";
@@ -6741,18 +6831,21 @@
     }
 
     let hasAiReplies = false;
-    if (!j.demo && ir) {
-      if (typeof ir.ceo_request_ko === "string" && ir.ceo_request_ko.trim()) {
-        ask = ir.ceo_request_ko.trim();
-        hasAiReplies = true;
+    let aiSourceLabel = "";
+    const applyAiPayload = (payloadObj, sourceLabel) => {
+      if (!payloadObj) return false;
+      let applied = false;
+      if (typeof payloadObj.ceo_request_ko === "string" && payloadObj.ceo_request_ko.trim()) {
+        ask = payloadObj.ceo_request_ko.trim();
+        applied = true;
       }
-      if (Array.isArray(ir.suggested_replies) && ir.suggested_replies.length) {
-        const aiChips = ir.suggested_replies
-          .filter((r) => r && typeof r.label === "string" && typeof r.text === "string" && r.label.trim() && r.text.trim())
+      if (Array.isArray(payloadObj.suggested_replies) && payloadObj.suggested_replies.length) {
+        const aiChips = payloadObj.suggested_replies
+          .filter((r) => r && typeof r.label === "string" && typeof (r.text || r.prompt) === "string" && r.label.trim() && String(r.text || r.prompt).trim())
           .slice(0, 3)
-          .map((r) => [r.label.trim(), r.text.trim()]);
+          .map((r) => [r.label.trim(), String(r.text || r.prompt).trim()]);
         if (aiChips.length) {
-          hasAiReplies = true;
+          applied = true;
           const seen = new Set(aiChips.map(([l]) => l));
           const merged = aiChips.slice();
           for (const fb of chips) {
@@ -6765,24 +6858,107 @@
           chips = merged;
         }
       }
+      if (applied) {
+        hasAiReplies = true;
+        aiSourceLabel = sourceLabel;
+      }
+      return applied;
+    };
+
+    if (!j.demo) {
+      const usedElvin = applyAiPayload(es, "엘빈 맞춤 추천");
+      if (!usedElvin) {
+        applyAiPayload(ir, "실제 작업 내용 기반");
+      }
+    }
+    if (!hasAiReplies && !chips.length && stIsRealStuck(j)) {
+      chips = stBuildStuckRecommendationChips(j, detail, x);
     }
 
-    const chipHtml = chips.length
-      ? `<div class="st-quick-row">${chips.slice(0, 4).map(([label, fill, kind], idx) => {
+    return {
+      tag,
+      tone,
+      ask,
+      options,
+      chips,
+      errLogHtml,
+      revertErr,
+      gateHtml,
+      hasAiReplies,
+      aiSourceLabel,
+      canRefresh: stCanAutoSuggestElvin(j),
+      loadingSuggestions: Boolean(st.elvinSuggestionsLoading && st.elvinSuggestionsLoading.has(j.id)),
+    };
+  }
+
+  function stElvinBriefHtml(j, detail, x, opts = {}) {
+    const b = stComputeElvinBrief(j, detail, x);
+    const showInlineChips = Boolean(opts && opts.inlineChips);
+    const chipHtml = showInlineChips && b.chips.length
+      ? `<div class="st-quick-row">${b.chips.slice(0, 4).map(([label, fill, kind], idx) => {
           const isStudy = kind === "study";
           const hasSaved = isStudy && j && st.studyCache && (st.studyCache.get(j.id) || []).length > 0;
           const lblText = isStudy && hasSaved ? "원리 3분 공부 열기" : label;
           return `<button type="button" class="st-quick-chip${isStudy ? " st-quick-chip-study" : ""}" data-st="${isStudy ? "toggle-study" : "quick-opinion"}" data-key="${idx + 1}" data-fill="${esc(fill)}"><kbd class="st-chip-key">${idx + 1}</kbd><span>${esc(lblText)}</span></button>`;
         }).join("")}</div>`
       : "";
+    const srcBadge = b.loadingSuggestions
+      ? `<span class="st-elvin-src is-loading">엘빈 맞춤 추천 정리 중...</span>`
+      : b.hasAiReplies
+        ? `<span class="st-elvin-src">${esc(b.aiSourceLabel || "엘빈 맞춤 추천")}</span>`
+        : "";
+    const refreshBtn = b.canRefresh && !b.loadingSuggestions
+      ? `<button type="button" class="st-elvin-refresh" data-st="refresh-elvin-suggestions" data-job="${esc(j.id)}" title="엘빈이 실제 작업 내용을 다시 보고 맞춤 추천 멘트 3개를 새로 만듭니다">다시 추천</button>`
+      : "";
 
-    return `<div class="st-elvin-brief st-elvin-${tone}">
-      <div class="st-elvin-head"><span class="st-elvin-tag">${esc(tag)}</span>${hasAiReplies ? `<span class="st-elvin-src">실제 작업 내용 기반</span>` : ""}</div>
-      <p class="st-elvin-ask">${esc(ask)}</p>
-      ${errLogHtml}${revertErr}${gateHtml}
-      ${options.length ? `<ul class="st-elvin-opts">${options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}
+    return `<div class="st-elvin-brief st-elvin-${b.tone}">
+      <div class="st-elvin-head"><span class="st-elvin-tag">${esc(b.tag)}</span>${srcBadge}${refreshBtn}</div>
+      <p class="st-elvin-ask">${esc(b.ask)}</p>
+      ${b.errLogHtml}${b.revertErr}${b.gateHtml}
+      ${b.options.length ? `<ul class="st-elvin-opts">${b.options.map((o) => `<li>${o}</li>`).join("")}</ul>` : ""}
       ${chipHtml}
     </div>`;
+  }
+
+  async function stEnsureElvinSuggestions(j, detailObj, x, forceRefresh = false) {
+    if (!j || !stCanAutoSuggestElvin(j)) return;
+    if (!st.elvinSuggestionsCache) st.elvinSuggestionsCache = new Map();
+    if (!st.elvinSuggestionsLoading) st.elvinSuggestionsLoading = new Set();
+    if (!st.elvinSuggestionsAttempted) st.elvinSuggestionsAttempted = new Set();
+    if (st.elvinSuggestionsLoading.has(j.id)) return;
+    if (!forceRefresh && (st.elvinSuggestionsCache.has(j.id) || st.elvinSuggestionsAttempted.has(j.id))) return;
+
+    st.elvinSuggestionsLoading.add(j.id);
+    st.elvinSuggestionsAttempted.add(j.id);
+    const redraw = (curDetail) => {
+      if (st.openJobId !== j.id) return;
+      const elvinHost = document.getElementById("stModalElvin");
+      if (elvinHost) elvinHost.innerHTML = stElvinBriefHtml(j, curDetail, x);
+      const chipHost = document.getElementById("stModalConsultChips");
+      if (chipHost && !j.isMaster && !j.consultCompleted) {
+        const nextBrief = stComputeElvinBrief(j, curDetail, x);
+        if (nextBrief.chips.length) chipHost.innerHTML = stRenderConsultChipsHtml(nextBrief.chips, j.id);
+      }
+    };
+    redraw(detailObj);
+    try {
+      const res = await api(`/api/v1/tasks/${stEnc(j.id)}/elvin-suggestions`, {
+        method: "POST",
+        body: JSON.stringify({ refresh: Boolean(forceRefresh) }),
+      });
+      if (res && res.suggestions) {
+        st.elvinSuggestionsCache.set(j.id, res.suggestions);
+        if (detailObj) detailObj.elvin_suggestions = res.suggestions;
+        if (forceRefresh) showToast("엘빈이 실제 작업 내용 기준으로 맞춤 추천 멘트를 새로 정리했습니다.");
+      } else if (forceRefresh) {
+        showToast("지금은 기본 추천 멘트를 유지했습니다. 잠시 후 다시 시도해 주세요.");
+      }
+    } catch (err) {
+      if (forceRefresh) showToast(err.message || "맞춤 추천 멘트를 만들지 못했습니다.", true);
+    } finally {
+      st.elvinSuggestionsLoading.delete(j.id);
+      redraw(detailObj);
+    }
   }
 
   // ② 원탁 회의 · 의사결정 (엘빈 · 리바이 · 한지) 렌더링 도우미
@@ -8027,7 +8203,7 @@
       replyShort = repSum.short;
       replyExpanded = repSum.expanded;
       replyTone = "ok";
-    } else if (turnJob.stuck || turnJob.autoStop) {
+    } else if (stIsRealStuck(turnJob)) {
       const fd = stExtractFailureDetail(turnJob, cachedDetail, {});
       const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다";
       replyShort = `막힘 — ${stClipSummary(head, 74)}`;
@@ -8262,19 +8438,18 @@
       <div id="stModalExtra">${j.demo ? "" : j.pending ? `<p class="st-hint">분류·접수가 끝나는 대로 상세 진행 기록이 자동으로 연결됩니다.</p>` : `<p class="st-hint">자세한 내용을 불러오는 중입니다...</p>`}</div>`;
     const isMasterCard = Boolean(j.isMaster);
     const isConsultCard = Boolean(!isMasterCard && j.consultCompleted && !j.runId);
-    const isStuckCard = Boolean(!isMasterCard && !isConsultCard && (j.stuck || j.autoStop));
     const parsedMaster = isMasterCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
       : { markdown: "", choices: [] };
     const parsedConsult = isConsultCard
       ? stParseConsultReportAndChoices(j.consultReport || "")
       : { markdown: "", choices: [] };
-    const stuckChoices = isStuckCard ? stBuildStuckRecommendationChips(j, null, {}) : [];
+    const workerBrief = !isMasterCard && !isConsultCard ? stComputeElvinBrief(j, null, {}) : null;
     const composerChoices = isMasterCard
       ? parsedMaster.choices
       : isConsultCard
         ? parsedConsult.choices
-        : stuckChoices;
+        : (workerBrief && workerBrief.chips) || [];
     const composerQuickChips = composerChoices.length ? stRenderConsultChipsHtml(composerChoices, j.id) : "";
     const threadInfo = stBuildJobThread(j);
     const hasThread = !isMasterCard && threadInfo.chain.length >= 2;
@@ -8919,13 +9094,21 @@
       if (Object.keys(raw).length) more.push(stFold("원본 기록 그대로 (개발자용)", `<pre class="st-raw">${esc(JSON.stringify(raw, null, 2))}</pre>`));
       if (more.length) html += stFold("자세히 보기 <i>바뀐 파일 · 테스트 · 세부 기록 · 원본 기록</i>", more.join(""));
       if (st.openJobId !== j.id) return;
+      if (!st.elvinSuggestionsCache) st.elvinSuggestionsCache = new Map();
+      if (detailObj && detailObj.elvin_suggestions) {
+        st.elvinSuggestionsCache.set(j.id, detailObj.elvin_suggestions);
+      }
+      st.lastModalDetail = { jobId: j.id, detail: detailObj, x };
       const elvinHost = document.getElementById("stModalElvin");
       if (elvinHost) elvinHost.innerHTML = stElvinBriefHtml(j, detailObj, x);
-      if (!j.consultCompleted && (j.stuck || j.autoStop)) {
+      if (!j.isMaster && !j.consultCompleted) {
         const chipHost = document.getElementById("stModalConsultChips");
-        if (chipHost) {
-          const upgraded = stBuildStuckRecommendationChips(j, detailObj, x);
-          if (upgraded.length) chipHost.innerHTML = stRenderConsultChipsHtml(upgraded, j.id);
+        const nextBrief = stComputeElvinBrief(j, detailObj, x);
+        if (chipHost && nextBrief.chips.length) {
+          chipHost.innerHTML = stRenderConsultChipsHtml(nextBrief.chips, j.id);
+        }
+        if (stCanAutoSuggestElvin(j) && !(detailObj && detailObj.elvin_suggestions) && !st.elvinSuggestionsCache.has(j.id)) {
+          void stEnsureElvinSuggestions(j, detailObj, x, false);
         }
       }
     } catch (err) {
@@ -10103,6 +10286,26 @@
     const act = t.dataset.st;
     if (act === "scene") {
       stSetScene(t.dataset.scene);
+    } else if (act === "auto-merge-toggle") {
+      const next = st.autoMerge === false;
+      t.disabled = true;
+      api("/api/v1/autopilot/auto-merge", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      })
+        .then((res) => {
+          st.autoMerge = Boolean(res && res.auto_merge);
+          stRenderHud();
+          showToast(
+            st.autoMerge
+              ? "자동 합병을 켰습니다. 검증 통과 시 자동 반영되며, 충돌 시 AI가 자동 리베이스·재검증합니다."
+              : "자동 합병을 껐습니다. 작업이 끝나면 대표님 확인 후 수동으로 합병합니다."
+          );
+        })
+        .catch((err) => {
+          showToast(err.message || "자동 합병 설정을 바꾸지 못했습니다.", true);
+          t.disabled = false;
+        });
     } else if (act === "proj-toggle") {
       st.showProjects = !stReadShowProjects();
       try {
@@ -10319,6 +10522,12 @@
         box.focus();
         box.setSelectionRange(box.value.length, box.value.length);
       }
+    } else if (act === "refresh-elvin-suggestions") {
+      const targetJob = st.jobs.find((x) => x.id === t.dataset.job);
+      if (targetJob) {
+        const cached = st.lastModalDetail && st.lastModalDetail.jobId === targetJob.id ? st.lastModalDetail : { detail: null, x: {} };
+        void stEnsureElvinSuggestions(targetJob, cached.detail, cached.x || {}, true);
+      }
     } else if (act === "master-tab") {
       if (t.dataset.master && t.dataset.mtab) {
         stSelectMasterTab(t.dataset.master, t.dataset.mtab, false);
@@ -10335,7 +10544,7 @@
       void stMasterRetry(t.dataset.master, t.dataset.child, null, t);
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
+    } else if (act === "merge-retry" || act === "resolve-conflict" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
       stAutoAction(act, t);
     }
   });
@@ -10642,8 +10851,17 @@
           await api(`/api/v1/runs/${stEnc(j.runId)}/acknowledge-weakening`, { method: "POST", body: JSON.stringify({ actor: "ceo", note }) });
           if (st.ackNotes) delete st.ackNotes[j.id];
         }
-        await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
-        showToast("프로젝트에 합쳤습니다.");
+        const mergedRes = await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
+        st.acked.add(j.id);
+        await stSaveAcked(j.id, true);
+        const shortSha = mergedRes && mergedRes.merge_commit ? String(mergedRes.merge_commit).slice(0, 7) : "";
+        showToast(shortSha ? `프로젝트에 합쳤습니다 (커밋 ${shortSha}).` : "프로젝트에 합쳤습니다.");
+      } else if (act === "resolve-conflict") {
+        const out = await api(`/api/v1/tasks/${stEnc(j.id)}/resolve-conflict`, { method: "POST", body: "{}" });
+        st.acked.delete(j.id);
+        st.tab = "working";
+        st.tabTouched = true;
+        showToast((out && out.summary_ko) || "충돌 자동 리베이스 · 재검증을 시작했습니다.");
       } else if (act === "revert") {
         const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
         const q = d.merge_queue_item;

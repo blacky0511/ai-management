@@ -129,7 +129,16 @@ if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
   $env:V2_INDEPENDENT_REVIEW = "off"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
-  $env:V2_AUTO_MERGE = "off"
+  $env:V2_AUTO_MERGE = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_CONFLICT_REBASE)) {
+  $env:V2_CONFLICT_REBASE = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_CONFLICT_REBASE_MAX_ATTEMPTS)) {
+  $env:V2_CONFLICT_REBASE_MAX_ATTEMPTS = "2"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_NEXT_CHIPS)) {
+  $env:V2_ELVIN_NEXT_CHIPS = "on"
 }
 # Honor the CEO's UI-selected employee models strictly (disable silent model overrides).
 if ([string]::IsNullOrWhiteSpace($env:V2_SPECIALIST_ROUTING)) {

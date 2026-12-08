@@ -334,6 +334,22 @@ pub struct TaskStudyMessage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ElvinSuggestedReply {
+    pub label: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskElvinSuggestionsRecord {
+    pub task_id: String,
+    pub fingerprint: String,
+    pub ceo_request_ko: String,
+    pub suggested_replies: Vec<ElvinSuggestedReply>,
+    pub source_model: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -1446,6 +1462,23 @@ impl Ledger {
                 acked_at TEXT NOT NULL
             );
 
+            -- Runtime toggles persisted across restarts (e.g., auto_merge on/off).
+            CREATE TABLE IF NOT EXISTS runtime_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            -- Cached Elvin-crafted contextual next-step recommendations per worker task.
+            CREATE TABLE IF NOT EXISTS task_elvin_suggestions (
+                task_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                ceo_request_ko TEXT NOT NULL,
+                suggested_replies_json TEXT NOT NULL,
+                source_model TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             -- Shared CEO <-> Elvin direct chat history (Web + Telegram synced).
             CREATE TABLE IF NOT EXISTS elvin_chat_messages (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2394,6 +2427,130 @@ impl Ledger {
         self.list_acked_task_ids()
     }
 
+    pub fn get_runtime_setting(&self, key: &str) -> CoreResult<Option<String>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let val = self
+            .conn()
+            .query_row(
+                "SELECT value FROM runtime_settings WHERE key = ?1",
+                [trimmed],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_runtime_setting(&mut self, key: &str, value: &str) -> CoreResult<()> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidState(
+                "runtime setting key cannot be empty".to_string(),
+            ));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO runtime_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![trimmed, value.trim(), timestamp],
+        )?;
+        append_event(
+            &tx,
+            "runtime_setting",
+            trimmed,
+            None,
+            None,
+            "runtime_setting_updated",
+            "ceo",
+            json!({ "key": trimmed, "value": value.trim() }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_task_elvin_suggestions(
+        &self,
+        task_id: &str,
+    ) -> CoreResult<Option<TaskElvinSuggestionsRecord>> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT task_id, fingerprint, ceo_request_ko, suggested_replies_json, source_model, created_at
+                 FROM task_elvin_suggestions
+                 WHERE task_id = ?1",
+                [trimmed],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((tid, fingerprint, ceo_request_ko, replies_json, source_model, created_at)) = row
+        else {
+            return Ok(None);
+        };
+        let suggested_replies: Vec<ElvinSuggestedReply> =
+            serde_json::from_str(&replies_json).unwrap_or_default();
+        if suggested_replies.is_empty() && ceo_request_ko.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(TaskElvinSuggestionsRecord {
+            task_id: tid,
+            fingerprint,
+            ceo_request_ko,
+            suggested_replies,
+            source_model,
+            created_at,
+        }))
+    }
+
+    pub fn upsert_task_elvin_suggestions(
+        &mut self,
+        record: &TaskElvinSuggestionsRecord,
+    ) -> CoreResult<()> {
+        let replies_json = serde_json::to_string(&record.suggested_replies)?;
+        let timestamp = if record.created_at.trim().is_empty() {
+            now()
+        } else {
+            record.created_at.clone()
+        };
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO task_elvin_suggestions (
+                task_id, fingerprint, ceo_request_ko, suggested_replies_json, source_model, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(task_id) DO UPDATE SET
+                fingerprint = excluded.fingerprint,
+                ceo_request_ko = excluded.ceo_request_ko,
+                suggested_replies_json = excluded.suggested_replies_json,
+                source_model = excluded.source_model,
+                created_at = excluded.created_at",
+            params![
+                record.task_id,
+                record.fingerprint,
+                record.ceo_request_ko,
+                replies_json,
+                record.source_model,
+                timestamp,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Records a solo Elvin direct-execution approval without invoking Levi or Hange, moving
     /// the task cleanly to `ready` so isolated worker execution and audit invariants stay intact.
     pub fn record_elvin_solo_approval(
@@ -2643,7 +2800,9 @@ impl Ledger {
                 .get("branch_name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !repo_root.is_empty() && branch.starts_with("codex/v2-worker/") {
+            if !repo_root.is_empty()
+                && (branch.starts_with("codex/v2-worker/") || branch.starts_with("codex/v2/"))
+            {
                 let _ = std::process::Command::new("git")
                     .arg("-C")
                     .arg(repo_root)
@@ -2654,6 +2813,117 @@ impl Ledger {
                     .status();
                 deleted_branch = Some(branch.to_string());
             }
+        }
+        Ok(deleted_branch)
+    }
+
+    /// Supersedes an unmerged run whose merge conflicted with newer commits on the base branch,
+    /// AFTER a fresh conflict-rebased run has already passed verification.
+    /// Allows both `queued` and `approved_for_human_merge` queue items (since `approve_and_merge`
+    /// approves before attempting git merge), while still refusing `merged` items or runs with
+    /// unacknowledged test/check weakening findings (D-031).
+    pub fn supersede_run_for_conflict_rebase(
+        &mut self,
+        run_id: &str,
+        reason: &str,
+    ) -> CoreResult<Option<String>> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let weakening_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM run_check_weakenings WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        if weakening_count > 0 {
+            return Err(CoreError::PolicyBlocked(
+                "cannot auto-supersede a run with test/check weakening findings; human acknowledgement is required"
+                    .to_string(),
+            ));
+        }
+        let mq_opt = self.get_merge_queue_by_run(run_id)?;
+        if let Some(ref mq) = mq_opt {
+            if !matches!(mq.status.as_str(), "queued" | "approved_for_human_merge") {
+                return Err(CoreError::InvalidState(format!(
+                    "merge queue item {} for run {} is in state {} (cannot supersede)",
+                    mq.id, run_id, mq.status
+                )));
+            }
+        }
+        let clean_reason = reason.trim();
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE merge_queue
+             SET status = 'superseded', policy_state = 'cancelled', updated_at = ?1
+             WHERE run_id = ?2 AND status IN ('queued', 'approved_for_human_merge')",
+            params![timestamp, run_id],
+        )?;
+        tx.execute(
+            "UPDATE runs
+             SET state = 'cancelled_superseded', updated_at = ?1
+             WHERE id = ?2",
+            params![timestamp, run_id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            run_id,
+            Some(&run.task_id),
+            Some(run_id),
+            "run_superseded_for_conflict_rebase",
+            "v2-core",
+            json!({
+                "state": "cancelled_superseded",
+                "reason": clean_reason,
+            }),
+        )?;
+        tx.commit()?;
+
+        let mut deleted_branch = None;
+        let meta_val = serde_json::from_str::<Value>(&run.workspace_metadata_json).ok();
+        let repo_root = meta_val
+            .as_ref()
+            .and_then(|m| m.get("repository_root").and_then(Value::as_str))
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                mq_opt.as_ref().and_then(|mq| {
+                    self.get_project(&mq.project_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.repository_root)
+                })
+            })
+            .unwrap_or_default();
+        let branch = mq_opt
+            .as_ref()
+            .map(|mq| mq.branch_name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                meta_val
+                    .as_ref()
+                    .and_then(|m| m.get("branch_name").and_then(Value::as_str))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if !repo_root.is_empty()
+            && (branch.starts_with("codex/v2-worker/") || branch.starts_with("codex/v2/"))
+        {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(&repo_root)
+                .args(["branch", "-D", &branch])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let _ = cmd.status();
+            deleted_branch = Some(branch);
         }
         Ok(deleted_branch)
     }

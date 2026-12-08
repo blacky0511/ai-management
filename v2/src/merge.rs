@@ -23,9 +23,136 @@ use crate::errors::{CoreError, CoreResult};
 use crate::isolation::MergeQueueItem;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
+
+/// Serializes git merge/revert operations targeting the same repository so parallel workers
+/// finishing at the same millisecond never collide on `.git/index.lock`.
+fn repo_merge_lock(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Read-only snapshot of why `work_branch` conflicts with `base_branch`, used to brief the
+/// employee worker when automatically rebasing onto the latest base branch.
+#[derive(Debug, Clone, Default)]
+pub struct ConflictInspectContext {
+    pub conflicting_files: Vec<String>,
+    pub recent_base_commits: String,
+    pub work_diff_stat: String,
+    pub work_diff_excerpt: String,
+}
+
+/// Inspects a merge conflict between `base_branch` and `work_branch` strictly read-only
+/// (`git merge-tree --write-tree` + `git diff`) without touching any working tree files.
+pub fn inspect_merge_conflict_context(
+    repo: &Path,
+    base_branch: &str,
+    work_branch: &str,
+    preserved_commit: Option<&str>,
+) -> ConflictInspectContext {
+    let mut ctx = ConflictInspectContext::default();
+    let work_ref = preserved_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(work_branch);
+
+    // 1. Read-only merge-tree probe to list exact conflicting files.
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["merge-tree", "--write-tree", base_branch, work_ref]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = cmd.output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut files = Vec::new();
+        for line in combined.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("CONFLICT (") {
+                if let Some(pos) = trimmed.rfind(" in ") {
+                    let file = trimmed[pos + 4..].trim().to_string();
+                    if !file.is_empty() && !files.contains(&file) {
+                        files.push(file);
+                    }
+                } else if !files.contains(&trimmed.to_string()) {
+                    files.push(trimmed.to_string());
+                }
+            }
+        }
+        ctx.conflicting_files = files;
+    }
+
+    // 2. Recent commits that landed on base_branch since the work branch forked.
+    let merge_base = git(repo, &["merge-base", base_branch, work_ref]).ok();
+    if let Some(ref mb) = merge_base {
+        if let Ok(log) = git(
+            repo,
+            &[
+                "log",
+                "--oneline",
+                "-n",
+                "6",
+                &format!("{mb}..{base_branch}"),
+            ],
+        ) {
+            ctx.recent_base_commits = crate::providers::redact_secrets_preserving_newlines(&log);
+        }
+        if let Ok(stat) = git(repo, &["diff", "--stat", &format!("{mb}..{work_ref}")]) {
+            ctx.work_diff_stat = crate::providers::redact_secrets_preserving_newlines(&stat);
+        }
+        if let Ok(diff) = git(repo, &["diff", "--unified=2", &format!("{mb}..{work_ref}")]) {
+            let safe = crate::providers::redact_secrets_preserving_newlines(&diff);
+            ctx.work_diff_excerpt = safe.chars().take(6_000).collect();
+        }
+    }
+    ctx
+}
+
+/// Extracts offending uncommitted file paths from git's `"would be overwritten by merge"` stderr.
+fn extract_dirty_conflict_files(err: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut capture = false;
+    for line in err.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("would be overwritten by merge")
+            || trimmed.contains("would be overwritten by checkout")
+        {
+            capture = true;
+            continue;
+        }
+        if capture {
+            if trimmed.is_empty()
+                || trimmed.starts_with("Please commit")
+                || trimmed.starts_with("Aborting")
+                || trimmed.starts_with("error:")
+            {
+                capture = false;
+                continue;
+            }
+            if files.len() < 8 {
+                files.push(trimmed.to_string());
+            }
+        }
+    }
+    files
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeOutcome {
@@ -111,6 +238,8 @@ pub fn revert_merge(
         .get_project(&item.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", item.project_id)))?;
     let repo = PathBuf::from(&project.repository_root);
+    let _repo_lock_arc = repo_merge_lock(&repo);
+    let _repo_lock = _repo_lock_arc.lock().unwrap_or_else(|e| e.into_inner());
     let base = item.base_branch.trim().to_string();
 
     git(
@@ -381,6 +510,8 @@ pub fn approve_and_merge(
         .get_project(&item.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", item.project_id)))?;
     let repo = PathBuf::from(&project.repository_root);
+    let _repo_lock_arc = repo_merge_lock(&repo);
+    let _repo_lock = _repo_lock_arc.lock().unwrap_or_else(|e| e.into_inner());
     let base = item.base_branch.trim().to_string();
     let branch = item.branch_name.trim().to_string();
     let expected = preserved_commit(ledger, &item)?;
@@ -509,11 +640,19 @@ fn merge_in(
     if let Err(err) = git(dir, &refs) {
         let _ = git(dir, &["merge", "--abort"]);
         let hint = if err.contains("CONFLICT") || err.contains("conflict") {
-            "the change conflicts with what is on the base branch now"
-        } else if err.contains("would be overwritten") {
-            "uncommitted changes in the project folder touch the same files"
+            "the change conflicts with what is on the base branch now".to_string()
+        } else if err.contains("would be overwritten") || err.contains("local changes") {
+            let dirty = extract_dirty_conflict_files(&err);
+            if dirty.is_empty() {
+                "uncommitted changes in the project folder touch the same files".to_string()
+            } else {
+                format!(
+                    "uncommitted changes in the project folder touch the same files ({})",
+                    dirty.join(", ")
+                )
+            }
         } else {
-            "git refused the merge"
+            "git refused the merge".to_string()
         };
         return Err(format!("merge not done: {hint}. {err}"));
     }
@@ -944,6 +1083,62 @@ mod tests {
         assert_eq!(
             ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
             "merged"
+        );
+    }
+
+    #[test]
+    fn inspect_conflict_context_and_dirty_file_extraction_and_supersede() {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        // Branch edits a.txt while main independently edits a.txt -> guaranteed content conflict.
+        let sha = work_commit(
+            repo.path(),
+            "codex/v2-worker/conflict1",
+            "a.txt",
+            "branch-change\n",
+        );
+        fs::write(repo.path().join("a.txt"), "main-change\n").unwrap();
+        sh(repo.path(), &["add", "a.txt"]);
+        sh(repo.path(), &["commit", "-q", "-m", "main moved"]);
+
+        let ctx = inspect_merge_conflict_context(
+            repo.path(),
+            "main",
+            "codex/v2-worker/conflict1",
+            Some(&sha),
+        );
+        assert!(
+            ctx.conflicting_files.iter().any(|f| f == "a.txt"),
+            "expected a.txt in {:?}",
+            ctx.conflicting_files
+        );
+        assert!(ctx.recent_base_commits.contains("main moved"));
+        assert!(ctx.work_diff_excerpt.contains("branch-change"));
+
+        // Extracting dirty files from git's error message.
+        let sample_err = "error: Your local changes to the following files would be overwritten by merge:\n\tpacket/login.rs\n\tsrc/main.rs\nPlease commit your changes or stash them before you merge.\nAborting";
+        assert_eq!(
+            extract_dirty_conflict_files(sample_err),
+            vec!["packet/login.rs".to_string(), "src/main.rs".to_string()]
+        );
+
+        // Attempt merge -> fails with conflict (leaving queue item approved_for_human_merge),
+        // then supersede_run_for_conflict_rebase cleanly supersedes it and deletes the work branch.
+        let (_db, mut ledger, qid) = queued_item(repo.path(), &sha, "codex/v2-worker/conflict1");
+        let item = ledger.get_merge_queue_item(&qid).unwrap().unwrap();
+        let err = approve_and_merge(&mut ledger, &qid, "ceo").expect_err("conflict");
+        assert!(err.to_string().contains("conflicts with"), "{err}");
+        assert_eq!(
+            ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
+            "approved_for_human_merge"
+        );
+        let deleted = ledger
+            .supersede_run_for_conflict_rebase(&item.run_id, "rebased cleanly")
+            .expect("supersede");
+        assert_eq!(deleted.as_deref(), Some(item.branch_name.as_str()));
+        assert_eq!(
+            ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
+            "superseded"
         );
     }
 }
