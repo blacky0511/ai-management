@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261208foldcover1", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261208escrestore1", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -9135,18 +9135,231 @@
     stTriggerSaluteRally(true);
   });
 
-  // 전역 단축키: Ctrl+K (또는 Cmd+K)로 어디서든 바로 '엘빈에게 일 시키기' 열기
-  document.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
-      e.preventDefault();
-      if (state.view !== "village" || !st.mounted) {
-        st.pendingOpenOrder = true;
-        switchView("village");
-        return;
+  function stRecordSentOrigin(id, info) {
+    if (!id) return;
+    if (!st.sentOriginByTaskId) st.sentOriginByTaskId = new Map();
+    const record = Object.assign({ sentAt: Date.now() }, info || {});
+    st.sentOriginByTaskId.set(id, record);
+    st.lastSentTrack = { jobId: id, sentAt: record.sentAt };
+  }
+
+  function stLinkPendingToRealTask(pendingId, realId) {
+    if (!pendingId || !realId) return;
+    if (!st.pendingToRealId) st.pendingToRealId = new Map();
+    st.pendingToRealId.set(pendingId, realId);
+    if (st.sentOriginByTaskId && st.sentOriginByTaskId.has(pendingId)) {
+      st.sentOriginByTaskId.set(realId, st.sentOriginByTaskId.get(pendingId));
+    }
+    if (st.lastSentTrack && st.lastSentTrack.jobId === pendingId) {
+      st.lastSentTrack.jobId = realId;
+    }
+    if (st.escCancelCandidate && st.escCancelCandidate.jobId === pendingId) {
+      st.escCancelCandidate.jobId = realId;
+    }
+  }
+
+  function stIsCancellableActiveJob(j) {
+    return Boolean(j && !j.demo && (j.pending || stIsPreDeploy(j) || j.status === "working"));
+  }
+
+  function stExtractRestorePrompt(j) {
+    if (!j) return "";
+    const origin = st.sentOriginByTaskId && st.sentOriginByTaskId.get(j.id);
+    if (origin && typeof origin.rawPrompt === "string" && origin.rawPrompt.trim()) {
+      return origin.rawPrompt;
+    }
+    const src = String(j.description || "").trim();
+    if (!src) return stPlainTitle(j);
+    let picked = src;
+    for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
+      const idx = src.lastIndexOf(mk);
+      if (idx !== -1) {
+        picked = src.slice(idx + mk.length).trim();
+        break;
       }
+    }
+    for (const sm of [
+      "[이전 대화 맥락",
+      "[원래 지시 내용]",
+      "[직전 보고·질문 내용]",
+      "[직전 멈춤·회의 질문]",
+      "[첨부 ",
+    ]) {
+      const pos = picked.indexOf(sm);
+      if (pos > 0) picked = picked.slice(0, pos);
+    }
+    const cleaned = picked.replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "").trim();
+    return cleaned || stPlainTitle(j);
+  }
+
+  function stRestoreCancelledToComposer(j) {
+    const promptText = stExtractRestorePrompt(j);
+    if (!promptText) return;
+    const origin = st.sentOriginByTaskId && st.sentOriginByTaskId.get(j.id);
+    if (origin && origin.fromJobId && st.jobs.some((x) => x.id === origin.fromJobId)) {
+      if (origin.fromWasApproval && st.acked.has(origin.fromJobId)) {
+        st.acked.delete(origin.fromJobId);
+        void stSaveAcked(origin.fromJobId, false);
+        stRefresh();
+        stRenderPanel(true);
+      }
+      stOpenJob(origin.fromJobId);
+    } else if (origin && origin.fromEmpId && origin.fromEmpId !== ST_CHIEF && stEmp(origin.fromEmpId)) {
+      stOpenEmp(origin.fromEmpId);
+    } else {
+      st.chiefJustSent = false;
+      if (origin && origin.isDirectChat) st.chiefDirect = true;
       stOpenOrder();
     }
-  });
+    stExpandComposerIfCollapsed();
+    const box = document.getElementById("stReorderText");
+    if (box) {
+      box.value = promptText;
+      stAutoSizeDockInput(box);
+      const dKey = stDraftKey();
+      if (dKey) {
+        ui.drafts[dKey] = promptText;
+        uiSave();
+      }
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    }
+  }
+
+  async function stCancelJobAndRestore(rawJobId, opts = {}) {
+    const skipConfirm = Boolean(opts && opts.skipConfirm);
+    const resolvedId = (st.pendingToRealId && st.pendingToRealId.get(rawJobId)) || rawJobId;
+    const j = st.jobs.find((x) => x.id === resolvedId) || st.jobs.find((x) => x.id === rawJobId);
+    if (!j) return false;
+    const shouldRestorePrompt = stIsCancellableActiveJob(j);
+    const wasApproval = stBucket(j) === "approval";
+
+    if (j.pending) {
+      if (!skipConfirm) {
+        const pendingConfirm =
+          "엘빈이 분류·접수 중인 이 요청을 취소할까요?\n취소하면 방금 입력하신 내용이 입력창으로 바로 되돌아갑니다.";
+        if (!window.confirm(pendingConfirm)) return false;
+      }
+      st.cancelledPendingIds = st.cancelledPendingIds || new Set();
+      st.cancelledPendingIds.add(j.id);
+      st.pendingSends = (st.pendingSends || []).filter((p) => p.id !== j.id);
+      st.progressTrack.delete(j.id);
+      if (st.lastSentTrack && st.lastSentTrack.jobId === j.id) st.lastSentTrack = null;
+      st.escCancelCandidate = null;
+      if (st.openJobId === j.id) stCloseModal();
+      stRefresh();
+      stRenderPanel(true);
+      if (shouldRestorePrompt) {
+        stRestoreCancelledToComposer(j);
+        showToast("맡긴 일을 취소하고 방금 쓴 내용을 입력창에 복원했습니다.");
+      } else {
+        showToast("접수 중인 맡긴 일을 취소했습니다.");
+      }
+      return true;
+    }
+
+    if (!skipConfirm) {
+      const confirmMsg = shouldRestorePrompt
+        ? "이 작업을 취소하고 방금 쓴 내용을 입력창으로 되돌릴까요?\n(실행 중인 임시 작업만 중단되며 원본 프로젝트 코드는 변경되지 않습니다.)"
+        : "이 작업을 취소할까요?\n합병되지 않고 취소 처리되며 임시 작업 폴더·브랜치도 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)";
+      if (!window.confirm(confirmMsg)) return false;
+    }
+    await api(`/api/v1/tasks/${stEnc(j.id)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "대표님이 작업을 취소했습니다." }),
+    });
+    st.acked.add(j.id);
+    await stSaveAcked(j.id, true);
+    if (st.lastSentTrack && (st.lastSentTrack.jobId === j.id || st.lastSentTrack.jobId === rawJobId)) {
+      st.lastSentTrack = null;
+    }
+    st.escCancelCandidate = null;
+    await stLoad();
+    if (shouldRestorePrompt) {
+      stRefresh();
+      stRenderPanel(true);
+      stRestoreCancelledToComposer(j);
+      showToast("작업을 취소하고 방금 쓴 내용을 입력창에 복원했습니다.");
+    } else {
+      const left = wasApproval ? stAdvanceOrCloseApproval(j.id) : (stCloseModal(), 0);
+      stRefresh();
+      stRenderPanel(true);
+      if (wasApproval && left > 0) showToast(`작업을 취소했습니다 · 다음 확인 대기 건 (남은 ${left}건)`);
+      else showToast("작업을 취소했습니다. (원본 코드 변경 없음)");
+    }
+    return true;
+  }
+
+  // 전역 단축키: Ctrl+K (엘빈에게 일 시키기) + Esc 2연속 (맡긴 일 즉시 취소 후 입력창 복원)
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
+        e.preventDefault();
+        if (state.view !== "village" || !st.mounted) {
+          st.pendingOpenOrder = true;
+          switchView("village");
+          return;
+        }
+        stOpenOrder();
+        return;
+      }
+
+      if (
+        e.key === "Escape" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.isComposing &&
+        state.view === "village" &&
+        st.mounted &&
+        !(els.authDialog && els.authDialog.open)
+      ) {
+        const now = Date.now();
+        if (st.escCancelCandidate && now <= st.escCancelCandidate.expiresAt) {
+          const targetId = st.escCancelCandidate.jobId;
+          st.escCancelCandidate = null;
+          e.preventDefault();
+          e.stopPropagation();
+          void stCancelJobAndRestore(targetId, { skipConfirm: true }).catch((err) => {
+            showToast(err.message || "취소 중 오류가 발생했습니다.", true);
+          });
+          return;
+        }
+
+        const modalOpen = Boolean(st.dom.modal && st.dom.modal.open);
+        if (modalOpen) {
+          const curJob = st.openJobId ? st.jobs.find((x) => x.id === st.openJobId) : null;
+          if (stIsCancellableActiveJob(curJob)) {
+            st.escCancelCandidate = { jobId: curJob.id, expiresAt: now + 2400 };
+            showToast("창을 닫았습니다 · 2초 안에 Esc를 한 번 더 누르면 취소 후 입력창으로 되돌립니다.");
+          } else {
+            st.escCancelCandidate = null;
+          }
+          return;
+        }
+
+        // 창이 이미 닫힌 직후(실수로 Enter 전송 직후 등): 최근 2분 내 보낸 맡긴 일/진행 중 작업이 있으면 Esc 2번으로 즉시 되돌리기
+        let recentJob = null;
+        if (st.lastSentTrack && now - st.lastSentTrack.sentAt <= 120000) {
+          const mappedId = (st.pendingToRealId && st.pendingToRealId.get(st.lastSentTrack.jobId)) || st.lastSentTrack.jobId;
+          const cand = st.jobs.find((x) => x.id === mappedId);
+          if (stIsCancellableActiveJob(cand)) recentJob = cand;
+        }
+        if (!recentJob && st.pendingSends && st.pendingSends.length) {
+          const topPending = st.pendingSends[0];
+          if (stIsCancellableActiveJob(topPending)) recentJob = topPending;
+        }
+        if (recentJob) {
+          e.preventDefault();
+          st.escCancelCandidate = { jobId: recentJob.id, expiresAt: now + 2400 };
+          const shortTitle = stPlainTitle(recentJob).slice(0, 24);
+          showToast(`2초 안에 Esc를 한 번 더 누르면 「${shortTitle}」 일을 취소하고 입력창으로 되돌립니다.`);
+        }
+      }
+    },
+    true
+  );
 
   els.viewHost.addEventListener("keydown", (e) => {
     const tab = e.target.closest('[role="tab"][data-st="council-tab"]');
@@ -9240,38 +9453,9 @@
           return;
         }
       } else if (act === "cancel-task") {
-        if (j.pending) {
-          const pendingConfirm =
-            "엘빈이 분류·접수 중인 이 요청을 취소할까요?\n서버에 방금 접수된 작업이 있더라도 즉시 자동 취소됩니다.";
-          if (!window.confirm(pendingConfirm)) {
-            btn.disabled = false;
-            return;
-          }
-          st.cancelledPendingIds = st.cancelledPendingIds || new Set();
-          st.cancelledPendingIds.add(j.id);
-          st.pendingSends = (st.pendingSends || []).filter((p) => p.id !== j.id);
-          st.progressTrack.delete(j.id);
-          if (st.openJobId === j.id) stCloseModal();
-          showToast("접수 중인 맡긴 일을 취소했습니다.");
-          stRefresh();
-          stRenderPanel(true);
-          return;
-        }
-        const confirmMsg =
-          j.status === "working"
-            ? "진행 중인 이 작업을 취소할까요?\n실행 중인 AI 작업이 즉시 중단되고 임시 작업 폴더만 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)"
-            : "이 작업을 취소할까요?\n합병되지 않고 취소 처리되며 임시 작업 폴더·브랜치도 정리됩니다.\n(원본 프로젝트 코드는 변경되지 않습니다.)";
-        if (!window.confirm(confirmMsg)) {
-          btn.disabled = false;
-          return;
-        }
-        await api(`/api/v1/tasks/${stEnc(j.id)}/cancel`, {
-          method: "POST",
-          body: JSON.stringify({ reason: "대표님이 작업을 취소했습니다." }),
-        });
-        st.acked.add(j.id);
-        await stSaveAcked(j.id, true);
-        showToast("작업을 취소했습니다. (원본 코드 변경 없음)");
+        const ok = await stCancelJobAndRestore(j.id, { skipConfirm: false });
+        if (!ok) btn.disabled = false;
+        return;
       } else if (act === "resend") {
         await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
         st.tab = "given";
@@ -9472,6 +9656,14 @@
           st.elvinChatMessages = prev;
           stRenderElvinChat(true);
           if (reply && reply.launched_task) {
+            const launchedId = reply.launched_task.task_id || reply.launched_task.id || "";
+            if (launchedId) {
+              stRecordSentOrigin(launchedId, {
+                rawPrompt: text,
+                fromEmpId: ST_CHIEF,
+                isDirectChat: true,
+              });
+            }
             showToast(`[${reply.launched_task.project_name}] 엘빈 단독 작업을 시작했습니다.`);
             await stLoad();
             stRefresh();
@@ -9555,6 +9747,13 @@
           step: 0,
           autoStage: "submitting",
           stageLabel: "엘빈 자동 분류 중",
+        });
+        stRecordSentOrigin(pendingId, {
+          rawPrompt: text,
+          fromJobId: fromJob ? fromJob.id : "",
+          fromWasApproval,
+          fromEmpId: openEmpBeforeSend || ST_CHIEF,
+          projectId: isAutoClassify ? "__auto__" : projectId,
         });
         stRefresh();
         stRenderPanel(true);
@@ -9664,7 +9863,9 @@
               return;
             }
             showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 자동 분류해 접수했습니다.`);
-            const firstCreatedId = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).find(Boolean);
+            const createdIdsAll = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
+            const firstCreatedId = createdIdsAll[0];
+            if (firstCreatedId) stLinkPendingToRealTask(pendingId, firstCreatedId);
             await stLoad();
             if (firstCreatedId && st.openJobId === pendingId) {
               st.openJobId = firstCreatedId;
@@ -9707,6 +9908,13 @@
         step: 0,
         autoStage: "submitting",
         stageLabel: "지시 접수 중",
+      });
+      stRecordSentOrigin(pendingId, {
+        rawPrompt: text,
+        fromJobId: fromJob ? fromJob.id : "",
+        fromWasApproval,
+        fromEmpId: openEmpBeforeSend || ST_CHIEF,
+        projectId,
       });
       stRefresh();
       stRenderPanel(true);
@@ -9772,6 +9980,7 @@
             await stLoad();
             return;
           }
+          if (createdTask && createdTask.id) stLinkPendingToRealTask(pendingId, createdTask.id);
           await stLoad();
           if (createdTask && createdTask.id && st.openJobId === pendingId) {
             st.openJobId = createdTask.id;
