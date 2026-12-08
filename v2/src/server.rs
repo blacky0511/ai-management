@@ -1562,14 +1562,18 @@ fn dispatch_api(
             if parent_id.is_some() {
                 let _ = ledger.set_task_acked(&task.id, true);
             }
+            let is_consult_desc = task.description.contains("기획·상담·체크리스트 전용");
             let queued = parsed.autopilot
                 && autopilot::enqueue(
                     ledger,
                     autopilot::AutopilotJob {
                         task_id: task.id.clone(),
-                        assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
+                        assign_to: parsed
+                            .assign_to
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| is_consult_desc.then(|| "elvin".to_string())),
                         solo: parsed.solo,
-                        plan_only: false,
+                        plan_only: is_consult_desc,
                     },
                 )?;
             let mut out = json!(task);
@@ -1583,21 +1587,21 @@ fn dispatch_api(
                 assign_to: Option<String>,
                 #[serde(default)]
                 solo: bool,
+                plan_only: Option<bool>,
             }
             let parsed: Body = if body.is_empty() {
                 Body::default()
             } else {
                 serde_json::from_slice(body)?
             };
-            let queued = autopilot::enqueue(
+            let job = autopilot::resolve_retry_job_options(
                 ledger,
-                autopilot::AutopilotJob {
-                    task_id: (*task_id).to_string(),
-                    assign_to: parsed.assign_to.filter(|s| !s.trim().is_empty()),
-                    solo: parsed.solo,
-                    plan_only: false,
-                },
-            )?;
+                task_id,
+                parsed.assign_to,
+                parsed.solo,
+                parsed.plan_only,
+            );
+            let queued = autopilot::enqueue(ledger, job)?;
             if !queued {
                 return Err(CoreError::InvalidState(
                     "autopilot is off on this server (V2_AUTOPILOT)".to_string(),

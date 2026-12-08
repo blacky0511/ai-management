@@ -100,6 +100,9 @@ pub struct WorkerExecutionContext {
     pub common_guide: Option<String>,
     /// Verified prior memory, rejections, reverts and handover context (D-038).
     pub reinjected_context: Option<String>,
+    /// Optional pre-worker baseline verification result run by V2 core on base HEAD when a
+    /// verify/fix task arrives without embedded compiler/test error logs.
+    pub baseline_verification_report: Option<String>,
 }
 
 /// Scope used when a project has no Worker settings: the original Gate C contract.
@@ -138,6 +141,7 @@ const PROMPT_OBJECTIVE_MAX_CHARS: usize = 1_000;
 const PROMPT_LIST_MAX_ITEMS: usize = 20;
 const PROMPT_LIST_ITEM_MAX_CHARS: usize = 300;
 const PROMPT_INSTRUCTION_MAX_CHARS: usize = 6_000;
+const PROMPT_BASELINE_VERIFICATION_MAX_CHARS: usize = 2_400;
 /// Hard cap for the whole Worker prompt. Prompts are passed to the CLIs as one argument and
 /// Windows refuses command lines longer than 32,767 characters.
 const PROMPT_TOTAL_MAX_CHARS: usize = 20_000;
@@ -552,6 +556,8 @@ pub fn build_worker_prompts_with_design(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
          uncommitted in the working tree and the core will verify and record them. \
+         If the task mentions merging a prior step into main alongside code edits, skip the git merge \
+         step (the V2 core/CEO handles merges) and perform only the requested code edits. \
          Use only your file read, search and edit tools STRICTLY inside this worktree directory: \
          never read or access absolute file paths outside the worktree (external paths are auto-refused \
          and immediately abort your run). Never invoke async subagents, workflows, or swarm helpers \
@@ -597,7 +603,19 @@ pub fn build_worker_prompts_with_design(
         bullet_list(&context.goal_acceptance),
         decision
     );
-    let suffix = format!("\n\nInstruction:\n{instruction}");
+    let baseline_block = context
+        .baseline_verification_report
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            format!(
+                "\n\n[V2 Core Pre-Worker Baseline Verification (run on base HEAD before you started)]:\n{}",
+                clip_chars(text, PROMPT_BASELINE_VERIFICATION_MAX_CHARS)
+            )
+        })
+        .unwrap_or_default();
+    let suffix = format!("{baseline_block}\n\nInstruction:\n{instruction}");
     let reinject_section = context
         .reinjected_context
         .as_deref()
@@ -1749,6 +1767,25 @@ fn execute_run_with_gate_and_review(
             None
         };
 
+    let baseline_verification_report = if request.run_cargo_checks
+        && run.parent_run_id.is_none()
+        && !executor.writes_a_fixed_change()
+        && is_verify_fix_task(&task.title, &task.description)
+        && !description_already_has_verification_log(&task.description)
+    {
+        match gate.run(&worktree_path) {
+            Ok(outcome) => {
+                // Restore any tracked lockfile touch (e.g. Cargo.lock) left by the baseline probe
+                // so the worker starts from a completely clean worktree.
+                let _ = run_git(&worktree_path, &["checkout", "--", "."]);
+                format_baseline_verification_report(&outcome)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let exec_context = WorkerExecutionContext {
         project_id: project.id.clone(),
         goal_version_id: task.goal_version_id.clone(),
@@ -1782,6 +1819,7 @@ fn execute_run_with_gate_and_review(
         reinjected_context: reinjection_packet
             .as_ref()
             .map(|pkt| pkt.rendered_text.clone()),
+        baseline_verification_report,
     };
 
     // Repository instruction and agent-config files (AGENTS.md, CLAUDE.md, .claude/, ...) are
@@ -3240,28 +3278,14 @@ fn should_verify_clean_worktree_on_no_changes(
 
     // Only allow clean-HEAD verification completion when the task itself is a
     // re-verification / test-or-build-failure check AND the worker explicitly reports
-    // that the codebase is already fixed / healthy and ready for core verification.
-    let task_text = format!("{task_title}\n{task_description}");
-    let task_lower = task_text.to_ascii_lowercase();
-    const VERIFY_TASK_CUES: &[&str] = &[
-        "재검증",
-        "자동 검증",
-        "검증 실패",
-        "테스트 실패",
-        "빌드 실패",
-        "re-verify",
-        "reverify",
-        "verification fail",
-        "test fail",
-    ];
-    let is_verify_task = VERIFY_TASK_CUES
-        .iter()
-        .any(|cue| task_text.contains(cue) || task_lower.contains(cue));
-    if !is_verify_task {
+    // either that the codebase is already fixed/healthy OR that it lacked failure logs /
+    // shell access to run verification itself (so the core runs the gate and either passes
+    // cleanly or surfaces the exact failure log for self-repair).
+    if !is_verify_fix_task(task_title, task_description) {
         return false;
     }
 
-    const ALREADY_FIXED_CUES: &[&str] = &[
+    const ALREADY_FIXED_OR_NEEDS_CORE_VERIFY_CUES: &[&str] = &[
         "이미 맞춰져",
         "이미 해결",
         "이미 수정",
@@ -3273,14 +3297,90 @@ fn should_verify_clean_worktree_on_no_changes(
         "없음 (0개",
         "자동 검사대",
         "최종 합격",
+        "실패 로그가 포함되어 있지 않",
+        "실패 로그가 없",
+        "실패 원인을 특정할 수 없",
+        "원인을 특정할 수 없",
+        "검증을 실행할 수 없",
         "already fixed",
         "already passes",
         "no changes needed",
         "no file changes needed",
+        "no failure log",
+        "cannot run tests",
     ];
-    ALREADY_FIXED_CUES
+    ALREADY_FIXED_OR_NEEDS_CORE_VERIFY_CUES
         .iter()
         .any(|cue| note_trimmed.contains(cue) || note_lower.contains(cue))
+}
+
+fn is_verify_fix_task(task_title: &str, task_description: &str) -> bool {
+    let task_text = format!("{task_title}\n{task_description}");
+    let task_lower = task_text.to_ascii_lowercase();
+    const VERIFY_TASK_CUES: &[&str] = &[
+        "재검증",
+        "자동 검증",
+        "검증 실패",
+        "테스트 실패",
+        "빌드 실패",
+        "컴파일 오류",
+        "컴파일 실패",
+        "re-verify",
+        "reverify",
+        "verification fail",
+        "test fail",
+        "build fail",
+        "compile error",
+    ];
+    VERIFY_TASK_CUES
+        .iter()
+        .any(|cue| task_text.contains(cue) || task_lower.contains(cue))
+}
+
+fn description_already_has_verification_log(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    description.contains("[V2 Core Pre-Worker Baseline Verification")
+        || description.contains("error[E")
+        || description.contains("test result: FAILED")
+        || description.contains("Traceback (most recent call last)")
+        || (description.contains("--- ") && lower.contains("exit="))
+        || lower.contains("panicked at")
+}
+
+fn format_baseline_verification_report(outcome: &GateOutcome) -> Option<String> {
+    if outcome.checks.is_empty() {
+        return None;
+    }
+    if outcome.verified && outcome.all_passed {
+        return Some(format!(
+            "All {} baseline verification command(s) ALREADY PASSED on base HEAD (no compile/test failures exist on main). Only edit files if the task explicitly asks for code changes beyond fixing verification failures; otherwise report that baseline verification already passes and leave 0 files changed.",
+            outcome.checks.len()
+        ));
+    }
+    let mut blocks = Vec::new();
+    for check in outcome.checks.iter().filter(|c| !c.passed) {
+        let mut block = format!("Command: {} (exit={})", check.command, check.exit_code);
+        if let Some(tail) = check
+            .output_tail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe_tail = redact_secrets_in_text(tail).unwrap_or_default();
+            block.push_str(&format!(
+                "\nOutput tail:\n{}",
+                clip_chars(&safe_tail, 1_800)
+            ));
+        }
+        blocks.push(block);
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Baseline verification FAILED on base HEAD. Fix the exact failure(s) below without weakening tests:\n\n{}",
+        blocks.join("\n\n")
+    ))
 }
 
 fn compute_worktree_patch_hash(
@@ -4630,6 +4730,7 @@ mod tests {
             project_guide: None,
             common_guide: None,
             reinjected_context: None,
+            baseline_verification_report: None,
             allowed_paths: vec!["tests/ops".to_string(), "ops/util.py".to_string()],
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, "");
@@ -4673,6 +4774,7 @@ mod tests {
             project_guide,
             common_guide: None,
             reinjected_context: None,
+            baseline_verification_report: None,
         }
     }
 
@@ -5470,6 +5572,7 @@ mod tests {
             project_guide: Some(huge.clone()),
             common_guide: Some(huge.clone()),
             reinjected_context: Some(huge.clone()),
+            baseline_verification_report: Some(huge.clone()),
             allowed_paths: Vec::new(),
         };
         let (system_prompt, user_prompt) = build_worker_prompts(&context, &huge);
@@ -7369,5 +7472,112 @@ mod tests {
         assert!(!is_only_lockfile_tracked_changes(
             "status failed: git exited 128\n"
         ));
+    }
+
+    #[test]
+    fn clean_worktree_verification_also_triggers_when_worker_lacks_failure_log() {
+        assert!(should_verify_clean_worktree_on_no_changes(
+            "naver-kit 1단계 main 병합 및 2단계 수정·검증",
+            "이어서 naver-kit 자동 검증 실패의 남은 2단계 코드 수정 및 검증을 진행하세요.",
+            "전달된 작업 지시에 이전 자동 검증의 실제 컴파일/테스트 실패 로그가 포함되어 있지 않아 정적 점검만으로 2단계 실패 원인을 특정할 수 없었다."
+        ));
+    }
+
+    #[test]
+    fn baseline_verification_probe_injects_real_failure_log_into_worker_context() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _task_id) = seed_ready_task(&mut ledger, &repo);
+        let task = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("baseline-probe-inject".to_string()),
+                title: "naver-kit 2단계 자동 검증 실패 수정".to_string(),
+                description: "자동 검증 실패의 남은 오류를 수정하고 통과시켜 주세요.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+
+        struct CapturingWorker {
+            seen_report: std::sync::Mutex<Option<String>>,
+            seen_prompt: std::sync::Mutex<String>,
+        }
+        impl WorkerExecutor for CapturingWorker {
+            fn execute(
+                &self,
+                worktree_dir: &Path,
+                context: &WorkerExecutionContext,
+            ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+                *self.seen_report.lock().expect("lock report") =
+                    context.baseline_verification_report.clone();
+                let (_sys, user) = build_worker_prompts(context, "Fix the failure");
+                *self.seen_prompt.lock().expect("lock prompt") = user;
+                fs::write(worktree_dir.join("v2/fixed.txt"), "fixed\n")
+                    .map_err(|e| WorkerFailure::Failed(e.to_string()))?;
+                Ok(WorkerExecutionOutput {
+                    summary: "Fixed error[E0425] using baseline log".to_string(),
+                })
+            }
+        }
+
+        struct FailThenPassGate {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl VerificationGate for FailThenPassGate {
+            fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let passed = n >= 1;
+                Ok(GateOutcome {
+                    checks: vec![VerificationCommandResult {
+                        command: "cargo test --workspace".to_string(),
+                        exit_code: if passed { 0 } else { 101 },
+                        passed,
+                        output_hash: sha256_hex(if passed { "ok" } else { "fail" }),
+                        output_tail: Some(if passed {
+                            "test result: ok. 145 passed; 0 failed".to_string()
+                        } else {
+                            "error[E0425]: cannot find value `missing_sym` in src/lib.rs:42"
+                                .to_string()
+                        }),
+                    }],
+                    all_passed: passed,
+                    summary: if passed {
+                        "cargo test --workspace: exit=0".to_string()
+                    } else {
+                        "cargo test --workspace: exit=101".to_string()
+                    },
+                    verified: passed,
+                })
+            }
+        }
+
+        let worker = CapturingWorker {
+            seen_report: std::sync::Mutex::new(None),
+            seen_prompt: std::sync::Mutex::new(String::new()),
+        };
+        let gate = FailThenPassGate {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut req = fixture_request(&task.id);
+        req.run_cargo_checks = true;
+        let report = execute_single_worker_run_with_gate(&mut ledger, &req, &worker, &gate)
+            .expect("run with baseline probe");
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let baseline = worker
+            .seen_report
+            .lock()
+            .expect("lock report")
+            .clone()
+            .expect("baseline report populated");
+        assert!(baseline.contains("error[E0425]: cannot find value `missing_sym`"));
+        let prompt = worker.seen_prompt.lock().expect("lock prompt").clone();
+        assert!(prompt.contains("[V2 Core Pre-Worker Baseline Verification"));
+        assert!(prompt.contains("missing_sym"));
     }
 }

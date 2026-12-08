@@ -4156,6 +4156,37 @@ fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>,
     (assign_to, solo, plan_only)
 }
 
+/// Resolves retry options for `POST /api/v1/tasks/{task_id}/autopilot` so re-sending a stopped
+/// consultation (`plan_only`) or Elvin-assigned task never drops `plan_only` / `assign_to` and
+/// crashes in `preflight` (e.g. non-Git workspace projects).
+pub fn resolve_retry_job_options(
+    ledger: &Ledger,
+    task_id: &str,
+    explicit_assign_to: Option<String>,
+    explicit_solo: bool,
+    explicit_plan_only: Option<bool>,
+) -> AutopilotJob {
+    let (orig_assign, orig_solo, orig_plan_only) = latest_queued_job_options(ledger, task_id);
+    let desc_is_consult = ledger
+        .get_task(task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.description.contains("기획·상담·체크리스트 전용"));
+    let plan_only = explicit_plan_only.unwrap_or(orig_plan_only || desc_is_consult);
+    let assign_to = explicit_assign_to
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(orig_assign)
+        .or_else(|| plan_only.then(|| "elvin".to_string()));
+    let solo = explicit_solo || orig_solo;
+    AutopilotJob {
+        task_id: task_id.to_string(),
+        assign_to,
+        solo,
+        plan_only,
+    }
+}
+
 fn count_restart_stops_for_task(ledger: &Ledger, task_id: &str) -> usize {
     let Ok(mut stmt) = ledger.conn().prepare(
         "SELECT payload_json FROM events
@@ -8674,5 +8705,51 @@ mod tests {
         assert_eq!(hit.fingerprint, fp);
         assert_eq!(hit.suggested_replies.len(), 3);
         assert_eq!(hit.ceo_request_ko, ask);
+    }
+
+    #[test]
+    fn resolve_retry_job_options_preserves_plan_only_and_elvin_assignee() {
+        let (_dir, mut ledger, _task_id) = setup();
+        let consult_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: Some("retry-consult-preserve".to_string()),
+                title: "hometax-vault 점검 및 등록".to_string(),
+                description:
+                    "[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고 보고하세요]\n\n상태 점검"
+                        .to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("consult task");
+
+        // Even if an earlier broken retry recorded `plan_only: false`, the consult marker
+        // recovers `plan_only: true` and `assign_to: Some("elvin")`.
+        record(
+            &mut ledger,
+            &consult_task.id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "assign_to": null, "solo": false, "plan_only": false }),
+        )
+        .expect("queued");
+        let job = resolve_retry_job_options(&ledger, &consult_task.id, None, false, None);
+        assert!(job.plan_only);
+        assert_eq!(job.assign_to.as_deref(), Some("elvin"));
+        assert!(!job.solo);
+
+        // Explicit caller override still takes precedence.
+        let override_job = resolve_retry_job_options(
+            &ledger,
+            &consult_task.id,
+            Some("reiner".to_string()),
+            true,
+            Some(false),
+        );
+        assert!(!override_job.plan_only);
+        assert_eq!(override_job.assign_to.as_deref(), Some("reiner"));
+        assert!(override_job.solo);
     }
 }
