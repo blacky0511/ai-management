@@ -9835,6 +9835,12 @@
       }
       st.cancelledPendingIds = st.cancelledPendingIds || new Set();
       st.cancelledPendingIds.add(j.id);
+      if (j.dispatchKey) {
+        api(`/api/v1/elvin/auto-dispatch/${stEnc(j.dispatchKey)}/cancel`, {
+          method: "POST",
+          body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
+        }).catch(() => {});
+      }
       st.pendingSends = (st.pendingSends || []).filter((p) => p.id !== j.id);
       st.progressTrack.delete(j.id);
       if (st.lastSentTrack && st.lastSentTrack.jobId === j.id) st.lastSentTrack = null;
@@ -10316,12 +10322,72 @@
         return;
       }
 
+      const stExtractCoreRequest = (raw) => {
+        const src = String(raw || "").trim();
+        if (!src) return "";
+        const stopMarkers = [
+          "[이전 대화 맥락",
+          "[이전 작업 ID:",
+          "[원래 지시 내용]",
+          "[직전 보고·질문 내용]",
+          "[직전 멈춤·회의 질문]",
+          "[첨부 ",
+        ];
+        const trimAtStop = (s) => {
+          let cutAt = s.length;
+          for (const sm of stopMarkers) {
+            const pos = s.indexOf(sm);
+            if (pos > 0 && pos < cutAt) cutAt = pos;
+          }
+          return s
+            .slice(0, cutAt)
+            .replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "")
+            .trim();
+        };
+        const isJunkFragment = (s) => !s || /^[\s\]\[「」"'()·.,!?-]+$/.test(s);
+        // 줄 맨 앞에서 시작하는 진짜 섹션 헤더만 매칭해 '「[대표님 답변·추가 지시]」' 괄호 제목 오인식을 막는다.
+        const headerRe = /(?:^|\r?\n)\[대표님 (?:답변·추가 지시|원문)\]\s*(?:\r?\n|$)/g;
+        let picked = "";
+        let lastMatchEnd = -1;
+        let m;
+        while ((m = headerRe.exec(src)) !== null) {
+          const candidate = trimAtStop(src.slice(m.index + m[0].length));
+          if (!isJunkFragment(candidate)) {
+            picked = candidate;
+            lastMatchEnd = m.index + m[0].length;
+          }
+        }
+        if (!picked) {
+          picked = trimAtStop(src);
+        }
+        // 이전 턴에서 이미 보존돼 있던 '- 직전 요청 핵심:'이 있고 이번 문구가 짧은 재시도 지시뿐이면 원 요청 핵심도 함께 유지한다.
+        const prevCoreMatch = src.match(/(?:^|\r?\n)-\s*직전 요청 핵심:\s*([^\r\n]+)/);
+        const prevCoreLine = prevCoreMatch ? prevCoreMatch[1].trim() : "";
+        if (!isJunkFragment(prevCoreLine)) {
+          if (isJunkFragment(picked)) {
+            picked = prevCoreLine;
+          } else if (
+            picked.length < 70 &&
+            !picked.includes(prevCoreLine.slice(0, 20)) &&
+            lastMatchEnd !== -1
+          ) {
+            picked = `${picked} / 원 요청: ${prevCoreLine}`;
+          }
+        }
+        return isJunkFragment(picked) ? "" : picked;
+      };
+
       const useAutoClassifier = isAutoClassify || !assignTo;
       if (useAutoClassifier) {
         const pendingProj = !isAutoClassify ? st.projects.find((p) => p.id === projectId) : null;
         const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const dispatchKey =
+          window.crypto && typeof window.crypto.randomUUID === "function"
+            ? `ed-${window.crypto.randomUUID()}`
+            : `ed-${pendingId}`;
         st.pendingSends.unshift({
           id: pendingId,
+          dispatchKey,
           pending: true,
           demo: false,
           projectId: isAutoClassify ? "__auto__" : projectId,
@@ -10360,37 +10426,6 @@
               .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
               .join("\n")
           : null;
-        const stExtractCoreRequest = (raw) => {
-          const src = String(raw || "").trim();
-          if (!src) return "";
-          const markers = ["[대표님 답변·추가 지시]", "[대표님 원문]"];
-          let picked = src;
-          for (const mk of markers) {
-            const idx = src.lastIndexOf(mk);
-            if (idx !== -1) {
-              picked = src.slice(idx + mk.length).trim();
-              break;
-            }
-          }
-          // 이전 턴에서 덧붙였던 꼬리 맥락·첨부 헤더는 떼어 내어 러시아 인형 중첩을 막는다.
-          const stopMarkers = [
-            "[이전 대화 맥락",
-            "[이전 작업 ID:",
-            "[원래 지시 내용]",
-            "[직전 보고·질문 내용]",
-            "[직전 멈춤·회의 질문]",
-            "[첨부 ",
-          ];
-          let cutAt = picked.length;
-          for (const sm of stopMarkers) {
-            const pos = picked.indexOf(sm);
-            if (pos > 0 && pos < cutAt) cutAt = pos;
-          }
-          return picked
-            .slice(0, cutAt)
-            .replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "")
-            .trim();
-        };
         const stBuildFollowupText = (job, latestText, includeConsultReport) => {
           const blocks = [];
           const cleanLatest = String(latestText || "").trim();
@@ -10422,16 +10457,52 @@
           assign_to: assignTo || null,
           attachments_block: attBlock,
           autopilot: true,
+          idempotency_key: dispatchKey,
+          async_dispatch: true,
         });
         void (async () => {
           try {
-            const autoRes = await api("/api/v1/elvin/auto-dispatch", {
+            let autoRes = await api("/api/v1/elvin/auto-dispatch", {
               method: "POST",
+              headers: { "Idempotency-Key": dispatchKey },
               body: payload,
               keepalive: payload.length < 55000,
             });
+            const dispatchId = (autoRes && autoRes.dispatch_id) || dispatchKey;
+            if (autoRes && (autoRes.status === "accepted" || autoRes.status === "processing")) {
+              const maxPolls = 200; // up to ~5 minutes
+              for (let pollIdx = 0; pollIdx < maxPolls; pollIdx++) {
+                if (st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId)) {
+                  try {
+                    await api(`/api/v1/elvin/auto-dispatch/${stEnc(dispatchId)}/cancel`, {
+                      method: "POST",
+                      body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
+                    });
+                  } catch (_) {}
+                  st.cancelledPendingIds.delete(pendingId);
+                  await stLoad();
+                  return;
+                }
+                await new Promise((r) => setTimeout(r, 1500));
+                try {
+                  const polled = await api(`/api/v1/elvin/auto-dispatch/${stEnc(dispatchId)}`);
+                  if (polled && polled.status !== "accepted" && polled.status !== "processing") {
+                    autoRes = polled;
+                    break;
+                  }
+                } catch (_) {
+                  // Transient mobile/network sleep while polling GET is safe to retry.
+                }
+              }
+            }
             if (st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId)) {
               st.cancelledPendingIds.delete(pendingId);
+              try {
+                await api(`/api/v1/elvin/auto-dispatch/${stEnc(dispatchId)}/cancel`, {
+                  method: "POST",
+                  body: JSON.stringify({ reason: "대표님이 접수 중 작업을 취소했습니다." }),
+                });
+              } catch (_) {}
               const createdIds = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
               for (const cid of createdIds) {
                 try {
@@ -10444,6 +10515,18 @@
                 } catch (_) {}
               }
               if (createdIds.length) await stLoad();
+              return;
+            }
+            if (autoRes && autoRes.status === "cancelled") {
+              await stLoad();
+              return;
+            }
+            if (autoRes && autoRes.status === "failed") {
+              throw new Error(autoRes.error || "엘빈 자동 분류에 실패했습니다.");
+            }
+            if (autoRes && (autoRes.status === "accepted" || autoRes.status === "processing")) {
+              showToast("엘빈이 계속 분류 중입니다. 완료되면 '맡긴 일'에 자동 표시됩니다.");
+              await stLoad();
               return;
             }
             if (!autoRes || autoRes.status === "clarify") {
@@ -10523,20 +10606,7 @@
       if (fromJob) {
         if (text) parts.push(`[대표님 답변·추가 지시]\n${text}`);
         const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(fromJob)}」]\n[이전 작업 ID: ${fromJob.id}]`];
-        const rawPrev = String(fromJob.description || "").trim();
-        let prevCore = rawPrev;
-        for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
-          const idx = rawPrev.lastIndexOf(mk);
-          if (idx !== -1) {
-            prevCore = rawPrev.slice(idx + mk.length).trim();
-            break;
-          }
-        }
-        for (const sm of ["[이전 대화 맥락", "[이전 작업 ID:", "[원래 지시 내용]", "[직전 보고·질문 내용]", "[직전 멈춤·회의 질문]", "[첨부 "]) {
-          const pos = prevCore.indexOf(sm);
-          if (pos > 0) prevCore = prevCore.slice(0, pos);
-        }
-        prevCore = prevCore.replace(/^\[「[^\]]+」 건에 대한 대표 의견\]\s*/, "").trim();
+        const prevCore = stExtractCoreRequest(fromJob.description);
         if (prevCore) ctx.push(`- 직전 요청 핵심: ${prevCore.slice(0, 500)}`);
         const prevQuestion = String(
           fromJob.stopReason || fromJob.reason || fromJob.councilReason || ""
@@ -10551,7 +10621,17 @@
           .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
           .join("\n"));
       }
-      const taskPayload = JSON.stringify({ title, description: parts.join("\n\n"), origin: "pwa", assign_to: assignTo || null });
+      const reqKey =
+        window.crypto && typeof window.crypto.randomUUID === "function"
+          ? `tk-${window.crypto.randomUUID()}`
+          : `tk-${pendingId}`;
+      const taskPayload = JSON.stringify({
+        title,
+        description: parts.join("\n\n"),
+        origin: "pwa",
+        assign_to: assignTo || null,
+        request_hash: reqKey,
+      });
       void (async () => {
         try {
           const createdTask = await api(`/api/v1/projects/${stEnc(projectId)}/tasks`, {

@@ -6,7 +6,10 @@
 
 use crate::attachments;
 use crate::autopilot;
-use crate::channels::{ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput};
+use crate::channels::{
+    compute_elvin_dispatch_content_hash, ElvinDispatchClaim, ElvinDispatchRecord,
+    ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput,
+};
 use crate::core::{
     ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
     GoalRevisionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
@@ -895,7 +898,15 @@ pub fn route_request_with_config(
         if !allow_loopback_bypass && !is_authorized_with_config(req, config) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
-        return match dispatch_api(ledger, &req.method, path, query, &req.body) {
+        return match dispatch_api(
+            ledger,
+            &req.method,
+            path,
+            query,
+            &req.body,
+            &req.headers,
+            &config.db_path,
+        ) {
             Ok(resp) => resp,
             Err(CoreError::NotFound(msg)) => HttpResponse::error(404, msg),
             Err(CoreError::PolicyBlocked(msg)) => HttpResponse::error(403, msg),
@@ -1258,6 +1269,8 @@ fn dispatch_api(
     path: &str,
     query: &str,
     body: &[u8],
+    headers: &HashMap<String, String>,
+    db_path: &std::path::Path,
 ) -> CoreResult<HttpResponse> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
@@ -1668,6 +1681,33 @@ fn dispatch_api(
                 ledger.run_elvin_web_direct_chat(&parsed.text, parsed.project_id.as_deref())?;
             Ok(HttpResponse::json(200, &json!(reply)))
         }
+        ("GET", ["api", "v1", "elvin", "auto-dispatch", dispatch_id]) => {
+            let rec = ledger
+                .get_elvin_dispatch(dispatch_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("dispatch {dispatch_id}")))?;
+            Ok(HttpResponse::json(
+                200,
+                &elvin_dispatch_record_to_json(&rec, false),
+            ))
+        }
+        ("POST", ["api", "v1", "elvin", "auto-dispatch", dispatch_id, "cancel"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                reason: Option<String>,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let rec = ledger
+                .cancel_elvin_dispatch(dispatch_id, parsed.reason.as_deref())?
+                .ok_or_else(|| CoreError::NotFound(format!("dispatch {dispatch_id}")))?;
+            Ok(HttpResponse::json(
+                200,
+                &elvin_dispatch_record_to_json(&rec, false),
+            ))
+        }
         ("POST", ["api", "v1", "elvin", "auto-dispatch"]) => {
             #[derive(Deserialize, Default)]
             struct Body {
@@ -1682,25 +1722,178 @@ fn dispatch_api(
                 autopilot: bool,
                 #[serde(default)]
                 dry_run: bool,
+                idempotency_key: Option<String>,
+                #[serde(default)]
+                async_dispatch: bool,
             }
             fn default_true_flag() -> bool {
                 true
             }
             let parsed: Body = serde_json::from_slice(body)?;
-            let result = ledger.run_elvin_auto_dispatch_with_project(
-                &parsed.text,
-                if parsed.origin.trim().is_empty() {
-                    "pwa"
-                } else {
-                    parsed.origin.trim()
-                },
+            let clean_origin = if parsed.origin.trim().is_empty() {
+                "pwa"
+            } else {
+                parsed.origin.trim()
+            };
+            if parsed.dry_run {
+                let result = ledger.run_elvin_auto_dispatch_with_project(
+                    &parsed.text,
+                    clean_origin,
+                    parsed.project_id.as_deref(),
+                    parsed.assign_to.as_deref(),
+                    parsed.attachments_block.as_deref(),
+                    parsed.autopilot,
+                    true,
+                )?;
+                return Ok(HttpResponse::json(200, &json!(result)));
+            }
+            let cleaned_text = parsed.text.trim();
+            let cleaned_att = parsed
+                .attachments_block
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cleaned_text.is_empty() && cleaned_att.is_none() {
+                return Err(CoreError::InvalidState(
+                    "지시 내용을 입력해 주세요.".to_string(),
+                ));
+            }
+            let explicit_key = parsed
+                .idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    headers
+                        .get("idempotency-key")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let content_hash = compute_elvin_dispatch_content_hash(
+                clean_origin,
                 parsed.project_id.as_deref(),
                 parsed.assign_to.as_deref(),
+                &parsed.text,
                 parsed.attachments_block.as_deref(),
-                parsed.autopilot,
-                parsed.dry_run,
-            )?;
-            Ok(HttpResponse::json(200, &json!(result)))
+            );
+            let is_memory_db = db_path == std::path::Path::new(":memory:");
+            match ledger.claim_elvin_dispatch(explicit_key, &content_hash)? {
+                ElvinDispatchClaim::Existing(mut rec) => {
+                    if !parsed.async_dispatch && rec.status == "processing" && !is_memory_db {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(90);
+                        while std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if let Ok(Some(latest)) =
+                                ledger.get_elvin_dispatch(&rec.idempotency_key)
+                            {
+                                rec = latest;
+                                if rec.status != "processing" {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(HttpResponse::json(
+                        200,
+                        &elvin_dispatch_record_to_json(&rec, true),
+                    ))
+                }
+                ElvinDispatchClaim::Claimed(rec) => {
+                    let dispatch_id = rec.idempotency_key.clone();
+                    if parsed.async_dispatch && !is_memory_db {
+                        let bg_db = db_path.to_path_buf();
+                        let bg_id = dispatch_id.clone();
+                        let bg_text = parsed.text.clone();
+                        let bg_origin = clean_origin.to_string();
+                        let bg_proj = parsed.project_id.clone();
+                        let bg_assign = parsed.assign_to.clone();
+                        let bg_att = parsed.attachments_block.clone();
+                        let bg_autopilot = parsed.autopilot;
+                        let short_name: String = bg_id.chars().take(12).collect();
+                        let spawn_res = std::thread::Builder::new()
+                            .name(format!("elvin-dispatch-{short_name}"))
+                            .spawn(move || match Ledger::open(&bg_db) {
+                                Ok(mut bg_ledger) => {
+                                    if bg_ledger
+                                        .is_elvin_dispatch_cancelled(&bg_id)
+                                        .unwrap_or(false)
+                                    {
+                                        return;
+                                    }
+                                    match bg_ledger.run_elvin_auto_dispatch_with_key(
+                                        &bg_text,
+                                        &bg_origin,
+                                        bg_proj.as_deref(),
+                                        bg_assign.as_deref(),
+                                        bg_att.as_deref(),
+                                        bg_autopilot,
+                                        false,
+                                        Some(&bg_id),
+                                    ) {
+                                        Ok(res) => {
+                                            if res.status != "cancelled" {
+                                                let _ =
+                                                    bg_ledger.complete_elvin_dispatch(&bg_id, &res);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = bg_ledger
+                                                .fail_elvin_dispatch(&bg_id, &err.to_string());
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "elvin-dispatch background open failed ({bg_id}): {err}"
+                                    );
+                                }
+                            });
+                        if let Err(err) = spawn_res {
+                            let _ = ledger.fail_elvin_dispatch(&dispatch_id, &err.to_string());
+                            return Err(CoreError::InvalidState(format!(
+                                "failed to spawn background dispatch thread: {err}"
+                            )));
+                        }
+                        return Ok(HttpResponse::json(
+                            200,
+                            &json!({
+                                "status": "accepted",
+                                "dispatch_id": dispatch_id,
+                                "deduplicated": false,
+                                "tasks": [],
+                                "summary_ko": "엘빈에게 접수했습니다. 분류가 끝나면 담당자에게 자동 배정됩니다."
+                            }),
+                        ));
+                    }
+
+                    match ledger.run_elvin_auto_dispatch_with_key(
+                        &parsed.text,
+                        clean_origin,
+                        parsed.project_id.as_deref(),
+                        parsed.assign_to.as_deref(),
+                        parsed.attachments_block.as_deref(),
+                        parsed.autopilot,
+                        false,
+                        Some(&dispatch_id),
+                    ) {
+                        Ok(result) => {
+                            let _ = ledger.complete_elvin_dispatch(&dispatch_id, &result);
+                            let mut out = json!(result);
+                            out["dispatch_id"] = json!(dispatch_id);
+                            out["deduplicated"] = json!(false);
+                            Ok(HttpResponse::json(200, &out))
+                        }
+                        Err(err) => {
+                            let _ = ledger.fail_elvin_dispatch(&dispatch_id, &err.to_string());
+                            Err(err)
+                        }
+                    }
+                }
+            }
         }
         // Project page (D-035): rename, move folder, worker guide.
         ("POST", ["api", "v1", "projects", project_id, "update"]) => {
@@ -2648,6 +2841,47 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResul
     stream.write_all(&resp.body)?;
     stream.flush()?;
     Ok(())
+}
+
+fn elvin_dispatch_record_to_json(rec: &ElvinDispatchRecord, deduplicated: bool) -> Value {
+    match rec.status.as_str() {
+        "dispatched" | "clarify" => {
+            if let Some(ref res) = rec.result {
+                let mut out = json!(res);
+                out["dispatch_id"] = json!(rec.idempotency_key);
+                out["deduplicated"] = json!(deduplicated);
+                return out;
+            }
+            json!({
+                "status": rec.status,
+                "dispatch_id": rec.idempotency_key,
+                "deduplicated": deduplicated,
+                "tasks": [],
+                "summary_ko": "엘빈 분류가 완료되었습니다.",
+            })
+        }
+        "cancelled" => json!({
+            "status": "cancelled",
+            "dispatch_id": rec.idempotency_key,
+            "deduplicated": deduplicated,
+            "tasks": [],
+            "summary_ko": "대표님이 접수 중 작업을 취소했습니다.",
+        }),
+        "failed" => json!({
+            "status": "failed",
+            "dispatch_id": rec.idempotency_key,
+            "deduplicated": deduplicated,
+            "tasks": [],
+            "error": rec.error.clone().unwrap_or_else(|| "자동 분류에 실패했습니다.".to_string()),
+        }),
+        _ => json!({
+            "status": "accepted",
+            "dispatch_id": rec.idempotency_key,
+            "deduplicated": deduplicated,
+            "tasks": [],
+            "summary_ko": "이미 접수되어 엘빈이 분류 중입니다.",
+        }),
+    }
 }
 
 /// Runs read-only 3-minute engineering study Q&A directly inside a task modal (no new task card,
@@ -4474,5 +4708,291 @@ mod tests {
         );
         assert!(body["autopilot"].is_object());
         assert!(body["acked_task_ids"].is_array());
+    }
+
+    fn seed_auto_dispatch_fixture(ledger: &mut Ledger) -> String {
+        let proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("naver-kit".to_string()),
+                name: "네이버키트".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "네이버키트 테스트".to_string(),
+                objective: "자동 분류 중복 방지 검증".to_string(),
+                scope: vec!["src/**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("project");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "엘빈 단장".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec!["orchestrate".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("elvin");
+        proj.id
+    }
+
+    #[test]
+    fn elvin_auto_dispatch_idempotency_key_and_legacy_hash_prevent_duplicates() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        let proj_id = seed_auto_dispatch_fixture(&mut ledger);
+        let token = "idem-tok";
+
+        // 1. Explicit idempotency_key deduplicates identical retries.
+        let body = serde_json::to_vec(&json!({
+            "text": "네이버키트 프록시 1단계 반영해 줘",
+            "origin": "pwa",
+            "project_id": proj_id,
+            "autopilot": false,
+            "idempotency_key": "mobile-click-key-1"
+        }))
+        .unwrap();
+        let first = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            token,
+        );
+        assert_eq!(first.status, 200);
+        let first_json: Value = serde_json::from_slice(&first.body).unwrap();
+        assert_eq!(first_json["status"].as_str(), Some("dispatched"));
+        assert_eq!(first_json["deduplicated"].as_bool(), Some(false));
+        let first_task_id = first_json["tasks"][0]["id"].as_str().unwrap().to_string();
+
+        let second = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            token,
+        );
+        assert_eq!(second.status, 200);
+        let second_json: Value = serde_json::from_slice(&second.body).unwrap();
+        assert_eq!(second_json["status"].as_str(), Some("dispatched"));
+        assert_eq!(second_json["deduplicated"].as_bool(), Some(true));
+        assert_eq!(
+            second_json["tasks"][0]["id"].as_str(),
+            Some(first_task_id.as_str())
+        );
+        assert_eq!(ledger.list_tasks_for_project(&proj_id).unwrap().len(), 1);
+
+        // 2. Legacy client without idempotency_key is still deduplicated via content_hash window.
+        let legacy_body = serde_json::to_vec(&json!({
+            "text": "네이버키트 SMS 단가 0.06달러 제한 넣어 줘",
+            "origin": "pwa",
+            "project_id": proj_id,
+            "autopilot": false
+        }))
+        .unwrap();
+        let l1 = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/elvin/auto-dispatch",
+                Some(token),
+                &legacy_body,
+            ),
+            token,
+        );
+        assert_eq!(l1.status, 200);
+        let l1_json: Value = serde_json::from_slice(&l1.body).unwrap();
+        assert_eq!(l1_json["deduplicated"].as_bool(), Some(false));
+        let l1_task_id = l1_json["tasks"][0]["id"].as_str().unwrap().to_string();
+
+        let l2 = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/elvin/auto-dispatch",
+                Some(token),
+                &legacy_body,
+            ),
+            token,
+        );
+        assert_eq!(l2.status, 200);
+        let l2_json: Value = serde_json::from_slice(&l2.body).unwrap();
+        assert_eq!(l2_json["deduplicated"].as_bool(), Some(true));
+        assert_eq!(
+            l2_json["tasks"][0]["id"].as_str(),
+            Some(l1_task_id.as_str())
+        );
+        assert_eq!(ledger.list_tasks_for_project(&proj_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn elvin_auto_dispatch_async_accepts_immediately_polls_and_cancels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("async-dispatch.sqlite3");
+        let mut ledger = Ledger::open(&db_path).expect("db");
+        let proj_id = seed_auto_dispatch_fixture(&mut ledger);
+        let token = "async-tok";
+        let mut cfg = ServerConfig::for_test(token);
+        cfg.db_path = db_path.clone();
+
+        let body = serde_json::to_vec(&json!({
+            "text": "네이버키트 비동기 접수 테스트 진행해 줘",
+            "origin": "pwa",
+            "project_id": proj_id,
+            "autopilot": false,
+            "idempotency_key": "async-key-001",
+            "async_dispatch": true
+        }))
+        .unwrap();
+
+        let accepted = route_request_with_config(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            &cfg,
+            false,
+        );
+        assert_eq!(accepted.status, 200);
+        let acc_json: Value = serde_json::from_slice(&accepted.body).unwrap();
+        assert_eq!(acc_json["status"].as_str(), Some("accepted"));
+        assert_eq!(acc_json["dispatch_id"].as_str(), Some("async-key-001"));
+        assert_eq!(acc_json["deduplicated"].as_bool(), Some(false));
+
+        // Duplicate POST with same key immediately deduplicates without creating a 2nd task.
+        let dup = route_request_with_config(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            &cfg,
+            false,
+        );
+        assert_eq!(dup.status, 200);
+        let dup_json: Value = serde_json::from_slice(&dup.body).unwrap();
+        assert_eq!(dup_json["deduplicated"].as_bool(), Some(true));
+
+        // Poll GET /api/v1/elvin/auto-dispatch/async-key-001 until dispatched.
+        let mut final_json = Value::Null;
+        for _ in 0..80 {
+            let poll = route_request_with_config(
+                &mut ledger,
+                &make_req(
+                    "GET",
+                    "/api/v1/elvin/auto-dispatch/async-key-001",
+                    Some(token),
+                    &[],
+                ),
+                &cfg,
+                false,
+            );
+            assert_eq!(poll.status, 200);
+            let parsed: Value = serde_json::from_slice(&poll.body).unwrap();
+            if parsed["status"].as_str() != Some("accepted") {
+                final_json = parsed;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(final_json["status"].as_str(), Some("dispatched"));
+        assert_eq!(final_json["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(ledger.list_tasks_for_project(&proj_id).unwrap().len(), 1);
+
+        // Cancel endpoint transitions an existing dispatch cleanly to cancelled.
+        let cancel = route_request_with_config(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/elvin/auto-dispatch/async-key-001/cancel",
+                Some(token),
+                b"{\"reason\":\"test cancel\"}",
+            ),
+            &cfg,
+            false,
+        );
+        assert_eq!(cancel.status, 200);
+        let cancel_json: Value = serde_json::from_slice(&cancel.body).unwrap();
+        assert_eq!(cancel_json["status"].as_str(), Some("cancelled"));
+    }
+
+    #[test]
+    fn elvin_auto_dispatch_blocks_misrouting_archived_project_to_similar_active_project() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        let naver_kit_id = seed_auto_dispatch_fixture(&mut ledger);
+        let web_proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("naver-website".to_string()),
+                name: "네이버웹사이트".to_string(),
+                repository_root: "andgivemarketing_website".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "네이버웹사이트".to_string(),
+                objective: "정적 빌드 및 프리뷰".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("web proj");
+        ledger
+            .archive_project(&web_proj.id, "ceo")
+            .expect("archive");
+        let token = "misroute-tok";
+
+        // Even if naver-kit is selected as preferred project, mentioning archived naver-website
+        // must NEVER misroute to naver-kit.
+        let body = serde_json::to_vec(&json!({
+            "text": "naver-website 막힘 원인 점검하고 체크리스트 2~4단계 진행해 줘",
+            "origin": "pwa",
+            "project_id": naver_kit_id,
+            "autopilot": false,
+            "idempotency_key": "archived-guard-1"
+        }))
+        .unwrap();
+        let resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body),
+            token,
+        );
+        assert_eq!(resp.status, 200);
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["status"].as_str(), Some("clarify"));
+        assert!(parsed["tasks"].as_array().unwrap().is_empty());
+        assert!(parsed["question_ko"]
+            .as_str()
+            .unwrap_or("")
+            .contains("네이버웹사이트"));
+        assert_eq!(
+            ledger.list_tasks_for_project(&naver_kit_id).unwrap().len(),
+            0
+        );
+
+        // After restoring naver-website, a fresh request routes cleanly to naver-website.
+        ledger
+            .restore_project(&web_proj.id, "ceo")
+            .expect("restore");
+        let body2 = serde_json::to_vec(&json!({
+            "text": "naver-website 체크리스트 2~4단계 진행해 줘",
+            "origin": "pwa",
+            "project_id": naver_kit_id,
+            "autopilot": false,
+            "idempotency_key": "archived-guard-2"
+        }))
+        .unwrap();
+        let resp2 = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/elvin/auto-dispatch", Some(token), &body2),
+            token,
+        );
+        assert_eq!(resp2.status, 200);
+        let parsed2: Value = serde_json::from_slice(&resp2.body).unwrap();
+        assert_eq!(parsed2["status"].as_str(), Some("dispatched"));
+        assert_eq!(
+            parsed2["tasks"][0]["project_id"].as_str(),
+            Some("naver-website")
+        );
+        assert_eq!(
+            ledger.list_tasks_for_project(&naver_kit_id).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            ledger.list_tasks_for_project(&web_proj.id).unwrap().len(),
+            1
+        );
     }
 }

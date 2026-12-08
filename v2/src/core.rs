@@ -1521,6 +1521,19 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS idx_elvin_rules_enabled
                 ON elvin_dispatch_rules(enabled, created_at DESC);
 
+            -- Idempotency & async status tracking for Elvin auto-dispatch requests.
+            CREATE TABLE IF NOT EXISTS elvin_dispatch_requests (
+                idempotency_key TEXT PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('processing', 'dispatched', 'clarify', 'failed', 'cancelled')),
+                result_json TEXT,
+                error_text TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_elvin_dispatch_content
+                ON elvin_dispatch_requests(content_hash, created_at DESC);
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project
