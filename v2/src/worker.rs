@@ -1335,6 +1335,50 @@ impl VerificationGate for CargoVerificationGate<'_> {
     }
 }
 
+/// Isolates verification subprocesses from live V2 server runtime flags, git hook overrides,
+/// and provider secrets (case-insensitively for Windows) so `cargo test` and project test gates
+/// always run in a clean, reproducible environment.
+fn prepare_verification_command_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars() {
+        let upper = key.to_ascii_uppercase();
+        if upper.starts_with("V2_")
+            || upper.starts_with("GIT_")
+            || matches!(
+                upper.as_str(),
+                "INFERHUB_API_KEY"
+                    | "DSH_INFERHUB_API_KEY"
+                    | "INFERHUB_BASE_URL"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "OPENAI_API_KEY"
+                    | "CODEX_API_KEY"
+                    | "CODEX_HOME"
+                    | "ANTHROPIC_API_KEY"
+                    | "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+                    | "PI_CODING_AGENT_DIR"
+                    | "OMP_HOME"
+            )
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home_path = PathBuf::from(home);
+        if std::env::var_os("CARGO_HOME").is_none() {
+            let cargo_dir = home_path.join(".cargo");
+            if cargo_dir.is_dir() {
+                cmd.env("CARGO_HOME", cargo_dir);
+            }
+        }
+        if std::env::var_os("RUSTUP_HOME").is_none() {
+            let rustup_dir = home_path.join(".rustup");
+            if rustup_dir.is_dir() {
+                cmd.env("RUSTUP_HOME", rustup_dir);
+            }
+        }
+    }
+}
+
 /// Runs the project's own verification commands (D-028) in the worktree root, in order,
 /// stopping at the first failure. Each command is a program with arguments; no shell.
 struct ProjectCommandGate {
@@ -1351,12 +1395,12 @@ impl VerificationGate for ProjectCommandGate {
                 continue;
             };
             let label = command.join(" ");
-            let (code, passed, output_hash, output_tail) = match Command::new(program)
-                .args(args)
+            let mut cmd = Command::new(program);
+            cmd.args(args)
                 .current_dir(worktree_path)
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
+                .stdin(std::process::Stdio::null());
+            prepare_verification_command_env(&mut cmd);
+            let (code, passed, output_hash, output_tail) = match cmd.output() {
                 Ok(output) => {
                     let code = i64::from(output.status.code().unwrap_or(1));
                     let passed = output.status.success();
@@ -1884,7 +1928,7 @@ fn execute_run_with_gate_and_review(
         );
     }
 
-    let changed_files = collect_changed_files(&worktree_path)?;
+    let mut changed_files = collect_changed_files(&worktree_path)?;
     if changed_files.is_empty() {
         let cleaned_note = strip_worker_summary_metadata_prefix(exec_output.summary.trim());
         let worker_note = clip_chars(
@@ -1940,6 +1984,39 @@ fn execute_run_with_gate_and_review(
                 None,
                 Vec::new()
             );
+        }
+    }
+
+    // Workers are forbidden from running shell commands like `cargo fmt` themselves (_common.md).
+    // Auto-formatting changed V2 Rust files before recording the commit prevents burning the
+    // single self-repair slot on trivial whitespace while still running `cargo fmt --check` in the gate.
+    if request.run_cargo_checks
+        && verification_tool_name == "cargo_verification_gate"
+        && changed_files
+            .iter()
+            .any(|p| p.starts_with("v2/") && p.ends_with(".rs"))
+    {
+        let v2_dir = worktree_path.join("v2");
+        if v2_dir.join("Cargo.toml").is_file() {
+            let mut fmt_cmd = Command::new("cargo");
+            fmt_cmd.current_dir(&v2_dir).arg("fmt");
+            prepare_verification_command_env(&mut fmt_cmd);
+            if let Ok(out) = fmt_cmd.output() {
+                if out.status.success() {
+                    if let Ok(refreshed) = collect_changed_files(&worktree_path) {
+                        if refreshed.is_empty() {
+                            stop_run!(
+                                "failed",
+                                "worker produced only whitespace changes normalized away by cargo fmt".to_string(),
+                                refreshed,
+                                None,
+                                Vec::new()
+                            );
+                        }
+                        changed_files = refreshed;
+                    }
+                }
+            }
         }
     }
 
@@ -2966,6 +3043,7 @@ fn run_v2_cargo_verification_gate(
     for (label, args) in steps {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(&v2_dir).args(args);
+        prepare_verification_command_env(&mut cmd);
         if let Some(target_dir) = cargo_target_dir {
             cmd.env("CARGO_TARGET_DIR", target_dir);
         }
@@ -6432,6 +6510,53 @@ mod tests {
         assert!(tail.contains("assertion failed"));
         assert!(tail.contains("error: test failed"));
         assert!(!tail.contains("Compiling crate-0"));
+    }
+
+    #[test]
+    fn prepare_verification_command_env_strips_live_v2_overrides_and_secrets() {
+        let prev_ft = std::env::var_os("V2_ELVIN_FAST_TRACK");
+        let prev_omp = std::env::var_os("V2_OMP_ROUTING");
+        let prev_key = std::env::var_os("INFERHUB_API_KEY");
+        let prev_git = std::env::var_os("GIT_DIR");
+        std::env::set_var("V2_ELVIN_FAST_TRACK", "on");
+        std::env::set_var("V2_OMP_ROUTING", "openai-codex,inferhub");
+        std::env::set_var("INFERHUB_API_KEY", "dummy-secret-for-env-scrub-test");
+        std::env::set_var("GIT_DIR", "/tmp/should-not-leak");
+
+        let mut cmd = Command::new("cargo");
+        prepare_verification_command_env(&mut cmd);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                if v.is_none() {
+                    Some(k.to_string_lossy().to_ascii_uppercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        match prev_ft {
+            Some(v) => std::env::set_var("V2_ELVIN_FAST_TRACK", v),
+            None => std::env::remove_var("V2_ELVIN_FAST_TRACK"),
+        }
+        match prev_omp {
+            Some(v) => std::env::set_var("V2_OMP_ROUTING", v),
+            None => std::env::remove_var("V2_OMP_ROUTING"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("INFERHUB_API_KEY", v),
+            None => std::env::remove_var("INFERHUB_API_KEY"),
+        }
+        match prev_git {
+            Some(v) => std::env::set_var("GIT_DIR", v),
+            None => std::env::remove_var("GIT_DIR"),
+        }
+
+        assert!(removed.contains(&"V2_ELVIN_FAST_TRACK".to_string()));
+        assert!(removed.contains(&"V2_OMP_ROUTING".to_string()));
+        assert!(removed.contains(&"INFERHUB_API_KEY".to_string()));
+        assert!(removed.contains(&"GIT_DIR".to_string()));
     }
 
     #[test]

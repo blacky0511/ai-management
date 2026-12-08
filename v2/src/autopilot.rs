@@ -1074,6 +1074,7 @@ fn execute_live_worker_attempt(
     req.model_override = Some(model_id);
     req.reasoning_override = Some(effort.clone());
     req.run_cargo_checks = true;
+    req.cargo_target_dir = Some(std::env::temp_dir().join("v2-worker-cargo-target"));
     req.cleanup_worktree = true;
     req.enqueue_merge_queue = true;
     let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction)
