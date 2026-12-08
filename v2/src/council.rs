@@ -2119,7 +2119,7 @@ macro_rules! council_planning_rules {
 
 macro_rules! council_korean_ceo_rules {
     () => {
-        "Write EVERY human-readable field (short_rationale, scope.include, scope.exclude, assumptions, uncertainty, risks[].statement, acceptance[].condition, conflicts[].summary) in clear, natural Korean for a non-developer CEO (do NOT write English sentences). Keep exact filenames/paths when needed, but always explain technical terms in plain everyday Korean in parentheses right next to them (e.g., 스키마(데이터 장부 설계도), 마이그레이션(장부 칸 추가), 허용 경로(직원이 수정할 수 있는 폴더 범위), 엔드포인트(요청 통로), 워크트리(임시 작업실)). Never use raw internal labels like proposal_a or proposal_b in summaries; say '첫 번째 의견' and '두 번째 의견'. In short_rationale, write 2-3 easy Korean sentences explaining: (1) what this task actually changes, (2) why you chose this decision, and (3) the #1 practical risk or caution the CEO should understand. "
+        "Write EVERY human-readable field (short_rationale, scope.include, scope.exclude, assumptions, uncertainty, risks[].statement, acceptance[].condition, conflicts[].summary) in clear, natural Korean for a non-developer CEO (do NOT write English sentences). Never use raw internal labels like proposal_a or proposal_b in summaries; say '첫 번째 의견' and '두 번째 의견'. CRITICAL FOR short_rationale (shown directly to a non-developer CEO): write 2-3 warm, 5th-grade-level Korean sentences using a brief everyday analogy, and do NOT put raw file paths (like v2/src/...), English function/symbol names, or environment variable names inside short_rationale—put those technical details ONLY in scope/risks/acceptance (which are hidden inside the developer detail fold and passed to the coding Worker). In short_rationale cover: (1) what changes in everyday words with a quick analogy, (2) why you chose this decision, and (3) the #1 practical caution the CEO should know. In the detailed fields (scope, risks, acceptance, assumptions, uncertainty, conflicts), keep exact file paths/symbols where the Worker needs them, and always attach a short everyday Korean explanation in parentheses right next to technical terms (e.g., 스키마(데이터 장부 설계도), 마이그레이션(장부 칸 추가), 워크트리(임시 작업실)). "
     };
 }
 
@@ -2128,13 +2128,13 @@ fn independent_council_system_prompt() -> &'static str {
         "You are an independent all-in-one Council reviewer in packet-only review mode. Use ONLY the provided packet and approved evidence summary to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Analyze the entire problem holistically without splitting roles. Do not include chain-of-thought, reasoning traces, markdown prose, or secrets. ",
         council_korean_ceo_rules!(),
         council_planning_rules!(),
-        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"short_rationale\":\"비개발자 대표님이 바로 이해할 쉬운 한국어 2~3줄 요약\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"short_rationale\":\"초등학생 5학년도 이해할 쉬운 한국어 2~3줄 요약(파일 경로·영어 코드명 없이 일상 비유로 설명)\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
     )
 }
 
 fn independent_council_user_prompt(packet_json: &str) -> String {
     format!(
-        "Judge this task using ONLY the frozen CouncilContextPacket and approved evidence summary below. Write all explanations in easy-to-understand Korean for a non-developer CEO. Do not inspect files or run commands; record missing information in assumptions and uncertainty. Return ONLY the required JSON object:\n{packet_json}"
+        "Judge this task using ONLY the frozen CouncilContextPacket and approved evidence summary below. Write all explanations in easy-to-understand Korean for a non-developer CEO (keep short_rationale free of raw file paths and English code identifiers, using a simple everyday analogy). Do not inspect files or run commands; record missing information in assumptions and uncertainty. Return ONLY the required JSON object:\n{packet_json}"
     )
 }
 
@@ -2143,13 +2143,13 @@ fn hange_council_system_prompt() -> &'static str {
         "You are Hange, a neutral single-round Council reviewer in packet-only review mode. Use ONLY the provided CouncilContextPacket and the two compact proposals (proposal_a, proposal_b) to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. Do NOT generate long explanations, chain-of-thought, raw reasoning, markdown prose, or secrets. ",
         council_korean_ceo_rules!(),
         council_planning_rules!(),
-        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"비개발자 대표님이 바로 이해할 쉬운 한국어 2~3줄 중재 요약\"}."
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"conflicts\":[{\"field\":\"decision|scope|risks|acceptance\",\"summary\":\"...\"}],\"selected_scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"selected_risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"selected_acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\",\"short_rationale\":\"초등학생 5학년도 이해할 쉬운 한국어 2~3줄 중재 요약(파일 경로·영어 코드명 없이 일상 비유로 설명)\"}."
     )
 }
 
 fn hange_council_user_prompt(hange_input_json: &str) -> String {
     format!(
-        "Compare proposal_a and proposal_b neutrally using ONLY the frozen packet below. Explain differences and decisions in easy-to-understand Korean for a non-developer CEO (refer to them as 첫 번째 의견 / 두 번째 의견, never raw proposal_a/proposal_b). Return ONLY the required JSON object:\n{hange_input_json}"
+        "Compare proposal_a and proposal_b neutrally using ONLY the frozen packet below. Explain differences and decisions in easy-to-understand Korean for a non-developer CEO (refer to them as 첫 번째 의견 / 두 번째 의견, never raw proposal_a/proposal_b, and keep short_rationale free of raw file paths and English code identifiers). Return ONLY the required JSON object:\n{hange_input_json}"
     )
 }
 
@@ -2158,13 +2158,13 @@ fn elvin_final_decision_system_prompt() -> &'static str {
         "You are Elvin, the final decision maker of the Council in packet-only review mode. Use ONLY the provided frozen context packet, approved evidence summary, and three structured council packets to judge. Do NOT inspect workspace files, explore the repository, or execute any commands or tools. If information is missing or uncertain, record it in assumptions and uncertainty. Synthesize one final structured decision without chain-of-thought, reasoning traces, markdown prose, or secrets. ",
         council_korean_ceo_rules!(),
         council_planning_rules!(),
-        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"short_rationale\":\"비개발자 대표님이 바로 이해할 쉬운 한국어 2~3줄 최종 결론 요약\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
+        "Output ONLY one compact JSON object with exact schema: {\"decision\":\"proceed|revise|ask_user|block\",\"short_rationale\":\"초등학생 5학년도 이해할 쉬운 한국어 2~3줄 최종 결론 요약(파일 경로·영어 코드명 없이 일상 비유로 설명)\",\"scope\":{\"include\":[\"...\"],\"exclude\":[\"...\"]},\"assumptions\":[\"...\"],\"uncertainty\":[\"...\"],\"risks\":[{\"code\":\"SHORT_CODE\",\"severity\":\"low|medium|high|critical\",\"statement\":\"...\"}],\"acceptance\":[{\"id\":\"AC-1\",\"condition\":\"...\"}],\"confidence\":\"high|medium|low\"}."
     )
 }
 
 fn elvin_final_decision_user_prompt(elvin_final_input_json: &str) -> String {
     format!(
-        "Produce the final Council decision JSON object using ONLY the frozen task context and structured proposals below. Write all explanations in easy-to-understand Korean for a non-developer CEO. Do not inspect files or run commands; record missing information in assumptions and uncertainty:\n{elvin_final_input_json}"
+        "Produce the final Council decision JSON object using ONLY the frozen task context and structured proposals below. Write all explanations in easy-to-understand Korean for a non-developer CEO (keep short_rationale free of raw file paths and English code identifiers, using a simple everyday analogy). Do not inspect files or run commands; record missing information in assumptions and uncertainty:\n{elvin_final_input_json}"
     )
 }
 
@@ -3943,5 +3943,19 @@ mod tests {
         ))
         .expect("levi risk");
         assert!(!compare_council_packets_practical(&elvin_pkt, &levi_risk_pkt).agreed);
+    }
+
+    #[test]
+    fn council_prompts_enforce_eli11_summary_and_separate_technical_details() {
+        for prompt in [
+            independent_council_system_prompt(),
+            hange_council_system_prompt(),
+            elvin_final_decision_system_prompt(),
+        ] {
+            assert!(prompt.contains("5th-grade-level Korean"));
+            assert!(prompt.contains("do NOT put raw file paths"));
+            assert!(prompt.contains("초등학생 5학년도 이해할 쉬운 한국어"));
+            assert!(prompt.contains("keep exact file paths/symbols where the Worker needs them"));
+        }
     }
 }
