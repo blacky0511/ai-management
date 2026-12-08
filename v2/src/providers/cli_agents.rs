@@ -553,12 +553,14 @@ fn allow_external_research_tools(kind: SubscriptionCliKind, command: &str, args:
         SubscriptionCliKind::Gemini => {
             if base == "agy" || base == "agy.exe" || base == "agy.cmd" {
                 args.retain(|a| a != "--disable-slash-commands");
-                if let Some(index) = args.iter().position(|arg| arg == "--mode") {
-                    if let Some(value) = args.get_mut(index + 1) {
-                        *value = "auto".to_string();
+                // Strip `--mode <value>` (e.g. `--mode plan`) so agy runs cleanly in its
+                // default mode without emitting `warning: --mode auto is not available for
+                // this account; continuing in the default mode.` on stderr.
+                while let Some(index) = args.iter().position(|arg| arg == "--mode") {
+                    args.remove(index);
+                    if index < args.len() {
+                        args.remove(index);
                     }
-                } else {
-                    args.extend(["--mode".to_string(), "auto".to_string()]);
                 }
                 if !args.iter().any(|a| a == "--dangerously-skip-permissions") {
                     args.push("--dangerously-skip-permissions".to_string());
@@ -1579,12 +1581,12 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             }
         };
 
-        // agy occasionally fails a single cold model-catalog lookup with
-        // "invalid model selection ... is not recognized". Retry once cleanly.
+        // agy occasionally fails a single cold model-catalog lookup or hits a transient
+        // Google Cloud Code backend 404/5xx/transport drop mid-session. Retry once cleanly.
         if self.config.kind == SubscriptionCliKind::Gemini
             && !result.exit_success
             && !result.timed_out
-            && is_transient_agy_model_lookup_error(&result.stderr, &result.stdout)
+            && is_transient_agy_error(&result.stderr, &result.stdout)
         {
             if !cfg!(test) {
                 std::thread::sleep(Duration::from_secs(2));
@@ -1769,6 +1771,43 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
 fn is_transient_agy_model_lookup_error(stderr: &str, stdout: &str) -> bool {
     let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
     lower.contains("invalid model selection") && lower.contains("is not recognized")
+}
+
+fn is_transient_agy_error(stderr: &str, stdout: &str) -> bool {
+    if is_transient_agy_model_lookup_error(stderr, stdout) {
+        return true;
+    }
+    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    // Never retry auth, quota/429, or policy failures here — those have dedicated handling.
+    if lower.contains("unauthorized")
+        || lower.contains("not logged in")
+        || lower.contains("authentication")
+        || lower.contains("api key")
+        || lower.contains("429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota")
+        || lower.contains("rate limit")
+    {
+        return false;
+    }
+    let transient_backend_404 = (lower.contains("not_found (code 404)")
+        || lower.contains("requested entity was not found"))
+        && !lower.contains("model not found")
+        && !lower.contains("unknown model");
+    let transient_backend_5xx_or_transport = lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("internal (code 500)")
+        || lower.contains("unavailable (code 503)")
+        || lower.contains("deadline_exceeded")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("transport error")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe");
+    transient_backend_404 || transient_backend_5xx_or_transport
 }
 
 /// Replaces a prior model family's `Model discipline (...): ...` clause with
@@ -2729,7 +2768,9 @@ mod tests {
 
         allow_external_research_tools(SubscriptionCliKind::Gemini, "agy.exe", &mut agy_args);
         assert!(!agy_args.contains(&"--disable-slash-commands".to_string()));
-        assert!(agy_args.windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(!agy_args.contains(&"--mode".to_string()));
+        assert!(!agy_args.contains(&"plan".to_string()));
+        assert!(!agy_args.contains(&"auto".to_string()));
         assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 
@@ -2747,6 +2788,112 @@ mod tests {
             "rate limit 429 exceeded",
             ""
         ));
+    }
+
+    #[test]
+    fn transient_agy_error_matches_backend_404_and_5xx_but_not_auth_or_quota() {
+        assert!(is_transient_agy_error(
+            r#"error: NOT_FOUND (code 404): Requested entity was not found. | AGY_ERROR: {"short_error":"NOT_FOUND (code 404)"}"#,
+            ""
+        ));
+        assert!(is_transient_agy_error(
+            "agent executor error: transport error (HTTP 503): service unavailable",
+            ""
+        ));
+        assert!(is_transient_agy_error(
+            "stream closed: unexpected EOF / connection reset by peer",
+            ""
+        ));
+        assert!(!is_transient_agy_error(
+            "authentication failed: please run agy login",
+            ""
+        ));
+        assert!(!is_transient_agy_error(
+            "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded",
+            ""
+        ));
+        assert!(!is_transient_agy_error("model not found: bad-model", ""));
+    }
+
+    #[test]
+    fn gemini_cli_adapter_retries_once_on_transient_agy_404_and_succeeds() {
+        struct SequenceCliRunner {
+            results: std::sync::Mutex<std::collections::VecDeque<CliCommandResult>>,
+            call_count: std::sync::atomic::AtomicUsize,
+        }
+        impl CliProcessRunner for SequenceCliRunner {
+            fn run(
+                &self,
+                _command: &str,
+                _args: &[String],
+                _environment: &HashMap<String, String>,
+                _working_dir: Option<&Path>,
+                _timeout: Duration,
+            ) -> Result<CliCommandResult, ProviderError> {
+                self.call_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = self
+                    .results
+                    .lock()
+                    .expect("lock results")
+                    .pop_front()
+                    .expect("queued cli result");
+                Ok(next)
+            }
+        }
+
+        let runner = SequenceCliRunner {
+            results: std::sync::Mutex::new(std::collections::VecDeque::from([
+                CliCommandResult {
+                    exit_success: false,
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: r#"error: NOT_FOUND (code 404): Requested entity was not found. | AGY_ERROR: {"short_error":"NOT_FOUND (code 404)"}"#
+                        .to_string(),
+                    timed_out: false,
+                },
+                CliCommandResult {
+                    exit_success: true,
+                    exit_code: Some(0),
+                    stdout: json!({
+                        "status": "SUCCESS",
+                        "response": "재시도 후 정상 완료",
+                        "conversation_id": "conv-retry-ok"
+                    })
+                    .to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            ])),
+            call_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            runner,
+        );
+        let resp = adapter.complete(&ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Consult".to_string(),
+            user_prompt: "Check status".to_string(),
+            frozen_packet_hash: "hash-404-retry".to_string(),
+            timeout_seconds: 60,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({}),
+        });
+        assert_eq!(resp.status, ModelResponseStatus::Succeeded);
+        assert_eq!(resp.text, "재시도 후 정상 완료");
+        assert_eq!(
+            adapter
+                .runner
+                .call_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 
     #[test]
