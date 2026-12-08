@@ -2311,6 +2311,23 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
 .st-pics:has(> :only-child) .st-fig img { width: auto; max-height: 420px; }
 .st-pill.st-pill-order { color: #2a1c05; background: linear-gradient(#ecd193, #c79f4f); }
 .st-pill.st-pill-order:hover { filter: brightness(1.07); }
+.st-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.35rem;
+  padding: 0.06rem 0.36rem;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: rgba(42, 28, 5, 0.82);
+  background: rgba(255, 255, 255, 0.42);
+  border: 1px solid rgba(42, 28, 5, 0.22);
+}
+@media (max-width: 720px), (hover: none) and (pointer: coarse) {
+  .st-kbd-hint { display: none; }
+}
 
 @media (max-width: 640px) {
   dialog.st-modal { width: calc(100vw - 1rem); max-height: 94vh; }
@@ -2748,9 +2765,9 @@ button, input, select, textarea, dialog { font-family: inherit; }
   padding: 0.55rem 0.7rem;
   max-height: 11rem;
   overflow: auto;
-  font-family: ui-monospace, SFMono-Regular, Consolas, "Malgun Gothic", monospace;
-  font-size: 0.76rem;
-  line-height: 1.48;
+  font-family: var(--font-ui);
+  font-size: 0.8rem;
+  line-height: 1.52;
   color: #3a1615;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2838,9 +2855,11 @@ button, input, select, textarea, dialog { font-family: inherit; }
   border-radius: 999px;
 }
 .st-quick-chip:hover,
-.st-quick-chip.is-picked { background: var(--scout-green); color: #fff; border-color: var(--scout-green); }
+.st-quick-chip.is-picked,
+.st-quick-chip.is-tab-active { background: var(--scout-green); color: #fff; border-color: var(--scout-green); }
 .st-quick-chip:hover .st-chip-key,
-.st-quick-chip.is-picked .st-chip-key { background: rgba(255, 255, 255, 0.24); color: #fff; }
+.st-quick-chip.is-picked .st-chip-key,
+.st-quick-chip.is-tab-active .st-chip-key { background: rgba(255, 255, 255, 0.24); color: #fff; }
 .st-quick-chip-study {
   color: #6b470c;
   background: rgba(194, 150, 66, 0.14);
@@ -5964,4 +5983,457 @@ dialog.st-modal {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table td { border-color: rgba(224, 186, 108, 0.16); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table tbody tr:nth-child(even) { background: rgba(224, 186, 108, 0.05); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-table tbody tr:hover { background: rgba(224, 186, 108, 0.11); }
+}
+
+/* =====================================================================
+   폴드 접힘 화면 · 일반 스마트폰(<=600px) 전용 앱형 레이아웃 (페이퍼로지 통일)
+   ※ 601px 이상(폴드 펼침 721px+ · PC)은 단 1px도 건드리지 않는다.
+   ===================================================================== */
+.st-mobile-bar,
+.st-mobile-fab,
+.st-mobile-modal-tabs {
+  display: none;
+}
+
+/* 다크모드 실패 로그 박스 가독성 보강 */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-err-box {
+  background: rgba(166, 44, 43, 0.18);
+  border-color: rgba(240, 128, 126, 0.42);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-err-box-head {
+  color: #ffb8b7;
+  background: rgba(166, 44, 43, 0.28);
+  border-bottom-color: rgba(240, 128, 126, 0.3);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-err-log {
+  color: #ffe3e2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-err-box {
+    background: rgba(166, 44, 43, 0.18);
+    border-color: rgba(240, 128, 126, 0.42);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-err-box-head {
+    color: #ffb8b7;
+    background: rgba(166, 44, 43, 0.28);
+    border-bottom-color: rgba(240, 128, 126, 0.3);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-err-log {
+    color: #ffe3e2;
+  }
+}
+
+@media (max-width: 600px) {
+  body, button, input, textarea, select, dialog {
+    font-family: var(--font-ui);
+  }
+
+  /* ① 상단바 2줄 정리: 1줄 헤더(메뉴·제목·알림/테마/새로고침) + 2줄 얇은 한도 띠 */
+  .topbar {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 6px;
+    column-gap: 6px;
+    padding: 8px 10px 7px;
+    min-height: 0;
+  }
+  .brand {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 6px;
+  }
+  .brand img {
+    width: 26px;
+    height: 26px;
+    flex: none;
+  }
+  .brand h1 {
+    display: block !important;
+    font-size: 0.96rem;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-controls {
+    display: contents;
+  }
+  .topbar-controls .icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    flex: none;
+  }
+  .topbar-controls .limits {
+    order: 20;
+    flex: 1 0 100%;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin: 0;
+    padding-top: 2px;
+  }
+  .topbar-controls .limits[hidden] {
+    display: none;
+  }
+  .topbar-controls .limits .limit-chip {
+    min-width: 0;
+    padding: 3px 7px;
+    font-size: 0.72rem;
+    justify-content: space-between;
+  }
+
+  /* ② 왼쪽 슬라이드 메뉴 서랍: 평소 닫힘, 열릴 때만 화면 위에 깔끔히 표시 */
+  .nav-tabs {
+    left: 10px;
+    top: calc(var(--topbar-h, 88px) + 6px);
+    width: min(210px, calc(100vw - 24px));
+    padding: 8px;
+    gap: 4px;
+    z-index: 5600;
+  }
+  .nav-tab {
+    padding: 0.56rem 0.75rem;
+    font-size: 0.92rem;
+    font-weight: 600;
+  }
+  body:not(.stage-mode):not(.mobile-nav-collapsed) main {
+    padding-left: 10px;
+  }
+
+  /* ③ 메인 화면: 작전 상태창 주인공 + 접이식 마을 토글 + 하단 엄지 고정 버튼 */
+  body.stage-mode main.stage-mode {
+    padding: 8px 10px calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+  .st-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .st-mobile-bar {
+    display: block;
+  }
+  .st-mobile-stage-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 13px;
+    border-radius: 12px;
+    border: 1.5px solid rgba(194, 150, 66, 0.42);
+    background: rgba(24, 34, 29, 0.92);
+    color: #f3ead8;
+    font-family: var(--font-ui);
+    font-size: 0.86rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  }
+  .st-mobile-stage-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .st-mobile-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: #87968d;
+    display: inline-block;
+  }
+  .st-mobile-dot.is-live {
+    background: #4ade80;
+    box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.22);
+  }
+  .st-mobile-stage-meta {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #e0ba6c;
+    white-space: nowrap;
+  }
+
+  /* 기본 접힘 상태에서는 마을 무대 숨김 → 상태창이 맨 위 주인공 */
+  .st-wrap.is-mobile-stage-collapsed .st-stage {
+    display: none;
+  }
+  .st-wrap:not(.is-mobile-stage-collapsed) .st-stage {
+    display: block;
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1.5px solid rgba(194, 150, 66, 0.42);
+  }
+  /* 접힘 화면에서 마을 펼쳤을 때 겹치는 HUD·도크·프로젝트명 싹 정리 */
+  .st-stage .st-roster-dock,
+  .st-stage .st-hud,
+  .st-stage .st-pill-proj,
+  .st-stage .st-panel-tab {
+    display: none !important;
+  }
+  .st-stage .st-switch {
+    right: 8px;
+    top: 8px;
+    gap: 4px;
+  }
+  .st-stage .st-pill {
+    font-size: 0.74rem;
+    padding: 4px 9px;
+  }
+
+  /* 작전 상태창 카드 가독성 업그레이드 */
+  .st-panel {
+    width: 100%;
+    min-height: 0;
+  }
+  .st-panel-in {
+    position: static;
+    max-height: none;
+    border-radius: 14px;
+    overflow: visible;
+  }
+  .st-panel-head {
+    padding: 11px 13px;
+  }
+  .st-panel-head h2 {
+    font-size: 1rem;
+  }
+  .st-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 6px 8px;
+  }
+  .st-tab {
+    padding: 7px 4px;
+    font-size: 0.78rem;
+    white-space: nowrap;
+  }
+  .st-rows {
+    padding: 6px 8px 12px;
+    gap: 8px;
+  }
+  .st-row {
+    padding: 11px 11px;
+    border-radius: 11px;
+    gap: 9px;
+  }
+  .st-row-t {
+    font-size: 0.92rem;
+    line-height: 1.38;
+  }
+  .st-row-s {
+    font-size: 0.78rem;
+    line-height: 1.4;
+  }
+
+  /* 하단 엄지 고정 버튼 */
+  .st-mobile-fab {
+    display: block;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 5100;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(to top, rgba(16, 22, 19, 0.96) 72%, rgba(16, 22, 19, 0));
+    pointer-events: none;
+  }
+  .st-mobile-order-btn {
+    pointer-events: auto;
+    width: 100%;
+    padding: 13px 16px;
+    border-radius: 13px;
+    border: 1.5px solid rgba(243, 217, 152, 0.7);
+    background: linear-gradient(#efd597, #c79f4f);
+    color: #241804;
+    font-family: var(--font-ui);
+    font-size: 0.98rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+    cursor: pointer;
+  }
+  .st-mobile-order-btn:active {
+    transform: scale(0.985);
+  }
+
+  /* ④ 풀스크린 카톡형 작업 상세 · 채팅 시트 (100dvh + 3탭 1줄 + 하단 고정 입력창) */
+  dialog.st-modal {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+    border: 0;
+    overscroll-behavior: contain;
+  }
+  dialog.st-modal[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  .st-modal-head {
+    padding: 10px 12px;
+    gap: 8px;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .st-modal-title h2 {
+    font-size: 1rem;
+    line-height: 1.35;
+  }
+  .st-modal-title p {
+    font-size: 0.78rem;
+    line-height: 1.4;
+  }
+  .st-modal-head .st-ai-form {
+    display: none;
+  }
+  .st-modal-x {
+    width: 34px;
+    height: 34px;
+    flex: none;
+  }
+
+  /* 모바일 모달 3탭 1줄 (결과·원인 / 원탁 요약 / 작전 명령) */
+  .st-mobile-modal-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px 10px;
+    background: rgba(29, 59, 44, 0.08);
+    border-bottom: 1px solid rgba(90, 62, 40, 0.18);
+    flex: none;
+  }
+  .st-mm-tab {
+    padding: 7px 6px;
+    border-radius: 9px;
+    border: 1px solid rgba(90, 62, 40, 0.2);
+    background: rgba(255, 255, 255, 0.72);
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .st-mm-tab.is-active {
+    background: var(--scout-green);
+    border-color: var(--scout-green);
+    color: #fff;
+    font-weight: 700;
+  }
+  .st-modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 12px 16px;
+    font-size: 0.93rem;
+    line-height: 1.62;
+  }
+  .st-modal-body[data-mobile-tab="result"] > section.st-box[data-sec="1"],
+  .st-modal-body[data-mobile-tab="result"] > section.st-box[data-sec="2"] {
+    display: none;
+  }
+  .st-modal-body[data-mobile-tab="council"] > section.st-box[data-sec="1"],
+  .st-modal-body[data-mobile-tab="council"] > section.st-box[data-sec="3"],
+  .st-modal-body[data-mobile-tab="council"] > section.st-box[data-sec="4"] {
+    display: none;
+  }
+  .st-modal-body[data-mobile-tab="order"] > section.st-box[data-sec="2"],
+  .st-modal-body[data-mobile-tab="order"] > section.st-box[data-sec="3"],
+  .st-modal-body[data-mobile-tab="order"] > section.st-box[data-sec="4"] {
+    display: none;
+  }
+  .st-box {
+    padding: 12px 12px;
+    border-radius: 12px;
+  }
+  .st-box h3 {
+    font-size: 0.94rem;
+  }
+  .st-md {
+    font-size: 0.92rem;
+    line-height: 1.64;
+  }
+
+  /* 하단 고정 입력창 + 가로 스크롤 추천 문구 칩 */
+  .st-modal-composer {
+    padding: 8px 10px 8px;
+    flex: none;
+  }
+  .st-composer-top {
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .st-composer-chips {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .st-composer-chips .st-quick-chip {
+    flex: none;
+    white-space: nowrap;
+    font-size: 0.8rem;
+    padding: 6px 10px;
+  }
+  .st-composer-toggle {
+    display: none;
+  }
+  .st-dock-input {
+    font-size: 0.94rem !important;
+    line-height: 1.45;
+    padding: 8px 10px;
+  }
+  .st-modal-foot {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+    flex-wrap: wrap;
+    flex: none;
+  }
+  .st-modal-foot .btn {
+    flex: 1 1 auto;
+    padding: 9px 10px;
+    font-size: 0.84rem;
+    text-align: center;
+  }
+
+  /* 다크모드 폴드 커버 전용 대비 보강 */
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mobile-modal-tabs {
+    background: #17201b;
+    border-bottom-color: rgba(224, 186, 108, 0.22);
+  }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mm-tab {
+    background: #222d27;
+    border-color: rgba(224, 186, 108, 0.24);
+    color: #e6dfd0;
+  }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mm-tab.is-active {
+    background: #c29642;
+    border-color: #c29642;
+    color: #191306;
+  }
+}
+
+@media (max-width: 600px) and (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mobile-modal-tabs {
+    background: #17201b;
+    border-bottom-color: rgba(224, 186, 108, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mm-tab {
+    background: #222d27;
+    border-color: rgba(224, 186, 108, 0.24);
+    color: #e6dfd0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mm-tab.is-active {
+    background: #c29642;
+    border-color: #c29642;
+    color: #191306;
+  }
 }

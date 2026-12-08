@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261208faildetail2", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261208foldcover1", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -1208,22 +1208,47 @@
   };
   const mobileMenuBtn = document.getElementById("mobileMenuBtn");
   if (mobileMenuBtn) {
-    const syncMobileMenu = (collapsed) => {
+    const foldCoverMq = window.matchMedia ? window.matchMedia("(max-width: 600px)") : null;
+    const isFoldCover = () => Boolean(foldCoverMq && foldCoverMq.matches);
+    const syncMobileMenu = (collapsed, persist = true) => {
       document.body.classList.toggle("mobile-nav-collapsed", collapsed);
       mobileMenuBtn.setAttribute("aria-expanded", String(!collapsed));
-      try {
-        localStorage.setItem("v2_mobile_nav_collapsed", collapsed ? "1" : "0");
-      } catch (_) {}
+      if (persist && !isFoldCover()) {
+        try {
+          localStorage.setItem("v2_mobile_nav_collapsed", collapsed ? "1" : "0");
+        } catch (_) {}
+      }
       requestAnimationFrame(syncMobileNavMetrics);
     };
-    let initCollapsed = false;
-    try {
-      initCollapsed = localStorage.getItem("v2_mobile_nav_collapsed") === "1";
-    } catch (_) {}
-    syncMobileMenu(initCollapsed);
-    mobileMenuBtn.addEventListener("click", () => {
+    let initCollapsed = isFoldCover();
+    if (!initCollapsed) {
+      try {
+        initCollapsed = localStorage.getItem("v2_mobile_nav_collapsed") === "1";
+      } catch (_) {}
+    }
+    syncMobileMenu(initCollapsed, false);
+    mobileMenuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
       syncMobileMenu(!document.body.classList.contains("mobile-nav-collapsed"));
     });
+    // 폴드 접힘/좁은 화면(<=600px): 메뉴 항목을 고르거나 바깥을 누르면 서랍 자동 닫힘
+    els.tabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        if (isFoldCover()) syncMobileMenu(true, false);
+      });
+    });
+    document.addEventListener("click", (e) => {
+      if (!isFoldCover() || document.body.classList.contains("mobile-nav-collapsed")) return;
+      const nav = document.querySelector(".nav-tabs");
+      if (nav && !nav.contains(e.target) && !mobileMenuBtn.contains(e.target)) {
+        syncMobileMenu(true, false);
+      }
+    });
+    if (foldCoverMq && foldCoverMq.addEventListener) {
+      foldCoverMq.addEventListener("change", (ev) => {
+        if (ev.matches) syncMobileMenu(true, false);
+      });
+    }
   }
   window.addEventListener("resize", syncMobileNavMetrics);
   if (document.fonts && document.fonts.ready) {
@@ -2149,46 +2174,344 @@
   const ST_NO_SLEEP = new Set(["elvin", "levi", "hange", "mikasa", "miche", "annie", "petra", "eld", "moblit"]);
   const ST_SLEEPY = new Set(["sasha", "connie", "jean", "reiner"]);
   const ST_CHAT_LINES = {
-    levi: ["홍차 식기 전에 끝내라.", "먼지 한 톨도 남기지 마라."],
-    hange: ["새 거인 실험 기록 봤어?!", "오늘 실험 재료 상태가 아주 좋아!"],
-    elvin: ["출정 준비 이상 없나.", "전원 위치에서 대기하라."],
-    mikasa: ["머플러가 따뜻해… 장비 점검 완료.", "언제든 출격할 준비는 돼 있어."],
-    eren: ["오늘 원정도 반드시 해낸다!", "성벽 너머로 나아가자!"],
-    armin: ["벽외 지도를 다시 대조해 봤어.", "이 경로가 훨씬 안전할 거야."],
-    sasha: ["장교님 창고에서 빌려온 고기예요… 헤헤!", "고기다!! 이 뼈다귀 고기 최고예요!"],
-    connie: ["이 구역 순찰은 코니 님께 맡겨!", "내 입체기동 장치 손질 끝!"],
-    jean: ["출정 명부 점검 이상 무!", "내 지휘 실력을 보여 주지!"],
-    petra: ["따뜻한 홍차 한잔 드세요.", "리바이반 출격 준비 완료입니다."],
-    oluo: ["흥, 병장님처럼 홍차를— 컥!(혀 깨묾)", "신병 녀석들, 나를 본받으라고!"],
-    eld: ["작전 구역 지형 확인해 뒀어.", "바람 방향이 아주 괜찮군."],
-    moblit: ["연구 일지 정리가 끝이 없군…", "스케치북 여분을 더 챙겨야겠어!"],
-    miche: ["…킁. 이상 냄새 없음. 평온하군.", "성문 바깥 동향 이상 무."],
-    ymir: ["오늘 날씨는 꽤 쓸만하네.", "방해하는 녀석은 안 봐준다."],
-    historia: ["다들 무사히 돌아오면 좋겠어.", "꽃이 예쁘게 피었네!"],
-    annie: ["…내 구역 점검은 끝났어.", "소란스러운 건 질색이야."],
-    reiner: ["무거운 보급품은 나한테 맡겨!", "든든하게 쉬어 두자고."],
-    bertholdt: ["보급 상자 수량 다 맞췄어…", "오늘 바람이 꽤 시원하네."],
+    levi: [
+      "홍차 식기 전에 끝내라.",
+      "먼지 한 톨도 남기지 마라.",
+      "어이, 청소 덜 된 구석이 보이는데?",
+      "후회하지 않을 쪽을 직접 골라라.",
+      "창틀 먼지부터 닦아. 기본이 안 돼 있군.",
+      "쓸데없는 말 줄이고 손부터 움직여.",
+      "차 잎은 역시 향이 살아 있어야지.",
+      "살아 돌아와라. 그게 네 임무다.",
+      "빈틈투성이군. 칼날 점검 다시 해.",
+      "청소는 전투만큼이나 철저해야 한다.",
+    ],
+    hange: [
+      "새 거인 실험 기록 봤어?!",
+      "오늘 실험 재료 상태가 아주 좋아!",
+      "소니랑 빈이 보고 싶네… 흑흑!",
+      "모르는 건 직접 알아내면 되잖아!",
+      "잠깐! 기가 막힌 가설이 떠올랐어!",
+      "거인은 빛이 없으면 왜 얌전해질까?",
+      "이 데이터, 밤새서라도 분석해야겠어!",
+      "신형 입체기동 개량안 구경할래?",
+      "오오, 이 구조 진짜 경이롭지 않아?!",
+      "탐구를 멈추면 조사병단이 아니지!",
+    ],
+    elvin: [
+      "출정 준비 이상 없나.",
+      "전원 위치에서 대기하라.",
+      "무엇이 보이는가? 적이 누구라 생각하지?",
+      "포기하지 않는 한, 아직 끝난 게 아니다.",
+      "인류는 한 걸음씩 진실에 가까워지고 있다.",
+      "이 한 수로 판세를 뒤집어야 한다.",
+      "장거리 색적 진형, 간격 유지하라.",
+      "병사들의 노고를 헛되이 하지 마라.",
+      "승산은 계산 끝났다. 남은 건 결단뿐.",
+      "벽 밖의 진실을 반드시 이 눈으로 본다.",
+    ],
+    mikasa: [
+      "머플러가 따뜻해… 장비 점검 완료.",
+      "언제든 출격할 준비는 돼 있어.",
+      "이 세상은 잔혹해… 그래도 아름다워.",
+      "싸우지 않으면 이길 수 없어.",
+      "에렌, 무리하지 마. 내가 곁에 있어.",
+      "칼날 상태 이상 무. 바로 벨 수 있어.",
+      "소중한 사람은 내가 반드시 지켜.",
+      "가스 잔량 충분해. 언제든 괜찮아.",
+      "조금이라도 이상하면 바로 말해 줘.",
+    ],
+    eren: [
+      "오늘 원정도 반드시 해낸다!",
+      "성벽 너머로 나아가자!",
+      "구축해 주겠어! 한 마리도 남김없이!",
+      "싸워라! 이기지 않으면 살아남을 수 없어!",
+      "이 세상에 태어났으니 자유를 찾겠어!",
+      "멈추지 않아. 계속 앞으로 나아간다!",
+      "가축처럼 벽 안에 갇혀 살 순 없어!",
+      "아르민, 언젠가 꼭 바다를 보러 가자.",
+      "가스도 칼날도 가득 찼어. 출격만 남았어!",
+    ],
+    armin: [
+      "벽외 지도를 다시 대조해 봤어.",
+      "이 경로가 훨씬 안전할 거야.",
+      "불의 물, 얼음의 대지… 바다를 보고 싶어.",
+      "무언가를 버릴 각오가 없으면 못 바꿔.",
+      "잠깐, 이 조건이면 다른 해석도 가능해!",
+      "힘이 약해도 머리를 쓰면 길은 열려.",
+      "신호탄 색깔 규칙, 다시 정리해 뒀어.",
+      "모두가 무사히 돌아올 작전을 짜야 해.",
+      "대화할 수 있는 길도 끝까지 찾아봐야지.",
+    ],
+    sasha: [
+      "장교님 창고에서 빌려온 고기예요… 헤헤!",
+      "고기다!! 이 뼈다귀 고기 최고예요!",
+      "방금 삶은 감자가 식으면 아깝잖아요!",
+      "반으로 쪼개 드릴까요? (작은 쪽으로…)",
+      "오늘 저녁 배급은 혹시 고기인가요?",
+      "멀리서 발소리가 들려요! 제 귀는 정확해요.",
+      "숲속 사냥감 냄새가 나는 것 같은데요?!",
+      "배고프면 힘 못 써요! 일단 먹고 보죠!",
+      "영토 되찾으면 소랑 양부터 키울 거예요!",
+    ],
+    connie: [
+      "이 구역 순찰은 코니 님께 맡겨!",
+      "내 입체기동 장치 손질 끝!",
+      "나 방금 좀 멋있지 않았냐?!",
+      "어려운 건 모르겠지만, 일단 나도 낀다!",
+      "엄마한테 자랑스러운 병사가 돼야지.",
+      "사샤 녀석, 또 창고 쪽 기웃거리네!",
+      "기동성만큼은 나도 절대 안 밀린다고!",
+      "야, 오늘 저녁 메뉴 뭔지 아는 사람?",
+    ],
+    jean: [
+      "출정 명부 점검 이상 무!",
+      "내 지휘 실력을 보여 주지!",
+      "난 천재가 아니야. 그래서 더 냉정해야지.",
+      "마르코… 네가 본 대로 제대로 해낼게.",
+      "에렌 녀석, 또 혼자 튀어나가진 않겠지?",
+      "눈 질끈 감고서라도 끝까지 책임진다.",
+      "헌병단 갔으면 편했을 텐데… 뭐, 상관없어.",
+      "신호탄 놓치지 마! 대열 흐트러지면 끝이야.",
+      "불평은 끝나고 해. 지금은 임무부터다.",
+    ],
+    petra: [
+      "따뜻한 홍차 한잔 드세요.",
+      "리바이반 출격 준비 완료입니다.",
+      "우리를 믿어 줘. 틀리지 않았어.",
+      "병장님 찻잎, 새로 우려 두었어요.",
+      "오르오, 또 혀 깨물기 전에 조심해!",
+      "모두와 함께라면 원정도 두렵지 않아요.",
+      "장비 끈은 출발 전에 한 번 더 확인해요.",
+      "신병들도 금방 잘 적응할 거예요.",
+    ],
+    oluo: [
+      "흥, 병장님처럼 홍차를— 컥!(혀 깨묾)",
+      "신병 녀석들, 나를 본받으라고!",
+      "거인 토벌 39마리! 이 경력 안 보이냐?",
+      "리바이반 에이스한텐 껌이지— 앗!",
+      "병장님 눈빛, 지금 완벽히 따라 했지?",
+      "흥, 기어오르지 마라 신병. 기본부터 배워.",
+      "말 위에서 떠들지 말라고? 난 베테랑— 컥!",
+      "리바이반 이름에 먹칠할 순 없지.",
+    ],
+    eld: [
+      "작전 구역 지형 확인해 뒀어.",
+      "바람 방향이 아주 괜찮군.",
+      "오르오, 입 다물고 경계나 서라.",
+      "리바이반의 강점은 빈틈없는 연계다.",
+      "퇴로와 합류 지점은 미리 외워 둬.",
+      "흥분하면 시야가 좁아져. 침착하게 가자.",
+      "장비 끝났으면 신호탄 수량도 확인해.",
+      "병장님 부재 중에도 규율은 그대로다.",
+    ],
+    moblit: [
+      "연구 일지 정리가 끝이 없군…",
+      "스케치북 여분을 더 챙겨야겠어!",
+      "분대장님! 그렇게 다가가면 정말 죽습니다!",
+      "제발 실험체 앞에서 눈 좀 붙이세요…",
+      "한지 분대장님, 안전거리! 안전거리요!",
+      "오늘도 무사히 기록을 마쳐야 할 텐데…",
+      "잉크가 또 동났네. 창고에서 받아 와야지.",
+      "분대장님 곁을 지키는 게 제 임무니까요.",
+    ],
+    miche: [
+      "…킁. 이상 냄새 없음. 평온하군.",
+      "성문 바깥 동향 이상 무.",
+      "포기했을 때야말로 진짜 패배하는 거다.",
+      "싸우고 있는 동안엔 아직 끝난 게 아니야.",
+      "…킁. 신병 냄새가 좀 섞여 있군.",
+      "바람이 북쪽으로 바뀌었다. 시야 확보해.",
+      "말수는 적어도 감각은 거짓말 안 해.",
+      "성벽 밖 기척은 내가 제일 먼저 알아챈다.",
+    ],
+    ymir: [
+      "오늘 날씨는 꽤 쓸만하네.",
+      "방해하는 녀석은 안 봐준다.",
+      "허리 꼿꼿이 펴고 네 인생을 살아.",
+      "남 눈치 보며 사는 건 딱 질색이야.",
+      "내게 제일 소중한 건 나지. 뭐, 예외 빼고.",
+      "히스토리아, 무리하면 내가 가만 안 둬.",
+      "착한 척하는 애들은 영 못 미덥단 말이지.",
+      "살아남는 게 최고의 복수야. 기억해 둬.",
+    ],
+    historia: [
+      "다들 무사히 돌아오면 좋겠어.",
+      "꽃이 예쁘게 피었네!",
+      "이제 난 내가 하고 싶은 대로 살 거야.",
+      "누가 뭐래도 난 모두의 편이야!",
+      "유미르, 무슨 일이 있어도 난 네 편이야.",
+      "착한 아이 척은 끝났어. 당당히 해낼 거야.",
+      "다친 대원은 없는지 천막 둘러봐야지.",
+      "약한 사람도 웃을 수 있게 만들 거야.",
+    ],
+    annie: [
+      "…내 구역 점검은 끝났어.",
+      "소란스러운 건 질색이야.",
+      "흐름에 휩쓸리는 건 싫지만… 어쩔 수 없지.",
+      "대인 격투 자세가 다들 엉성하네.",
+      "난 약한 인간이야. 괜한 기대는 마.",
+      "쓸데없는 말 걸지 마. 쉬고 싶으니까.",
+      "도넛… 아니, 아무것도 아니야.",
+      "약속은 지켜야 해. 어떤 대가를 치르든.",
+    ],
+    reiner: [
+      "무거운 보급품은 나한테 맡겨!",
+      "든든하게 쉬어 두자고.",
+      "동료가 쓰러지면 내가 업고서라도 돌아간다.",
+      "결정하자. 여기서 우리가 해야 할 일을!",
+      "병사로서 끝까지 책임을 다해야지.",
+      "히스토리아… 아니, 크리스타, 결혼… 읍!",
+      "베르톨트, 장비 끈 풀린 데 없지?",
+      "기운 내! 큰형님이 버티고 있잖아.",
+    ],
+    bertholdt: [
+      "보급 상자 수량 다 맞췄어…",
+      "오늘 바람이 꽤 시원하네.",
+      "라이너, 너무 무리하지 마…",
+      "내 잠버릇으로 날씨 점칠 수 있대…",
+      "누군가… 우리를 알아봐 줬으면 좋겠어.",
+      "조용히 내 할 일부터 끝내 놓을게.",
+      "큰 소리는 좀 부담스럽네… 차분히 하자.",
+      "필요한 보급품 있으면 언제든 말해 줘.",
+    ],
   };
   const ST_DEPLOY_LINES = {
-    sasha: "고기 먹고 힘내서 출정합니다!!",
-    mikasa: "내가 처리하겠어. 출정합니다!",
-    eren: "한 마리도 남기지 않겠어! 출정!!",
-    armin: "작전 경로대로 움직이겠습니다!",
-    levi: "지체 없이 정리하고 오지.",
-    hange: "거인 연구… 아니 토벌하러 다녀올게!",
-    jean: "내 지휘를 똑똑히 봐 두라고! 출정!",
-    connie: "천재 코니 님 출격합니다!!",
-    reiner: "돌파구는 내가 연다! 출정!",
-    bertholdt: "최선을 다하고 오겠습니다!",
-    annie: "…빠르게 끝내고 올게.",
-    miche: "냄새를 추적한다. 출정!",
-    petra: "리바이반, 다녀오겠습니다!",
-    oluo: "내 활약을 기대하라고! 출정!",
-    eld: "작전대로 신속히 복귀하겠다.",
-    moblit: "기록 도구 챙겨서 출정합니다!",
-    ymir: "금방 해치우고 돌아오지!",
-    historia: "모두를 위해 다녀오겠습니다!",
+    sasha: ["고기 먹고 힘내서 출정합니다!!", "감자 힘으로 다녀오겠습니다!!", "사냥감 잡듯 깔끔히 끝내고 올게요!"],
+    mikasa: ["내가 처리하겠어. 출정합니다!", "금방 끝내고 돌아올게.", "맡겨 줘. 빈틈없이 정리하겠어."],
+    eren: ["한 마리도 남기지 않겠어! 출정!!", "지금 당장 구축하고 오겠어!!", "앞으로 나아간다! 출격!!"],
+    armin: ["작전 경로대로 움직이겠습니다!", "계산대로 돌파하고 돌아올게요!", "최적 경로로 바로 다녀오겠습니다!"],
+    levi: ["지체 없이 정리하고 오지.", "먼지 하나 없이 치우고 온다.", "홍차 식기 전에 끝내 주지."],
+    hange: ["거인 연구… 아니 토벌하러 다녀올게!", "현장 데이터까지 싹 챙겨 올게!!", "좋아, 직접 확인해 보자고! 출격!"],
+    jean: ["내 지휘를 똑똑히 봐 두라고! 출정!", "책임지고 끝내고 돌아온다!", "대열 맞춰! 지금 출격한다!"],
+    connie: ["천재 코니 님 출격합니다!!", "기동력으로 쓸어버리고 올게!!", "내 활약, 기대해도 좋다고!!"],
+    reiner: ["돌파구는 내가 연다! 출정!", "나만 믿어! 깔끔히 밀고 온다!", "임무 완수하고 돌아오겠다!"],
+    bertholdt: ["최선을 다하고 오겠습니다!", "조용히, 확실하게 끝내고 올게…", "알겠어… 바로 출발할게."],
+    annie: ["…빠르게 끝내고 올게.", "귀찮으니 한 번에 정리하지.", "…알았어. 다녀올게."],
+    miche: ["냄새를 추적한다. 출정!", "…킁. 표적 확인. 나간다.", "포기란 없다. 다녀오지."],
+    petra: ["리바이반, 다녀오겠습니다!", "믿고 맡겨 주세요! 출정합니다!", "무사히 완수하고 돌아올게요!"],
+    oluo: ["내 활약을 기대하라고! 출정!", "베테랑의 품격을 보여 주지— 앗!", "금방 해치우고 온다! 출격!"],
+    eld: ["작전대로 신속히 복귀하겠다.", "지형 파악 완료. 출정한다.", "빈틈없이 처리하고 돌아오지."],
+    moblit: ["기록 도구 챙겨서 출정합니다!", "현장 안전부터 확인하고 올게요!", "빠짐없이 기록해 돌아오겠습니다!"],
+    ymir: ["금방 해치우고 돌아오지!", "흥, 귀찮게 굴면 봐주지 않아.", "얼른 끝내고 돌아올게."],
+    historia: ["모두를 위해 다녀오겠습니다!", "당당하게 해내고 돌아올게요!", "걱정 마세요! 다녀오겠습니다!"],
   };
+  // 원탁 회의(엘빈·리바이·한지): 개시 선언은 작업당 1회만, 이후엔 캐릭터별 다채로운 회의 티키타카
+  const ST_COUNCIL_OPEN_LINES = [
+    (t) => `「${t}」 작전 회의를 개시한다.`,
+    (t) => `「${t}」 검토에 들어간다. 집중하라.`,
+    (t) => `「${t}」 브리핑을 시작하지.`,
+    (t) => `「${t}」 전원, 의견을 모아라.`,
+    (t) => `「${t}」 지금부터 작전을 짠다.`,
+  ];
+  const ST_COUNCIL_LINES = {
+    elvin: [
+      ["핵심 목표부터 좁히고 우선순위를 정한다.", "전략"],
+      ["보이지 않는 변수가 남아 있다. 더 파고들어라.", "추적"],
+      ["가장 큰 돌파구가 어디인지 냉정하게 보자.", "판단"],
+      ["무엇을 얻고 무엇을 지킬지 선을 그어라.", "결단"],
+      ["근거 없는 추측은 버려라. 사실만 올린다.", "검토"],
+      ["대원 배치와 퇴로까지 계산에 넣어 두지.", "작전"],
+      ["적의 다음 수까지 읽어야 승산이 생긴다.", "예측"],
+      ["확신이 설 때까지 질문하는 걸 멈추지 마라.", "진실"],
+      ["좋아, 윤곽이 잡혔다. 마지막 조건만 다듬자.", "정리"],
+      ["대표님께 올릴 보고는 군더더기 없이 정리한다.", "보고"],
+    ],
+    levi: [
+      ["실패 지점과 위험 요소부터 철저히 짚어라.", "위험"],
+      ["지저분한 우회로는 빼. 깔끔하게 끝낸다.", "정리"],
+      ["후회하지 않을 선택인지 한 번 더 따져 봐.", "선택"],
+      ["헛수고할 시간 없다. 최단 경로로 쳐내자.", "효율"],
+      ["예외 터지면 누가 수습할지부터 정해 둬.", "대비"],
+      ["군더더기는 다 쳐내. 본질만 남기면 된다.", "핵심"],
+      ["실전은 계획대로 안 흘러가. 퇴로부터 확보해.", "퇴로"],
+      ["괜히 판 키우지 마. 확실한 범위만 건드려라.", "통제"],
+      ["홍차 식기 전에 결론 내자. 뜸 들이지 마.", "신속"],
+      ["네 판단을 믿어. 단, 빈틈은 용납 못 한다.", "검수"],
+    ],
+    hange: [
+      ["좋은 돌파구가 떠올랐어! 검증 조건 넣고 가자.", "연구"],
+      ["오, 이 구조 재밌는데? 반대로 접근해 볼까?", "발상"],
+      ["모르는 건 직접 확인해 보면 돼! 가설 세우자.", "가설"],
+      ["잠깐, 여기 숨은 단서가 하나 더 있는 것 같아!", "발견"],
+      ["실패 케이스도 귀한 데이터야. 빠짐없이 적자.", "기록"],
+      ["리바이 말도 맞지만, 이 방법도 시험해 봐야 해!", "실험"],
+      ["전체 그림이 연결되기 시작했어! 조금만 더!", "통찰"],
+      ["예상 밖 변수가 돌파구가 될 수도 있잖아?", "탐구"],
+      ["테스트 기준만 딱 세워 두면 훨씬 안전할 거야!", "검증"],
+      ["엘빈, 이 각도로 자르면 훨씬 깔끔히 풀릴걸?", "제안"],
+    ],
+  };
+  const ST_BANTER_SKITS = [
+    // 코니 ↔ 사샤
+    { id: "connie-sasha-1", a: "connie", toA: "사샤", lineA: "야 사샤. 그 뼈다귀 고기 나도 한 입만.", b: "sasha", toB: "코니", lineB: "장교님 창고 특식이에요. 절대 안 돼요.", pop: "보급", dist: 145 },
+    { id: "connie-sasha-2", a: "sasha", toA: "코니", lineA: "코니, 방금 삶은 감자 반 쪼개 드릴까요?", b: "connie", toB: "사샤", lineB: "야, 그게 어떻게 반이야! 꼬다리잖아!", pop: "감자", dist: 145 },
+    { id: "connie-sasha-3", a: "connie", toA: "사샤", lineA: "사샤, 우리 둘이 104기 천재 콤비 맞지?", b: "sasha", toB: "코니", lineB: "그럼요! 배고픈 천재들이죠!", pop: "단짝", dist: 145 },
+    // 오르오 ↔ 페트라
+    { id: "oluo-petra-1", a: "oluo", toA: "", lineA: "흥, 병장님처럼 우아하게 홍차를— 컥!(혀 깨묾)", b: "petra", toB: "오르오", lineB: "오르오, 제발 병장님 흉내 좀 그만 내.", pop: "홍차", dist: 130 },
+    { id: "oluo-petra-2", a: "oluo", toA: "페트라", lineA: "내 토벌 실적 39마리! 무시하지 말라고!", b: "petra", toB: "오르오", lineB: "혀 안 깨물고 말하는 게 먼저야, 오르오.", pop: "실수", dist: 130 },
+    { id: "oluo-petra-3", a: "oluo", toA: "페트라", lineA: "병장님처럼 찻잔 위를 잡아야 품격이—", b: "petra", toB: "오르오", lineB: "뜨거우니까 그냥 손잡이 잡아!", pop: "홍차", dist: 130 },
+    // 엘드 ↔ 오르오
+    { id: "eld-oluo-1", a: "eld", toA: "오르오", lineA: "오르오, 허세 좀 그만 부리고 경계 서라.", b: "oluo", toB: "엘드", lineB: "흥, 베테랑의 여유를 모르는군— 컥!", pop: "경계", dist: 150 },
+    // 베르톨트 ↔ 라이너
+    { id: "bert-reiner-1", a: "bertholdt", toA: "라이너", lineA: "라이너, 보급 상자 이쪽에 두면 될까?", b: "reiner", toB: "베르톨트", lineB: "오, 완벽해. 나머진 내가 옮길게.", pop: "보급", dist: 130 },
+    { id: "bert-reiner-2", a: "reiner", toA: "베르톨트", lineA: "어젯밤 잠버릇 보니까 오늘 날씨 맑겠네.", b: "bertholdt", toB: "라이너", lineB: "내 잠버릇으로 날씨 좀 그만 점쳐, 라이너…", pop: "예보", dist: 130 },
+    { id: "bert-reiner-3", a: "bertholdt", toA: "라이너", lineA: "라이너, 무거운 건 나도 같이 들게.", b: "reiner", toB: "베르톨트", lineB: "괜찮아! 이런 건 큰형님이 한 번에 든다.", pop: "보급", dist: 130 },
+    // 유미르 ↔ 히스토리아
+    { id: "ymir-hist-1", a: "ymir", toA: "히스토리아", lineA: "히스토리아, 남 챙기느라 또 무리하지 마.", b: "historia", toB: "유미르", lineB: "이제 내 맘대로 살 거야. 걱정 마, 유미르.", pop: "다짐", dist: 145 },
+    { id: "ymir-hist-2", a: "historia", toA: "유미르", lineA: "유미르, 무슨 일이 있어도 난 네 편이야.", b: "ymir", toB: "히스토리아", lineB: "흥… 그런 말 쉽게 하는 거 아니다, 바보야.", pop: "약속", dist: 145 },
+    // 장 ↔ 미케 / 엘드
+    { id: "jean-miche-1", a: "jean", toA: "미케", lineA: "미케 분대장님, 성문 밖 이상 없습니까?", b: "miche", toB: "장", lineB: "…킁. 바람 냄새 깨끗해. 이상 무.", pop: "감지", dist: 220 },
+    { id: "jean-eld-1", a: "jean", toA: "엘드", lineA: "엘드 선배, 진형 간격 이 정도면 되겠죠?", b: "eld", toB: "장", lineB: "좋아, 장. 지휘 감각이 제법 늘었군.", pop: "지휘", dist: 150 },
+    // 페트라 ↔ 애니 / 라이너 ↔ 애니
+    { id: "petra-annie-1", a: "petra", toA: "애니", lineA: "애니, 따뜻한 홍차 한잔할래?", b: "annie", toB: "페트라", lineB: "…사양할게. 조용히 있는 게 편해.", pop: "휴식", dist: 130 },
+    { id: "reiner-annie-1", a: "reiner", toA: "애니", lineA: "애니, 대인 격투 시범 한 번만 보여 줘.", b: "annie", toB: "라이너", lineB: "…귀찮아. 진심으로 맞으면 아프다고.", pop: "훈련", dist: 145 },
+    // 사샤 ↔ 에렌 / 베르톨트 ↔ 미카사
+    { id: "sasha-eren-1", a: "sasha", toA: "에렌", lineA: "에렌! 영토 되찾으면 진짜 고기 먹나요?", b: "eren", toB: "사샤", lineB: "당연하지! 실컷 먹게 해 줄게, 사샤!", pop: "약속", dist: 155 },
+    { id: "bert-mikasa-1", a: "bertholdt", toA: "미카사", lineA: "미카사, 칼날 손질 벌써 다 끝났어?", b: "mikasa", toB: "베르톨트", lineB: "응. 언제든 출격할 수 있게 해 둬야 해.", pop: "점검", dist: 140 },
+    // 중앙 원탁 지휘부 3인(엘빈·리바이·한지) 평시 티키타카
+    { id: "hange-levi-1", a: "hange", toA: "리바이", lineA: "리바이! 새 거인 실험 얘기 좀 들어 봐!", b: "levi", toB: "한지", lineB: "안 들어. 그 손부터 씻고 와라, 망할 안경.", pop: "청소", dist: 285 },
+    { id: "levi-elvin-1", a: "levi", toA: "엘빈", lineA: "엘빈, 다음 원정 보급 목록 확인했나?", b: "elvin", toB: "리바이", lineB: "물론이지, 리바이. 홍차도 넉넉히 챙겼다.", pop: "보급", dist: 170 },
+    { id: "hange-elvin-1", a: "hange", toA: "엘빈", lineA: "엘빈! 벽 밖 지형에 재밌는 가설이 생겼어!", b: "elvin", toB: "한지", lineB: "흥미롭군, 한지. 회의 때 자세히 듣지.", pop: "가설", dist: 170 },
+    { id: "elvin-levi-1", a: "elvin", toA: "리바이", lineA: "리바이, 대원들 사기는 어떤가?", b: "levi", toB: "엘빈", lineB: "청소 상태 빼고는 나쁘지 않아.", pop: "점검", dist: 170 },
+    { id: "levi-hange-1", a: "levi", toA: "한지", lineA: "한지, 책상 위 서류 더미 좀 치워라.", b: "hange", toB: "리바이", lineB: "에이~ 이건 다 귀중한 연구 자료라고!", pop: "연구", dist: 285 },
+    // 광장 건너 외치기(한지↔모블릿, 미카사↔에렌, 코니↔아르민)
+    { id: "hange-moblit-1", a: "hange", toA: "모블릿", lineA: "모블릿! 방금 떠오른 거인 가설 적었어?", b: "moblit", toB: "한지", lineB: "분대장님, 양피지가 다 떨어졌습니다!", pop: "기록", dist: 430 },
+    { id: "moblit-hange-1", a: "moblit", toA: "한지", lineA: "분대장님, 제발 식사 좀 하시고 연구하세요!", b: "hange", toB: "모블릿", lineB: "어? 어제 먹지 않았나? 괜찮아, 괜찮아!", pop: "걱정", dist: 430 },
+    { id: "mikasa-eren-1", a: "mikasa", toA: "에렌", lineA: "에렌, 성문 바람 차가워. 무리하지 마.", b: "eren", toB: "미카사", lineB: "괜찮아 미카사. 난 문제없어!", pop: "점검", dist: 270 },
+    { id: "eren-mikasa-1", a: "eren", toA: "미카사", lineA: "미카사, 오늘 원정엔 내가 앞장선다!", b: "mikasa", toB: "에렌", lineB: "그럼 난 바로 네 뒤를 지킬게, 에렌.", pop: "출정", dist: 270 },
+    { id: "connie-armin-1", a: "connie", toA: "아르민", lineA: "아르민, 그 지도 거꾸로 든 거 아니냐?", b: "armin", toB: "코니", lineB: "아니야 코니, 북쪽을 위로 맞춘 거야…", pop: "지도", dist: 210 },
+    // 단독 감성/정찰 한마디
+    { id: "miche-solo-1", a: "miche", toA: "", lineA: "…킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", b: "", toB: "", lineB: "", pop: "감지", dist: 0 },
+    { id: "armin-solo-1", a: "armin", toA: "", lineA: "저 바다 너머엔 정말 무엇이 기다리고 있을까…", b: "", toB: "", lineB: "", pop: "바다", dist: 0 },
+  ];
+  const ST_GUARD_SEND_LINES = {
+    miche: ["성문 이상 무! 무사히 다녀와라!", "…킁. 전방 이상 없다. 출격하라!", "포기하지만 마라. 무사 귀환을 빈다."],
+    jean: ["성문 개방! 등 뒤를 조심해라!", "신호탄 놓치지 마! 무사히 돌아와!", "대열 유지! 뒤는 우리가 지킨다!"],
+    eld: ["성문 통과 확인! 신속히 복귀하라!", "지형 숙지했지? 무사히 다녀와라!"],
+  };
+  const ST_GUARD_WELCOME_LINES = [
+    "무사 귀환 확인! 수고했다!",
+    "돌아왔군! 다친 데는 없나?",
+    "임무 수고했다! 성문 통과 확인!",
+    "무사히 복귀했군. 잘 해냈다!",
+  ];
+  const ST_BRIEF_ORDER_LINES = [
+    (t) => `「${t}」 출정을 명한다!`,
+    (t) => `「${t}」 임무를 맡긴다. 전진하라!`,
+    (t) => `「${t}」 현장을 제압하고 복귀하라!`,
+    (t) => `「${t}」 작전 개시다. 부탁한다!`,
+  ];
+  const ST_REPORT_DONE_LINES = [
+    (t) => `단장님, 「${t}」 완수했습니다!`,
+    (t) => `단장님! 「${t}」 정리 마치고 복귀했습니다!`,
+    (t) => `「${t}」 임무 완료 보고드립니다!`,
+  ];
+  const ST_REPORT_REPLY_LINES = [
+    "수고했다. 자리에서 대표님 확인을 대기하라.",
+    "잘 해냈다. 복귀해서 대표님 승인을 기다려라.",
+    "훌륭하군. 자리로 돌아가 확인을 대기하라.",
+  ];
   const ST_PATROL = new Set(["miche", "jean", "eren", "connie", "armin"]); // 순찰 당번만 가끔 1명씩 천천히 산책한다
   const ST_BENCH_SITTERS = new Set(["mikasa", "sasha"]);
   // 평소에는 기본 자세(a초)를 차분히 유지하고, 가끔 짧게(b초) 포인트 동작만 보여 주어 소품이 깜빡거리지 않게 한다.
@@ -2356,6 +2679,11 @@
     briefQ: [], // 총괄이 지시하러 갈 대원 대기열
     errand: null, // 총괄이 지금 지시하러 가는 중인 건
     greeted: new Map(), // "대원|대원" → 마지막으로 인사한 시각
+    lineBags: new Map(), // 대사 중복 방지 셔플 백
+    councilAnnounced: new Set(), // 이미 개시 선언을 마친 원탁 회의 작업 ID
+    councilAnnouncedTitles: new Map(), // 같은 제목 작업이 ID 교체(임시→정식)돼도 개시 선언 1회 보장
+    councilJobId: "", // 현재 원탁 회의로 말풍선을 돌리는 중인 작업 ID
+    nextIdleChat: 0, // 평시 대기 대원 랜덤 혼잣말 다음 시각
     nextRallyAt: 0, // 엘빈 단장 "심장을 바쳐라!" 전원 구령 다음 시각
     nextSoloSaluteAt: 0, // 대기 대원 랜덤 개인 경례 다음 시각
     rallyEndAt: 0, // 진행 중인 전원 경례 종료 시각
@@ -2391,6 +2719,54 @@
   const stRand = (a, b) => a + Math.random() * (b - a);
   const stClamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const stEase = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+  // 셔플 백: 풀 안의 모든 대사를 한 바퀴 다 쓰기 전까지 중복 없이 꺼내고, 다시 섞을 때도 직전 대사는 피한다.
+  function stPickLine(bagKey, list) {
+    if (!Array.isArray(list) || !list.length) return "";
+    if (list.length === 1) return list[0];
+    let bag = st.lineBags.get(bagKey);
+    if (!bag || bag.len !== list.length || !bag.order.length) {
+      const last = bag && bag.len === list.length ? bag.last : -1;
+      const order = list.map((_, i) => i);
+      for (let i = order.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
+      if (order[order.length - 1] === last) {
+        const tmp = order[0];
+        order[0] = order[order.length - 1];
+        order[order.length - 1] = tmp;
+      }
+      bag = { order, last, len: list.length };
+      st.lineBags.set(bagKey, bag);
+    }
+    const idx = bag.order.pop();
+    bag.last = idx;
+    return list[idx];
+  }
+  // 동적 후보 목록(대기 대원·조건부 만담 등)에서 길이가 바뀌어도 안전하게 중복을 피한다.
+  function stPickUnique(bagKey, list, keyFn) {
+    if (!Array.isArray(list) || !list.length) return null;
+    if (list.length === 1) return list[0];
+    let used = st.lineBags.get(bagKey);
+    if (!(used instanceof Set)) {
+      used = new Set();
+      st.lineBags.set(bagKey, used);
+    }
+    let fresh = list.filter((item) => !used.has(keyFn(item)));
+    if (!fresh.length) {
+      const lastKey = st.lineBags.get(`${bagKey}:last`);
+      used.clear();
+      fresh = list.filter((item) => keyFn(item) !== lastKey);
+      if (!fresh.length) fresh = list;
+    }
+    const picked = fresh[Math.floor(Math.random() * fresh.length)];
+    const k = keyFn(picked);
+    used.add(k);
+    st.lineBags.set(`${bagKey}:last`, k);
+    return picked;
+  }
   // 길 지도 위의 한 지점(약간 흩뿌림). 광장은 타원 안 아무 곳.
   function stNodePoint(n, spread) {
     const node = ST_NODES[n];
@@ -2538,7 +2914,7 @@
         const speaker = Math.random() < 0.5 ? a : o;
         const lines = ST_CHAT_LINES[speaker.id];
         if (lines && lines.length && speaker.sayT <= 0) {
-          stSay(speaker, "", lines[Math.floor(Math.random() * lines.length)], 2.2);
+          stSay(speaker, "", stPickLine(`chat:${speaker.id}`, lines), 2.5);
         }
       }
       return;
@@ -3435,7 +3811,7 @@
     const guard = stGateGuard();
     if (guard && guard !== a) {
       guard.face = a.x < guard.x ? -1 : 1;
-      stSay(guard, stShortName(a.emp), "무사 귀환 확인! 수고했다!", 2.2);
+      stSay(guard, stShortName(a.emp), stPickLine("guard:welcome", ST_GUARD_WELCOME_LINES), 2.3);
     }
     const mission = st.jobs.find((j) => j.id === a.missionId);
     const finished = mission && mission.status === "done" && !st.acked.has(mission.id) && !st.reported.has(mission.id);
@@ -3501,7 +3877,8 @@
       const guard = stGateGuard();
       if (guard && guard !== a) {
         guard.face = a.x < guard.x ? -1 : 1;
-        stSay(guard, stShortName(a.emp), guard.id === "miche" ? "성문 이상 무! 무사히 다녀와라!" : "성문 개방! 등 뒤를 조심해라!", 2.3);
+        const gLines = ST_GUARD_SEND_LINES[guard.id] || ST_GUARD_SEND_LINES.jean;
+        stSay(guard, stShortName(a.emp), stPickLine(`guard:send:${guard.id}`, gLines), 2.4);
       }
     }
     if (a.mode === "walk") {
@@ -3645,7 +4022,7 @@
       stChooseInPlaceAct(a, false);
       if (onChair && a.sayT <= 0 && Math.random() < 0.12) {
         const lines = ST_CHAT_LINES[a.id];
-        if (lines && lines.length) stSay(a, "", lines[Math.floor(Math.random() * lines.length)], 2.5);
+        if (lines && lines.length) stSay(a, "", stPickLine(`chat:${a.id}`, lines), 2.7);
       }
     }
   }
@@ -3732,8 +4109,11 @@
         c.saluteRally = false;
         a.saluteT = Math.max(a.saluteT, 2.0);
         a.saluteRally = false;
-        stSay(c, stShortName(a.emp), `「${stPlainTitle(a.job)}」 출정을 명한다!`, 2.1);
-        stSay(a, "", ST_DEPLOY_LINES[a.id] || "심장을 바쳐! 출정합니다!", 2.0);
+        const orderFn = stPickLine("brief:order", ST_BRIEF_ORDER_LINES);
+        const deployList = ST_DEPLOY_LINES[a.id];
+        const deployLine = Array.isArray(deployList) ? stPickLine(`deploy:${a.id}`, deployList) : deployList || "심장을 바쳐! 출정합니다!";
+        stSay(c, stShortName(a.emp), orderFn(stPlainTitle(a.job)), 2.2);
+        stSay(a, "", deployLine, 2.1);
         a.hold = 2.0;
       } else if (k.t >= 2.0) {
         st.briefed.add(a.job.id);
@@ -3772,8 +4152,9 @@
       c.hold = Math.max(c.hold, 2.8);
       a.saluteT = Math.max(a.saluteT, 2.6);
       a.saluteRally = false;
-      stSay(a, stShortName(c.emp), `단장님, 「${stPlainTitle(job)}」 완수했습니다!`, 2.8);
-      stSay(c, stShortName(a.emp), "수고했다. 자리에서 대표님 확인을 대기하라.", 2.6);
+      const doneFn = stPickLine("report:done", ST_REPORT_DONE_LINES);
+      stSay(a, stShortName(c.emp), doneFn(stPlainTitle(job)), 2.8);
+      stSay(c, stShortName(a.emp), stPickLine("report:reply", ST_REPORT_REPLY_LINES), 2.6);
       a.hold = 2.8;
     } else if (k.t >= 2.8) {
       stEndReport(a, k);
@@ -3813,7 +4194,9 @@
         st.briefed.add(w.job.id);
         w.task = null;
         w.hold = 0;
-        stSay(w, "", "출정합니다!", 1.8);
+        const deployList = ST_DEPLOY_LINES[w.id];
+        const deployLine = Array.isArray(deployList) ? stPickLine(`deploy:${w.id}`, deployList) : deployList || "출정합니다!";
+        stSay(w, "", deployLine, 2.0);
         stRoute(w, "battle");
         st.errand = null;
         c.wait = 1.2;
@@ -4772,12 +5155,20 @@
       <button type="button" class="st-pill" data-st="tab" data-tab="working">진행 중 <b>${c.active}</b></button>
       <button type="button" class="st-pill ${c.approval ? "is-hot" : ""}" data-st="tab" data-tab="approval">확인 대기 <b>${c.approval}</b></button>
       <button type="button" class="st-pill" data-st="tab" data-tab="done">완료 <b>${c.closed}</b></button>
-      <button type="button" class="st-pill st-pill-order" data-st="order" title="일은 엘빈에게 시키면 알맞은 대원에게 나눠 줍니다">＋ ${esc(stName(ST_CHIEF))}에게 일 시키기</button>
+      <button type="button" class="st-pill st-pill-order" data-st="order" title="일은 엘빈에게 시키면 알맞은 대원에게 나눠 줍니다 (단축키: Ctrl+K)">＋ ${esc(stName(ST_CHIEF))}에게 일 시키기 <kbd class="st-kbd-hint">Ctrl+K</kbd></button>
       ${st.demo ? `<button type="button" class="st-pill st-pill-demo" data-st="demo">시연: 일 시키기</button>` : ""}`;
     st.dom.panelTab.innerHTML = `‹ 상태창${c.approval ? `<i class="st-dot">확인 대기 ${c.approval}</i>` : ""}`;
     if (els.bellCount) {
       els.bellCount.textContent = c.approval > 99 ? "99+" : String(c.approval);
       els.bellCount.hidden = !c.approval;
+    }
+    if (st.dom.mobileBar) {
+      const stageOpen = Boolean(st.root && !st.root.classList.contains("is-mobile-stage-collapsed"));
+      st.dom.mobileBar.innerHTML = `
+        <button type="button" class="st-mobile-stage-btn" data-st="mobile-stage-toggle" aria-expanded="${stageOpen}">
+          <span class="st-mobile-stage-title"><i class="st-mobile-dot ${c.out ? "is-live" : ""}"></i>병단 마을 · 전장 지도 보기</span>
+          <span class="st-mobile-stage-meta">출격 <b>${c.out}</b>/${total} · ${stageOpen ? "접기 ▴" : "펼치기 ▾"}</span>
+        </button>`;
     }
     stRenderRosterDock(false);
     renderClock();
@@ -6124,9 +6515,9 @@
     } else if (j.consultCompleted) {
       tag = "기획 · 보고 완료";
       tone = "ok";
-      ask = "엘빈이 요청하신 내용을 확인해 정리했습니다. 파일은 수정하지 않았으니 아래 추천 선택지(숫자 1·2·3)나 의견 칸으로 다음 방향을 알려 주세요.";
+      ask = "엘빈이 요청하신 내용을 확인해 정리했습니다. 파일은 수정하지 않았으니 아래 추천 선택지(입력창에서 Tab 순환)나 의견 칸으로 다음 방향을 알려 주세요.";
       options = [
-        "아래 추천 선택지(키보드 숫자 <b>1·2·3</b> 또는 클릭)를 고르거나 직접 의견을 적어 보내 주세요.",
+        "입력창에서 <b>Tab</b> 키를 눌러 추천 선택지(1 → 2 → 3 → 1)를 순환하거나 클릭해서 바로 고를 수 있습니다.",
         "내용 확인만 끝나면 아래 <b>[확인 완료]</b>를 눌러 확인 대기에서 내려 주세요.",
       ];
       chips = stParseConsultReportAndChoices(j.consultReport || "").choices;
@@ -6154,7 +6545,7 @@
       }
       options = [
         `일시적인 오류라면 아래 재시도 버튼(<b>[${chief}에게 다시 보내기]</b> 또는 <b>[새로 맡기기]</b>)을 눌러 주세요.`,
-        "아래 추천 문구(숫자 <b>1·2·3</b> 또는 클릭)를 고르거나 입력창에 새 방향을 적어 보내 주세요.",
+        "입력창에서 <b>Tab</b> 키를 눌러 추천 문구(1 → 2 → 3 → 1)를 순환하거나 새 방향을 적어 보내 주세요.",
       ];
       chips = [];
     } else if (j.status === "working" || ["queued", "council", "waiting", "merge"].includes(j.autoStage)) {
@@ -6280,43 +6671,44 @@
       parts.push(
         `<div class="st-council-ceo-box"><div class="st-council-ceo-head">대표님용 쉬운 요약</div><p class="st-council-say">${stRich(stHumanizeCouncilText(summaryText))}</p></div>`
       );
-    }
-
-    const pts = [];
-    const mainList = include.length ? include : steps;
-    if (mainList.length) {
-      const head = stHumanizeCouncilText(mainList[0] || "");
-      const extra = mainList.length > 1 ? ` <span class="st-council-more">외 ${mainList.length - 1}건</span>` : "";
-      pts.push(`<li><b>핵심 방향</b> ${stRich(head)}${extra}</li>`);
-    }
-    if (conflicts.length) {
-      const c0 = conflicts[0];
-      const cText = stHumanizeCouncilText(
-        typeof c0 === "string" ? c0 : (c0 && (c0.summary || c0.statement || c0.field)) || ""
-      );
-      if (cText) {
-        const extra = conflicts.length > 1 ? ` <span class="st-council-more">외 ${conflicts.length - 1}건</span>` : "";
-        pts.push(`<li><b>갈린 쟁점</b> ${stRich(cText)}${extra}</li>`);
+    } else {
+      // 구버전 기록(short_rationale 없음)일 때만 기존 불릿 요약을 폴백으로 표시
+      const pts = [];
+      const mainList = include.length ? include : steps;
+      if (mainList.length) {
+        const head = stHumanizeCouncilText(mainList[0] || "");
+        const extra = mainList.length > 1 ? ` <span class="st-council-more">외 ${mainList.length - 1}건</span>` : "";
+        pts.push(`<li><b>핵심 방향</b> ${stRich(head)}${extra}</li>`);
       }
-    }
-    if (risks.length) {
-      const sevRank = { critical: 4, high: 3, medium: 2, low: 1 };
-      const topRisk = risks.slice().sort((a, b) => (sevRank[b && b.severity] || 0) - (sevRank[a && a.severity] || 0))[0];
-      const rText = stHumanizeCouncilText(
-        typeof topRisk === "string" ? topRisk : (topRisk && (topRisk.statement || topRisk.code || topRisk.id)) || ""
-      );
-      const rSev = typeof topRisk === "object" && topRisk && ST_LEVEL_KO[topRisk.severity]
-        ? `<i class="st-sev st-sev-${esc(topRisk.severity)}">위험도 ${ST_LEVEL_KO[topRisk.severity]}</i> `
-        : "";
-      if (rText) {
-        const extra = risks.length > 1 ? ` <span class="st-council-more">외 ${risks.length - 1}건</span>` : "";
-        pts.push(`<li><b>주요 위험</b> ${rSev}${stRich(rText)}${extra}</li>`);
+      if (conflicts.length) {
+        const c0 = conflicts[0];
+        const cText = stHumanizeCouncilText(
+          typeof c0 === "string" ? c0 : (c0 && (c0.summary || c0.statement || c0.field)) || ""
+        );
+        if (cText) {
+          const extra = conflicts.length > 1 ? ` <span class="st-council-more">외 ${conflicts.length - 1}건</span>` : "";
+          pts.push(`<li><b>갈린 쟁점</b> ${stRich(cText)}${extra}</li>`);
+        }
       }
-    } else if (exclude.length) {
-      const extra = exclude.length > 1 ? ` <span class="st-council-more">외 ${exclude.length - 1}건</span>` : "";
-      pts.push(`<li><b>제외 범위</b> ${stRich(stHumanizeCouncilText(exclude[0]))}${extra}</li>`);
+      if (risks.length) {
+        const sevRank = { critical: 4, high: 3, medium: 2, low: 1 };
+        const topRisk = risks.slice().sort((a, b) => (sevRank[b && b.severity] || 0) - (sevRank[a && a.severity] || 0))[0];
+        const rText = stHumanizeCouncilText(
+          typeof topRisk === "string" ? topRisk : (topRisk && (topRisk.statement || topRisk.code || topRisk.id)) || ""
+        );
+        const rSev = typeof topRisk === "object" && topRisk && ST_LEVEL_KO[topRisk.severity]
+          ? `<i class="st-sev st-sev-${esc(topRisk.severity)}">위험도 ${ST_LEVEL_KO[topRisk.severity]}</i> `
+          : "";
+        if (rText) {
+          const extra = risks.length > 1 ? ` <span class="st-council-more">외 ${risks.length - 1}건</span>` : "";
+          pts.push(`<li><b>주요 위험</b> ${rSev}${stRich(rText)}${extra}</li>`);
+        }
+      } else if (exclude.length) {
+        const extra = exclude.length > 1 ? ` <span class="st-council-more">외 ${exclude.length - 1}건</span>` : "";
+        pts.push(`<li><b>제외 범위</b> ${stRich(stHumanizeCouncilText(exclude[0]))}${extra}</li>`);
+      }
+      if (pts.length) parts.push(`<ul class="st-council-pts">${pts.join("")}</ul>`);
     }
-    if (pts.length) parts.push(`<ul class="st-council-pts">${pts.join("")}</ul>`);
 
     const counts = [];
     if (include.length) counts.push(`범위 ${include.length}`);
@@ -6405,7 +6797,7 @@
         const emp = stEmp(j.employeeId);
         const empName = emp ? stShortName(emp) : "담당 직원";
         const ceoBlock = split.ceoKo
-          ? `<div class="st-council-say">${stRich(split.ceoKo)}</div>`
+          ? `<div class="st-council-ceo-box"><div class="st-council-ceo-head">대표님용 쉬운 요약</div><div class="st-council-say">${stRich(split.ceoKo)}</div></div>`
           : `<p class="st-council-lead">${esc(stJosa(stName("elvin"), "이", "가"))} 관련 코드를 먼저 점검한 뒤, <b>${esc(empName)}</b> AI가 바로 실행할 수 있도록 작업 지시서를 작성해 전달했습니다.</p>`;
         const techFold = split.techPrompt
           ? stFold("직원 AI에게 넘긴 상세 프롬프트 보기 <i>개발자용 원문</i>", `<div class="st-council-say">${stRich(split.techPrompt)}</div>`)
@@ -7094,7 +7486,7 @@
     stClearFiles();
     const closeBtn = `<button type="button" class="st-modal-x" data-st="back" aria-label="닫기" title="닫기 (Esc)">×</button>`;
     const sec = (n, title, note, body) =>
-      `<section class="st-box"><h3><b>${n}</b>${title}${note ? `<small>${note}</small>` : ""}</h3>${body}</section>`;
+      `<section class="st-box" data-sec="${n}"><h3><b>${n}</b>${title}${note ? `<small>${note}</small>` : ""}</h3>${body}</section>`;
     if (st.openEmpId) {
       const emp = stEmp(st.openEmpId);
       if (!emp) {
@@ -7218,12 +7610,20 @@
             pickProject: false,
             label: isConsultCard ? "이어서 말하기" : "작전 의견",
             placeholder: composerQuickChips
-              ? "위 추천 문구(숫자 1·2·3 또는 클릭)를 고르거나 바로 답변을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈"
+              ? "Tab 키로 위 추천 문구 순환(1→2→3) 또는 바로 답변 입력 · Enter 전송 · Shift+Enter 줄바꿈"
               : "위 보고를 보면서 바로 수정 지시나 다음 방향을 적으세요 · Enter 전송 · Shift+Enter 줄바꿈",
             submit: `${stName(ST_CHIEF)}에게 보내기`,
           })}
         </div>
       </div>`;
+    const mobileTabBarHtml = isConsultCard
+      ? ""
+      : `
+      <nav class="st-mobile-modal-tabs" role="tablist" aria-label="보고 구역 전환">
+        <button type="button" role="tab" class="st-mm-tab is-active" data-st="mobile-modal-tab" data-mtab="result" aria-selected="true">결과 · 원인</button>
+        <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="council" aria-selected="false">원탁 요약</button>
+        <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="order" aria-selected="false">작전 명령</button>
+      </nav>`;
     m.innerHTML = `
       <header class="st-modal-head${emp ? " st-modal-head-emp" : ""}">
         <div class="st-modal-title"><span class="st-chip st-chip-${kind}">${esc(bucketKo === state2 || state2.startsWith(`${bucketKo} · `) ? state2 : `${bucketKo} · ${state2}`)}</span><h2>${esc(stPlainTitle(j))}</h2>
@@ -7231,7 +7631,8 @@
         ${emp ? stAiForm(emp) : ""}
         ${closeBtn}
       </header>
-      <div class="st-modal-body">
+      ${mobileTabBarHtml}
+      <div class="st-modal-body" data-mobile-tab="${isConsultCard ? "all" : "result"}">
         ${modalBodyHtml}
       </div>
       ${composerHtml}
@@ -7576,60 +7977,111 @@
 
   function stTickCouncilAndBanter() {
     // 패키지 3 (①단계): 원탁회의 중인 작업이 있으면 중앙 원탁 3인(엘빈·리바이·한지)이 실시간 티키타카 회의를 벌인다.
-    const cj = st.jobs.find((j) => j.status === "working" && (j.autoStage === "council" || j.stageLabel === "원탁 회의 중"));
+    // 개시 선언("작전 회의를 개시한다")은 작업당 1회만 출력하고, 이후엔 엘빈·리바이·한지가 셔플된 다양한 전략/위험/연구 대사를 주고받는다.
+    const councilJobs = st.jobs.filter((j) => j.status === "working" && (j.autoStage === "council" || j.stageLabel === "원탁 회의 중"));
+    const cj = councilJobs.find((j) => j.id === st.councilJobId) || councilJobs[0] || null;
     if (cj) {
       if (st.clock >= (st.nextCouncilSay || 0)) {
-        const turn = (st.councilTurn || 0) % 3;
-        st.councilTurn = turn + 1;
-        st.nextCouncilSay = st.clock + 2.5;
-        const order = [
-          ["elvin", `「${stPlainTitle(cj)}」 작전 회의를 개시한다.`, "작전"],
-          ["levi", "실패 지점과 위험 요소부터 철저히 짚어라.", "위험"],
-          ["hange", "좋은 돌파구가 떠올랐어. 검증 조건 넣고 가자.", "연구"],
-        ];
-        const [cid, line, icon] = order[turn];
+        const title = stPlainTitle(cj);
+        const titlePrev = st.councilAnnouncedTitles.get(title);
+        const alreadyOpened = st.councilAnnounced.has(cj.id) || (typeof titlePrev === "number" && st.clock - titlePrev < 120);
+        if (st.councilJobId !== cj.id) {
+          st.councilJobId = cj.id;
+          st.councilTurn = alreadyOpened ? 1 : 0;
+        }
+        if (!alreadyOpened) {
+          st.councilAnnounced.add(cj.id);
+          if (st.councilAnnounced.size > 60) {
+            const firstKey = st.councilAnnounced.values().next().value;
+            st.councilAnnounced.delete(firstKey);
+          }
+          if (title) {
+            st.councilAnnouncedTitles.set(title, st.clock);
+            if (st.councilAnnouncedTitles.size > 60) {
+              const firstTitle = st.councilAnnouncedTitles.keys().next().value;
+              st.councilAnnouncedTitles.delete(firstTitle);
+            }
+          }
+          st.councilTurn = 1;
+          st.nextCouncilSay = st.clock + stRand(3.2, 4.0);
+          const elvin = st.actors.get("elvin");
+          if (elvin && elvin.loc === "village" && !elvin.leaving) {
+            const openFn = stPickLine("council:open", ST_COUNCIL_OPEN_LINES);
+            stSay(elvin, "", openFn(title), 2.9);
+            stVillagePop(elvin, "작전", true);
+          }
+          return;
+        }
+        const speakers = ["levi", "hange", "elvin"];
+        const turnIdx = ((st.councilTurn || 1) - 1) % speakers.length;
+        const cid = speakers[turnIdx];
+        st.councilTurn = (st.councilTurn || 1) + 1;
+        st.nextCouncilSay = st.clock + stRand(3.2, 4.2);
+        const pool = ST_COUNCIL_LINES[cid];
+        const picked = pool ? stPickLine(`council:${cid}`, pool) : null;
         const actor = st.actors.get(cid);
-        if (actor && actor.loc === "village" && !actor.leaving) {
-          stSay(actor, "", line, 2.3);
-          stVillagePop(actor, icon, true);
+        if (actor && picked && actor.loc === "village" && !actor.leaving) {
+          stSay(actor, "", picked[0], 2.9);
+          stVillagePop(actor, picked[1], true);
         }
       }
       return;
     }
-    // 평시 원작 단짝 케미 만담 (15~26초 간격, 쉬고 있는 대원끼리 자연스럽게 주고받기)
+    st.councilJobId = "";
+    st.councilTurn = 0;
+
+    // 평시 연출 (전원 경례 중에는 방해하지 않는다)
     if (st.clock < (st.rallyEndAt || 0)) return;
-    if (st.clock < (st.nextBanter || 8)) return;
-    st.nextBanter = st.clock + stRand(15, 26);
-    const skits = [
-      ["connie", "사샤", "야 사샤. 그 뼈다귀 고기 나도 한 입만.", "sasha", "코니", "장교님 창고 특식이에요. 절대 안 돼요.", "보급"],
-      ["oluo", "", "흥, 병장님처럼 우아하게 홍차를. 컥(혀 깨묾)", "petra", "오르오", "오르오, 제발 병장님 흉내 좀 그만 내.", "홍차"],
-      ["hange", "모블릿", "모블릿. 방금 떠오른 거인 가설 적었어?", "moblit", "한지", "분대장님, 양피지가 다 떨어졌습니다.", "기록"],
-      ["mikasa", "에렌", "에렌, 성문 바람 차가워. 무리하지 마.", "eren", "미카사", "괜찮아 미카사. 난 문제없어.", "점검"],
-      ["bertholdt", "라이너", "라이너, 보급 상자 이쪽에 두면 될까?", "reiner", "베르톨트", "오, 완벽해. 나머진 내가 옮길게.", "보급"],
-      ["miche", "", "킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", "", "", "", "감지"],
-    ];
-    const pick = skits[Math.floor(Math.random() * skits.length)];
-    const a1 = st.actors.get(pick[0]);
-    if (!a1 || !stCanGreet(a1)) return;
-    if (pick[3]) {
-      const a2 = st.actors.get(pick[3]);
-      // 두 캐릭터가 모두 대기 중이고 실제로 옆에 가까이(거리 <= 95) 서 있을 때만 대화를 주고받는다!
-      if (!a2 || !stCanGreet(a2)) return;
-      if (Math.hypot((a2.x - a1.x) * 16, (a2.y - a1.y) * 9) > 95) return;
+
+    // 평시 대기 대원 랜덤 한마디 (9~15초 간격, 화면에 말풍선이 조용할 때만 1명씩 원작 대사 출력)
+    if (!st.nextIdleChat) st.nextIdleChat = st.clock + stRand(6, 11);
+    if (st.clock >= st.nextIdleChat) {
+      st.nextIdleChat = st.clock + stRand(9, 15);
+      let speakingNow = 0;
+      const idlePool = [];
+      st.actors.forEach((a) => {
+        if (a.loc === "village" && a.sayT > 0) speakingNow += 1;
+        if (stCanGreet(a) && ST_CHAT_LINES[a.id] && ST_CHAT_LINES[a.id].length) idlePool.push(a);
+      });
+      if (speakingNow === 0 && idlePool.length) {
+        const speaker = stPickUnique("idle:actor", idlePool, (a) => a.id);
+        const line = speaker ? stPickLine(`chat:${speaker.id}`, ST_CHAT_LINES[speaker.id]) : "";
+        if (speaker && line) stSay(speaker, "", line, 2.8);
+      }
+    }
+
+    // 평시 원작 단짝 케미 만담 (16~26초 간격, 실제로 대기 중이고 거리 안에 있는 짝 중에서 중복 없이 골라 주고받기)
+    if (st.clock < (st.nextBanter || 10)) return;
+    st.nextBanter = st.clock + stRand(16, 26);
+    const eligible = ST_BANTER_SKITS.filter((s) => {
+      const a1 = st.actors.get(s.a);
+      if (!a1 || !stCanGreet(a1)) return false;
+      if (!s.b) return true;
+      const a2 = st.actors.get(s.b);
+      if (!a2 || !stCanGreet(a2)) return false;
+      return Math.hypot((a2.x - a1.x) * 16, (a2.y - a1.y) * 9) <= (s.dist || 145);
+    });
+    if (!eligible.length) return;
+    const pick = stPickUnique("banter:skit", eligible, (s) => s.id);
+    const a1 = pick ? st.actors.get(pick.a) : null;
+    if (!a1) return;
+    if (pick.b) {
+      const a2 = st.actors.get(pick.b);
+      if (!a2) return;
       a1.face = a2.x < a1.x ? -1 : 1;
       a2.face = a1.x < a2.x ? -1 : 1;
-      a1.hold = 1.4;
-      a2.hold = 3.8;
-      stSay(a1, pick[1], pick[2], 2.5);
+      a1.hold = 1.6;
+      a2.hold = 4.2;
+      stSay(a1, pick.toA, pick.lineA, 2.8);
       setTimeout(() => {
         if (st.mounted && a2.loc === "village" && !a2.leaving && a2.sayT <= 0) {
-          stSay(a2, pick[4], pick[5], 2.6);
-          if (pick[6]) stVillagePop(a2, pick[6]);
+          stSay(a2, pick.toB, pick.lineB, 2.9);
+          if (pick.pop) stVillagePop(a2, pick.pop);
         }
-      }, 1250);
+      }, 1450);
     } else {
-      stSay(a1, "", pick[2], 2.5);
-      if (pick[6]) stVillagePop(a1, pick[6]);
+      stSay(a1, "", pick.lineA, 2.8);
+      if (pick.pop) stVillagePop(a1, pick.pop);
     }
   }
 
@@ -7702,26 +8154,31 @@
   }
 
   const ST_SALUTE_SOLO_LINES = {
-    elvin: "전진하라. 심장을 바쳐라.",
-    levi: "…심장을 바쳐라.",
-    hange: "심장을 바쳐라! 조사병단답게!",
-    mikasa: "심장을 바쳐라.",
-    eren: "심장을 바쳐라!!",
-    armin: "심장을 바치겠습니다!",
-    jean: "심장을 바쳐라! 각오해 두라고!",
-    sasha: "심장을 바쳐라!! (고기 몫도!)",
-    connie: "심장을 바쳐라!!",
-    petra: "심장을 바치겠습니다!",
-    oluo: "심장을 바쳐라! 본받으라고!",
-    eld: "심장을 바쳐라. 경계 이상 무.",
-    moblit: "심장을 바치겠습니다!",
-    miche: "…심장을 바쳐라.",
-    historia: "심장을 바쳐라!",
-    ymir: "흥, 심장을 바쳐라.",
-    annie: "…심장을 바쳐라.",
-    reiner: "심장을 바쳐라!!",
-    bertholdt: "심장을 바치겠습니다!",
+    elvin: ["전진하라. 심장을 바쳐라.", "나의 병사들이여, 싸워라!", "인류의 승리를 위해, 심장을 바쳐라."],
+    levi: ["…심장을 바쳐라.", "후회 없는 선택을 해라. 심장을 바쳐라."],
+    hange: ["심장을 바쳐라! 조사병단답게!", "진실을 향해! 심장을 바쳐라!"],
+    mikasa: ["심장을 바쳐라.", "싸워라. 심장을 바쳐라."],
+    eren: ["심장을 바쳐라!!", "자유를 향해! 심장을 바쳐라!!"],
+    armin: ["심장을 바치겠습니다!", "벽 밖을 향해, 심장을 바치겠습니다!"],
+    jean: ["심장을 바쳐라! 각오해 두라고!", "병사의 책임을 다한다! 심장을 바쳐라!"],
+    sasha: ["심장을 바쳐라!! (고기 몫도!)", "심장을 바치겠습니다!! 배불리 먹고!"],
+    connie: ["심장을 바쳐라!!", "조사병단 파이팅! 심장을 바쳐라!!"],
+    petra: ["심장을 바치겠습니다!", "리바이반의 이름으로, 심장을 바치겠습니다!"],
+    oluo: ["심장을 바쳐라! 본받으라고!", "베테랑답게— 심장을 바쳐라!"],
+    eld: ["심장을 바쳐라. 경계 이상 무.", "규율을 지켜라. 심장을 바쳐라."],
+    moblit: ["심장을 바치겠습니다!", "분대장님과 함께, 심장을 바치겠습니다!"],
+    miche: ["…심장을 바쳐라.", "포기란 없다. 심장을 바쳐라."],
+    historia: ["심장을 바쳐라!", "모두를 위해, 심장을 바쳐라!"],
+    ymir: ["흥, 심장을 바쳐라.", "당당하게 살아남아라. 심장을 바쳐라."],
+    annie: ["…심장을 바쳐라.", "…임무는 완수한다."],
+    reiner: ["심장을 바쳐라!!", "병사로서 끝까지, 심장을 바쳐라!!"],
+    bertholdt: ["심장을 바치겠습니다!", "최선을 다해… 심장을 바치겠습니다."],
   };
+  const ST_RALLY_CHIEF_LINES = [
+    "전원, 심장을 바쳐라!!",
+    "나의 병사들이여, 전진하라! 심장을 바쳐라!!",
+    "인류의 승리를 향해, 심장을 바쳐라!!",
+  ];
   const ST_RALLY_SHOUT_LINES = {
     levi: "…심장을 바쳐라.",
     mikasa: "심장을 바쳐라!",
@@ -7758,7 +8215,7 @@
     chief.saluteLine = "";
     chief.saluteCrest = false;
     chief.rest = false;
-    stSay(chief, "", "전원, 심장을 바쳐라!!", 4.2);
+    stSay(chief, "", stPickLine("rally:chief", ST_RALLY_CHIEF_LINES), 4.2);
     stVillagePopCrest(chief, true);
     stFireFlare("gold", 50);
     v2Notify.playSalute();
@@ -7831,7 +8288,9 @@
         pick.saluteRally = false;
         pick.rest = false;
         if (Math.random() < 0.55) {
-          stSay(pick, "", ST_SALUTE_SOLO_LINES[pick.id] || "심장을 바쳐라!", Math.min(2.6, dur));
+          const sPool = ST_SALUTE_SOLO_LINES[pick.id];
+          const sLine = Array.isArray(sPool) ? stPickLine(`salute:${pick.id}`, sPool) : sPool || "심장을 바쳐라!";
+          stSay(pick, "", sLine, Math.min(2.6, dur));
         } else {
           stVillagePopCrest(pick, true);
         }
@@ -8192,7 +8651,8 @@
     stUnmount();
     st.rosterDockSig = "";
     els.viewHost.innerHTML = `
-      <div class="st-wrap" id="stRoot" aria-live="off">
+      <div class="st-wrap is-mobile-stage-collapsed" id="stRoot" aria-live="off">
+        <div class="st-mobile-bar" id="stMobileBar"></div>
         <div class="st-stage" id="stStage">
           <div class="st-world" id="stWorld">
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
@@ -8204,10 +8664,12 @@
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
         </div>
         <aside class="st-panel" id="stPanel" aria-label="작전 상태창"></aside>
+        <div class="st-mobile-fab"><button type="button" class="st-mobile-order-btn" data-st="order">＋ ${esc(stName(ST_CHIEF))}에게 일 시키기</button></div>
         <dialog class="st-modal" id="stModal" aria-label="일 내용"></dialog>
       </div>`;
     st.root = document.getElementById("stRoot");
     st.dom = {
+      mobileBar: document.getElementById("stMobileBar"),
       stage: document.getElementById("stStage"),
       world: document.getElementById("stWorld"),
       panelTab: document.getElementById("stPanelTab"),
@@ -8458,6 +8920,10 @@
       await stLoad();
       stRefresh();
     }
+    if (st.pendingOpenOrder) {
+      st.pendingOpenOrder = false;
+      stOpenOrder();
+    }
   }
 
   els.viewHost.addEventListener("click", (e) => {
@@ -8479,6 +8945,27 @@
         localStorage.setItem("v2_stage_panel_hidden", st.panelHidden ? "1" : "0");
       } catch (_) {}
       stLayout();
+    } else if (act === "mobile-stage-toggle") {
+      if (st.root) {
+        st.root.classList.toggle("is-mobile-stage-collapsed");
+        stRenderHud();
+        requestAnimationFrame(() => stLayout());
+      }
+    } else if (act === "mobile-modal-tab") {
+      const m = st.dom.modal;
+      const targetTab = t.dataset.mtab || "result";
+      if (m) {
+        const body = m.querySelector(".st-modal-body");
+        if (body) {
+          body.dataset.mobileTab = targetTab;
+          body.scrollTop = 0;
+        }
+        m.querySelectorAll(".st-mm-tab").forEach((btn) => {
+          const on = btn === t;
+          btn.classList.toggle("is-active", on);
+          btn.setAttribute("aria-selected", String(on));
+        });
+      }
     } else if (act === "tab") {
       stShowPanel();
       st.tab = t.dataset.tab;
@@ -8618,6 +9105,11 @@
           ui.drafts[key] = fill;
           uiSave();
         }
+        if (st.dom.modal) {
+          st.dom.modal.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]').forEach((btn) => {
+            btn.classList.toggle("is-tab-active", btn === t);
+          });
+        }
         t.classList.add("is-picked");
         setTimeout(() => t.classList.remove("is-picked"), 450);
         if (!box.classList.contains("st-dock-input")) {
@@ -8643,34 +9135,16 @@
     stTriggerSaluteRally(true);
   });
 
-  // ② 원탁 회의 단계 탭: 좌우 방향키·Home/End 전환 및 Ctrl+F(beforematch) 동기화
+  // 전역 단축키: Ctrl+K (또는 Cmd+K)로 어디서든 바로 '엘빈에게 일 시키기' 열기
   document.addEventListener("keydown", (e) => {
-    // 모달이 열려 있을 때 숫자 1~4 키로 추천 선택지 문구 자동 입력 (입력창이 비어 있거나 입력창 바깥일 때만)
-    if (
-      st.dom.modal &&
-      st.dom.modal.open &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      !e.isComposing &&
-      /^[1-4]$/.test(e.key)
-    ) {
-      const active = document.activeElement;
-      const box = document.getElementById("stReorderText");
-      const inOtherInput =
-        active &&
-        active !== box &&
-        (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable);
-      const boxHasText = Boolean(box && active === box && box.value.trim().length > 0);
-      if (!inOtherInput && !boxHasText) {
-        const chip = st.dom.modal.querySelector(
-          `button.st-quick-chip[data-key="${e.key}"]`
-        );
-        if (chip) {
-          e.preventDefault();
-          chip.click();
-        }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.view !== "village" || !st.mounted) {
+        st.pendingOpenOrder = true;
+        switchView("village");
+        return;
       }
+      stOpenOrder();
     }
   });
 
@@ -8873,9 +9347,32 @@
     }
   });
 
-  // 모든 지시·의견 입력칸에서 한글 IME 조합 중은 안전하게 지키면서 Enter 전송, Shift+Enter 줄바꿈
+  // 모든 지시·의견 입력칸: Enter 전송 · Shift+Enter 줄바꿈 · Tab 추천 문구 순환(1→2→3→1)
   els.viewHost.addEventListener("keydown", (e) => {
     if (e.target.id !== "stReorderText") return;
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.isComposing || e.keyCode === 229) return;
+      const chips = st.dom.modal
+        ? Array.from(st.dom.modal.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]'))
+        : [];
+      if (!chips.length) return;
+      e.preventDefault();
+      const box = e.target;
+      const curVal = box.value;
+      const curIdx = chips.findIndex((c) => c.classList.contains("is-tab-active") && (c.dataset.fill || "") === curVal);
+      const fallbackIdx = curIdx >= 0 ? curIdx : chips.findIndex((c) => (c.dataset.fill || "") === curVal);
+      let nextIdx;
+      if (fallbackIdx >= 0) {
+        nextIdx = e.shiftKey
+          ? (fallbackIdx - 1 + chips.length) % chips.length
+          : (fallbackIdx + 1) % chips.length;
+      } else {
+        nextIdx = e.shiftKey ? chips.length - 1 : 0;
+      }
+      const picked = chips[nextIdx];
+      if (picked) picked.click();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
