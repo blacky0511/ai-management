@@ -3060,6 +3060,60 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after failure update")))
     }
 
+    /// Completes a Run when a verification/re-check task confirms zero code changes are needed
+    /// AND the core verification gate actually ran and passed on clean HEAD.
+    /// Never queues a merge commit (since no files changed) and rejects empty or failing checks.
+    pub fn complete_run_verified_no_changes(
+        &mut self,
+        run_id: &str,
+        verification_checks_json: serde_json::Value,
+        summary: &str,
+    ) -> CoreResult<RunRecord> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
+        let checks_ok = verification_checks_json.as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|item| item.get("passed").and_then(|v| v.as_bool()) == Some(true))
+        });
+        if !checks_ok {
+            return Err(CoreError::InvalidState(
+                "cannot complete no-change run without passing verification checks".to_string(),
+            ));
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE runs SET state = 'completed', policy_state = 'auto_allowed', updated_at = ? WHERE id = ?",
+            params![timestamp, run.id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET state = 'completed', updated_at = ? WHERE id = ? AND state NOT IN ('completed', 'cancelled')",
+            params![timestamp, run.task_id],
+        )?;
+        append_event(
+            &tx,
+            "run",
+            &run.id,
+            Some(&run.task_id),
+            Some(&run.id),
+            "run_completed_no_changes",
+            &run.employee_id,
+            json!({
+                "state": "completed",
+                "policy_state": "auto_allowed",
+                "changed_files": [],
+                "verification_checks": verification_checks_json,
+                "summary": summary,
+            }),
+        )?;
+        tx.commit()?;
+        self.get_run(run_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after completion update")))
+    }
+
     pub fn cancel_run(&mut self, run_id: &str, reason: &str) -> CoreResult<RunRecord> {
         let run = self
             .get_run(run_id)?

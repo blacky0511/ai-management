@@ -1819,6 +1819,8 @@ fn run_job_with_elvin_flags(
                         })
                     }
                 }
+            } else if work.final_state == "completed" {
+                json!({ "status": "no_changes_needed" })
             } else {
                 json!({ "status": "not_verified" })
             };

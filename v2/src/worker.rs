@@ -1935,6 +1935,109 @@ fn execute_run_with_gate_and_review(
             &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
             1200,
         );
+        if should_verify_clean_worktree_on_no_changes(&task.title, &task.description, cleaned_note)
+        {
+            let outcome = match gate.run(&worktree_path) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    stop_run!(
+                        "blocked",
+                        format!("verification gate error on clean worktree: {err}"),
+                        changed_files,
+                        None,
+                        Vec::new()
+                    );
+                }
+            };
+            let tracked_changes_after_gate = run_git(
+                &worktree_path,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                    "--no-renames",
+                ],
+            )
+            .unwrap_or_else(|err| format!("status failed: {err}"));
+            if !tracked_changes_after_gate.trim().is_empty() {
+                stop_run!(
+                    "blocked",
+                    format_verification_tracked_changes_reason(&tracked_changes_after_gate),
+                    changed_files,
+                    None,
+                    outcome.checks
+                );
+            }
+            if outcome.verified && outcome.all_passed && !outcome.checks.is_empty() {
+                let completed_run = ledger.complete_run_verified_no_changes(
+                    &run.id,
+                    json!(&outcome.checks),
+                    &worker_note,
+                )?;
+                let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "verified");
+                let main_unchanged = verify_main_unchanged(
+                    &repo_root,
+                    &project.base_branch,
+                    &base_commit,
+                    &main_status_before,
+                )?;
+                drop(worktree_guard);
+                if request.cleanup_worktree {
+                    let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
+                }
+                let _ = ledger.record_run_receipt_event(&completed_run.id, "v2-core");
+                return Ok(WorkerRunReport {
+                    project_id: project.id,
+                    goal_version_id: task.goal_version_id,
+                    task_id: task.id,
+                    employee_id: employee.id,
+                    final_state: completed_run.state.clone(),
+                    approval_state: completed_run.policy_state.clone(),
+                    run: completed_run,
+                    assignment_snapshot,
+                    execution_mode: ExecutionMode::WorkerExecution.as_str().to_string(),
+                    worktree_id,
+                    worktree_path: worktree_path.display().to_string(),
+                    branch_name,
+                    base_commit,
+                    worktree_isolated,
+                    main_branch_unchanged: main_unchanged,
+                    changed_files,
+                    artifact: None,
+                    review: None,
+                    verification_checks: outcome.checks,
+                    auto_merge_count: 0,
+                    push_count: 0,
+                    execution_summary: Some(exec_output.summary),
+                    failure_reason: None,
+                    preserved_commit: None,
+                    review_kind: Some("automatic_verification_gate".to_string()),
+                    requested_reviewer: None,
+                    independent_review: None,
+                    merge_queue_skipped_reason: Some(
+                        "clean HEAD passed automated verification with no file changes needed"
+                            .to_string(),
+                    ),
+                    check_weakenings,
+                    attempted_diff_excerpt,
+                });
+            }
+            let failed_cmd = outcome
+                .checks
+                .iter()
+                .find(|check| !check.passed)
+                .map(|check| format!("{} (exit {})", check.command, check.exit_code))
+                .unwrap_or_else(|| "verification gate failed".to_string());
+            stop_run!(
+                "failed",
+                format!("worker verification gate failed: {failed_cmd}"),
+                changed_files,
+                None,
+                outcome.checks
+            );
+        }
         let reason = if worker_note.is_empty() {
             "worker produced no file changes inside worktree".to_string()
         } else {
@@ -2983,6 +3086,83 @@ fn format_verification_tracked_changes_reason(porcelain: &str) -> String {
     } else {
         format!("{BASE} (changed: {})", shown.join(", "))
     }
+}
+
+fn should_verify_clean_worktree_on_no_changes(
+    task_title: &str,
+    task_description: &str,
+    worker_note: &str,
+) -> bool {
+    let note_trimmed = worker_note.trim();
+    if note_trimmed.is_empty() {
+        return false;
+    }
+    let note_lower = note_trimmed.to_ascii_lowercase();
+
+    // Never hijack cross-project / wrong-repository handoff notes: those must stay
+    // `worker.no_changes` so autopilot can auto-reroute to the target project.
+    const MISMATCH_CUES: &[&str] = &[
+        "다른 프로젝트",
+        "다른 저장소",
+        "과제가 아닙니다",
+        "저장소 불일치",
+        "저장소가 다르",
+        "현재 작업실에 없",
+        "이 저장소에 없",
+        "보관 상태",
+        "wrong repo",
+        "wrong repository",
+    ];
+    if MISMATCH_CUES
+        .iter()
+        .any(|cue| note_trimmed.contains(cue) || note_lower.contains(cue))
+    {
+        return false;
+    }
+
+    // Only allow clean-HEAD verification completion when the task itself is a
+    // re-verification / test-or-build-failure check AND the worker explicitly reports
+    // that the codebase is already fixed / healthy and ready for core verification.
+    let task_text = format!("{task_title}\n{task_description}");
+    let task_lower = task_text.to_ascii_lowercase();
+    const VERIFY_TASK_CUES: &[&str] = &[
+        "재검증",
+        "자동 검증",
+        "검증 실패",
+        "테스트 실패",
+        "빌드 실패",
+        "re-verify",
+        "reverify",
+        "verification fail",
+        "test fail",
+    ];
+    let is_verify_task = VERIFY_TASK_CUES
+        .iter()
+        .any(|cue| task_text.contains(cue) || task_lower.contains(cue));
+    if !is_verify_task {
+        return false;
+    }
+
+    const ALREADY_FIXED_CUES: &[&str] = &[
+        "이미 맞춰져",
+        "이미 해결",
+        "이미 수정",
+        "이미 정상",
+        "고장 난 곳",
+        "수정할 필요",
+        "수정이 필요한 코드 오류",
+        "0개 파일 수정",
+        "없음 (0개",
+        "자동 검사대",
+        "최종 합격",
+        "already fixed",
+        "already passes",
+        "no changes needed",
+        "no file changes needed",
+    ];
+    ALREADY_FIXED_CUES
+        .iter()
+        .any(|cue| note_trimmed.contains(cue) || note_lower.contains(cue))
 }
 
 fn compute_worktree_patch_hash(
@@ -6890,5 +7070,151 @@ mod tests {
 
         let err = format_verification_tracked_changes_reason("status failed: git exited 128\n");
         assert!(err.ends_with("(status failed: git exited 128)"));
+    }
+
+    #[test]
+    fn clean_worktree_verification_triggers_only_for_already_fixed_verify_tasks() {
+        // Real Armin naver-kit case: re-verify task + worker confirms already fixed in HEAD.
+        assert!(should_verify_clean_worktree_on_no_changes(
+            "naver-kit 자동 검증 실패 수정 및 재검증",
+            "빌드와 테스트를 재실행하여 모두 통과시키세요.",
+            "예전 불합격의 핵심 원인이던 Cargo.toml과 Cargo.lock의 불일치는 이미 최신 커밋(3d0ef70)에서 맞춰져 있었고, 현재 코드에서 새로 고장 난 곳은 보이지 않았습니다."
+        ));
+
+        // Normal feature task where worker did nothing: MUST NOT trigger clean-HEAD pass.
+        assert!(!should_verify_clean_worktree_on_no_changes(
+            "로그인 화면 버튼 추가",
+            "상단 바에 새 로그인 버튼을 만들어 주세요.",
+            "이미 정상입니다. 수정할 필요 없습니다."
+        ));
+
+        // Cross-project wrong-repo note: MUST NOT hijack auto-reroute.
+        assert!(!should_verify_clean_worktree_on_no_changes(
+            "naver-kit 자동 검증 실패 수정 및 재검증",
+            "재검증 요청",
+            "수정 대상 저장소인 naver-kit이 현재 작업실에 없어 착수 못 했습니다. 이미 정상 여부는 다른 프로젝트에서 확인해야 합니다."
+        ));
+    }
+
+    struct CleanNoOpWorker(&'static str);
+    impl WorkerExecutor for CleanNoOpWorker {
+        fn execute(
+            &self,
+            _worktree_dir: &Path,
+            _context: &WorkerExecutionContext,
+        ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+            Ok(WorkerExecutionOutput {
+                summary: self.0.to_string(),
+            })
+        }
+
+        fn writes_a_fixed_change(&self) -> bool {
+            true
+        }
+    }
+
+    struct FixedGateOutcome {
+        passed: bool,
+    }
+    impl VerificationGate for FixedGateOutcome {
+        fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+            Ok(GateOutcome {
+                checks: vec![VerificationCommandResult {
+                    command: "cargo test --workspace".to_string(),
+                    exit_code: if self.passed { 0 } else { 101 },
+                    passed: self.passed,
+                    output_hash: sha256_hex("gate-out"),
+                    output_tail: Some(if self.passed {
+                        "test result: ok. 145 passed; 0 failed".to_string()
+                    } else {
+                        "error[E0425]: cannot find value `broken`".to_string()
+                    }),
+                }],
+                all_passed: self.passed,
+                summary: if self.passed {
+                    "cargo test --workspace: exit=0".to_string()
+                } else {
+                    "cargo test --workspace: exit=101".to_string()
+                },
+                verified: self.passed,
+            })
+        }
+    }
+
+    #[test]
+    fn clean_head_reverify_task_completes_when_gate_passes_and_surfaces_real_failure_when_gate_fails(
+    ) {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _task_id) = seed_ready_task(&mut ledger, &repo);
+
+        // 1) Gate passes on clean HEAD -> completes cleanly without fake merge commit.
+        let t_pass = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("clean-reverify-pass".to_string()),
+                title: "naver-kit 자동 검증 실패 수정 및 재검증".to_string(),
+                description: "자동 검증 실패 원인을 수정하고 재검증하세요.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task pass");
+        ledger
+            .run_council(&t_pass.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_pass = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&t_pass.id),
+            &CleanNoOpWorker(
+                "원인이 이미 최신 커밋에서 맞춰져 있었고 고장 난 곳은 보이지 않아 0개 파일 수정으로 두었습니다.",
+            ),
+            &FixedGateOutcome { passed: true },
+        )
+        .expect("run pass");
+        assert_eq!(rep_pass.final_state, "completed");
+        assert!(rep_pass.failure_reason.is_none());
+        assert!(rep_pass.preserved_commit.is_none());
+        assert_eq!(rep_pass.verification_checks.len(), 1);
+        assert!(rep_pass.verification_checks[0].passed);
+        assert!(ledger
+            .get_merge_queue_by_run(&rep_pass.run.id)
+            .expect("mq")
+            .is_none());
+        let receipt = ledger.build_run_receipt(&rep_pass.run.id).expect("receipt");
+        assert!(receipt.line1_what.contains("이미 정상"));
+        assert!(receipt.line2_verified.contains("검증 명령 1개 중 1개 통과"));
+
+        // 2) Gate actually fails on clean HEAD -> fails with `worker verification gate failed:`
+        //    so autopilot's 1-shot self-repair receives the real error log.
+        let t_fail = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("clean-reverify-fail".to_string()),
+                title: "naver-kit 자동 검증 실패 재검증".to_string(),
+                description: "실제 테스트 통과 여부를 확인하세요.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task fail");
+        ledger
+            .run_council(&t_fail.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_fail = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&t_fail.id),
+            &CleanNoOpWorker("이미 해결되어 수정할 필요가 없어 보입니다."),
+            &FixedGateOutcome { passed: false },
+        )
+        .expect("run fail");
+        assert_eq!(rep_fail.final_state, "failed");
+        assert!(rep_fail
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("worker verification gate failed:"));
+        assert_eq!(rep_fail.verification_checks.len(), 1);
+        assert!(!rep_fail.verification_checks[0].passed);
     }
 }

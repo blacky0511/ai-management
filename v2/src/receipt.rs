@@ -91,6 +91,22 @@ fn format_files_brief(files: &[String]) -> String {
     }
 }
 
+fn run_no_changes_verification_checks(ledger: &Ledger, run_id: &str) -> Vec<(String, i64, bool)> {
+    let Ok(events) = ledger.list_events(Some(run_id), 50) else {
+        return Vec::new();
+    };
+    for ev in events.iter().rev() {
+        if ev.event_type == "run_completed_no_changes" {
+            let payload: Value = serde_json::from_str(&ev.payload_json).unwrap_or(Value::Null);
+            let checks = parse_verification_checks(&payload);
+            if !checks.is_empty() {
+                return checks;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn run_failure_reason_raw(ledger: &Ledger, run_id: &str) -> Option<String> {
     let events = ledger.list_events(Some(run_id), 50).ok()?;
     for ev in events.iter().rev() {
@@ -217,7 +233,10 @@ impl Ledger {
                     .collect()
             })
             .unwrap_or_default();
-        let checks = parse_verification_checks(&payload);
+        let mut checks = parse_verification_checks(&payload);
+        if checks.is_empty() && run.state == "completed" {
+            checks = run_no_changes_verification_checks(self, run_id);
+        }
         let weakenings = self.check_weakening_status(run_id)?;
         let ir_status = self.independent_review_status(run_id)?;
         let latest_ir = ir_status.latest.as_ref();
@@ -247,6 +266,9 @@ impl Ledger {
             (Some(summary), true) => summary,
             (None, false) => format!("{files_brief}를 수정했습니다."),
             (None, true) => match run.state.as_str() {
+                "completed" => {
+                    "코드 수정 없이 최신 상태 자동 검증을 통과했습니다 (이미 정상).".to_string()
+                }
                 "failed" => "바꾼 파일이 없습니다 (작업 실패로 종료).".to_string(),
                 "blocked" => format!(
                     "바꾼 파일이 없습니다 ({}).",
