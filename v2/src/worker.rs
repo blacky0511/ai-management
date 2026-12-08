@@ -333,6 +333,11 @@ fn bullet_list(items: &[String]) -> String {
     }
 }
 
+const WORKER_UI_MINOR_TWEAK_RULE: &str = "\
+UI tweak safety net: honor `DESIGN.md` and existing CSS variables/tokens first, preserve Korean readability \
+(`word-break: keep-all`), desktop + mobile (375-430px) zero horizontal overflow, WCAG AA light/dark contrast, \
+and avoid visual/copy AI-slop.";
+
 const WORKER_UI_DESIGN_CRAFT_RULE: &str = "\
 UI & visual design craft rules (auto-injected for UI/design tasks):\n\
 - Honor `DESIGN.md` and existing CSS variables/tokens first; never invent arbitrary off-palette colors. \
@@ -383,13 +388,24 @@ pub fn is_packet_fidelity_task(project_id: &str, title: &str, description: &str)
     [
         "패킷",
         "packet",
+        "packet_guide",
         "wreq",
         "curl_cffi",
         "http/2",
         "http2",
         "clienthello",
+        "tls",
+        "ja3",
         "ja4",
+        "크롤링",
+        "스크래핑",
+        "헤더 순서",
+        "헤더 위장",
+        "봇 방어",
+        "봇 차단",
         "쿠키 이관",
+        "쿠키 재사용",
+        "세션 이관",
         "바통터치",
         "sessioncookie",
         "sessionbundle",
@@ -401,6 +417,30 @@ pub fn is_packet_fidelity_task(project_id: &str, title: &str, description: &str)
     ]
     .iter()
     .any(|kw| combined.contains(kw))
+}
+
+/// Detects packet/HTTP-impersonation work from either the task metadata or the project's worker guide.
+pub fn is_packet_fidelity_context(
+    project_id: &str,
+    title: &str,
+    description: &str,
+    project_guide: Option<&str>,
+) -> bool {
+    if is_packet_fidelity_task(project_id, title, description) {
+        return true;
+    }
+    project_guide.is_some_and(|guide| {
+        let lower = guide.to_ascii_lowercase();
+        [
+            "packet_guide",
+            "packet-core",
+            "wreq",
+            "pfcheck",
+            "clienthello",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    })
 }
 
 const WORKER_UI_MAJOR_REDESIGN_ADDON: &str = "\n\
@@ -479,15 +519,16 @@ pub fn build_worker_prompts_with_design(
             .join(", ")
     };
     let design_block = match design_tier {
+        crate::routing::DesignTier::MinorUiTweak => {
+            format!("\n\n{WORKER_UI_MINOR_TWEAK_RULE}")
+        }
         crate::routing::DesignTier::StandardDesign => {
             format!("\n\n{WORKER_UI_DESIGN_CRAFT_RULE}")
         }
         crate::routing::DesignTier::MajorRedesign => {
             format!("\n\n{WORKER_UI_DESIGN_CRAFT_RULE}{WORKER_UI_MAJOR_REDESIGN_ADDON}")
         }
-        crate::routing::DesignTier::None | crate::routing::DesignTier::MinorUiTweak => {
-            String::new()
-        }
+        crate::routing::DesignTier::None => String::new(),
     };
     let model_clause = {
         let m = worker_model_discipline(&context.provider_id, &context.model_id);
@@ -497,10 +538,11 @@ pub fn build_worker_prompts_with_design(
             format!(" {m}")
         }
     };
-    let packet_clause = if is_packet_fidelity_task(
+    let packet_clause = if is_packet_fidelity_context(
         &context.project_id,
         &context.task_title,
         &context.task_description,
+        context.project_guide.as_deref(),
     ) {
         WORKER_PACKET_FIDELITY_RULE
     } else {
@@ -1961,7 +2003,9 @@ fn execute_run_with_gate_and_review(
                 ],
             )
             .unwrap_or_else(|err| format!("status failed: {err}"));
-            if !tracked_changes_after_gate.trim().is_empty() {
+            if !tracked_changes_after_gate.trim().is_empty()
+                && !is_only_lockfile_tracked_changes(&tracked_changes_after_gate)
+            {
                 stop_run!(
                     "blocked",
                     format_verification_tracked_changes_reason(&tracked_changes_after_gate),
@@ -2123,6 +2167,11 @@ fn execute_run_with_gate_and_review(
         }
     }
 
+    // Workers cannot run `cargo` directly, so editing Cargo.toml can leave Cargo.lock stale
+    // until verification runs `cargo test`, which previously tripped the post-gate tracked-file
+    // guard and discarded the whole run. Sync Cargo.lock into the commit before verifying.
+    sync_cargo_lock_before_commit(&worktree_path, &mut changed_files);
+
     let patch_hash = compute_worktree_patch_hash(&worktree_path, &changed_files)?;
 
     // Record the result as one commit on the Run branch, then make the worktree exactly that
@@ -2226,7 +2275,9 @@ fn execute_run_with_gate_and_review(
         ],
     )
     .unwrap_or_else(|err| format!("status failed: {err}"));
-    if !tracked_changes_after_gate.trim().is_empty() {
+    if !tracked_changes_after_gate.trim().is_empty()
+        && !is_only_lockfile_tracked_changes(&tracked_changes_after_gate)
+    {
         stop_run!(
             "blocked",
             format_verification_tracked_changes_reason(&tracked_changes_after_gate),
@@ -3035,6 +3086,73 @@ fn collect_changed_files(worktree_path: &Path) -> CoreResult<Vec<String>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn sync_cargo_lock_before_commit(worktree_path: &Path, changed_files: &mut Vec<String>) {
+    let touches_rust = changed_files
+        .iter()
+        .any(|p| p.ends_with("Cargo.toml") || p.ends_with(".rs"));
+    if !touches_rust {
+        return;
+    }
+    let candidate_dirs = [worktree_path.to_path_buf(), worktree_path.join("v2")];
+    let mut ran_any = false;
+    for dir in candidate_dirs {
+        if !dir.join("Cargo.toml").is_file() || !dir.join("Cargo.lock").is_file() {
+            continue;
+        }
+        let mut offline_cmd = Command::new("cargo");
+        offline_cmd
+            .current_dir(&dir)
+            .args(["generate-lockfile", "--offline"]);
+        prepare_verification_command_env(&mut offline_cmd);
+        let synced = match offline_cmd.output() {
+            Ok(out) if out.status.success() => true,
+            _ => {
+                let mut online_cmd = Command::new("cargo");
+                online_cmd.current_dir(&dir).arg("generate-lockfile");
+                prepare_verification_command_env(&mut online_cmd);
+                online_cmd.output().is_ok_and(|out| out.status.success())
+            }
+        };
+        if synced {
+            ran_any = true;
+        }
+    }
+    if ran_any {
+        if let Ok(refreshed) = collect_changed_files(worktree_path) {
+            if !refreshed.is_empty() {
+                *changed_files = refreshed;
+            }
+        }
+    }
+}
+
+fn is_only_lockfile_tracked_changes(porcelain: &str) -> bool {
+    let trimmed = porcelain.trim_matches(|c| c == '\r' || c == '\n');
+    if trimmed.trim().is_empty() || trimmed.trim_start().starts_with("status failed:") {
+        return false;
+    }
+    let mut count = 0usize;
+    for line in trimmed.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() < 4 {
+            return false;
+        }
+        let path = line[3..].trim().trim_matches('"').replace('\\', "/");
+        let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
+        if !matches!(
+            file_name,
+            "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+        ) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
 }
 
 fn format_verification_tracked_changes_reason(porcelain: &str) -> String {
@@ -7044,6 +7162,25 @@ mod tests {
         pkt_ctx.task_title = "쿠팡 패킷 쿠키 이관 수정".to_string();
         let (pkt_sys, _) = build_worker_prompts(&pkt_ctx, "");
         assert!(pkt_sys.contains("Packet/HTTP-impersonation discipline:"));
+
+        let mut crawl_ctx = normal_ctx.clone();
+        crawl_ctx.task_title = "네이버 크롤링 봇 차단 우회 점검".to_string();
+        let (crawl_sys, _) = build_worker_prompts(&crawl_ctx, "");
+        assert!(crawl_sys.contains("Packet/HTTP-impersonation discipline:"));
+
+        let mut guide_pkt_ctx = normal_ctx.clone();
+        guide_pkt_ctx.project_guide =
+            Some("이 저장소는 PACKET_GUIDE.md와 wreq를 따른다.".to_string());
+        let (guide_pkt_sys, _) = build_worker_prompts(&guide_pkt_ctx, "");
+        assert!(guide_pkt_sys.contains("Packet/HTTP-impersonation discipline:"));
+
+        let (minor_sys, _) = build_worker_prompts_with_design(
+            &normal_ctx,
+            "",
+            crate::routing::DesignTier::MinorUiTweak,
+        );
+        assert!(minor_sys.contains("UI tweak safety net:"));
+        assert!(!minor_sys.contains("Avoid vertical card sprawl"));
     }
 
     #[test]
@@ -7216,5 +7353,21 @@ mod tests {
             .starts_with("worker verification gate failed:"));
         assert_eq!(rep_fail.verification_checks.len(), 1);
         assert!(!rep_fail.verification_checks[0].passed);
+    }
+
+    #[test]
+    fn lockfile_only_tracked_changes_guard_distinguishes_lockfiles_from_source_edits() {
+        assert!(is_only_lockfile_tracked_changes(" M Cargo.lock\n"));
+        assert!(is_only_lockfile_tracked_changes(
+            " M v2/Cargo.lock\n M web/package-lock.json\n"
+        ));
+        assert!(!is_only_lockfile_tracked_changes(" M src/lib.rs\n"));
+        assert!(!is_only_lockfile_tracked_changes(
+            " M Cargo.lock\n M src/lib.rs\n"
+        ));
+        assert!(!is_only_lockfile_tracked_changes(""));
+        assert!(!is_only_lockfile_tracked_changes(
+            "status failed: git exited 128\n"
+        ));
     }
 }

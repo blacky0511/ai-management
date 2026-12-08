@@ -1666,7 +1666,7 @@ pub fn parse_council_judgment(response: &ModelResponse) -> Result<LiveCouncilJud
         .ok_or_else(|| "council JSON missing decision".to_string())?;
     let decision = CouncilDecision::parse(&decision_raw)?;
 
-    let scope = extract_scope(object.get("selected_scope").or_else(|| object.get("scope")))?;
+    let mut scope = extract_scope(object.get("selected_scope").or_else(|| object.get("scope")))?;
     let assumptions = match object.get("assumptions") {
         Some(value) => extract_string_array(Some(value), "assumptions")?,
         None => Vec::new(),
@@ -1676,14 +1676,28 @@ pub fn parse_council_judgment(response: &ModelResponse) -> Result<LiveCouncilJud
         None => Vec::new(),
     };
     let risks = extract_risks(object.get("selected_risks").or_else(|| object.get("risks")))?;
-    let acceptance = extract_acceptance(
+    let mut acceptance = extract_acceptance(
         object
             .get("selected_acceptance")
             .or_else(|| object.get("acceptance"))
             .or_else(|| object.get("acceptance_checks")),
     )?;
-    if scope.include.is_empty() || acceptance.is_empty() {
-        return Err("council JSON requires non-empty scope.include and acceptance".to_string());
+    if matches!(decision, CouncilDecision::Proceed | CouncilDecision::Revise) {
+        if scope.include.is_empty() || acceptance.is_empty() {
+            return Err("council JSON requires non-empty scope.include and acceptance".to_string());
+        }
+    } else {
+        if scope.include.is_empty() {
+            scope
+                .include
+                .push("non-proceed decision (no code scope)".to_string());
+        }
+        if acceptance.is_empty() {
+            acceptance.push(CouncilAcceptance {
+                id: "AC-0".to_string(),
+                condition: "resolve blocker or user decision before proceeding".to_string(),
+            });
+        }
     }
 
     let confidence = match object.get("confidence").and_then(Value::as_str) {
@@ -3956,6 +3970,31 @@ mod tests {
             assert!(prompt.contains("do NOT put raw file paths"));
             assert!(prompt.contains("초등학생 5학년도 이해할 쉬운 한국어"));
             assert!(prompt.contains("keep exact file paths/symbols where the Worker needs them"));
+        }
+    }
+
+    #[test]
+    fn parse_council_judgment_allows_empty_scope_and_acceptance_for_block_or_ask_user() {
+        for decision_str in ["block", "ask_user"] {
+            let payload = json!({
+                "decision": decision_str,
+                "scope": { "include": [], "exclude": [] },
+                "risks": [{ "code": "SECRET", "severity": "high", "statement": "contains key" }],
+                "acceptance": [],
+                "confidence": "high",
+                "short_rationale": "needs user check"
+            });
+            let resp = ok_response(
+                LEVI_PROVIDER_ID,
+                LEVI_MODEL_ID,
+                Some("claude-opus-5-5"),
+                "req-block",
+                120,
+                payload,
+            );
+            let parsed = parse_council_judgment(&resp).expect("non-proceed with empty arrays");
+            assert!(!parsed.scope.include.is_empty());
+            assert!(!parsed.acceptance.is_empty());
         }
     }
 }

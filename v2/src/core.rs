@@ -670,6 +670,27 @@ pub struct Ledger {
     conn: Connection,
 }
 
+/// Maximum automated self-repair child runs allowed per task.
+/// Production defaults to 4 (up to 5 total attempts including Attempt 1) so coding workers
+/// can iteratively fix compiler/test failures inside the isolated worktree without stopping;
+/// `cfg!(test)` defaults to 1 to preserve existing 1-shot ledger tests unless overridden.
+pub fn max_worker_self_repair_runs_from_env() -> usize {
+    match std::env::var("V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map(|n| n.min(6))
+            .unwrap_or(if cfg!(test) { 1 } else { 4 }),
+        Err(_) => {
+            if cfg!(test) {
+                1
+            } else {
+                4
+            }
+        }
+    }
+}
+
 impl Ledger {
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref();
@@ -2728,6 +2749,14 @@ impl Ledger {
         &mut self,
         input: WorkerRunInput,
     ) -> CoreResult<(RunRecord, AssignmentSnapshotRecord)> {
+        self.create_worker_run_with_max_repairs(input, max_worker_self_repair_runs_from_env())
+    }
+
+    pub fn create_worker_run_with_max_repairs(
+        &mut self,
+        input: WorkerRunInput,
+        max_repairs: usize,
+    ) -> CoreResult<(RunRecord, AssignmentSnapshotRecord)> {
         if input.execution_mode != "worker_execution" {
             return Err(CoreError::InvalidState(
                 "worker run requires execution_mode = worker_execution".to_string(),
@@ -2767,18 +2796,26 @@ impl Ledger {
             })?;
         let existing_runs = self.list_runs_for_task(&task.id)?;
         if let Some(ref parent_id) = input.parent_run_id {
-            if existing_runs.len() != 1 {
+            if existing_runs.is_empty() || existing_runs.len() > max_repairs {
                 return Err(CoreError::InvalidState(format!(
-                    "task {} allows at most 1 automated self-repair run (currently has {} run(s))",
+                    "task {} allows at most {max_repairs} automated self-repair run(s) (currently has {} run(s))",
                     task.id,
                     existing_runs.len()
                 )));
             }
-            let parent = &existing_runs[0];
-            if parent.id != *parent_id {
+            let Some(parent) = existing_runs.iter().find(|r| r.id == *parent_id) else {
                 return Err(CoreError::InvalidState(format!(
-                    "self-repair parent_run_id {} does not match task {} initial run {}",
-                    parent_id, task.id, parent.id
+                    "self-repair parent_run_id {} does not match any existing run for task {}",
+                    parent_id, task.id
+                )));
+            };
+            if existing_runs
+                .iter()
+                .any(|r| r.parent_run_id.as_deref() == Some(parent_id.as_str()))
+            {
+                return Err(CoreError::InvalidState(format!(
+                    "self-repair parent run {} already has a repair child run",
+                    parent_id
                 )));
             }
             if !matches!(parent.state.as_str(), "failed" | "cancelled_superseded") {

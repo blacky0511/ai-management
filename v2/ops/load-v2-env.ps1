@@ -78,21 +78,21 @@ if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMM
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
   $env:V2_OMP_ROUTING = "openai-codex,inferhub"
 }
-# Generous safety timeouts so deep work is never cut short mid-flight while still catching hung processes.
+# Generous worker timeout while keeping optional council/briefing waits short.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
   $env:V2_WORKER_TIMEOUT_SECONDS = "3600"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_COUNCIL_TIMEOUT_SECONDS)) {
-  $env:V2_COUNCIL_TIMEOUT_SECONDS = "1800"
+  $env:V2_COUNCIL_TIMEOUT_SECONDS = "300"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CHAT_TIMEOUT_SECONDS)) {
-  $env:V2_ELVIN_CHAT_TIMEOUT_SECONDS = "1800"
+  $env:V2_ELVIN_CHAT_TIMEOUT_SECONDS = "600"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS)) {
-  $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "1800"
+  $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "600"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS)) {
-  $env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS = "1200"
+  $env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS = "300"
 }
 # Switch to another provider only when remaining quota is actually 0% (not while 1-5% remains).
 if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
@@ -102,12 +102,34 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
-# Single-orchestrator (Elvin Neon) fast-track + 1-shot read-only work-order briefing.
+# Direct autonomous mode + Non-blocking Parallel MoA Advisory + up to 4x Self-Repair loop.
+# Keeps ONLY isolated worktree + CEO merge approval while eliminating pre-coding blocks.
+if ([string]::IsNullOrWhiteSpace($env:V2_DIRECT_AUTOPILOT)) {
+  $env:V2_DIRECT_AUTOPILOT = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_MOA_ADVISORY)) {
+  $env:V2_MOA_ADVISORY = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_MOA_TIMEOUT_SECONDS)) {
+  $env:V2_MOA_TIMEOUT_SECONDS = "300"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR)) {
+  $env:V2_WORKER_SELF_REPAIR = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS)) {
+  $env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS = "4"
+}
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_FAST_TRACK)) {
   $env:V2_ELVIN_FAST_TRACK = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_SOLO_BRIEFING)) {
-  $env:V2_ELVIN_SOLO_BRIEFING = "on"
+  $env:V2_ELVIN_SOLO_BRIEFING = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
+  $env:V2_INDEPENDENT_REVIEW = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
+  $env:V2_AUTO_MERGE = "off"
 }
 # Honor the CEO's UI-selected employee models strictly (disable silent model overrides).
 if ([string]::IsNullOrWhiteSpace($env:V2_SPECIALIST_ROUTING)) {

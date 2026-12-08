@@ -166,6 +166,12 @@ pub trait AutopilotSteps {
     fn solo_briefing(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
+    /// Non-blocking parallel MoA advisory (Levi/Claude || Hange/Codex -> Elvin/Neon 4-section
+    /// structured engineering brief) for debugging, feature additions/edits, and architecture tasks.
+    /// Failures or timeouts never block the worker from starting.
+    fn moa_advisory(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     /// Pre-council read-only codebase scout for 500+ char / high-risk tasks: Elvin inspects the
     /// real repository before the 3-way Council so all three Council members see verified file
     /// paths, functions, and root causes (and Elvin can push back or ask 1 clarification before
@@ -397,7 +403,14 @@ impl AutopilotSteps for LiveSteps {
         )
         .map_err(CoreError::InvalidState)?;
 
-        let system_prompt = "\
+        let plan_packet_clause =
+            elvin_plan_packet_clause(crate::worker::is_packet_fidelity_context(
+                &project.id,
+                &task.title,
+                &task.description,
+                guide.as_ref().map(|g| g.guide_text.as_str()),
+            ));
+        let system_prompt = format!("\
 당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.\n\
 \n\
 ## 반드시 지켜야 할 작성 규칙 (초등학생 5학년 눈높이 + 비유 필수)\n\
@@ -412,10 +425,10 @@ impl AutopilotSteps for LiveSteps {
    - 맨 마지막에 `### 지금 바로 하실 일` 섹션으로 대표님이 다음에 할 행동 1~3가지를 깔끔하게 적어 주세요.\n\
    - **`### 오늘의 1분 원리` 자동 포함 (3~4줄)**: 기술 보고·설계·점검·분석 답변에서는 `### 지금 바로 하실 일` 바로 아래(선택지 태그 직전)에 대표님의 개발 감각이 매일 쌓이도록 딱 3~4줄로 **① 중간 흐름 1줄 (`A → B → C`) + ② 오늘 다룬 핵심 개발 개념 1개 (`개념명 (일상 비유)`)**를 자연스럽게 덧붙이세요. (단순 인사·짧은 확인에서는 생략)\n\
    - **외부 사이트 브라우저 조회·로그인 안전 규칙 (에고라이트 우선 & 최대 2회 한도)**: 외부 웹사이트 조회·로그인 요청은 `ego-browser (에고라이트)`를 우선 사용하고, 로그인 폼에 입력하기 전 실제 입력칸(`input[name]` 등)을 먼저 확인하세요. 1차 시도가 실패하면 무작정 반복 제출하지 말고 먼저 서버 응답·알림창(`alert`)·입력칸 값을 확인하세요: ① `비밀번호 불일치·오류횟수 초과·캡차·본인인증`이 확인되면 즉시 멈춰 보고하고, ② 단순 입력칸 오작동이나 일시적 로딩 오류일 때만 방식을 고쳐 **1회만 추가 재시도(총 최대 2회)**한 뒤, 그래도 안 되면 계정 잠금(보통 5회) 전에 멈춰 실패 화면과 메시지를 그대로 보고하세요.\n\
-   - **패킷·HTTP 위장·크롤링 요청 시 `PACKET_GUIDE.md` 최우선 준수**: 대표님이 패킷 따기·패킷 자동화·HTTP/TLS/HTTP2 지문 위장·쿠키 이관·브라우저→패킷 바통터치를 요청하면 어느 프로젝트에서든 반드시 `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md`와 `packet-guide` 스킬을 직접 읽고 **모드 판정(순수 패킷/하이브리드/실브라우저+OS입력) → 정품 캡처(`packet-console`, 프록시 TLS 측정 금지) → 10층 정합성 체크리스트 → 신규는 Rust `naver-kit/packet-core` (`wreq`) 우선** 기준으로 설계·보고하세요.\n\
+{plan_packet_clause}\
    - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하고, 추가 작업이 불필요하면 '그대로 유지하기'처럼 상황에 맞게 쓰세요):\n\
-     `[[V2_NEXT_CHOICES:[{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"},{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}]]]`\n\
-7. **절대 금지**: JSON 심사표(`{\"decision\":...}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문과 맨 끝 `[[V2_NEXT_CHOICES:...]]` 한 줄만 출력하세요.";
+     `[[V2_NEXT_CHOICES:[{{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"}},{{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}}]]]`\n\
+7. **절대 금지**: JSON 심사표(`{{\"decision\":...}}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문과 맨 끝 `[[V2_NEXT_CHOICES:...]]` 한 줄만 출력하세요.");
 
         let clean_desc = task
             .description
@@ -486,6 +499,10 @@ impl AutopilotSteps for LiveSteps {
 
     fn solo_briefing(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
         run_elvin_codebase_briefing(ledger, task_id, "solo_briefing")
+    }
+
+    fn moa_advisory(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
+        run_moa_advisory_briefing(ledger, task_id)
     }
 
     fn council_scout(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
@@ -847,6 +864,22 @@ pub fn parse_elvin_briefing_or_ask(raw: &str, allow_ask_ceo: bool) -> ElvinBrief
     ElvinBriefingOutcome::WorkOrder(trimmed.to_string())
 }
 
+fn elvin_plan_packet_clause(include: bool) -> &'static str {
+    if include {
+        "   - **패킷·HTTP 위장·크롤링 요청 시 `PACKET_GUIDE.md` 최우선 준수**: 대표님이 패킷 따기·패킷 자동화·HTTP/TLS/HTTP2 지문 위장·쿠키 이관·브라우저→패킷 바통터치를 요청하면 어느 프로젝트에서든 반드시 `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md`와 `packet-guide` 스킬을 직접 읽고 **모드 판정(순수 패킷/하이브리드/실브라우저+OS입력) → 정품 캡처(`packet-console`, 프록시 TLS 측정 금지) → 10층 정합성 체크리스트 → 신규는 Rust `naver-kit/packet-core` (`wreq`) 우선** 기준으로 설계·보고하세요.\n"
+    } else {
+        ""
+    }
+}
+
+fn elvin_briefing_packet_clause(include: bool) -> &'static str {
+    if include {
+        "   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n"
+    } else {
+        ""
+    }
+}
+
 fn run_elvin_codebase_briefing(
     ledger: &mut Ledger,
     task_id: &str,
@@ -904,6 +937,14 @@ Before writing an execution prompt, judge objectively after reading the actual r
   `[[V2_NEXT_CHOICES:[{\"label\":\"1번 추천안으로 진행\",\"prompt\":\"1번 추천안대로 진행해 줘.\"},{\"label\":\"원래 지시대로 진행\",\"prompt\":\"위험 감수하고 원래 지시한 방식대로 진행해 줘.\"}]]]`\n"
     };
 
+    let briefing_packet_clause =
+        elvin_briefing_packet_clause(crate::worker::is_packet_fidelity_context(
+            &project.id,
+            &task.title,
+            &task.description,
+            guide.as_ref().map(|g| g.guide_text.as_str()),
+        ));
+
     let system_prompt = format!(
         "\
 You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to inspect the real repository read-only, catch flawed or ambiguous instructions before any code is mutated, and otherwise produce a high-precision, ready-to-execute engineering prompt for the coding Worker AI (and Council).\n\
@@ -918,7 +959,7 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
    - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
    - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
    - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
-   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n\
+{briefing_packet_clause}\
 4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR a Worker execution prompt that ALWAYS opens with a 5th-grade-level plain-Korean CEO summary block (ZERO raw file paths, ZERO English function/symbol/env-var names, everyday analogy required) followed by the detailed technical Worker AI prompt:\n\
    ```\n\
    [[V2_CEO_SUMMARY_START]]\n\
@@ -1019,6 +1060,240 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
     }
     let clipped: String = safe.chars().take(5_800).collect();
     Ok(Some(clipped))
+}
+
+/// Non-blocking parallel MoA advisory:
+/// 1) Queries Levi (Claude) and Hange (Codex) concurrently in read-only mode (no strict JSON gate).
+/// 2) Passes any arriving advisor notes to Elvin (Neon) to synthesize a single conflict-free
+///    4-section technical work order (preserving file paths, functions, pitfalls, and test criteria)
+///    with a 3-line plain-Korean CEO summary at the top.
+/// 3) Never blocks the task: partial or total advisor/aggregator failures gracefully degrade.
+fn run_moa_advisory_briefing(ledger: &Ledger, task_id: &str) -> CoreResult<Option<String>> {
+    let task = ledger
+        .get_task(task_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
+    let project = ledger
+        .get_project(&task.project_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
+    let goal = ledger.get_active_goal(&project.id).ok();
+    let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
+    let repo_root = Path::new(&project.repository_root);
+    let worker_settings = ledger
+        .get_project_worker_settings(&project.id)
+        .ok()
+        .flatten();
+    let auto_worker_settings = if worker_settings.is_none() {
+        detect_global_project_worker_settings(repo_root)
+    } else {
+        None
+    };
+    let assignment = ledger
+        .get_active_assignment(&project.id, Some(task_id))
+        .ok()
+        .flatten();
+    let assigned_employee = assignment
+        .as_ref()
+        .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
+
+    let elvin_emp = ledger.get_employee("elvin").ok().flatten();
+    let levi_emp = ledger.get_employee("levi").ok().flatten();
+    let hange_emp = ledger.get_employee("hange").ok().flatten();
+    let timeout_seconds = moa_timeout_seconds_from_env();
+
+    let mut base_parts = vec![
+        format!("프로젝트: {} (id: {})", project.name, project.id),
+        format!("프로젝트 폴더: {}", project.repository_root),
+    ];
+    if let Some(emp) = assigned_employee {
+        base_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
+    }
+    if let Some(ws) = worker_settings {
+        if !ws.allowed_paths.is_empty() {
+            base_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
+        }
+        if !ws.verification_commands.is_empty() {
+            let cmds: Vec<String> = ws
+                .verification_commands
+                .iter()
+                .map(|c| c.join(" "))
+                .collect();
+            base_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
+        }
+    } else if let Some(auto_ws) = auto_worker_settings {
+        let cmds: Vec<String> = auto_ws
+            .verification_commands
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        base_parts.push(format!(
+            "자동 검증 명령(전역 자동 감지 {}): {}",
+            auto_ws.stack,
+            cmds.join(" ; ")
+        ));
+    }
+    if let Some(g) = goal {
+        if !g.objective.trim().is_empty() {
+            base_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
+        }
+    }
+    if let Some(ref gd) = guide {
+        let clipped: String = gd.guide_text.chars().take(1_200).collect();
+        if !clipped.trim().is_empty() {
+            base_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
+        }
+    }
+    base_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
+    base_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
+    let shared_context = base_parts.join("\n\n");
+
+    let advisor_system_prompt = "\
+You are a senior technical advisor in a non-blocking Mixture-of-Agents (MoA) review before a coding worker starts.\n\
+Inspect the real repository read-only (Read/Grep/Glob) if available; never open `.env`, `*.pem`, `*.key`, tokens, or secrets, and never edit files.\n\
+Return concise, high-signal engineering advice in plain Markdown (NO JSON wrappers, NO greetings) covering exactly 4 points:\n\
+1. **Recommended Direction**: Best concrete engineering approach (and push back if there is a cleaner/safer design).\n\
+2. **Exact Target Files & Symbols**: Verified file paths, functions, and integration points.\n\
+3. **Critical Pitfalls & Out-of-Scope Guardrails**: Bugs, edge cases, regressions, or unrelated code NOT to touch.\n\
+4. **Verification & Edge-Case Tests**: Concrete tests/checks that prove the fix works without weakening existing tests."
+        .to_string();
+
+    let run_advisor = |actor: &'static str, emp: Option<&EmployeeRecord>| -> Option<String> {
+        let emp = emp?;
+        let adapter = resolve_provider_with_effort(
+            &emp.default_provider,
+            &emp.default_model_id,
+            Some(&emp.default_reasoning_effort),
+        )
+        .ok()?;
+        let req = ModelRequest {
+            provider_id: emp.default_provider.clone(),
+            model_id: emp.default_model_id.clone(),
+            system_prompt: advisor_system_prompt.clone(),
+            user_prompt: shared_context.clone(),
+            frozen_packet_hash: hash_text(&format!("moa-{actor}|{}|{}", task.id, task.title)),
+            timeout_seconds,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "actor": actor,
+                "channel": "moa_advisor",
+                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+                "reasoning_effort": emp.default_reasoning_effort,
+            }),
+        };
+        let resp = adapter.complete(&req);
+        if resp.status != ModelResponseStatus::Succeeded {
+            return None;
+        }
+        let cleaned = strip_leaked_tool_markup(&resp.text);
+        let safe = redact_secrets_preserving_newlines(cleaned.trim());
+        if safe.is_empty() {
+            return None;
+        }
+        Some(safe.chars().take(2_400).collect())
+    };
+
+    let (levi_advice, hange_advice) = std::thread::scope(|s| {
+        let levi_handle = s.spawn(|| run_advisor("levi", levi_emp.as_ref()));
+        let hange_handle = s.spawn(|| run_advisor("hange", hange_emp.as_ref()));
+        (
+            levi_handle.join().ok().flatten(),
+            hange_handle.join().ok().flatten(),
+        )
+    });
+
+    if is_task_cancelled(task_id) {
+        return Ok(None);
+    }
+
+    let mut advisor_blocks = Vec::new();
+    if let Some(ref levi) = levi_advice {
+        advisor_blocks.push(format!("[리바이 (Claude) 기술 자문]\n{levi}"));
+    }
+    if let Some(ref hange) = hange_advice {
+        advisor_blocks.push(format!("[한지 (Codex) 기술 자문]\n{hange}"));
+    }
+
+    // Step 2: Elvin (Neon) synthesizes advisor insights into ONE conflict-free 4-section work order.
+    if let Some(elvin) = elvin_emp {
+        if let Ok(adapter) = resolve_provider_with_effort(
+            &elvin.default_provider,
+            &elvin.default_model_id,
+            Some(&elvin.default_reasoning_effort),
+        ) {
+            let briefing_packet_clause =
+                elvin_briefing_packet_clause(crate::worker::is_packet_fidelity_context(
+                    &project.id,
+                    &task.title,
+                    &task.description,
+                    guide.as_ref().map(|g| g.guide_text.as_str()),
+                ));
+            let agg_system_prompt = format!(
+                "\
+You are 'Elvin' (Neon), the MoA Aggregator & Orchestrator of Survey Corps V2.\n\
+Synthesize the CEO request and any arriving advisor notes (Claude / Codex) into ONE decisive, conflict-free technical work order for the coding Worker AI.\n\
+## Strict Rules\n\
+1. **NEVER output `[[V2_ASK_CEO]]` or pause execution**: This is a non-blocking autonomous pipeline. Resolve disagreements decisively into ONE single direction.\n\
+2. **Remove noise & conflicting tangents, KEEP detailed engineering facts**: Do NOT over-compress into a vague 5-line summary. Strip redundant chatter and unrequested refactoring ideas, while preserving exact file paths, function/symbol names, concrete pitfalls, and test criteria.\n\
+3. **Inspect read-only only if needed**: Never open `.env`, `*.pem`, `*.key`, or secrets, and never edit files.\n\
+{briefing_packet_clause}\
+4. **Required Output Structure**:\n\
+   First, a 3-line 5th-grade-level plain-Korean CEO summary (ZERO raw file paths or English identifiers):\n\
+   ```\n\
+   [[V2_CEO_SUMMARY_START]]\n\
+   - **한 줄 비유**: (초등학생 5학년도 이해할 일상 비유 1줄)\n\
+   - **무엇을 바꾸나**: (파일 경로·영어 함수명 없이 대표님 눈에 달라지는 점 1줄)\n\
+   - **참모 의견 종합 방향**: (클로드·코덱스 조언을 어떻게 반영해 안전하게 진행하는지 1줄)\n\
+   [[V2_CEO_SUMMARY_END]]\n\
+   ```\n\
+   Immediately below `[[V2_CEO_SUMMARY_END]]`, write the detailed 4-section technical specification for the Worker AI:\n\
+   - **1. 확정된 구현 방향 (단일 결정)**: Unambiguous engineering direction.\n\
+   - **2. 수정할 정확한 파일·함수 위치**: Exact verified paths, functions, and integration points.\n\
+   - **3. 반드시 피할 함정 & 건드리지 말 것**: Edge cases, regressions, out-of-scope boundaries, and never weakening tests.\n\
+   - **4. 완료 및 테스트 기준**: Observable completion criteria and specific tests to satisfy.\n\
+   Never output JSON wrappers or `<tool_call>` markup."
+            );
+            let agg_user_prompt = if advisor_blocks.is_empty() {
+                shared_context.clone()
+            } else {
+                format!("{shared_context}\n\n{}", advisor_blocks.join("\n\n"))
+            };
+            let req = ModelRequest {
+                provider_id: elvin.default_provider,
+                model_id: elvin.default_model_id,
+                system_prompt: agg_system_prompt,
+                user_prompt: agg_user_prompt,
+                frozen_packet_hash: hash_text(&format!("moa-elvin|{}|{}", task.id, task.title)),
+                timeout_seconds,
+                execution_mode: ExecutionMode::CouncilReview,
+                metadata: json!({
+                    "actor": "elvin",
+                    "channel": "moa_aggregator",
+                    READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+                    ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+                    "reasoning_effort": elvin.default_reasoning_effort,
+                }),
+            };
+            let resp = adapter.complete(&req);
+            if resp.status == ModelResponseStatus::Succeeded {
+                let cleaned = strip_leaked_tool_markup(&resp.text);
+                let safe = redact_secrets_preserving_newlines(cleaned.trim());
+                if !safe.is_empty() {
+                    return Ok(Some(safe.chars().take(5_800).collect()));
+                }
+            }
+        }
+    }
+
+    // Graceful degradation: if Elvin aggregator fails/times out, still hand over any advisor notes.
+    if !advisor_blocks.is_empty() {
+        let merged = format!(
+            "## [MoA 기술 자문 종합 (엘빈 종합 생략 · 참모 의견 직접 전달)]\n\n{}",
+            advisor_blocks.join("\n\n")
+        );
+        return Ok(Some(merged.chars().take(5_800).collect()));
+    }
+
+    Ok(None)
 }
 
 fn resolve_base_worker_briefing_for_repair(ledger: &Ledger, task_id: &str) -> CoreResult<String> {
@@ -1135,10 +1410,10 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
                 })
                 .unwrap_or_default();
             let instruction = format!(
-                "## [1-Shot Automated Self-Repair — Attempt 2 of 2]\n\
-                 Your first attempt (Run `{}`) failed the project's automated verification gate.\n\
+                "## [Automated Self-Repair — Fix Verification Failure]\n\
+                 Your previous attempt (Run `{}`) failed the project's automated verification gate.\n\
                  - **Failed check**: `{cmd_label}`\n\
-                 - **Files touched in Attempt 1**: {files_line}\n\
+                 - **Files touched in previous attempt**: {files_line}\n\
                  ### Compiler / Test Error Output\n\
                  ```text\n\
                  {}\n\
@@ -1150,7 +1425,7 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
             );
             return Some(WorkerRepairFeedback {
                 trigger: "verification_failed".to_string(),
-                summary: format!("자동 채점 실패 1회 자가 수정: {cmd_label}"),
+                summary: format!("자동 채점 실패 자가 수정: {cmd_label}"),
                 repair_instruction: instruction,
             });
         }
@@ -1249,6 +1524,184 @@ fn stop_for_pre_coding_ask_ceo(
     stop(ledger, task_id, project_id, "ask_user", question_ko)
 }
 
+/// Enables non-blocking parallel MoA advisory (Claude || Codex -> Neon structured work order)
+/// for debugging, feature edits/additions, and architecture work while skipping simple/video/research tasks.
+pub fn moa_advisory_enabled_from_env() -> bool {
+    match std::env::var("V2_MOA_ADVISORY") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => !cfg!(test),
+    }
+}
+
+/// Timeout in seconds per MoA advisor / aggregator call (default 300s = 5 minutes).
+pub fn moa_timeout_seconds_from_env() -> u64 {
+    std::env::var("V2_MOA_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 30)
+        .unwrap_or(300)
+}
+
+/// Strips auto-attached `[이전 대화 맥락 ...]` suffix so classifiers evaluate only the CEO's
+/// latest instruction instead of getting fooled by long carried-over history.
+fn extract_latest_request_text(description: &str) -> &str {
+    const CONTEXT_MARKERS: &[&str] = &[
+        "\n[이전 대화 맥락",
+        "[이전 대화 맥락",
+        "\n[실시간 프로젝트 파일 점검 결과",
+    ];
+    let mut end = description.len();
+    for marker in CONTEXT_MARKERS {
+        if let Some(pos) = description.find(marker) {
+            end = end.min(pos);
+        }
+    }
+    description[..end].trim()
+}
+
+/// Returns `true` when a coding task benefits from non-blocking parallel MoA advisory
+/// (debugging, feature modifications, feature additions, architecture/design), and `false` for
+/// trivial 1-line tweaks, video analysis, or research tasks so they start immediately.
+pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
+    let latest = extract_latest_request_text(description);
+    let combined = format!("{title}\n{latest}").to_ascii_lowercase();
+
+    const STRONG_DEV_KEYWORDS: &[&str] = &[
+        "디버깅",
+        "디버그",
+        "버그",
+        "오류",
+        "에러",
+        "실패",
+        "크래시",
+        "장애",
+        "원인",
+        "기능 추가",
+        "기능 수정",
+        "기능 구현",
+        "신규 기능",
+        "기능",
+        "구현",
+        "연동",
+        "연결",
+        "아키텍처",
+        "아키텍쳐",
+        "설계",
+        "구조 변경",
+        "구조 개편",
+        "리팩터",
+        "리팩토",
+        "마이그레이션",
+        "스키마",
+        "보안",
+        "인증",
+        "결제",
+        "정산",
+        "패킷",
+        "워커",
+        "스케줄러",
+        "파이프라인",
+        "최적화",
+        "성능",
+        "검증",
+        "테스트",
+        "api",
+        "rust",
+        "러스트",
+        "bug",
+        "fix",
+        "debug",
+        "error",
+        "feature",
+        "implement",
+        "refactor",
+        "architecture",
+        "migration",
+        "integration",
+    ];
+    let has_strong_dev = STRONG_DEV_KEYWORDS.iter().any(|kw| combined.contains(kw));
+
+    // 1. Exclude video analysis and research tasks unless explicitly combined with code dev work.
+    const VIDEO_OR_RESEARCH_KEYWORDS: &[&str] = &[
+        "영상 분석",
+        "동영상 분석",
+        "유튜브 분석",
+        "틱톡 분석",
+        "릴스 분석",
+        "쇼츠 분석",
+        "영상 요약",
+        "video-deep-analyzer",
+        "리서치",
+        "리서칭",
+        "시장 조사",
+        "시장조사",
+        "트렌드 조사",
+        "커뮤니티 조사",
+        "경쟁사 분석",
+        "자료 조사",
+        "last30days",
+        "research",
+    ];
+    if VIDEO_OR_RESEARCH_KEYWORDS
+        .iter()
+        .any(|kw| combined.contains(kw))
+        && !has_strong_dev
+    {
+        return false;
+    }
+
+    // 2. Exclude trivial tweaks (typos, copy/label/color/spacing/comment changes) without dev scope.
+    const TRIVIAL_KEYWORDS: &[&str] = &[
+        "오타",
+        "문구",
+        "글자",
+        "텍스트만",
+        "라벨",
+        "색상",
+        "컬러",
+        "여백",
+        "간격",
+        "주석",
+        "번역",
+        "이름만",
+        "제목만",
+        "단순",
+        "간단히",
+        "typo",
+        "copy tweak",
+        "label",
+    ];
+    if TRIVIAL_KEYWORDS.iter().any(|kw| combined.contains(kw))
+        && !has_strong_dev
+        && latest.chars().count() < 160
+    {
+        return false;
+    }
+
+    if has_strong_dev {
+        return true;
+    }
+
+    // General non-trivial coding edits default to MoA; very short ambiguous tweaks go straight.
+    latest.chars().count() >= 45
+}
+
+/// Enables direct autonomous execution (worktree isolation + CEO merge approval only):
+/// skips pre-coding multi-model council, scout, and Elvin briefing so coding tasks start
+/// immediately in an isolated worktree. `plan_only` consultation requests still go to Elvin.
+pub fn direct_autopilot_enabled_from_env() -> bool {
+    match std::env::var("V2_DIRECT_AUTOPILOT") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => !cfg!(test),
+    }
+}
+
 /// Enables single-orchestrator (Elvin Neon) fast-track for simple/standard tasks while
 /// preserving multi-model council consultation for high-risk or complex tasks.
 pub fn elvin_fast_track_enabled_from_env() -> bool {
@@ -1324,17 +1777,21 @@ pub fn run_job(
     slots: &dyn EmployeeSlots,
     on_stage: &dyn Fn(&str, Option<&str>),
 ) -> CoreResult<&'static str> {
-    run_job_with_elvin_flags(
+    run_job_with_config(
         ledger,
         job,
         steps,
         slots,
         on_stage,
+        direct_autopilot_enabled_from_env(),
+        moa_advisory_enabled_from_env(),
         elvin_fast_track_enabled_from_env(),
         elvin_solo_briefing_enabled_from_env(),
+        crate::core::max_worker_self_repair_runs_from_env(),
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_job_with_elvin_flags(
     ledger: &mut Ledger,
     job: &AutopilotJob,
@@ -1343,6 +1800,59 @@ fn run_job_with_elvin_flags(
     on_stage: &dyn Fn(&str, Option<&str>),
     fast_track_enabled: bool,
     solo_briefing_enabled: bool,
+) -> CoreResult<&'static str> {
+    run_job_with_config(
+        ledger,
+        job,
+        steps,
+        slots,
+        on_stage,
+        false,
+        false,
+        fast_track_enabled,
+        solo_briefing_enabled,
+        1,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn run_job_with_mode(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    on_stage: &dyn Fn(&str, Option<&str>),
+    direct_autopilot: bool,
+    fast_track_enabled: bool,
+    solo_briefing_enabled: bool,
+) -> CoreResult<&'static str> {
+    run_job_with_config(
+        ledger,
+        job,
+        steps,
+        slots,
+        on_stage,
+        direct_autopilot,
+        false,
+        fast_track_enabled,
+        solo_briefing_enabled,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job_with_config(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    on_stage: &dyn Fn(&str, Option<&str>),
+    direct_autopilot: bool,
+    moa_advisory_enabled: bool,
+    fast_track_enabled: bool,
+    solo_briefing_enabled: bool,
+    max_repair_attempts: usize,
 ) -> CoreResult<&'static str> {
     let task = ledger
         .get_task(&job.task_id)?
@@ -1374,14 +1884,53 @@ fn run_job_with_elvin_flags(
     //   (`solo_briefing`) before dispatching to the assigned employee, skipping 3-way council.
     // - High-risk / long tasks: full 3-way council with Levi and Hange.
     if task.state != "ready" {
+        let direct_bypass = direct_autopilot && !job.plan_only;
         let auto_fast_track = !job.solo
+            && !direct_bypass
             && !job.plan_only
             && fast_track_enabled
             && should_fast_track_elvin_solo(&task.title, &task.description);
-        if job.solo {
-            let session = match ledger.record_elvin_solo_approval(task_id) {
+        if job.solo || direct_bypass {
+            let run_moa = direct_bypass
+                && !job.solo
+                && moa_advisory_enabled
+                && should_run_moa_advisory(&task.title, &task.description);
+            let moa_briefing = if run_moa {
+                on_stage("council", Some("elvin"));
+                record(
+                    ledger,
+                    task_id,
+                    project_id,
+                    None,
+                    EVENT_COUNCIL_STARTED,
+                    json!({ "plan_only": false, "mode": "moa_advisory" }),
+                )?;
+                // Non-blocking: any error or timeout gracefully falls back to direct dispatch.
+                let opt = steps.moa_advisory(ledger, task_id).ok().flatten();
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                opt.filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let has_briefing = moa_briefing.is_some();
+            let session = match moa_briefing.as_deref() {
+                Some(brief) => {
+                    ledger.record_elvin_solo_approval_with_briefing(task_id, Some(brief))
+                }
+                None => ledger.record_elvin_solo_approval(task_id),
+            };
+            let session = match session {
                 Ok(session) => session,
                 Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+            };
+            let mode_label = if run_moa {
+                "moa_advisory"
+            } else if direct_bypass {
+                "direct_autopilot"
+            } else {
+                "elvin_solo"
             };
             record(
                 ledger,
@@ -1392,9 +1941,11 @@ fn run_job_with_elvin_flags(
                 json!({
                     "session_id": session.id,
                     "decision": "proceed",
-                    "mode": "elvin_solo",
-                    "fast_track": false,
-                    "briefing": false,
+                    "mode": mode_label,
+                    "fast_track": direct_bypass,
+                    "direct_autopilot": direct_bypass,
+                    "moa_advisory": run_moa,
+                    "briefing": has_briefing,
                     "proceed": true
                 }),
             )?;
@@ -1737,10 +2288,16 @@ fn run_job_with_elvin_flags(
                 }
             }
 
-            // 3.5. 1-Shot Automated Worker Self-Repair (strictly capped at 1 retry — zero loop risk).
-            let mut self_repaired = false;
-            if worker_self_repair_enabled_from_env() && !is_task_cancelled(task_id) {
-                if let Some(feedback) = work.repair_feedback.take() {
+            // 3.5. Automated Worker Self-Repair Loop (capped at `max_repair_attempts`, default 4 in prod).
+            let mut self_repair_attempts = 0usize;
+            if worker_self_repair_enabled_from_env() && max_repair_attempts > 0 {
+                for repair_attempt in 1..=max_repair_attempts {
+                    if is_task_cancelled(task_id) {
+                        return Ok(EVENT_STOPPED);
+                    }
+                    let Some(feedback) = work.repair_feedback.take() else {
+                        break;
+                    };
                     let can_supersede = if feedback.trigger == "independent_review_failed" {
                         match ledger.get_run(&work.run_id)? {
                             Some(_) => ledger
@@ -1751,56 +2308,65 @@ fn run_job_with_elvin_flags(
                     } else {
                         true
                     };
-                    if can_supersede {
-                        let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
-                        record(
-                            ledger,
-                            task_id,
-                            project_id,
-                            prev_run_link.as_deref(),
-                            EVENT_SELF_REPAIR,
-                            json!({
-                                "attempt": 1,
-                                "employee_id": employee.id,
-                                "previous_run_id": work.run_id,
-                                "trigger": feedback.trigger,
-                                "reason": feedback.summary,
-                            }),
-                        )?;
-                        on_stage("waiting", Some(&employee.id));
-                        let repair_slot = SlotGuard::take(slots, &employee.id);
-                        if is_task_cancelled(task_id) {
-                            drop(repair_slot);
-                            return Ok(EVENT_STOPPED);
-                        }
-                        on_stage("work", Some(&employee.id));
-                        let repair_outcome = steps.repair_work(
-                            ledger,
-                            task_id,
-                            &employee,
-                            route_assignment,
-                            &work.run_id,
-                            &feedback.repair_instruction,
-                        );
+                    if !can_supersede {
+                        break;
+                    }
+                    let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+                    record(
+                        ledger,
+                        task_id,
+                        project_id,
+                        prev_run_link.as_deref(),
+                        EVENT_SELF_REPAIR,
+                        json!({
+                            "attempt": repair_attempt,
+                            "max_attempts": max_repair_attempts,
+                            "employee_id": employee.id,
+                            "previous_run_id": work.run_id,
+                            "trigger": feedback.trigger,
+                            "reason": feedback.summary,
+                        }),
+                    )?;
+                    on_stage("waiting", Some(&employee.id));
+                    let repair_slot = SlotGuard::take(slots, &employee.id);
+                    if is_task_cancelled(task_id) {
                         drop(repair_slot);
-                        if is_task_cancelled(task_id) {
-                            return Ok(EVENT_STOPPED);
-                        }
-                        match repair_outcome {
-                            Ok(Some(mut repaired_work)) => {
-                                // Enforce hard 1-shot cap: Attempt 2 can never trigger Attempt 3.
+                        return Ok(EVENT_STOPPED);
+                    }
+                    on_stage("work", Some(&employee.id));
+                    let numbered_instruction = format!(
+                        "[Self-Repair Attempt {repair_attempt}/{max_repair_attempts}]\n{}",
+                        feedback.repair_instruction
+                    );
+                    let repair_outcome = steps.repair_work(
+                        ledger,
+                        task_id,
+                        &employee,
+                        route_assignment,
+                        &work.run_id,
+                        &numbered_instruction,
+                    );
+                    drop(repair_slot);
+                    if is_task_cancelled(task_id) {
+                        return Ok(EVENT_STOPPED);
+                    }
+                    match repair_outcome {
+                        Ok(Some(mut repaired_work)) => {
+                            self_repair_attempts = repair_attempt;
+                            if repair_attempt >= max_repair_attempts {
+                                // Enforce hard cap: never exceed `max_repair_attempts`.
                                 repaired_work.repair_feedback = None;
-                                work = repaired_work;
-                                self_repaired = true;
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                return stop(ledger, task_id, project_id, "work", err.to_string());
-                            }
+                            work = repaired_work;
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            return stop(ledger, task_id, project_id, "work", err.to_string());
                         }
                     }
                 }
             }
+            let self_repaired = self_repair_attempts > 0;
 
             // 4. Verified work merges by itself; only a problem goes to the CEO (D-034).
             let merge = if work.final_state == "ready_for_human_merge" {
@@ -1839,6 +2405,7 @@ fn run_job_with_elvin_flags(
                     "failure_reason": work.failure_reason,
                     "preserved_commit": work.preserved_commit,
                     "self_repaired": self_repaired,
+                    "self_repair_attempts": self_repair_attempts,
                     "merge": merge
                 }),
             )?;
@@ -5114,5 +5681,436 @@ mod tests {
             base_commit: "0000000".to_string(),
         });
         assert!(third.is_err(), "ledger must reject a 3rd run (2nd repair)");
+    }
+
+    #[test]
+    fn elvin_packet_clauses_inject_only_for_packet_context() {
+        assert!(elvin_plan_packet_clause(false).is_empty());
+        assert!(elvin_plan_packet_clause(true).contains("PACKET_GUIDE.md"));
+        assert!(elvin_briefing_packet_clause(false).is_empty());
+        assert!(elvin_briefing_packet_clause(true).contains("PACKET_GUIDE.md"));
+    }
+
+    #[test]
+    fn direct_autopilot_skips_council_and_briefing_even_for_high_risk_long_tasks() {
+        let (_dir, mut ledger, _task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let risky = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 보안 인증 및 DB 마이그레이션".to_string(),
+                description: "결제·보안·인증·배포 요구사항 ".repeat(60),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("risky task");
+        let steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Err("briefing should not be called".to_string()),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job = AutopilotJob {
+            task_id: risky.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: false,
+        };
+        let last = run_job_with_mode(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+        )
+        .expect("direct autopilot run");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.briefing_calls.borrow(), 0);
+        assert_eq!(*steps.council_calls.borrow(), 0);
+        assert_eq!(steps.inner.worked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn direct_autopilot_still_keeps_plan_only_consult_mode() {
+        let (_dir, mut ledger, task_id) = setup();
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let job = AutopilotJob {
+            task_id: task_id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: true,
+        };
+        let last = run_job_with_mode(
+            &mut ledger,
+            &job,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+        )
+        .expect("plan only under direct autopilot");
+        assert_eq!(last, EVENT_FINISHED);
+        assert!(steps.worked.borrow().is_empty());
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["final_state"], "consult_completed");
+        assert_eq!(detail["plan_only"], true);
+    }
+
+    #[test]
+    fn moa_advisory_classifier_excludes_simple_video_research_and_includes_dev_work() {
+        // Excluded: video analysis, research, trivial copy/typo tweaks (even with long history).
+        assert!(!should_run_moa_advisory(
+            "유튜브 영상 분석 및 훅 정리",
+            "이 틱톡 릴스 영상 분석해서 핵심 포인트만 정리해 줘"
+        ));
+        assert!(!should_run_moa_advisory(
+            "커뮤니티 트렌드 리서칭",
+            "최근 30일 시장 조사 및 경쟁사 분석 리서치 부탁해"
+        ));
+        assert!(!should_run_moa_advisory(
+            "버튼 문구 오타 수정",
+            &format!(
+                "로그인 버튼 텍스트만 시작하기로 바꿔 줘\n[이전 대화 맥락 · 긴 이전 보고]\n{}",
+                "긴 이전 내용 ".repeat(200)
+            )
+        ));
+
+        // Included: debugging, feature edits, feature additions, architecture.
+        assert!(should_run_moa_advisory(
+            "셀프배포 로그인 버그 디버깅",
+            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정"
+        ));
+        assert!(should_run_moa_advisory(
+            "신규 결제 알림 기능 추가",
+            "텔레그램 결제 완료 알림 웹훅 연동 구현"
+        ));
+        assert!(should_run_moa_advisory(
+            "워커 파이프라인 아키텍처 개편",
+            "격리 작업실 구조 설계 변경 및 리팩터링"
+        ));
+    }
+
+    struct MoaMockSteps {
+        inner: FakeSteps,
+        moa_result: Result<Option<String>, String>,
+        moa_calls: RefCell<usize>,
+    }
+
+    impl AutopilotSteps for MoaMockSteps {
+        fn moa_advisory(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+            *self.moa_calls.borrow_mut() += 1;
+            match &self.moa_result {
+                Ok(v) => Ok(v.clone()),
+                Err(msg) => Err(CoreError::InvalidState(msg.clone())),
+            }
+        }
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            self.inner.council(ledger, task_id)
+        }
+        fn work(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            self.inner.work(ledger, task_id, employee, assignment)
+        }
+        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            self.inner.merge(ledger, run_id)
+        }
+    }
+
+    #[test]
+    fn direct_autopilot_with_moa_runs_for_dev_skips_simple_and_never_stops_on_moa_error() {
+        // 1) Dev task with failing/timed-out MoA -> still runs worker without stopping!
+        let (_dir, mut ledger, _default_task) = setup();
+        assign(&mut ledger, "jean", None);
+        let dev_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "패킷 인증 버그 디버깅 및 수정".to_string(),
+                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("dev task");
+        let failing_moa = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Err("timed out after 300s".to_string()),
+            moa_calls: RefCell::new(0),
+        };
+        let last = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: dev_task.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &failing_moa,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .expect("dev task with failing moa");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*failing_moa.moa_calls.borrow(), 1);
+        assert_eq!(failing_moa.inner.worked.borrow().len(), 1);
+
+        // 2) Video analysis / research / simple copy tweak -> skips MoA completely (0 calls).
+        let simple_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 문구 오타 수정".to_string(),
+                description: "확인 버튼 텍스트만 저장하기로 변경".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("simple task");
+        let skip_moa = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("should not be called".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last2 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: simple_task.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &skip_moa,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .expect("simple task skips moa");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(*skip_moa.moa_calls.borrow(), 0);
+        assert_eq!(skip_moa.inner.worked.borrow().len(), 1);
+    }
+
+    struct MultiRepairSteps {
+        succeed_on_repair: Option<usize>,
+        repair_calls: RefCell<usize>,
+    }
+
+    impl AutopilotSteps for MultiRepairSteps {
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            let s = ledger.run_council(task_id, FixtureMode::Agree)?;
+            Ok(CouncilStep {
+                session_id: Some(s.id),
+                decision: "proceed".to_string(),
+                proceed: true,
+                reason: None,
+            })
+        }
+        fn work(
+            &self,
+            _ledger: &mut Ledger,
+            _task_id: &str,
+            _employee: &EmployeeRecord,
+            _assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            Ok(WorkStep {
+                run_id: "run-0".to_string(),
+                final_state: "failed".to_string(),
+                failure_reason: Some("compile error 0".to_string()),
+                preserved_commit: None,
+                repair_feedback: Some(WorkerRepairFeedback {
+                    trigger: "verification_failed".to_string(),
+                    summary: "compile error 0".to_string(),
+                    repair_instruction: "fix error 0".to_string(),
+                }),
+            })
+        }
+        fn repair_work(
+            &self,
+            _ledger: &mut Ledger,
+            _task_id: &str,
+            _employee: &EmployeeRecord,
+            _assignment: Option<&ProjectAssignmentRecord>,
+            _previous_run_id: &str,
+            _repair_instruction: &str,
+        ) -> CoreResult<Option<WorkStep>> {
+            let n = {
+                let mut c = self.repair_calls.borrow_mut();
+                *c += 1;
+                *c
+            };
+            if self.succeed_on_repair == Some(n) {
+                Ok(Some(WorkStep {
+                    run_id: format!("run-{n}"),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some(format!("commit-{n}")),
+                    repair_feedback: None,
+                }))
+            } else {
+                Ok(Some(WorkStep {
+                    run_id: format!("run-{n}"),
+                    final_state: "failed".to_string(),
+                    failure_reason: Some(format!("compile error {n}")),
+                    preserved_commit: None,
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "verification_failed".to_string(),
+                        summary: format!("compile error {n}"),
+                        repair_instruction: format!("fix error {n}"),
+                    }),
+                }))
+            }
+        }
+        fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+            Ok(MergeStep {
+                merge_commit: "merged-multi-repair".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn worker_self_repair_loop_iterates_up_to_four_attempts_and_caps_cleanly() {
+        // 1) Succeeds on repair attempt 3 of 4.
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps_pass = MultiRepairSteps {
+            succeed_on_repair: Some(3),
+            repair_calls: RefCell::new(0),
+        };
+        let last = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps_pass,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            4,
+        )
+        .expect("pass on 3rd repair");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps_pass.repair_calls.borrow(), 3);
+        let fin = last_detail(&ledger, &task_id);
+        assert_eq!(fin["final_state"], "ready_for_human_merge");
+        assert_eq!(fin["self_repaired"], true);
+        assert_eq!(fin["self_repair_attempts"], 3);
+
+        // 2) Fails every attempt -> stops strictly after 4 repairs (never 5).
+        let task2 = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "계속 실패하는 버그 수정".to_string(),
+                description: "테스트 실패 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("task2");
+        let steps_cap = MultiRepairSteps {
+            succeed_on_repair: None,
+            repair_calls: RefCell::new(0),
+        };
+        let last2 = run_job_with_config(
+            &mut ledger,
+            &job(&task2.id, None),
+            &steps_cap,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            4,
+        )
+        .expect("cap at 4 repairs");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(*steps_cap.repair_calls.borrow(), 4);
+        let fin2 = last_detail(&ledger, &task2.id);
+        assert_eq!(fin2["final_state"], "failed");
+        assert_eq!(fin2["self_repair_attempts"], 4);
+
+        // 3) Ledger enforces `max_repairs = 4`: allows initial + 4 repairs, rejects 5th repair.
+        let task3 = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "레저 4회 자가수정 체인 검증".to_string(),
+                description: "검증".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("task3");
+        ledger
+            .record_elvin_solo_approval(&task3.id)
+            .expect("approve");
+        let mut prev_id: Option<String> = None;
+        for idx in 0..=4 {
+            let (run, _) = ledger
+                .create_worker_run_with_max_repairs(
+                    crate::core::WorkerRunInput {
+                        task_id: task3.id.clone(),
+                        employee_id: "jean".to_string(),
+                        parent_run_id: prev_id.clone(),
+                        provider_override: None,
+                        model_override: None,
+                        reasoning_override: None,
+                        execution_mode: "worker_execution".to_string(),
+                        worktree_id: format!("wt-m{idx}"),
+                        worktree_path: ".".to_string(),
+                        branch_name: format!("codex/v2-worker/wt-m{idx}"),
+                        base_commit: "0000000".to_string(),
+                    },
+                    4,
+                )
+                .expect("run within cap");
+            ledger
+                .fail_or_block_run(&run.id, "failed", "still failing")
+                .expect("fail run");
+            prev_id = Some(run.id);
+        }
+        let sixth = ledger.create_worker_run_with_max_repairs(
+            crate::core::WorkerRunInput {
+                task_id: task3.id.clone(),
+                employee_id: "jean".to_string(),
+                parent_run_id: prev_id,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+                execution_mode: "worker_execution".to_string(),
+                worktree_id: "wt-m5".to_string(),
+                worktree_path: ".".to_string(),
+                branch_name: "codex/v2-worker/wt-m5".to_string(),
+                base_commit: "0000000".to_string(),
+            },
+            4,
+        );
+        assert!(
+            sixth.is_err(),
+            "ledger must reject 5th self-repair (6th run)"
+        );
     }
 }
