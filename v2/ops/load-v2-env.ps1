@@ -50,6 +50,16 @@ $geminiWorkerHome = Join-Path $v2WorkerHome "gemini-home"
 if ((Test-Path $geminiWorkerHome) -and [string]::IsNullOrWhiteSpace($env:V2_GEMINI_HOME)) {
   $env:V2_GEMINI_HOME = $geminiWorkerHome
 }
+# Preserve host Rust toolchain homes explicitly so isolated V2_GEMINI_HOME child processes
+# never lose `rustup`/`cargo` or trigger cold BoringSSL/dependency rebuilds.
+$hostRustup = Join-Path $env:USERPROFILE ".rustup"
+if ((Test-Path $hostRustup) -and [string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)) {
+  $env:RUSTUP_HOME = $hostRustup
+}
+$hostCargo = Join-Path $env:USERPROFILE ".cargo"
+if ((Test-Path $hostCargo) -and [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+  $env:CARGO_HOME = $hostCargo
+}
 # Antigravity(agy)를 Gemini 경로로 고정한다. V2는 agy → gemini CLI 순으로 찾는데,
 # PATH 순서에 기대지 않도록 실행 파일을 직접 지정한다(2026-12-04 실측: agy 1.5.24).
 $agyExe = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
@@ -89,7 +99,7 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CHAT_TIMEOUT_SECONDS)) {
   $env:V2_ELVIN_CHAT_TIMEOUT_SECONDS = "600"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS)) {
-  $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "600"
+  $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "1200"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS)) {
   $env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS = "300"

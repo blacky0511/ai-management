@@ -1049,6 +1049,39 @@ impl AutopilotSteps for LiveSteps {
             format!("프로젝트: {} (id: {})", project.name, project.id),
             format!("프로젝트 폴더: {}", project.repository_root),
         ];
+        let worker_settings = ledger
+            .get_project_worker_settings(&project.id)
+            .ok()
+            .flatten();
+        let auto_worker_settings = if worker_settings.is_none() {
+            detect_global_project_worker_settings(std::path::Path::new(&project.repository_root))
+        } else {
+            None
+        };
+        if let Some(ws) = worker_settings {
+            if !ws.verification_commands.is_empty() {
+                let cmds: Vec<String> = ws
+                    .verification_commands
+                    .iter()
+                    .map(|c| c.join(" "))
+                    .collect();
+                user_parts.push(format!(
+                    "등록된 자동 검증 명령(테스트·빌드 점검 시 불필요한 재컴파일을 피하려면 이 명령과 target-dir/캐시 경로를 그대로 사용하세요): {}",
+                    cmds.join(" ; ")
+                ));
+            }
+        } else if let Some(auto_ws) = auto_worker_settings {
+            let cmds: Vec<String> = auto_ws
+                .verification_commands
+                .iter()
+                .map(|c| c.join(" "))
+                .collect();
+            user_parts.push(format!(
+                "자동 감지 검증 명령({}): {}",
+                auto_ws.stack,
+                cmds.join(" ; ")
+            ));
+        }
         if let Some(g) = goal {
             if !g.objective.trim().is_empty() {
                 user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));

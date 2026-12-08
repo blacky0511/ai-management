@@ -50,6 +50,9 @@ const CLI_ENV_ALLOWLIST: &[&str] = &[
     "TMP",
     "SystemRoot",
     "ComSpec",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
     "ANTHROPIC_API_KEY",
     "CLAUDE_CONFIG_DIR",
     "GEMINI_API_KEY",
@@ -1267,6 +1270,35 @@ fn should_preempt_gemini_to_api_key() -> bool {
 
 fn apply_gemini_home_override(env: &mut HashMap<String, String>, home: Option<&str>) {
     if let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) {
+        // Preserve host Rust toolchain homes before replacing USERPROFILE/HOME with the
+        // isolated V2_GEMINI_HOME so Elvin consult/research commands (`cargo test`, etc.)
+        // use the host toolchain and warm build cache without failing or recompiling.
+        if let Some(orig_home) = env
+            .get("USERPROFILE")
+            .or_else(|| env.get("HOME"))
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let orig_path = PathBuf::from(&orig_home);
+            if !env.contains_key("CARGO_HOME") {
+                let cargo_dir = orig_path.join(".cargo");
+                if cargo_dir.is_dir() {
+                    env.insert(
+                        "CARGO_HOME".to_string(),
+                        cargo_dir.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+            if !env.contains_key("RUSTUP_HOME") {
+                let rustup_dir = orig_path.join(".rustup");
+                if rustup_dir.is_dir() {
+                    env.insert(
+                        "RUSTUP_HOME".to_string(),
+                        rustup_dir.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+        }
         env.insert("USERPROFILE".to_string(), home.to_string());
         env.insert("HOME".to_string(), home.to_string());
     }
@@ -2356,6 +2388,30 @@ mod tests {
         assert_eq!(env["USERPROFILE"], r"C:\v2\gemini-home");
         assert_eq!(env["HOME"], r"C:\v2\gemini-home");
         assert_eq!(env["LOCALAPPDATA"], r"C:\Users\me\AppData\Local");
+    }
+
+    #[test]
+    fn gemini_home_override_preserves_host_rustup_and_cargo_homes() {
+        let host = tempfile::tempdir().expect("temp host home");
+        let cargo_dir = host.path().join(".cargo");
+        let rustup_dir = host.path().join(".rustup");
+        std::fs::create_dir_all(&cargo_dir).expect("create .cargo");
+        std::fs::create_dir_all(&rustup_dir).expect("create .rustup");
+
+        let mut env = HashMap::from([(
+            "USERPROFILE".to_string(),
+            host.path().to_string_lossy().into_owned(),
+        )]);
+        apply_gemini_home_override(&mut env, Some(r"C:\v2\gemini-home"));
+        assert_eq!(env["USERPROFILE"], r"C:\v2\gemini-home");
+        assert_eq!(
+            env.get("CARGO_HOME").map(String::as_str),
+            Some(cargo_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("RUSTUP_HOME").map(String::as_str),
+            Some(rustup_dir.to_string_lossy().as_ref())
+        );
     }
 
     /// Looks into the working directory while the "CLI" runs: the directory is gone afterwards.
