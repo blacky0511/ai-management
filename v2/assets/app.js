@@ -8588,8 +8588,8 @@
     switch (c.status) {
       case "merged": return { badge: "합병 완료", cls: "done", icon: "✓" };
       case "ready_to_merge":
+        if (c.weakening_approval_blocked) return { badge: "테스트 확인 필요", cls: "stuck", icon: "!" };
         if (c.has_error) return { badge: "합병 보류", cls: "stuck", icon: "!" };
-        if (c.weakening_approval_blocked) return { badge: "테스트 확인 필요", cls: "need", icon: "!" };
         return { badge: "합병 대기", cls: "need", icon: "✓" };
       case "completed":
       case "consult_completed":
@@ -8980,7 +8980,8 @@
     }
   }
 
-  async function stMasterRetry(masterId, childId, instruction, btn) {
+  async function stMasterRetry(masterId, childId, instruction, btn, restoreText) {
+    const origText = restoreText || (btn ? btn.textContent : "");
     if (btn) btn.disabled = true;
     try {
       const out = await api(`/api/v1/tasks/${stEnc(masterId)}/retry-failed`, {
@@ -9000,10 +9001,18 @@
       const mj = st.jobs.find((x) => x.id === masterId);
       if (mj && st.openJobId === masterId) {
         stRenderModal();
+      } else if (btn) {
+        btn.disabled = false;
+        if (origText) btn.textContent = origText;
       }
+      return true;
     } catch (err) {
       showToast(err.message || "오류 재시도에 실패했습니다.", true);
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        if (origText) btn.textContent = origText;
+      }
+      return false;
     }
   }
 
@@ -11157,15 +11166,16 @@
               .join("\n")
           );
         }
-        const retryBox = form.querySelector("#stReorderText");
-        if (retryBox) retryBox.value = "";
-        stClearFiles();
-        if (sentKey && ui.drafts[sentKey]) {
-          delete ui.drafts[sentKey];
-          uiSave();
+        const ok = await stMasterRetry(fromJob.id, null, retryParts.join("\n\n"), btn, btnText);
+        if (ok) {
+          const retryBox = form.querySelector("#stReorderText");
+          if (retryBox) retryBox.value = "";
+          stClearFiles();
+          if (sentKey && ui.drafts[sentKey]) {
+            delete ui.drafts[sentKey];
+            uiSave();
+          }
         }
-        st.sending = false;
-        await stMasterRetry(fromJob.id, null, retryParts.join("\n\n"), btn);
         return;
       }
 

@@ -4955,10 +4955,11 @@ fn inspect_master_child(
         } else if run_state.as_deref() == Some("ready_for_human_merge")
             || final_st == "ready_for_human_merge"
         {
-            let err_merge = matches!(
-                merge_problem_kind.as_deref(),
-                Some("conflict" | "branch_moved" | "review_failed")
-            );
+            let err_merge = weakening_approval_blocked
+                || matches!(
+                    merge_problem_kind.as_deref(),
+                    Some("conflict" | "branch_moved" | "review_failed")
+                );
             ("ready_to_merge".to_string(), err_merge)
         } else if run_state.as_deref() == Some("completed") || final_st == "completed" {
             ("completed".to_string(), false)
@@ -5116,8 +5117,8 @@ fn master_has_aggregation_fingerprint(
 fn child_status_ko(c: &MasterChildDetailView) -> &'static str {
     match c.status.as_str() {
         "merged" => "완료 · 합병됨",
-        "ready_to_merge" if c.has_error => "합병 보류 · 확인 필요",
         "ready_to_merge" if c.weakening_approval_blocked => "완료 · 테스트 변경 확인 필요",
+        "ready_to_merge" if c.has_error => "합병 보류 · 확인 필요",
         "ready_to_merge" => "완료 · 합병 대기",
         "completed" => "완료",
         "consult_completed" => "기획·점검 완료",
@@ -5686,7 +5687,10 @@ pub fn retry_master_failed_children(
         }
         vec![found]
     } else {
-        view.children.into_iter().filter(|c| c.has_error).collect()
+        view.children
+            .into_iter()
+            .filter(|c| c.has_error || c.weakening_approval_blocked)
+            .collect()
     };
 
     if targets.is_empty() {
@@ -5711,10 +5715,19 @@ pub fn retry_master_failed_children(
             || old.status == "consult_completed";
         let short_old: String = old.task_id.chars().take(8).collect();
         let base_desc = strip_master_retry_prefix(&old_task.description);
+        let weakening_fallback = if old.weakening_approval_blocked {
+            Some(format!(
+                "기존 테스트·검사 약화 {}건이 감지되어 합병이 차단되었습니다.",
+                old.weakening_count.max(1)
+            ))
+        } else {
+            None
+        };
         let prev_err = old
             .failure_reason
             .as_deref()
             .or(old.merge_reason.as_deref())
+            .or(weakening_fallback.as_deref())
             .unwrap_or("직전 시도에서 작업이 완료되지 못했습니다.");
         let short_err: String = prev_err.chars().take(700).collect();
 
@@ -8784,5 +8797,170 @@ mod tests {
         assert!(!override_job.plan_only);
         assert_eq!(override_job.assign_to.as_deref(), Some("reiner"));
         assert!(override_job.solo);
+    }
+
+    #[test]
+    fn master_retry_includes_weakening_blocked_child() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("hq".to_string()),
+                name: "프로젝트 전체 관리".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "HQ".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("hq");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "armin".to_string(),
+                display_name: "아르민".to_string(),
+                default_provider: "codex-cli".to_string(),
+                default_model_id: "gpt-5.4".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec![],
+                availability: "available".to_string(),
+            })
+            .expect("armin");
+        let master = ledger
+            .create_master_task(TaskInput {
+                project_id: "hq".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "테스트 약화 부분 재시도 묶음".to_string(),
+                description: "묶음".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("master");
+        let ok_child = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "정상 합병 대기 작업".to_string(),
+                    description: "정상 작업".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("ok child");
+        let weak_child = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "검사 약화 차단 작업".to_string(),
+                    description: "셀프배포 작업".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("weak child");
+
+        let ok_run = ledger
+            .create_run(RunInput {
+                task_id: ok_child.id.clone(),
+                employee_id: "armin".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("ok run");
+        record(
+            &mut ledger,
+            &ok_child.id,
+            "hq",
+            Some(&ok_run.id),
+            EVENT_FINISHED,
+            json!({
+                "final_state": "ready_for_human_merge",
+                "employee_id": "armin",
+                "merge": { "status": "needs_ceo", "kind": "auto_merge_off" }
+            }),
+        )
+        .expect("ok fin");
+
+        let weak_run = ledger
+            .create_run(RunInput {
+                task_id: weak_child.id.clone(),
+                employee_id: "armin".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("weak run");
+        ledger
+            .record_check_weakenings(
+                "hq",
+                &weak_child.id,
+                &weak_run.id,
+                &[crate::weakening::WeakeningFinding {
+                    kind: crate::weakening::KIND_TEST_CASES_REMOVED.to_string(),
+                    path: "pytest.ini".to_string(),
+                    detail: "test config weakened".to_string(),
+                    evidence: vec!["pytest.ini".to_string()],
+                }],
+            )
+            .expect("record weakening");
+        record(
+            &mut ledger,
+            &weak_child.id,
+            "hq",
+            Some(&weak_run.id),
+            EVENT_FINISHED,
+            json!({
+                "final_state": "ready_for_human_merge",
+                "employee_id": "armin",
+                "merge": {
+                    "status": "needs_ceo",
+                    "kind": "weakening",
+                    "reason": "test weakening detected"
+                }
+            }),
+        )
+        .expect("weak fin");
+
+        let view = build_master_task_view(&ledger, &master.id).expect("view");
+        assert_eq!(view.total_count, 2);
+        assert_eq!(view.succeeded_count, 1);
+        assert_eq!(view.failed_count, 1);
+        let weak_view = view
+            .children
+            .iter()
+            .find(|c| c.task_id == weak_child.id)
+            .expect("weak child view");
+        assert!(weak_view.has_error);
+        assert!(weak_view.weakening_approval_blocked);
+
+        let retry = retry_master_failed_children(
+            &mut ledger,
+            &master.id,
+            None,
+            Some("pytest.ini 원복 후 다시 통과시켜 줘"),
+            false,
+        )
+        .expect("retry weakening child");
+        assert_eq!(retry.retried_count, 1);
+        assert_eq!(retry.retried[0].old_task_id, weak_child.id);
+        let new_task = ledger
+            .get_task(&retry.retried[0].new_task_id)
+            .expect("get new")
+            .expect("new task");
+        assert!(new_task.description.contains("pytest.ini 원복"));
     }
 }
