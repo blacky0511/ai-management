@@ -7,8 +7,9 @@
 use crate::attachments;
 use crate::autopilot;
 use crate::channels::{
-    compute_elvin_dispatch_content_hash, ElvinDispatchClaim, ElvinDispatchRecord,
-    ReqwestTelegramTransport, TelegramBotConfig, TelegramIngressInput,
+    apply_dispatch_thread_id, compute_elvin_dispatch_content_hash, ElvinDispatchClaim,
+    ElvinDispatchPayload, ElvinDispatchRecord, ReqwestTelegramTransport, TelegramBotConfig,
+    TelegramIngressInput,
 };
 use crate::core::{
     ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
@@ -907,6 +908,9 @@ pub fn route_request_with_config(
         if !allow_loopback_bypass && !is_authorized_with_config(req, config) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
+        if req.method == "POST" && path == "/api/v1/browser/open" {
+            return handle_browser_open_route(req);
+        }
         return match dispatch_api(
             ledger,
             &req.method,
@@ -1091,6 +1095,442 @@ fn is_proxied_or_remote_host(req: &HttpRequest) -> bool {
         }
     }
     false
+}
+
+const DEFAULT_EGO_LITE_PROFILE: &str = "Profile 1";
+
+fn default_browser_dock_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenBrowserBody {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    focus_only: bool,
+    #[serde(default = "default_browser_dock_true")]
+    dock: bool,
+}
+
+/// Computes the "in-app feel" side-dock rectangle for Ego Lite:
+/// sits over the left/center stage of the 지휘소 window while leaving the top bar and the
+/// right-hand Elvin chat dock uncovered so the user can operate Ego Lite and chat side-by-side.
+fn compute_ego_dock_rect(
+    hq_rect: Option<(i32, i32, i32, i32)>,
+    work_area: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (wa_l, wa_t, wa_r, wa_b) = work_area;
+    let wa_w = (wa_r - wa_l).max(640);
+    let wa_h = (wa_b - wa_t).max(480);
+
+    let (raw_x, raw_y, raw_w, raw_h) = if let Some((hl, ht, hr, hb)) = hq_rect {
+        let hq_w = hr - hl;
+        let hq_h = hb - ht;
+        if hq_w >= 1060 && hq_h >= 580 {
+            let chat_reserve = ((hq_w * 31) / 100).clamp(360, 460);
+            let x = hl + 12;
+            let y = ht + 54;
+            let w = (hq_w - chat_reserve - 20).max(620);
+            let h = (hq_h - 66).max(520);
+            (x, y, w, h)
+        } else {
+            let w = ((wa_w * 68) / 100).clamp(720, 1180).min(wa_w - 24);
+            let h = (wa_h - 48).max(520);
+            (wa_l + 16, wa_t + 24, w, h)
+        }
+    } else {
+        let w = ((wa_w * 68) / 100).clamp(720, 1180).min(wa_w - 24);
+        let h = (wa_h - 48).max(520);
+        (wa_l + 16, wa_t + 24, w, h)
+    };
+
+    let w = raw_w.min(wa_w.max(400));
+    let h = raw_h.min(wa_h.max(360));
+    let x = raw_x.clamp(wa_l, (wa_r - w).max(wa_l));
+    let y = raw_y.clamp(wa_t, (wa_b - h).max(wa_t));
+    (x, y, w, h)
+}
+
+#[cfg(target_os = "windows")]
+mod win_ego_dock {
+    use super::compute_ego_dock_rect;
+
+    type Hwnd = isize;
+    type Handle = isize;
+    type Bool = i32;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    const GW_OWNER: u32 = 4;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: Hwnd = -1;
+    const HWND_NOTOPMOST: Hwnd = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            l_param: isize,
+        ) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> Bool;
+        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            pv_param: *mut Rect,
+            win_ini: u32,
+        ) -> Bool;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit: Bool, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
+    }
+
+    fn read_window_text(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: `buf` is valid writable memory with its exact element count.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn read_class_name(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` is valid writable memory with its exact element count.
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn process_is_ego_exe(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: Win32 handle opened with query-only access and always closed before return.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        // SAFETY: `buf` and `size` match allocated capacity; handle is valid and closed next.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || size == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
+        path.ends_with("\\ego.exe")
+    }
+
+    struct EnumState {
+        ego_hwnd: Option<Hwnd>,
+        hq_rect: Option<(i32, i32, i32, i32)>,
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: Hwnd, l_param: isize) -> Bool {
+        let state = &mut *(l_param as *mut EnumState);
+        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 {
+            return 1;
+        }
+        let title = read_window_text(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        if state.hq_rect.is_none() && IsIconic(hwnd) == 0 && title.contains("조사병단") {
+            let mut r = Rect::default();
+            if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) >= 600 {
+                state.hq_rect = Some((r.left, r.top, r.right, r.bottom));
+            }
+        }
+        if state.ego_hwnd.is_none() && read_class_name(hwnd) == "Chrome_WidgetWin_1" {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if process_is_ego_exe(pid) {
+                state.ego_hwnd = Some(hwnd);
+            }
+        }
+        1
+    }
+
+    fn scan_windows() -> EnumState {
+        let mut state = EnumState {
+            ego_hwnd: None,
+            hq_rect: None,
+        };
+        let ptr = (&mut state as *mut EnumState) as isize;
+        // SAFETY: `ptr` points to stack `state` alive for the entire synchronous EnumWindows call.
+        unsafe {
+            EnumWindows(enum_windows_cb, ptr);
+        }
+        state
+    }
+
+    fn work_area_rect() -> (i32, i32, i32, i32) {
+        let mut r = Rect::default();
+        // SAFETY: `r` is a valid Rect struct for SPI_GETWORKAREA.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r, 0) };
+        if ok != 0 && r.right > r.left && r.bottom > r.top {
+            (r.left, r.top, r.right, r.bottom)
+        } else {
+            (0, 0, 1920, 1040)
+        }
+    }
+
+    fn apply_dock_and_focus(hwnd: Hwnd, hq_rect: Option<(i32, i32, i32, i32)>, dock: bool) {
+        // SAFETY: `hwnd` was discovered by EnumWindows as an Ego Lite top-level browser window.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            if dock {
+                let (x, y, w, h) = compute_ego_dock_rect(hq_rect, work_area_rect());
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Brings an already-visible (or taskbar-minimized) Ego Lite window to the foreground and
+    /// optionally docks it right alongside the 지휘소 chat pane. Returns true if found.
+    pub fn try_focus_existing(dock: bool) -> bool {
+        let state = scan_windows();
+        if let Some(hwnd) = state.ego_hwnd {
+            apply_dock_and_focus(hwnd, state.hq_rect, dock);
+            return true;
+        }
+        false
+    }
+
+    /// Polls briefly in the background after spawning `ego.exe` so the newly created/restored
+    /// browser window is docked alongside the 지휘소 chat pane and raised to the foreground.
+    pub fn schedule_dock_and_focus(dock: bool) {
+        std::thread::spawn(move || {
+            for _ in 0..45 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let state = scan_windows();
+                if let Some(hwnd) = state.ego_hwnd {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    apply_dock_and_focus(hwnd, state.hq_rect, dock);
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_ego_dock {
+    pub fn try_focus_existing(_dock: bool) -> bool {
+        false
+    }
+    pub fn schedule_dock_and_focus(_dock: bool) {}
+}
+
+fn validate_browser_open_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if text.len() > 2048 {
+        return Err("열려는 웹 주소가 너무 깁니다 (최대 2048자).".to_string());
+    }
+    if text.chars().any(char::is_control) {
+        return Err("웹 주소에 허용되지 않는 제어 문자가 들어 있습니다.".to_string());
+    }
+    let lower = text.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("http:// 또는 https:// 주소만 에고라이트로 열 수 있습니다.".to_string());
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn validate_browser_profile_dir(raw: Option<&str>) -> Result<String, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_EGO_LITE_PROFILE.to_string());
+    };
+    if text.len() > 64 {
+        return Err("브라우저 프로필 이름이 너무 깁니다.".to_string());
+    }
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return Err("허용되지 않는 브라우저 프로필 이름입니다.".to_string());
+    }
+    Ok(text.to_string())
+}
+
+fn find_ego_lite_executable() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("V2_EGO_LITE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local_app_data)
+                .join("Citro Labs")
+                .join("ego lite")
+                .join("Application");
+            for rel in ["ego.exe", "Current\\ego.exe"] {
+                let candidate = base.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
+    if is_proxied_or_remote_host(req) {
+        return HttpResponse::error(
+            403,
+            "원격 접속에서는 로컬 에고라이트를 직접 열 수 없습니다.",
+        );
+    }
+    let parsed: OpenBrowserBody = if req.body.is_empty() {
+        OpenBrowserBody::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(err) => return HttpResponse::error(400, format!("잘못된 요청 형식입니다: {err}")),
+        }
+    };
+    let url = match validate_browser_open_url(parsed.url.as_deref()) {
+        Ok(u) => u,
+        Err(msg) => return HttpResponse::error(400, msg),
+    };
+    let profile = match validate_browser_profile_dir(parsed.profile.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => return HttpResponse::error(400, msg),
+    };
+    if parsed.focus_only && win_ego_dock::try_focus_existing(parsed.dock) {
+        return HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "browser": "ego-lite",
+                "profile": profile,
+                "url": url,
+                "action": "focused_existing",
+                "docked": parsed.dock,
+            }),
+        );
+    }
+    let Some(exe) = find_ego_lite_executable() else {
+        return HttpResponse::error(
+            404,
+            "에고라이트(ego.exe)를 찾지 못했습니다. 설치 상태를 확인해 주세요.",
+        );
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(format!("--profile-directory={profile}"));
+    if let Some(ref target_url) = url {
+        cmd.arg(target_url);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(err) = cmd.spawn() {
+        return HttpResponse::error(500, format!("에고라이트 실행에 실패했습니다: {err}"));
+    }
+    win_ego_dock::schedule_dock_and_focus(parsed.dock);
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "browser": "ego-lite",
+            "profile": profile,
+            "url": url,
+            "action": "launched",
+            "docked": parsed.dock,
+        }),
+    )
 }
 
 const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
@@ -1960,6 +2400,22 @@ fn dispatch_api(
                 }
                 ElvinDispatchClaim::Claimed(rec) => {
                     let dispatch_id = rec.idempotency_key.clone();
+                    let clean_thread_id = parsed
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let saved_payload = ElvinDispatchPayload {
+                        text: parsed.text.clone(),
+                        origin: clean_origin.to_string(),
+                        project_id: parsed.project_id.clone(),
+                        assign_to: parsed.assign_to.clone(),
+                        attachments_block: parsed.attachments_block.clone(),
+                        autopilot: parsed.autopilot,
+                        thread_id: clean_thread_id.clone(),
+                    };
+                    let _ = ledger.save_elvin_dispatch_payload(&dispatch_id, &saved_payload);
                     if parsed.async_dispatch && !is_memory_db {
                         let bg_db = db_path.to_path_buf();
                         let bg_id = dispatch_id.clone();
@@ -1969,12 +2425,7 @@ fn dispatch_api(
                         let bg_assign = parsed.assign_to.clone();
                         let bg_att = parsed.attachments_block.clone();
                         let bg_autopilot = parsed.autopilot;
-                        let bg_thread_id = parsed
-                            .thread_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
+                        let bg_thread_id = clean_thread_id.clone();
                         let short_name: String = bg_id.chars().take(12).collect();
                         let spawn_res = std::thread::Builder::new()
                             .name(format!("elvin-dispatch-{short_name}"))
@@ -2039,12 +2490,6 @@ fn dispatch_api(
                         ));
                     }
 
-                    let clean_thread_id = parsed
-                        .thread_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
                     match ledger.run_elvin_auto_dispatch_with_key(
                         &parsed.text,
                         clean_origin,
@@ -3030,23 +3475,6 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResul
     stream.write_all(&resp.body)?;
     stream.flush()?;
     Ok(())
-}
-
-fn apply_dispatch_thread_id(
-    ledger: &mut Ledger,
-    thread_id: &str,
-    res: &crate::channels::ElvinAutoDispatchResult,
-) {
-    let clean = thread_id.trim();
-    if clean.is_empty() {
-        return;
-    }
-    if let Some(ref mid) = res.master_task_id {
-        let _ = ledger.set_task_thread_id(mid, clean);
-    }
-    for item in &res.tasks {
-        let _ = ledger.set_task_thread_id(&item.id, clean);
-    }
 }
 
 fn elvin_dispatch_record_to_json(rec: &ElvinDispatchRecord, deduplicated: bool) -> Value {
@@ -5886,5 +6314,63 @@ mod tests {
         assert_eq!(r.thread_id.as_deref(), Some(root_id.as_str()));
         assert_eq!(c.thread_id.as_deref(), Some(root_id.as_str()));
         assert_eq!(f.thread_id.as_deref(), Some(root_id.as_str()));
+    }
+
+    #[test]
+    fn browser_open_route_validates_url_profile_and_blocks_remote_hosts() {
+        assert_eq!(
+            validate_browser_open_url(Some("https://hometax.go.kr/websquare/websquare.html"))
+                .unwrap()
+                .as_deref(),
+            Some("https://hometax.go.kr/websquare/websquare.html")
+        );
+        assert_eq!(validate_browser_open_url(Some("   ")).unwrap(), None);
+        assert!(validate_browser_open_url(Some("javascript:alert(1)")).is_err());
+        assert!(validate_browser_open_url(Some("file:///C:/Windows/win.ini")).is_err());
+        assert!(validate_browser_open_url(Some("https://example.com/\nfoo")).is_err());
+
+        assert_eq!(validate_browser_profile_dir(None).unwrap(), "Profile 1");
+        assert_eq!(
+            validate_browser_profile_dir(Some("Default")).unwrap(),
+            "Default"
+        );
+        assert!(validate_browser_profile_dir(Some("../escape")).is_err());
+
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let token = "test-tok";
+
+        let mut remote_req = make_req(
+            "POST",
+            "/api/v1/browser/open",
+            Some(token),
+            br#"{"url":"https://example.com"}"#,
+        );
+        remote_req
+            .headers
+            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
+        let remote_resp = route_request(&mut ledger, &remote_req, token);
+        assert_eq!(remote_resp.status, 403);
+
+        let bad_url_req = make_req(
+            "POST",
+            "/api/v1/browser/open",
+            Some(token),
+            br#"{"url":"javascript:alert(1)"}"#,
+        );
+        let bad_url_resp = route_request(&mut ledger, &bad_url_req, token);
+        assert_eq!(bad_url_resp.status, 400);
+
+        let app_js = include_str!("../assets/app.js");
+        assert!(app_js.contains("/api/v1/browser/open"));
+        assert!(app_js.contains("data-st=\"open-ego\""));
+        assert!(app_js.contains("data-st=\"open-ego-focus\""));
+
+        // Verify side-dock geometry leaves top bar + right Elvin chat dock uncovered.
+        let (dx, dy, dw, dh) =
+            compute_ego_dock_rect(Some((100, 40, 1700, 1000)), (0, 0, 1920, 1040));
+        assert_eq!(dx, 112);
+        assert_eq!(dy, 94);
+        assert!(dw >= 900 && dx + dw < 1700 - 350);
+        assert_eq!(dh, 894);
     }
 }

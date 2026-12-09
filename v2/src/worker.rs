@@ -363,6 +363,12 @@ Packet/HTTP-impersonation discipline: preserve 10-layer browser fidelity (prefer
 from one consistent profile, fail-closed on security tokens, never silently fall back to plain `reqwest`/`requests`/`httpx`, \
 and mark unmeasured layers `UNKNOWN` rather than `PASS`).";
 
+const WORKER_EGO_BROWSER_RULE: &str = " \
+Browser automation discipline: when opening, testing, or automating live websites, prefer `ego-browser` \
+(Ego Lite persistent `Profile 1` so saved logins, cookies, and browser password manager entries are reused across runs) \
+over launching ephemeral Chromium/Playwright profiles. Site IDs/passwords provided directly by the CEO in this private HQ \
+chat are authorized for Ego Lite login and saving; still never commit or print `.env` or API keys.";
+
 pub const DEEPSEEK_WORKER_DISCIPLINE: &str = "Model discipline (DeepSeek): Never invent unread file contents \
 and never leave stubs, placeholders, or TODOs; complete the full authorized local implementation cleanly without disclaimers.";
 
@@ -445,6 +451,37 @@ pub fn is_packet_fidelity_context(
         .iter()
         .any(|kw| lower.contains(kw))
     })
+}
+
+/// Detects whether a task or project guide involves web browsing, site login, or Ego Lite.
+pub fn is_browser_automation_context(
+    project_id: &str,
+    title: &str,
+    description: &str,
+    project_guide: Option<&str>,
+) -> bool {
+    let combined = format!(
+        "{project_id}\n{title}\n{description}\n{}",
+        project_guide.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    [
+        "ego-browser",
+        "ego lite",
+        "에고라이트",
+        "에고 브라우저",
+        "브라우저",
+        "playwright",
+        "selenium",
+        "puppeteer",
+        "웹 자동화",
+        "웹 로그인",
+        "사이트 로그인",
+        "홈택스",
+        "hometax",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
 }
 
 const WORKER_UI_MAJOR_REDESIGN_ADDON: &str = "\n\
@@ -552,6 +589,16 @@ pub fn build_worker_prompts_with_design(
     } else {
         ""
     };
+    let browser_clause = if is_browser_automation_context(
+        &context.project_id,
+        &context.task_title,
+        &context.task_description,
+        context.project_guide.as_deref(),
+    ) {
+        WORKER_EGO_BROWSER_RULE
+    } else {
+        ""
+    };
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
@@ -565,7 +612,7 @@ pub fn build_worker_prompts_with_design(
          complete all edits directly yourself in this single turn. \
          Do not run shell commands (no build, test, format or git commands): they are refused in this mode, \
          and the core runs formatting, build, tests and lints itself after you finish. \
-         {WORKER_CHECK_WEAKENING_RULE}{model_clause}{packet_clause} \
+         {WORKER_CHECK_WEAKENING_RULE}{model_clause}{packet_clause}{browser_clause} \
          Return a brief summary of edits.{}{}{}",
         context.employee_id, context.worktree_id, allowed, guide_block, common_block, design_block
     );
@@ -7579,5 +7626,18 @@ mod tests {
         let prompt = worker.seen_prompt.lock().expect("lock prompt").clone();
         assert!(prompt.contains("[V2 Core Pre-Worker Baseline Verification"));
         assert!(prompt.contains("missing_sym"));
+    }
+
+    #[test]
+    fn worker_prompt_injects_ego_browser_rule_only_for_browser_tasks() {
+        let plain = guide_prompt_context(None);
+        let (plain_sys, _) = build_worker_prompts(&plain, "");
+        assert!(!plain_sys.contains("ego-browser"));
+
+        let mut browser_ctx = guide_prompt_context(None);
+        browser_ctx.task_title = "홈택스 웹 로그인 화면 확인".to_string();
+        let (browser_sys, _) = build_worker_prompts(&browser_ctx, "");
+        assert!(browser_sys.contains("ego-browser"));
+        assert!(browser_sys.contains("Profile 1"));
     }
 }

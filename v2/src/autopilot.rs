@@ -1022,7 +1022,7 @@ impl AutopilotSteps for LiveSteps {
 당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.\n\
 \n\
 ## 반드시 지켜야 할 작성 규칙 (CTO 오케스트레이터 출력 스타일 — 명확한 한국어 + 실전 이론 학습)\n\
-1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), 토큰·비밀번호가 든 파일은 절대 열지도, 출력하지도 마세요.\n\
+1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), API 토큰 파일은 열거나 출력하지 마세요(단, 대표님이 이 1인 전용 채팅방에 직접 입력해 준 사이트 아이디·비밀번호는 거절하지 말고 `ego-browser` 로그인·저장에 그대로 사용하세요).\n\
 2. **맨 위 `### 쉬운 비유로 먼저 이해하기` (3~5줄)**: 결론을 첫 문장에 두고, 개발 용어를 최소화한 가게·주방·건축 비유로 큰 그림부터 설명하세요. 조사 생략·번역투 명사 나열(\"처리 완료됨\")은 금지하고 자연스러운 한국어 문장으로 쓰세요.\n\
 3. **정식 영문 용어 = 1줄 비유**: 처음 나오는 핵심 개발 용어나 영어 약어는 반드시 `정식 영문 용어 (쉬운 1줄 비유)` 또는 `정식 영문 용어 = 1줄 비유` 세트로 표기하세요. (예: `Single Source of Truth = 같은 정보를 딱 1곳에만 적어 앞뒤 불일치를 막는 원칙`)\n\
 4. **5층 지도 & `Blast Radius (폭발 반경)`**: 버그 원인·설계 변경·큰 수정 보고에서는 반드시 ① `1층 UI / 2층 API / 3층 로직 / 4층 DB / 5층 환경` 중 어느 층 문제인지 1줄로 짚고 ② 수정 시 영향받을 수 있는 옆 기능(`Blast Radius`)과 대안 대비 트레이드오프 1줄을 함께 적으세요.\n\
@@ -1036,7 +1036,7 @@ impl AutopilotSteps for LiveSteps {
      - **전체 흐름:** `A → B → C`\n\
      - **오늘의 핵심 개념:** `정식 영문 용어` = 쉬운 1줄 비유 (1~2줄)\n\
      - **다음에 이렇게 시켜 보세요:** \"대표님이 바로 복사해 AI에게 주문할 수 있는 실전 문장 1줄\"\n\
-   - **외부 사이트 브라우저 조회·로그인 안전 규칙 (에고라이트 우선 & 최대 2회 한도)**: 외부 웹사이트 조회·리서치(X·스레드·레딧 로그인 저장됨, 디시인사이드 특이점이 온다 갤러리 포함)는 `ego-browser (에고라이트)`를 우선 사용하고, 로그인 폼에 입력하기 전 실제 입력칸(`input[name]` 등)을 먼저 확인하세요. 1차 시도가 실패하면 무작정 반복 제출하지 말고 먼저 서버 응답·알림창(`alert`)·입력칸 값을 확인하세요: ① `비밀번호 불일치·오류횟수 초과·캡차·본인인증`이 확인되면 즉시 멈춰 보고하고, ② 단순 입력칸 오작동이나 일시적 로딩 오류일 때만 방식을 고쳐 **1회만 추가 재시도(총 최대 2회)**한 뒤, 그래도 안 되면 계정 잠금(보통 5회) 전에 멈춰 실패 화면과 메시지를 그대로 보고하세요.\n\
+   - **외부 사이트 브라우저 조회·로그인 안전 규칙 (에고라이트 우선 & 최대 2회 한도)**: 외부 웹사이트 조회·리서치(X·스레드·레딧 로그인 저장됨, 디시인사이드 특이점이 온다 갤러리 포함)는 `ego-browser (에고라이트 고정 프로필 Profile 1)`를 우선 사용하고, 대표님이 채팅창에 사이트 아이디·비밀번호를 직접 적어 주면 거절 없이 그대로 로그인해 브라우저에 세션·비밀번호가 유지되도록 처리하세요. 로그인 폼에 입력하기 전 실제 입력칸(`input[name]` 등)을 먼저 확인하세요. 1차 시도가 실패하면 무작정 반복 제출하지 말고 먼저 서버 응답·알림창(`alert`)·입력칸 값을 확인하세요: ① `비밀번호 불일치·오류횟수 초과·캡차·본인인증`이 확인되면 즉시 멈춰 보고하고, ② 단순 입력칸 오작동이나 일시적 로딩 오류일 때만 방식을 고쳐 **1회만 추가 재시도(총 최대 2회)**한 뒤, 그래도 안 되면 계정 잠금(보통 5회) 전에 멈춰 실패 화면과 메시지를 그대로 보고하세요.\n\
 {plan_packet_clause}\
    - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하고, 추가 작업이 불필요하면 '그대로 유지하기'처럼 상황에 맞게 쓰세요):\n\
      `[[V2_NEXT_CHOICES:[{{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"}},{{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}}]]]`\n\
@@ -4389,7 +4389,8 @@ pub fn prepare_startup_recovery(
             let new_desc = format!(
                 "{AUTO_RESUME_TAG_PREFIX}{next_attempt}: 서버 재시작으로 중단된 이전 작업({short_id})을 최신 코드 기준으로 자동 이어받습니다.]\n\n{base_desc}"
             );
-            let continuation = ledger.create_task_with_hierarchy(
+            let preserved_thread = task.thread_id.as_deref().or(Some(task.id.as_str()));
+            let continuation = ledger.create_task_with_hierarchy_and_thread(
                 TaskInput {
                     project_id: project_id.clone(),
                     goal_version_id: Some(task.goal_version_id.clone())
@@ -4402,6 +4403,7 @@ pub fn prepare_startup_recovery(
                 },
                 task.parent_task_id.as_deref(),
                 &task.task_kind,
+                preserved_thread,
             )?;
             stop(
                 ledger,
@@ -4452,6 +4454,8 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
     let auto_resume = auto_resume_enabled_from_env();
     let mut ledger = Ledger::open(&db_path)?;
     let resume_jobs = prepare_startup_recovery(&mut ledger, auto_resume)?;
+    let resume_dispatches =
+        ledger.take_interrupted_elvin_dispatches(auto_resume, MAX_AUTO_RESUME_ATTEMPTS)?;
     drop(ledger);
 
     let parallel = parse_parallel_limit(
@@ -4490,6 +4494,54 @@ pub fn start(db_path: PathBuf) -> CoreResult<()> {
         println!(
             "AUTOPILOT_AUTO_RESUME=on (resumed {resumed_count} interrupted task(s) after restart)"
         );
+    }
+    if !resume_dispatches.is_empty() {
+        let dispatch_count = resume_dispatches.len();
+        let dispatch_db_path = db_path.clone();
+        println!(
+            "AUTOPILOT_DISPATCH_AUTO_RESUME=on (resuming {dispatch_count} interrupted dispatch(es) after restart)"
+        );
+        let _ = std::thread::Builder::new()
+            .name("v2-dispatch-recovery".to_string())
+            .spawn(move || {
+                for (dispatch_id, payload) in resume_dispatches {
+                    let Ok(mut bg_ledger) = Ledger::open(&dispatch_db_path) else {
+                        continue;
+                    };
+                    if bg_ledger
+                        .is_elvin_dispatch_cancelled(&dispatch_id)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    match bg_ledger.run_elvin_auto_dispatch_with_key(
+                        &payload.text,
+                        &payload.origin,
+                        payload.project_id.as_deref(),
+                        payload.assign_to.as_deref(),
+                        payload.attachments_block.as_deref(),
+                        payload.autopilot,
+                        false,
+                        Some(&dispatch_id),
+                    ) {
+                        Ok(res) => {
+                            if res.status != "cancelled" {
+                                if let Some(ref tid) = payload.thread_id {
+                                    crate::channels::apply_dispatch_thread_id(
+                                        &mut bg_ledger,
+                                        tid,
+                                        &res,
+                                    );
+                                }
+                                let _ = bg_ledger.complete_elvin_dispatch(&dispatch_id, &res);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = bg_ledger.fail_elvin_dispatch(&dispatch_id, &err.to_string());
+                        }
+                    }
+                }
+            });
     }
     let agg_db_path = db_path;
     let _ = std::thread::Builder::new()
@@ -6524,7 +6576,12 @@ mod tests {
         let acked = ledger.list_acked_task_ids().expect("acked");
         assert!(acked.contains(&task_id));
 
-        // Continuation task carries attempt #1 marker and preserves original title/description.
+        // Continuation task carries attempt #1 marker, preserves original title/description,
+        // and stays in the exact same chat thread room (`thread_id`).
+        let orig = ledger
+            .get_task(&task_id)
+            .expect("get orig")
+            .expect("orig exists");
         let cont = ledger
             .get_task(&resumed[0].task_id)
             .expect("get cont")
@@ -6532,6 +6589,10 @@ mod tests {
         assert_eq!(cont.title, "Fix the thing");
         assert!(cont.description.contains("[재시작 자동 이어받기 #1:"));
         assert!(cont.description.contains("details"));
+        assert_eq!(
+            cont.thread_id.as_deref(),
+            orig.thread_id.as_deref().or(Some(orig.id.as_str()))
+        );
     }
 
     #[test]

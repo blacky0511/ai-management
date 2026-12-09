@@ -1578,6 +1578,8 @@ impl Ledger {
                 status TEXT NOT NULL CHECK (status IN ('processing', 'dispatched', 'clarify', 'failed', 'cancelled')),
                 result_json TEXT,
                 error_text TEXT,
+                request_json TEXT,
+                resume_attempts INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -1626,6 +1628,29 @@ impl Ledger {
         self.ensure_project_archive_column()?;
         self.ensure_employee_archive_column()?;
         self.ensure_task_hierarchy_columns()?;
+        self.ensure_elvin_dispatch_recovery_columns()?;
+        Ok(())
+    }
+
+    fn ensure_elvin_dispatch_recovery_columns(&self) -> CoreResult<()> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(elvin_dispatch_requests)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !existing.iter().any(|c| c == "request_json") {
+            self.conn.execute(
+                "ALTER TABLE elvin_dispatch_requests ADD COLUMN request_json TEXT",
+                [],
+            )?;
+        }
+        if !existing.iter().any(|c| c == "resume_attempts") {
+            self.conn.execute(
+                "ALTER TABLE elvin_dispatch_requests ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 

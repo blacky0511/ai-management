@@ -6470,6 +6470,16 @@
         `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
       );
     }
+    // 엘빈이 에고라이트에 화면을 띄워 두었다고 보고한 경우, 지휘소 옆 맨 앞으로 바로 꺼내는 버튼 제공
+    if (stIsLocalHost()) {
+      const egoBlob = `${turn.consultReport || ""}\n${summaryHtml || ""}`;
+      if (/에고라이트|ego-browser|ego\s*lite/i.test(egoBlob)) {
+        const egoUrl = stExtractFirstHttpUrl(turn.consultReport || "");
+        actBtns.push(
+          `<button type="button" class="btn btn-secondary btn-xs" data-st="open-ego-focus" data-url="${esc(egoUrl)}" title="에고라이트 창을 지휘소 옆 맨 앞으로 바로 띄웁니다">에고라이트 바로 보기</button>`
+        );
+      }
+    }
 
     // 상세 보고서 vs 공부 3가지 — 세로로 겹치지 않고 1줄 가로 2탭으로 명확히 구분 (기본 닫힘)
     const activePanel = (st.chatPanelByTurn && st.chatPanelByTurn.get(turn.id)) || "";
@@ -6768,6 +6778,7 @@
           <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
           <div class="st-cd-footbar">
             <button type="button" class="st-cd-tool-btn" data-st="attach-pick" title="스크린샷·파일 첨부">📎 첨부</button>
+            ${stIsLocalHost() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="에고라이트 브라우저 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 열기)">에고라이트</button>` : ""}
             <div class="st-cd-mode-seg" role="group" aria-label="실행 방식 선택">
               <button type="button" class="st-cd-mode-btn${!modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="exec" title="엘빈이 분류해 실제 작업까지 진행합니다">바로 실행</button>
               <button type="button" class="st-cd-mode-btn${modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="plan" title="파일 수정 없이 점검·기획·보고만 받습니다">기획 먼저</button>
@@ -7301,10 +7312,13 @@
       const taskBtn = !isCeo && m.linked_task_id
         ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">작업 상세 보기</button>`
         : "";
+      const egoBtn = !isCeo && stIsLocalHost() && /에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
+        ? `<button type="button" class="st-chat-task-link" data-st="open-ego-focus" data-url="${esc(stExtractFirstHttpUrl(m.body_text || ""))}" title="에고라이트 창을 지휘소 옆 맨 앞으로 띄웁니다">에고라이트 바로 보기</button>`
+        : "";
       return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
         <div class="st-chat-bubble">
           <div class="st-chat-body">${stDescHtml(m.body_text || "")}</div>
-          ${taskBtn}
+          ${taskBtn}${egoBtn}
           <div class="st-chat-meta"><span class="st-chat-src ${m.source === "telegram" ? "is-tg" : ""}">${srcLabel}</span>${timeLabel ? `<span>${esc(timeLabel)}</span>` : ""}</div>
         </div>
       </div>`;
@@ -8852,6 +8866,21 @@
     });
     // 2) Inline code `...`
     raw = raw.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="st-md-ic">${esc(code)}</code>`));
+    // 2.5) Bare http(s) URLs -> clickable link (opens in Ego Lite on local PC)
+    raw = raw.replace(/(https?:\/\/[^\s<>"'`\u0000]+)/g, (match) => {
+      let url = match;
+      let trail = "";
+      while (/[.,);:\]!?'"”’]$/.test(url)) {
+        const ch = url.slice(-1);
+        if (ch === ")" && (url.match(/\(/g) || []).length >= (url.match(/\)/g) || []).length) {
+          break;
+        }
+        trail = ch + trail;
+        url = url.slice(0, -1);
+      }
+      if (!/^https?:\/\/[^/\s]+/i.test(url)) return match;
+      return `${stash(`<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`)}${trail}`;
+    });
     // 3) Explicit <br> line breaks inside tables/paragraphs
     raw = raw.replace(/<br\s*\/?>/gi, () => stash("<br>"));
     let s = esc(raw);
@@ -11686,6 +11715,7 @@
     } else if (act === "ack") {
       const id = t.dataset.job;
       const inChat = Boolean(t.closest && t.closest("#stChatDock"));
+      const curRoomId = st.activeThreadId || "";
       const nextAcked = !st.acked.has(id);
       if (nextAcked) st.acked.add(id);
       else st.acked.delete(id);
@@ -11693,10 +11723,17 @@
       if (nextAcked) stFireFlare("gold");
       renderAlerts(state.lastBlockedRuns || []);
       if (inChat) {
-        if (nextAcked) showToast("확인 완료로 정리했습니다.");
+        if (nextAcked) {
+          const moved = stAdvanceChatToOldestApproval(curRoomId);
+          if (moved.count > 0) {
+            showToast(`확인 완료 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${moved.count}건)`);
+          } else {
+            showToast("확인 완료로 정리했습니다.");
+          }
+        }
       } else {
         const left = nextAcked ? stAdvanceOrCloseApproval(id) : (stCloseModal(), 0);
-        if (nextAcked && left > 0) showToast(`확인 완료 · 다음 확인 대기 건 (남은 ${left}건)`);
+        if (nextAcked && left > 0) showToast(`확인 완료 · 가장 오래 기다린 확인 대기 건 (남은 ${left}건)`);
       }
       stRefresh();
       stRenderPanel(true);
@@ -11749,6 +11786,14 @@
       if (t.dataset.thread) stOpenThread(t.dataset.thread);
     } else if (act === "new-thread") {
       stStartNewThread(true);
+    } else if (act === "open-ego") {
+      const box = document.getElementById("stReorderText");
+      const rawText = box ? String(box.value || "") : "";
+      const targetUrl = stExtractFirstHttpUrl(rawText);
+      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: !targetUrl, dock: true });
+    } else if (act === "open-ego-focus") {
+      const targetUrl = String(t.dataset.url || "").trim();
+      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, dock: true });
     } else if (act === "chat-expand") {
       st.chatExpanded = !st.chatExpanded;
       try {
@@ -11815,7 +11860,12 @@
             void stSaveAcked(turn.id, true);
           }
         }
-        showToast("이 대화방을 확인 완료로 정리했습니다.");
+        const moved = stAdvanceChatToOldestApproval(tid);
+        showToast(
+          moved.count > 0
+            ? `이 방 확인 완료 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${moved.count}건)`
+            : "이 대화방을 확인 완료로 정리했습니다."
+        );
         stRefresh();
         stRenderPanel(true);
         stRenderChatDock(true);
@@ -12243,8 +12293,35 @@
     if (tab) stSelectCouncilTab(tab, false);
   });
 
+  function stPickOldestApprovalRoom(excludeThreadId) {
+    const rooms = stBuildThreads();
+    const pending = rooms
+      .filter((r) => r.bucket === "approval" && r.id !== excludeThreadId)
+      .sort(
+        (a, b) =>
+          Number(a.updatedAt || (a.root && a.root.createdAt) || 0) -
+          Number(b.updatedAt || (b.root && b.root.createdAt) || 0)
+      );
+    return { nextRoom: pending[0] || null, count: pending.length };
+  }
+
+  function stAdvanceChatToOldestApproval(excludeThreadId) {
+    const picked = stPickOldestApprovalRoom(excludeThreadId);
+    if (picked.nextRoom) {
+      st.threadFilter = "approval";
+      st.tab = "approval";
+      st.tabTouched = true;
+      st.chatNewMode = false;
+      st.activeThreadId = picked.nextRoom.id;
+    }
+    return picked;
+  }
+
   function stAdvanceOrCloseApproval(prevJobId) {
-    const remaining = stRowsFor("approval").filter((x) => x.id !== prevJobId);
+    const remaining = stRowsFor("approval")
+      .filter((x) => x.id !== prevJobId)
+      .slice()
+      .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
     if (remaining.length) {
       st.tab = "approval";
       st.tabTouched = true;
@@ -12372,6 +12449,54 @@
     e.preventDefault();
     stAddFiles(files);
   });
+  function stExtractFirstHttpUrl(text) {
+    const m = String(text || "").match(/https?:\/\/[^\s<>"'`)]+/i);
+    let u = m ? m[0] : "";
+    while (u && /[.,);:\]!?'"”’]$/.test(u)) {
+      u = u.slice(0, -1);
+    }
+    return u;
+  }
+
+  function stIsLocalHost() {
+    try {
+      const h = String(window.location && window.location.hostname ? window.location.hostname : "").toLowerCase();
+      return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function stOpenInEgoLite(url, opts = {}) {
+    const fallbackToTab = typeof opts === "boolean" ? opts : opts.fallbackToTab !== false;
+    const focusOnly = typeof opts === "object" && opts ? Boolean(opts.focusOnly) : false;
+    const dock = typeof opts === "object" && opts && opts.dock === false ? false : true;
+    const cleanUrl = String(url || "").trim();
+    try {
+      const payload = { dock };
+      if (cleanUrl) payload.url = cleanUrl;
+      if (focusOnly) payload.focus_only = true;
+      const res = await api("/api/v1/browser/open", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (res && res.action === "focused_existing") {
+        showToast("열려 있는 에고라이트를 지휘소 옆 앞으로 가져왔습니다.");
+      } else {
+        showToast(cleanUrl ? "에고라이트(지휘소 옆)에서 링크를 열었습니다." : "에고라이트를 지휘소 옆에 띄웠습니다.");
+      }
+      return true;
+    } catch (err) {
+      if (fallbackToTab && cleanUrl) {
+        window.open(cleanUrl, "_blank", "noopener,noreferrer");
+        showToast("에고라이트 실행에 실패해 기본 브라우저로 열었습니다.", true);
+      } else {
+        showToast(`에고라이트를 열지 못했습니다: ${err.message}`, true);
+      }
+      return false;
+    }
+  }
+
   // 인증 토큰을 쓰는 접속에서는 첨부를 토큰과 함께 받아서 새 창에 연다.
   els.viewHost.addEventListener("click", (e) => {
     const link = e.target.closest("a[data-att]");
@@ -12380,6 +12505,17 @@
     stAttBlobUrl(link.getAttribute("href"))
       .then((u) => window.open(u, "_blank", "noopener"))
       .catch((err) => showToast(`첨부를 열지 못했습니다: ${err.message}`, true));
+  });
+  // 로컬 지휘소에서는 채팅·보고서의 외부 웹 링크를 에고라이트(Profile 1)로 바로 연다.
+  els.viewHost.addEventListener("click", (e) => {
+    if (!stIsLocalHost()) return;
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    const link = e.target.closest("a.st-md-link[href]");
+    if (!link) return;
+    const href = link.getAttribute("href") || "";
+    if (!/^https?:\/\//i.test(href)) return;
+    e.preventDefault();
+    void stOpenInEgoLite(href, true);
   });
 
   els.viewHost.addEventListener("change", (e) => {
@@ -12598,12 +12734,26 @@
         st.chiefJustSent = true;
         st.lastAutoClarify = null;
       }
+      const fromRoom = isChatDock && activeThreadId
+        ? (st.threadRooms || []).find((r) => r.id === activeThreadId)
+        : null;
       const fromWasApproval = Boolean(
-        fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")
+        (fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")) ||
+        (fromRoom && fromRoom.bucket === "approval")
       );
       if (fromWasApproval) {
-        st.acked.add(fromJob.id);
-        stSaveAcked(fromJob.id, true);
+        if (fromJob) {
+          st.acked.add(fromJob.id);
+          stSaveAcked(fromJob.id, true);
+        }
+        if (fromRoom) {
+          for (const turn of fromRoom.turns) {
+            if (stBucket(turn) === "approval" && !st.acked.has(turn.id)) {
+              st.acked.add(turn.id);
+              stSaveAcked(turn.id, true);
+            }
+          }
+        }
       }
       st.sending = false;
       if (btn) {
@@ -12724,18 +12874,28 @@
           fromEmpId: openEmpBeforeSend || ST_CHIEF,
           projectId: isAutoClassify ? "__auto__" : projectId,
         });
+        let chatNextApproval = { nextRoom: null, count: 0 };
         if (isChatDock) {
           st.chatNewMode = false;
-          st.activeThreadId = pendingThreadId;
+          if (fromWasApproval) {
+            chatNextApproval = stAdvanceChatToOldestApproval(pendingThreadId);
+            if (!chatNextApproval.nextRoom) {
+              st.activeThreadId = pendingThreadId;
+            }
+          } else {
+            st.activeThreadId = pendingThreadId;
+          }
         }
         stRefresh();
         stRenderPanel(true);
         stRenderChatDock(true);
         showToast(
           isChatDock
-            ? "엘빈에게 전달했습니다. 이 대화방에서 진행 상황을 바로 보여 드립니다."
+            ? chatNextApproval.nextRoom
+              ? `답변을 엘빈에게 보냈습니다 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${chatNextApproval.count}건)`
+              : "엘빈에게 전달했습니다. 이 대화방에서 진행 상황을 바로 보여 드립니다."
             : leftApproval > 0
-              ? `엘빈에게 넘겼습니다 · 다음 확인 대기 건 (남은 ${leftApproval}건)`
+              ? `엘빈에게 넘겼습니다 · 가장 오래 기다린 확인 대기 건 (남은 ${leftApproval}건)`
               : "엘빈에게 넘겼습니다. 대화방에서 진행 상황을 바로 보실 수 있습니다."
         );
         const attBlock = saved.length
@@ -12890,8 +13050,10 @@
       // 특정 프로젝트를 지정한 경우에도 창은 즉시 넘어가고 '맡긴 일'에 바로 카드를 띄운다.
       const pendingProj = st.projects.find((p) => p.id === projectId);
       const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const pendingThreadId = activeThreadId || pendingId;
       st.pendingSends.unshift({
         id: pendingId,
+        threadId: pendingThreadId,
         pending: true,
         demo: false,
         projectId,
@@ -12914,18 +13076,34 @@
       stRecordSentOrigin(pendingId, {
         rawPrompt: text,
         fromJobId: fromJob ? fromJob.id : "",
+        threadId: pendingThreadId,
         fromWasApproval,
         fromEmpId: openEmpBeforeSend || ST_CHIEF,
         projectId,
       });
+      let directNextApproval = { nextRoom: null, count: 0 };
+      if (isChatDock) {
+        st.chatNewMode = false;
+        if (fromWasApproval) {
+          directNextApproval = stAdvanceChatToOldestApproval(pendingThreadId);
+          if (!directNextApproval.nextRoom) {
+            st.activeThreadId = pendingThreadId;
+          }
+        } else {
+          st.activeThreadId = pendingThreadId;
+        }
+      }
       stRefresh();
       stRenderPanel(true);
+      stRenderChatDock(true);
       showToast(
-        assignTo === ST_CHIEF
-          ? `${stName(ST_CHIEF)}에게 넘겼습니다. '맡긴 일'에서 원탁 회의를 바로 보실 수 있습니다.`
-          : assignTo
-            ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
-            : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일'에서 원탁 회의 후 바로 출격합니다.`
+        isChatDock && directNextApproval.nextRoom
+          ? `답변을 보냈습니다 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${directNextApproval.count}건)`
+          : assignTo === ST_CHIEF
+            ? `${stName(ST_CHIEF)}에게 넘겼습니다. '맡긴 일'에서 원탁 회의를 바로 보실 수 있습니다.`
+            : assignTo
+              ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
+              : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일'에서 원탁 회의 후 바로 출격합니다.`
       );
       const parts = [];
       if (fromJob) {
