@@ -1206,6 +1206,8 @@ mod win_ego_dock {
             flags: u32,
         ) -> Bool;
         fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        fn GetForegroundWindow() -> Hwnd;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn SystemParametersInfoW(
             action: u32,
@@ -1217,6 +1219,7 @@ mod win_ego_dock {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentThreadId() -> u32;
         fn OpenProcess(desired_access: u32, inherit: Bool, pid: u32) -> Handle;
         fn QueryFullProcessImageNameW(
             process: Handle,
@@ -1272,6 +1275,7 @@ mod win_ego_dock {
 
     struct EnumState {
         ego_hwnd: Option<Hwnd>,
+        ego_title: Option<String>,
         hq_rect: Option<(i32, i32, i32, i32)>,
     }
 
@@ -1294,7 +1298,15 @@ mod win_ego_dock {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if process_is_ego_exe(pid) {
-                state.ego_hwnd = Some(hwnd);
+                let iconic = IsIconic(hwnd) != 0;
+                let mut r = Rect::default();
+                let real_size = GetWindowRect(hwnd, &mut r) != 0
+                    && (r.right - r.left) >= 300
+                    && (r.bottom - r.top) >= 220;
+                if iconic || real_size {
+                    state.ego_hwnd = Some(hwnd);
+                    state.ego_title = Some(title);
+                }
             }
         }
         1
@@ -1303,6 +1315,7 @@ mod win_ego_dock {
     fn scan_windows() -> EnumState {
         let mut state = EnumState {
             ego_hwnd: None,
+            ego_title: None,
             hq_rect: None,
         };
         let ptr = (&mut state as *mut EnumState) as isize;
@@ -1324,15 +1337,33 @@ mod win_ego_dock {
         }
     }
 
-    fn apply_dock_and_focus(hwnd: Hwnd, hq_rect: Option<(i32, i32, i32, i32)>, dock: bool) {
+    fn apply_dock_and_focus(
+        hwnd: Hwnd,
+        hq_rect: Option<(i32, i32, i32, i32)>,
+        dock: bool,
+    ) -> Option<(i32, i32, i32, i32)> {
         // SAFETY: `hwnd` was discovered by EnumWindows as an Ego Lite top-level browser window.
         unsafe {
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if fg_hwnd != 0 {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            let cur_tid = GetCurrentThreadId();
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             } else {
                 ShowWindow(hwnd, SW_SHOW);
             }
-            if dock {
+            let applied_rect = if dock {
                 let (x, y, w, h) = compute_ego_dock_rect(hq_rect, work_area_rect());
                 SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
                 SetWindowPos(
@@ -1344,6 +1375,7 @@ mod win_ego_dock {
                     h,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
+                Some((x, y, w, h))
             } else {
                 SetWindowPos(
                     hwnd,
@@ -1363,21 +1395,40 @@ mod win_ego_dock {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
-            }
+                None
+            };
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            applied_rect
         }
     }
 
+    pub type WindowRect = (i32, i32, i32, i32);
+
+    pub struct FocusedEgoWindow {
+        pub title: String,
+        pub dock_rect: Option<WindowRect>,
+    }
+
     /// Brings an already-visible (or taskbar-minimized) Ego Lite window to the foreground and
-    /// optionally docks it right alongside the 지휘소 chat pane. Returns true if found.
-    pub fn try_focus_existing(dock: bool) -> bool {
+    /// optionally docks it right alongside the 지휘소 chat pane.
+    pub fn try_focus_existing(dock: bool) -> Option<FocusedEgoWindow> {
         let state = scan_windows();
         if let Some(hwnd) = state.ego_hwnd {
-            apply_dock_and_focus(hwnd, state.hq_rect, dock);
-            return true;
+            let dock_rect = apply_dock_and_focus(hwnd, state.hq_rect, dock);
+            return Some(FocusedEgoWindow {
+                title: state.ego_title.unwrap_or_default(),
+                dock_rect,
+            });
         }
-        false
+        None
     }
 
     /// Polls briefly in the background after spawning `ego.exe` so the newly created/restored
@@ -1389,7 +1440,7 @@ mod win_ego_dock {
                 let state = scan_windows();
                 if let Some(hwnd) = state.ego_hwnd {
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    apply_dock_and_focus(hwnd, state.hq_rect, dock);
+                    let _ = apply_dock_and_focus(hwnd, state.hq_rect, dock);
                     break;
                 }
             }
@@ -1399,8 +1450,15 @@ mod win_ego_dock {
 
 #[cfg(not(target_os = "windows"))]
 mod win_ego_dock {
-    pub fn try_focus_existing(_dock: bool) -> bool {
-        false
+    pub type WindowRect = (i32, i32, i32, i32);
+
+    pub struct FocusedEgoWindow {
+        pub title: String,
+        pub dock_rect: Option<WindowRect>,
+    }
+
+    pub fn try_focus_existing(_dock: bool) -> Option<FocusedEgoWindow> {
+        None
     }
     pub fn schedule_dock_and_focus(_dock: bool) {}
 }
@@ -1466,13 +1524,45 @@ fn find_ego_lite_executable() -> Option<std::path::PathBuf> {
     None
 }
 
-fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
-    if is_proxied_or_remote_host(req) {
-        return HttpResponse::error(
-            403,
-            "원격 접속에서는 로컬 에고라이트를 직접 열 수 없습니다.",
-        );
+/// Automatically surfaces and side-docks Ego Lite whenever Elvin's finished report hands off
+/// a live browser page (e.g. Hometax login) to the CEO so it never stays hidden behind windows.
+pub fn auto_focus_ego_lite_if_handoff(report_md: &str) {
+    if cfg!(test) {
+        return;
     }
+    let lower = report_md.to_ascii_lowercase();
+    let mentions_ego = report_md.contains("에고라이트")
+        || lower.contains("ego-browser")
+        || lower.contains("ego lite");
+    let mentions_handoff = [
+        "띄워",
+        "열려 있는",
+        "로그인",
+        "넘겨드렸",
+        "직접 진행",
+        "완료해 주세요",
+    ]
+    .iter()
+    .any(|kw| report_md.contains(kw));
+    if !mentions_ego || !mentions_handoff {
+        return;
+    }
+    if win_ego_dock::try_focus_existing(true).is_some() {
+        return;
+    }
+    if let Some(exe) = find_ego_lite_executable() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(format!("--profile-directory={DEFAULT_EGO_LITE_PROFILE}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            win_ego_dock::schedule_dock_and_focus(true);
+        }
+    }
+}
+
+fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
     let parsed: OpenBrowserBody = if req.body.is_empty() {
         OpenBrowserBody::default()
     } else {
@@ -1489,18 +1579,22 @@ fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
         Ok(p) => p,
         Err(msg) => return HttpResponse::error(400, msg),
     };
-    if parsed.focus_only && win_ego_dock::try_focus_existing(parsed.dock) {
-        return HttpResponse::json(
-            200,
-            &json!({
-                "ok": true,
-                "browser": "ego-lite",
-                "profile": profile,
-                "url": url,
-                "action": "focused_existing",
-                "docked": parsed.dock,
-            }),
-        );
+    if parsed.focus_only {
+        if let Some(focused) = win_ego_dock::try_focus_existing(parsed.dock) {
+            return HttpResponse::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "browser": "ego-lite",
+                    "profile": profile,
+                    "url": url,
+                    "action": "focused_existing",
+                    "docked": parsed.dock,
+                    "window_title": focused.title,
+                    "dock_rect": focused.dock_rect,
+                }),
+            );
+        }
     }
     let Some(exe) = find_ego_lite_executable() else {
         return HttpResponse::error(
@@ -6339,24 +6433,27 @@ mod tests {
         let mut ledger = Ledger::open_in_memory().unwrap();
         let token = "test-tok";
 
-        let mut remote_req = make_req(
+        let mut unauth_remote_req = make_req(
             "POST",
             "/api/v1/browser/open",
-            Some(token),
+            None,
             br#"{"url":"https://example.com"}"#,
         );
-        remote_req
+        unauth_remote_req
             .headers
             .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
-        let remote_resp = route_request(&mut ledger, &remote_req, token);
-        assert_eq!(remote_resp.status, 403);
+        let unauth_resp = route_request(&mut ledger, &unauth_remote_req, token);
+        assert_eq!(unauth_resp.status, 401);
 
-        let bad_url_req = make_req(
+        let mut bad_url_req = make_req(
             "POST",
             "/api/v1/browser/open",
             Some(token),
             br#"{"url":"javascript:alert(1)"}"#,
         );
+        bad_url_req
+            .headers
+            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
         let bad_url_resp = route_request(&mut ledger, &bad_url_req, token);
         assert_eq!(bad_url_resp.status, 400);
 

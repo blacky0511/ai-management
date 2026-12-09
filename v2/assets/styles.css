@@ -8268,6 +8268,13 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 }
 
 /* 메시지 타임라인 */
+.st-cd-msg-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .st-cd-messages {
   flex: 1 1 auto;
   min-height: 0;
@@ -8276,6 +8283,49 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+}
+.st-cd-scroll-jumps {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 0.75rem;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  pointer-events: none;
+}
+.st-cd-jump-btn {
+  pointer-events: auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(114, 91, 56, 0.34);
+  background: rgba(252, 248, 238, 0.94);
+  color: var(--ink);
+  box-shadow: 0 3px 10px rgba(32, 24, 12, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+.st-cd-jump-btn[hidden] {
+  display: none;
+}
+.st-cd-jump-btn:hover {
+  background: var(--brass);
+  border-color: var(--brass);
+  color: #1a1f1c;
+  transform: translateY(-1px);
+}
+.st-cd-jump-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+.st-cd-jump-btn svg {
+  width: 17px;
+  height: 17px;
 }
 
 .st-cb-row {
@@ -8564,6 +8614,88 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   flex-direction: column;
   gap: 0.28rem;
   font-size: 0.82rem;
+}
+.st-cb-highlights {
+  margin-top: 0.45rem;
+  padding-top: 0.45rem;
+  padding-left: 0;
+  list-style: none;
+  border-top: 1px dashed rgba(114, 91, 56, 0.24);
+  gap: 0.34rem;
+  line-height: 1.48;
+  color: var(--ink);
+  word-break: keep-all;
+}
+.st-cb-highlights li.is-warn {
+  color: #8f1f1e;
+}
+.st-cb-hl-tag {
+  display: inline-block;
+  margin-right: 0.34rem;
+  padding: 0.04rem 0.38rem;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: rgba(154, 114, 48, 0.14);
+  color: #6b4e1d;
+  vertical-align: 1px;
+}
+.st-cb-hl-tag.is-warn {
+  background: rgba(168, 42, 42, 0.13);
+  color: #8f1f1e;
+}
+.st-cb-hl-fold > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.3rem;
+}
+.st-cb-hl-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.st-cb-hl-fold > summary::before {
+  content: "▸";
+  flex: none;
+  margin-top: 0.05rem;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  transition: transform 0.14s ease;
+}
+.st-cb-hl-fold[open] > summary::before {
+  transform: rotate(90deg);
+}
+.st-cb-hl-fold > summary .st-cb-hl-tag {
+  flex: none;
+  margin-right: 0;
+  margin-top: 0.08rem;
+}
+.st-cb-hl-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.st-cb-hl-why {
+  flex: none;
+  margin-left: 0.25rem;
+  font-size: 0.71rem;
+  color: var(--ink-muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+.st-cb-hl-reasons {
+  margin: 0.34rem 0 0.15rem 1.05rem;
+  padding: 0.35rem 0.55rem 0.35rem 1.1rem;
+  border-left: 2px solid rgba(154, 114, 48, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 0.26rem;
+  font-size: 0.79rem;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+.st-cb-highlights li.is-warn .st-cb-hl-reasons {
+  border-left-color: rgba(168, 42, 42, 0.34);
 }
 .st-cb-mini-badge {
   display: inline-block;
@@ -8882,7 +9014,14 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-bubble.is-elvin { background: #1d2923; border-color: rgba(194, 150, 66, 0.24); color: #efe7d5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-sender b,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-lead,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-highlights,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-live-list { color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-highlights { border-top-color: rgba(212, 174, 96, 0.26); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-highlights li.is-warn { color: #f4a4a3; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-hl-tag { background: rgba(212, 174, 96, 0.16); color: #e8cb84; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-hl-tag.is-warn { background: rgba(240, 118, 116, 0.18); color: #f6b0af; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-hl-reasons { border-left-color: rgba(212, 174, 96, 0.35); color: #c7d1ca; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-hl-why { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-role,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-sub,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-chat-fold > summary { color: #a9b6ae; }
@@ -8890,6 +9029,7 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-composer { background: #19241e; border-top-color: rgba(194, 150, 66, 0.24); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-input { background: #111815; border-color: rgba(194, 150, 66, 0.35); color: #f3ead8; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-tool-btn,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-jump-btn,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
@@ -8930,7 +9070,14 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-bubble.is-elvin { background: #1d2923; border-color: rgba(194, 150, 66, 0.24); color: #efe7d5; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-sender b,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-lead,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-highlights,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-live-list { color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-highlights { border-top-color: rgba(212, 174, 96, 0.26); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-highlights li.is-warn { color: #f4a4a3; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-hl-tag { background: rgba(212, 174, 96, 0.16); color: #e8cb84; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-hl-tag.is-warn { background: rgba(240, 118, 116, 0.18); color: #f6b0af; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-hl-reasons { border-left-color: rgba(212, 174, 96, 0.35); color: #c7d1ca; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-hl-why { color: #a9b6ae; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-role,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-sub,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-chat-fold > summary { color: #a9b6ae; }
@@ -8938,6 +9085,7 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-composer { background: #19241e; border-top-color: rgba(194, 150, 66, 0.24); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-input { background: #111815; border-color: rgba(194, 150, 66, 0.35); color: #f3ead8; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-tool-btn,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-jump-btn,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-btn { color: #a9b6ae; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }

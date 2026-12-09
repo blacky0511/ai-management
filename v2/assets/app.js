@@ -6041,48 +6041,323 @@
     stRenderChatDock(false);
   }
 
-  function stChatFriendlyTextFromMarkdown(md) {
+  function stChatSummaryFromMarkdown(md) {
     const clean = String(md || "")
       .replace(/\[\[V2_NEXT_CHOICES:[\s\S]*?\]\]/g, "")
       .replace(/\[\[V2_CHOICES_START\]\][\s\S]*?(?:\[\[V2_CHOICES_END\]\]|$)/g, "")
       .replace(/\r\n/g, "\n")
       .trim();
-    if (!clean) return "";
-    const paras = [];
+    if (!clean) return { leads: [], highlights: [] };
+
+    const leads = [];
     let inCode = false;
-    let inTable = false;
+    let leadDone = false;
+    let curHeading = "";
+    let warnLine = "";
+    const warnReasons = [];
+    let recLine = "";
+    let recPriority = 0;
+    const recReasons = [];
+    let explicitCore = "";
+    const coreReasons = [];
+    let activeReasonTarget = "";
+    const factCandidates = [];
+    let tableHeaderSeen = false;
+
+    const countCodeTokens = (text) => {
+      const m = String(text || "").match(
+        /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Za-z_][A-Za-z0-9_]*\([^)]*\)|[A-Z][a-zA-Z0-9]+\/[A-Z][a-zA-Z0-9]+|::|\b[0-9a-f]{7,12}\b/g
+      );
+      return m ? m.length : 0;
+    };
+
+    const humanizeLine = (text) =>
+      String(text || "")
+        .replace(
+          /^(?:비추천\s*[—–\-/:·]\s*이 방식은 문제가 있습니다\s*[—–\-/:·]?\s*|비추천\s*[—–\-/:·]\s*|주의\s*[—–\-/:·]\s*|경고\s*[—–\-/:·]\s*|핵심\s*[—–\-/:·]\s*|추천\s*결론\s*(?:1줄)?\s*[—–\-/:·]\s*|가장 빠른 방법\s*\(추천\)\s*[—–\-/:·]\s*|추천\s*[—–\-/:·]\s*|이유\s*[—–\-/:·]\s*)/,
+          ""
+        )
+        .replace(/\(\s*추천\s*\)\s*[:·-]?\s*/g, "")
+        .replace(/\(\s*[0-9a-f]{7,12}(?:\s*[·,]\s*[0-9a-f]{7,12})*\s*\)/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const softenJargon = (text) => {
+      let s = humanizeLine(text);
+      if (countCodeTokens(s) >= 2) {
+        s = s
+          .replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\([^)]*\)\s*/g, "")
+          .replace(/[A-Z][a-zA-Z0-9]+(?:\/[A-Z][a-zA-Z0-9]+)+/g, "단계별 상태 기록")
+          .replace(/\b[a-z0-9_-]+\.(?:js|rs|py|ts)\s+(?=스크립트|파일)/gi, "")
+          .replace(/\b[a-z0-9_-]+\.(?:js|rs|py|ts)\b/gi, "관련 파일")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      return s;
+    };
+
+    const pushReason = (arr, raw, maxItems = 4) => {
+      if (arr.length >= maxItems) return;
+      const cleaned = softenJargon(raw);
+      if (!cleaned || cleaned.length < 8) return;
+      const key = cleaned.slice(0, 24);
+      if (arr.some((x) => x.slice(0, 24) === key)) return;
+      arr.push(cleaned);
+    };
+
+    const cleanTableRow = (ln) => {
+      const cells = ln
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((c) =>
+          stCleanSummaryInline(
+            c.replace(/<br\s*\/?>/gi, " · ").replace(/(?:^|\s)[•·]\s+/g, " · ")
+          )
+            .replace(/(?:·\s*){2,}/g, "· ")
+            .replace(/^(?:·\s*)+/, "")
+        )
+        .filter(Boolean);
+      if (cells.length < 2) return null;
+      if (cells.every((c) => /^[-:\s]+$/.test(c))) return null;
+      if (!tableHeaderSeen) {
+        tableHeaderSeen = true;
+        return null;
+      }
+      const cleanCells =
+        cells.length >= 3 && /^\d+$/.test(cells[0]) ? cells.slice(1) : cells;
+      return {
+        cells: cleanCells,
+        joined: `${cleanCells[0]}: ${cleanCells.slice(1).join(" — ")}`,
+      };
+    };
+
+    const scoreFact = (text, heading, isTable) => {
+      const codeCnt = countCodeTokens(text);
+      let score = 0;
+      if (/충돌|치명적|오판|버그|실패|미반영|누락|차단|장애|위험|빈틈|결함/.test(text)) score += 6;
+      if (/폭발 반경|Blast Radius|영향 범위|당장|실발송|운영 서버/.test(text)) score += 5;
+      if (/\d+\s*(?:개|건|곳|회|%|초|분|가지)/.test(text)) score += 3;
+      if (/점검|실측|판정|원인|요약|비교|결론|폭발/.test(heading)) score += 2;
+      if (!isTable) score += 3;
+      if (codeCnt >= 2) score -= codeCnt * 5;
+      else if (codeCnt === 1) score -= 2;
+      if (/선택지 버튼|터미널|붙여 넣어|커밋\s*대상|검수 대상 커밋/.test(text)) score -= 4;
+      return score;
+    };
+
+    let captureWhyWarnBlock = false;
+
     for (const rawLine of clean.split("\n")) {
+      const indent = (rawLine.match(/^(\s*)/) || ["", ""])[1].length;
       const ln = rawLine.trim();
       if (ln.startsWith("```")) {
         inCode = !inCode;
         continue;
       }
       if (inCode || !ln) {
-        inTable = false;
+        tableHeaderSeen = false;
+        if (!ln) captureWhyWarnBlock = false;
         continue;
       }
-      if (ln.startsWith("|")) {
-        inTable = true;
-        continue;
-      }
-      if (inTable) inTable = false;
       if (/^[-*_]{3,}$/.test(ln)) {
-        if (paras.length >= 2) break;
+        tableHeaderSeen = false;
+        activeReasonTarget = "";
+        captureWhyWarnBlock = false;
+        if (leads.length >= 1) leadDone = true;
         continue;
       }
-      if (/^#{1,4}\s+/.test(ln)) {
-        if (/오늘의 1분 원리|상세|세부|전체|원문/.test(ln) && paras.length > 0) break;
-        if (/쉬운 비유|쉬운 요약|핵심 요약|결론/.test(ln)) continue;
-        if (paras.length >= 2) break;
+      const hm = ln.match(/^#{1,4}\s+(.+)$/);
+      if (hm) {
+        tableHeaderSeen = false;
+        activeReasonTarget = "";
+        captureWhyWarnBlock = false;
+        curHeading = stCleanSummaryInline(hm[1]);
+        if (/오늘의 1분 원리/.test(curHeading)) break;
+        if (/쉬운 비유|쉬운 요약|핵심 요약|결론/.test(curHeading) && leads.length === 0) {
+          continue;
+        }
+        if (leads.length >= 1) leadDone = true;
         continue;
       }
-      const lineClean = stCleanSummaryInline(ln.replace(/^(?:[-*•>]|\d+[.)])\s*/, ""));
-      if (!lineClean) continue;
-      if (/^사전 안내:/.test(lineClean) && paras.length >= 2) continue;
-      paras.push(lineClean);
-      if (paras.length >= 4 || paras.join(" ").length > 260) break;
+
+      const isSubBullet = indent >= 2 && /^(?:[-*•]|\d+[.)])\s+/.test(ln);
+      const rawPlain = stCleanSummaryInline(
+        ln.replace(/<br\s*\/?>/gi, " · ").replace(/^(?:[-*•>]|\d+[.)])\s*/, "")
+      ).replace(/^\*+\s*/, "");
+
+      // Collect nested sub-bullet reasons immediately following a matched warn/core/rec line.
+      if (isSubBullet && activeReasonTarget && rawPlain) {
+        if (activeReasonTarget === "warn") pushReason(warnReasons, rawPlain, 4);
+        else if (activeReasonTarget === "rec") pushReason(recReasons, rawPlain, 4);
+        else if (activeReasonTarget === "core") pushReason(coreReasons, rawPlain, 3);
+        continue;
+      }
+      if (captureWhyWarnBlock && /^\d+[.)]\s+|^[-*•]\s+/.test(ln) && rawPlain) {
+        pushReason(warnReasons, rawPlain, 4);
+        continue;
+      }
+      if (!isSubBullet) {
+        activeReasonTarget = "";
+      }
+
+      // Recognize explicit plain-Korean CEO summary bullets (- 주의:, - 핵심:, - 추천:) anywhere in intro.
+      if (!leadDone && /^[-*•]\s*/.test(ln) && /^(?:주의|비추천|경고|핵심|추천)\s*[—–\-:]/.test(rawPlain)) {
+        if (/^(?:주의|비추천|경고)/.test(rawPlain) && !warnLine) {
+          warnLine = humanizeLine(rawPlain);
+          activeReasonTarget = "warn";
+          continue;
+        }
+        if (/^핵심/.test(rawPlain) && !explicitCore) {
+          explicitCore = humanizeLine(rawPlain);
+          activeReasonTarget = "core";
+          continue;
+        }
+        if (/^추천/.test(rawPlain) && recPriority < 3) {
+          recLine = humanizeLine(rawPlain);
+          recPriority = 3;
+          activeReasonTarget = "rec";
+          continue;
+        }
+      }
+
+      if (!leadDone) {
+        if (ln.startsWith("|")) {
+          leadDone = true;
+        } else {
+          if (!rawPlain) continue;
+          if (/^사전 안내:/.test(rawPlain) && leads.length >= 1) continue;
+          leads.push(rawPlain);
+          continue;
+        }
+      }
+
+      // Capture "왜 위험한가요?" / "비추천 이유" block into warnReasons.
+      if (/^왜\s*(?:위험|비추천|문제|안\s*되)|비추천\s*(?:하는\s*)?이유/.test(rawPlain)) {
+        captureWhyWarnBlock = true;
+        continue;
+      }
+
+      // After lead section: extract plain-Korean decision points & their expandable reasons.
+      let candidate = "";
+      let isTable = false;
+      if (ln.startsWith("|")) {
+        const row = cleanTableRow(ln);
+        isTable = true;
+        if (!row) continue;
+        // Pull pros/cons only from the primary recommended row (never from "비추천" or secondary rows).
+        const lastCell = row.cells[row.cells.length - 1] || "";
+        const hasRecTableAlready = recReasons.some((x) => x.startsWith("장점:") || x.startsWith("유의점:"));
+        if (/추천/.test(lastCell) && !/비추천/.test(lastCell) && !hasRecTableAlready && row.cells.length >= 3) {
+          const pros = row.cells[1] ? `장점: ${row.cells[1]}` : "";
+          const cons = row.cells[2] && row.cells.length >= 4 ? `유의점: ${row.cells[2]}` : "";
+          if (pros) pushReason(recReasons, pros, 4);
+          if (cons) pushReason(recReasons, cons, 4);
+        }
+        candidate = row.joined;
+      } else {
+        tableHeaderSeen = false;
+        candidate = rawPlain;
+      }
+      if (!candidate || candidate.length < 8) continue;
+      if (/^(?:참고|통과 기준|대안 대비 트레이드오프|검수 대상 커밋):/.test(candidate)) continue;
+
+      const leadJoined = leads.join(" ");
+      if (leadJoined.includes(candidate.slice(0, 28))) continue;
+
+      if (
+        !isTable &&
+        /^(?:비추천|주의|경고|문제 있음|치명적)|이 방식은 문제가/.test(candidate)
+      ) {
+        if (!warnLine) {
+          warnLine = humanizeLine(candidate);
+          activeReasonTarget = "warn";
+        } else if (warnReasons.length < 4 && /^비추천\s*[②③23]/.test(candidate)) {
+          pushReason(warnReasons, candidate, 4);
+          activeReasonTarget = "warn";
+        }
+        continue;
+      }
+
+      if (
+        !isTable &&
+        (/^(?:추천 결론|추천 이유)/.test(candidate) ||
+          /지금 바로 하실 일|추천|다음 단계|선택표/.test(curHeading) ||
+          /^(?:가장 빠른 방법|추천)\s*[:(]|\(추천\)/.test(candidate))
+      ) {
+        const isStrongRec = /^(?:추천 결론|가장 빠른 방법\s*\(추천\))|\(추천\)/.test(candidate);
+        const prio = isStrongRec ? 2 : 1;
+        const cleanedRec = softenJargon(
+          candidate.replace(/\(\s*추천\s*\)\s*[:·-]\s*/g, " — ")
+        );
+        if (prio > recPriority) {
+          // If the strong recommendation has 2+ sentences (headline + reason), split headline and put reason inside `>`!
+          const sentSplit = cleanedRec.match(/^([^.!?]+[.!?])\s+(.+)$/);
+          if (sentSplit && sentSplit[1].length >= 16 && sentSplit[2].length >= 14) {
+            recLine = sentSplit[1].trim();
+            pushReason(recReasons, sentSplit[2], 4);
+          } else {
+            recLine = cleanedRec;
+          }
+          recPriority = prio;
+          activeReasonTarget = "rec";
+        } else if (recReasons.length < 3 && /지금 바로 하실 일/.test(curHeading)) {
+          pushReason(recReasons, cleanedRec, 4);
+        }
+        continue;
+      }
+
+      const sc = scoreFact(candidate, curHeading, isTable);
+      if (sc >= 5 && factCandidates.length < 18) {
+        const cleanedFact = humanizeLine(
+          candidate.replace(/^(?:영향 범위\s*·\s*Blast Radius[^:]*:|문제 위치\s*\(5층 지도\):)\s*/i, "")
+        );
+        factCandidates.push({ text: cleanedFact, score: sc });
+      }
     }
-    return paras.join("\n");
+
+    const highlights = [];
+    const seen = new Set();
+    const pushHl = (tag, text, warn, reasons = []) => {
+      const t = String(text || "").trim();
+      if (!t) return;
+      const key = t.slice(0, 24);
+      if (seen.has(key)) return;
+      seen.add(key);
+      highlights.push({
+        tag,
+        text: t,
+        warn: Boolean(warn),
+        reasons: Array.isArray(reasons) ? reasons.filter(Boolean) : [],
+      });
+    };
+
+    if (explicitCore) {
+      pushHl("핵심", explicitCore, false, coreReasons);
+    } else {
+      factCandidates.sort((a, b) => b.score - a.score);
+      const maxFacts = warnLine && recLine ? 1 : warnLine || recLine ? 1 : 2;
+      for (const fc of factCandidates) {
+        if (highlights.filter((h) => h.tag === "핵심").length >= maxFacts) {
+          break;
+        }
+        pushHl("핵심", fc.text, false, []);
+      }
+    }
+    if (recLine && highlights.length < 3) pushHl("추천", recLine, false, recReasons);
+    if (warnLine && highlights.length < 3) pushHl("주의", warnLine, true, warnReasons);
+    if (highlights.length < 2 && factCandidates.length) {
+      for (const fc of factCandidates) {
+        if (highlights.length >= 2) break;
+        pushHl("핵심", fc.text, false, []);
+      }
+    }
+
+    return { leads, highlights };
+  }
+
+  function stChatFriendlyTextFromMarkdown(md) {
+    return stChatSummaryFromMarkdown(md).leads.join("\n");
   }
 
   function stSyncMasterCountsFromView(j, view) {
@@ -6426,9 +6701,25 @@
       }
     } else if (turn.consultCompleted && !turn.runId) {
       const parsed = stParseConsultReportAndChoices(turn.consultReport || "");
-      const friendly = stChatFriendlyTextFromMarkdown(parsed.markdown);
-      const lines = friendly ? friendly.split("\n").slice(0, 4) : ["보고서 정리를 마쳤어요. 아래 토글을 열면 전체 표와 세부 내용을 보실 수 있어요."];
-      summaryHtml = lines.map((l) => `<p class="st-cb-lead">${esc(l)}</p>`).join("");
+      const sum = stChatSummaryFromMarkdown(parsed.markdown);
+      const leadLines = sum.leads.length
+        ? sum.leads
+        : ["보고서 정리를 마쳤어요. 아래 토글을 열면 전체 표와 세부 내용을 보실 수 있어요."];
+      const hlHtml = sum.highlights.length
+        ? `<ul class="st-cb-bullets st-cb-highlights">${sum.highlights
+            .map((h) => {
+              const cls = h.warn ? ' class="is-warn"' : "";
+              const tagHtml = `<b class="st-cb-hl-tag${h.warn ? " is-warn" : ""}">${esc(h.tag)}</b>`;
+              if (Array.isArray(h.reasons) && h.reasons.length) {
+                const reasonItems = h.reasons.map((r) => `<li>${esc(r)}</li>`).join("");
+                const whyLabel = h.warn ? "비추천 이유" : h.tag === "추천" ? "추천 이유" : "자세히";
+                return `<li${cls}><details class="st-cb-hl-fold"><summary>${tagHtml}<span class="st-cb-hl-txt">${esc(h.text)}</span><span class="st-cb-hl-why">${whyLabel}</span></summary><ul class="st-cb-hl-reasons">${reasonItems}</ul></details></li>`;
+              }
+              return `<li${cls}>${tagHtml}${esc(h.text)}</li>`;
+            })
+            .join("")}</ul>`
+        : "";
+      summaryHtml = leadLines.map((l) => `<p class="st-cb-lead">${esc(l)}</p>`).join("") + hlHtml;
       detailLabel = "전체 보고서 펼쳐 보기";
       detailBodyHtml = `<div class="st-md">${stMarkdownHtml(parsed.markdown || "보고 내용이 비어 있습니다.", { withJump: false })}</div>`;
     } else if (stIsRealStuck(turn)) {
@@ -6471,7 +6762,7 @@
       );
     }
     // 엘빈이 에고라이트에 화면을 띄워 두었다고 보고한 경우, 지휘소 옆 맨 앞으로 바로 꺼내는 버튼 제공
-    if (stIsLocalHost()) {
+    if (stCanUseEgoLite()) {
       const egoBlob = `${turn.consultReport || ""}\n${summaryHtml || ""}`;
       if (/에고라이트|ego-browser|ego\s*lite/i.test(egoBlob)) {
         const egoUrl = stExtractFirstHttpUrl(turn.consultReport || "");
@@ -6652,8 +6943,15 @@
       dock.innerHTML = `
         <header class="st-cd-head" id="stChatHead"></header>
         <div class="st-cd-subbar" id="stChatSubbar" hidden></div>
-        <div class="st-cd-messages" id="stChatMessages" aria-live="polite"></div>
+        <div class="st-cd-msg-wrap">
+          <div class="st-cd-messages" id="stChatMessages" aria-live="polite"></div>
+          <div class="st-cd-scroll-jumps" id="stChatScrollJumps" aria-label="대화 스크롤 빠른 이동">
+            <button type="button" class="st-cd-jump-btn" data-st="chat-scroll-top" title="대화 맨 위로" aria-label="대화 맨 위로" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5.2 4.8h9.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5.2 13 10 8.2l4.8 4.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button type="button" class="st-cd-jump-btn" data-st="chat-scroll-bottom" title="대화 맨 아래로" aria-label="대화 맨 아래로" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5.2 7 10 11.8l4.8-4.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.2 15.2h9.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+          </div>
+        </div>
         <div class="st-cd-composer" id="stChatComposer"></div>`;
+      stBindChatScrollJumps(dock);
     }
 
     // 2) 헤더 업데이트
@@ -6735,6 +7033,7 @@
       } else {
         msgEl.scrollTop = prevScrollTop;
       }
+      stSyncChatScrollJumps(dock, prevRoomId !== msgEl.dataset.roomId);
     }
 
     // 5) 하단 입력창 업데이트 (타이핑 중이면 유지!)
@@ -6778,7 +7077,7 @@
           <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
           <div class="st-cd-footbar">
             <button type="button" class="st-cd-tool-btn" data-st="attach-pick" title="스크린샷·파일 첨부">📎 첨부</button>
-            ${stIsLocalHost() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="에고라이트 브라우저 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 열기)">에고라이트</button>` : ""}
+            ${stCanUseEgoLite() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="에고라이트 브라우저 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 열기)">에고라이트</button>` : ""}
             <div class="st-cd-mode-seg" role="group" aria-label="실행 방식 선택">
               <button type="button" class="st-cd-mode-btn${!modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="exec" title="엘빈이 분류해 실제 작업까지 진행합니다">바로 실행</button>
               <button type="button" class="st-cd-mode-btn${modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="plan" title="파일 수정 없이 점검·기획·보고만 받습니다">기획 먼저</button>
@@ -6798,6 +7097,61 @@
         void stEnsureElvinSuggestions(latest, null, {}, false);
       }
     }
+  }
+
+  function stSyncChatScrollJumps(dock, resetDir) {
+    if (!dock) return;
+    const msgEl = dock.querySelector("#stChatMessages");
+    const topBtn = dock.querySelector('[data-st="chat-scroll-top"]');
+    const botBtn = dock.querySelector('[data-st="chat-scroll-bottom"]');
+    if (!msgEl || !topBtn || !botBtn) return;
+    if (resetDir) {
+      msgEl.dataset.scrollDir = "";
+      msgEl.dataset.lastScrollTop = String(msgEl.scrollTop);
+    }
+    const maxScroll = msgEl.scrollHeight - msgEl.clientHeight;
+    if (maxScroll < 80) {
+      topBtn.hidden = true;
+      botBtn.hidden = true;
+      return;
+    }
+    const curTop = msgEl.scrollTop;
+    const distBottom = maxScroll - curTop;
+    const dir = msgEl.dataset.scrollDir || "";
+    const showTop = dir === "up" && curTop > 80;
+    const showBottom = (dir === "down" && distBottom > 80) || (curTop <= 40 && distBottom > 120);
+    topBtn.hidden = !showTop;
+    botBtn.hidden = !showBottom;
+  }
+
+  function stBindChatScrollJumps(dock) {
+    if (!dock) return;
+    const msgEl = dock.querySelector("#stChatMessages");
+    if (!msgEl || msgEl.dataset.scrollJumpBound === "1") return;
+    msgEl.dataset.scrollJumpBound = "1";
+    msgEl.dataset.lastScrollTop = String(msgEl.scrollTop);
+    msgEl.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ev.deltaY < -2) msgEl.dataset.scrollDir = "up";
+        else if (ev.deltaY > 2) msgEl.dataset.scrollDir = "down";
+        stSyncChatScrollJumps(dock, false);
+      },
+      { passive: true }
+    );
+    msgEl.addEventListener(
+      "scroll",
+      () => {
+        const curTop = msgEl.scrollTop;
+        const prevTop = Number(msgEl.dataset.lastScrollTop || 0);
+        const delta = curTop - prevTop;
+        if (delta < -3) msgEl.dataset.scrollDir = "up";
+        else if (delta > 3) msgEl.dataset.scrollDir = "down";
+        msgEl.dataset.lastScrollTop = String(curTop);
+        stSyncChatScrollJumps(dock, false);
+      },
+      { passive: true }
+    );
   }
 
   function stOpenThread(threadId) {
@@ -7312,7 +7666,7 @@
       const taskBtn = !isCeo && m.linked_task_id
         ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">작업 상세 보기</button>`
         : "";
-      const egoBtn = !isCeo && stIsLocalHost() && /에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
+      const egoBtn = !isCeo && stCanUseEgoLite() && /에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
         ? `<button type="button" class="st-chat-task-link" data-st="open-ego-focus" data-url="${esc(stExtractFirstHttpUrl(m.body_text || ""))}" title="에고라이트 창을 지휘소 옆 맨 앞으로 띄웁니다">에고라이트 바로 보기</button>`
         : "";
       return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
@@ -11794,6 +12148,12 @@
     } else if (act === "open-ego-focus") {
       const targetUrl = String(t.dataset.url || "").trim();
       void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, dock: true });
+    } else if (act === "chat-scroll-top") {
+      const msgEl = document.getElementById("stChatMessages");
+      if (msgEl) msgEl.scrollTo({ top: 0, behavior: "smooth" });
+    } else if (act === "chat-scroll-bottom") {
+      const msgEl = document.getElementById("stChatMessages");
+      if (msgEl) msgEl.scrollTo({ top: msgEl.scrollHeight, behavior: "smooth" });
     } else if (act === "chat-expand") {
       st.chatExpanded = !st.chatExpanded;
       try {
@@ -12467,6 +12827,16 @@
     }
   }
 
+  function stCanUseEgoLite() {
+    if (stIsLocalHost()) return true;
+    try {
+      const ua = String(navigator.userAgent || "");
+      return !/android|iphone|ipad|ipod|mobile/i.test(ua);
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function stOpenInEgoLite(url, opts = {}) {
     const fallbackToTab = typeof opts === "boolean" ? opts : opts.fallbackToTab !== false;
     const focusOnly = typeof opts === "object" && opts ? Boolean(opts.focusOnly) : false;
@@ -12506,9 +12876,9 @@
       .then((u) => window.open(u, "_blank", "noopener"))
       .catch((err) => showToast(`첨부를 열지 못했습니다: ${err.message}`, true));
   });
-  // 로컬 지휘소에서는 채팅·보고서의 외부 웹 링크를 에고라이트(Profile 1)로 바로 연다.
+  // PC 지휘소(로컬 및 데스크톱 PWA)에서는 채팅·보고서의 외부 웹 링크를 에고라이트(Profile 1)로 바로 연다.
   els.viewHost.addEventListener("click", (e) => {
-    if (!stIsLocalHost()) return;
+    if (!stCanUseEgoLite()) return;
     if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     const link = e.target.closest("a.st-md-link[href]");
     if (!link) return;
