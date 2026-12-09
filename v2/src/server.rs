@@ -696,6 +696,9 @@ fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult
         write_http_response(&mut stream, &resp)?;
         return Ok(());
     }
+    if handle_aside_direct_connection(&mut stream, &req, authorized)? {
+        return Ok(());
+    }
     let mut ledger = Ledger::open(&config.db_path)?;
     let resp = route_request_with_config(&mut ledger, &req, config, allow_loopback_bypass);
     write_http_response(&mut stream, &resp)?;
@@ -2466,6 +2469,20 @@ mod win_aside_remote {
             y1: i32,
             rop: u32,
         ) -> Bool;
+        fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+        fn StretchBlt(
+            hdc_dest: Hdc,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
+            hdc_src: Hdc,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            rop: u32,
+        ) -> Bool;
     }
 
     #[link(name = "gdiplus")]
@@ -2545,6 +2562,32 @@ mod win_aside_remote {
     fn input_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn frame_wake() -> &'static (Mutex<u64>, std::sync::Condvar) {
+        static WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+        WAKE.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+    }
+
+    pub fn notify_frame_changed() {
+        let (lock, cv) = frame_wake();
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    pub fn wait_frame_tick(last_seq: &mut u64, timeout: std::time::Duration) {
+        let (lock, cv) = frame_wake();
+        if let Ok(guard) = lock.lock() {
+            if *guard != *last_seq {
+                *last_seq = *guard;
+                return;
+            }
+            if let Ok((after, _)) = cv.wait_timeout(guard, timeout) {
+                *last_seq = *after;
+            }
+        }
     }
 
     #[derive(Debug, Clone, Serialize)]
@@ -2775,7 +2818,7 @@ mod win_aside_remote {
         pub info: AsideWindowInfo,
     }
 
-    pub fn capture_aside_jpeg(quality: u32) -> Result<CapturedFrame, String> {
+    pub fn capture_aside_jpeg(quality: u32, max_width: u32) -> Result<CapturedFrame, String> {
         ensure_gdiplus()?;
         let mut info = match find_aside_window() {
             Some(w) => w,
@@ -2810,6 +2853,13 @@ mod win_aside_remote {
         }
 
         let q = quality.clamp(40, 92);
+        let cap_w = max_width.clamp(640, 2560) as i32;
+        let (out_w, out_h) = if w > cap_w {
+            let scaled_h = ((h as i64 * cap_w as i64) / (w as i64)).max(64) as i32;
+            (cap_w, scaled_h)
+        } else {
+            (w, h)
+        };
         // SAFETY: All Win32 GDI/GDI+/COM resources are verified non-null and released before return.
         unsafe {
             let hdc_win = GetWindowDC(info.hwnd);
@@ -2832,11 +2882,39 @@ mod win_aside_remote {
             if !printed {
                 let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY);
             }
-            SelectObject(hdc_mem, old_obj);
+
+            let encode_hbmp = if out_w != w || out_h != h {
+                let hdc_scaled = CreateCompatibleDC(hdc_win);
+                let hbmp_scaled = if hdc_scaled != 0 {
+                    CreateCompatibleBitmap(hdc_win, out_w, out_h)
+                } else {
+                    0
+                };
+                if hdc_scaled != 0 && hbmp_scaled != 0 {
+                    let old_s = SelectObject(hdc_scaled, hbmp_scaled);
+                    SetStretchBltMode(hdc_scaled, 4); // HALFTONE
+                    let _ =
+                        StretchBlt(hdc_scaled, 0, 0, out_w, out_h, hdc_mem, 0, 0, w, h, SRCCOPY);
+                    SelectObject(hdc_scaled, old_s);
+                    DeleteDC(hdc_scaled);
+                    SelectObject(hdc_mem, old_obj);
+                    DeleteObject(hbmp);
+                    hbmp_scaled
+                } else {
+                    if hdc_scaled != 0 {
+                        DeleteDC(hdc_scaled);
+                    }
+                    SelectObject(hdc_mem, old_obj);
+                    hbmp
+                }
+            } else {
+                SelectObject(hdc_mem, old_obj);
+                hbmp
+            };
 
             let mut gp_bitmap: *mut c_void = std::ptr::null_mut();
-            let st_bmp = GdipCreateBitmapFromHBITMAP(hbmp, 0, &mut gp_bitmap);
-            DeleteObject(hbmp);
+            let st_bmp = GdipCreateBitmapFromHBITMAP(encode_hbmp, 0, &mut gp_bitmap);
+            DeleteObject(encode_hbmp);
             DeleteDC(hdc_mem);
             ReleaseDC(info.hwnd, hdc_win);
             if st_bmp != 0 || gp_bitmap.is_null() {
@@ -3030,11 +3108,14 @@ mod win_aside_remote {
         let mut info = find_aside_window().ok_or_else(|| {
             "Aside 창을 찾지 못했습니다. '어사이드 실행'을 눌러 먼저 켜 주세요.".to_string()
         })?;
-        bring_foreground(info.hwnd);
-        if info.iconic {
-            std::thread::sleep(std::time::Duration::from_millis(140));
-            if let Some(fresh) = find_aside_window() {
-                info = fresh;
+        let already_fg = unsafe { GetForegroundWindow() == info.hwnd } && !info.iconic;
+        if !already_fg {
+            bring_foreground(info.hwnd);
+            if info.iconic {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if let Some(fresh) = find_aside_window() {
+                    info = fresh;
+                }
             }
         }
 
@@ -3048,7 +3129,9 @@ mod win_aside_remote {
                 unsafe {
                     SetCursorPos(sx, sy);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                if !already_fg {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
                 match action_type {
                     "click" => send_inputs(&[
                         mouse_input(MOUSEEVENTF_LEFTDOWN, 0),
@@ -3135,7 +3218,8 @@ mod win_aside_remote {
             other => return Err(format!("지원하지 않는 어사이드 동작입니다: {other}")),
         }
 
-        Ok(find_aside_window().unwrap_or(info))
+        notify_frame_changed();
+        Ok(info)
     }
 }
 
@@ -3160,10 +3244,14 @@ mod win_aside_remote {
         pub info: AsideWindowInfo,
     }
 
+    pub fn notify_frame_changed() {}
+    pub fn wait_frame_tick(_last_seq: &mut u64, timeout: std::time::Duration) {
+        std::thread::sleep(timeout);
+    }
     pub fn find_aside_window() -> Option<AsideWindowInfo> {
         None
     }
-    pub fn capture_aside_jpeg(_quality: u32) -> Result<CapturedFrame, String> {
+    pub fn capture_aside_jpeg(_quality: u32, _max_width: u32) -> Result<CapturedFrame, String> {
         Err("Windows 환경에서만 지원됩니다.".to_string())
     }
     pub fn perform_action(
@@ -3210,6 +3298,87 @@ fn percent_encode_header(raw: &str) -> String {
     out
 }
 
+fn fast_frame_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (bytes.len() / 256).max(1);
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    h ^ (bytes.len() as u64)
+}
+
+/// Handles `/api/v1/aside/*` directly before opening SQLite so live MJPEG streaming and mouse/key
+/// actions have near-zero server overhead.
+fn handle_aside_direct_connection(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    authorized: bool,
+) -> CoreResult<bool> {
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    if !path.starts_with("/api/v1/aside/") {
+        return Ok(false);
+    }
+    if !authorized {
+        write_http_response(
+            stream,
+            &HttpResponse::error(401, "missing or invalid bearer token"),
+        )?;
+        return Ok(true);
+    }
+    if req.method == "GET" && path == "/api/v1/aside/stream" {
+        let quality = query_param(query, "quality")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(62);
+        let max_w = query_param(query, "max_w")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1280);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=asideframe\r\nCache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+            return Ok(true);
+        }
+        let mut last_hash: u64 = 0;
+        let mut idle_skips: u32 = 0;
+        let mut wake_seq: u64 = 0;
+        for _ in 0..18000 {
+            match win_aside_remote::capture_aside_jpeg(quality, max_w) {
+                Ok(frame) => {
+                    let hash = fast_frame_hash(&frame.jpeg);
+                    if hash != last_hash || idle_skips >= 15 {
+                        last_hash = hash;
+                        idle_skips = 0;
+                        let part = format!(
+                            "--asideframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            frame.jpeg.len()
+                        );
+                        if stream.write_all(part.as_bytes()).is_err()
+                            || stream.write_all(&frame.jpeg).is_err()
+                            || stream.write_all(b"\r\n").is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        idle_skips += 1;
+                    }
+                }
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+            win_aside_remote::wait_frame_tick(&mut wake_seq, std::time::Duration::from_millis(90));
+        }
+        return Ok(true);
+    }
+    let resp = handle_aside_remote_route(req, path, query);
+    write_http_response(stream, &resp)?;
+    Ok(true)
+}
+
 fn handle_aside_remote_route(req: &HttpRequest, path: &str, query: &str) -> HttpResponse {
     match (req.method.as_str(), path) {
         ("GET", "/api/v1/aside/status") => match win_aside_remote::find_aside_window() {
@@ -3224,8 +3393,11 @@ fn handle_aside_remote_route(req: &HttpRequest, path: &str, query: &str) -> Http
         ("GET", "/api/v1/aside/frame") => {
             let quality = query_param(query, "quality")
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(72);
-            match win_aside_remote::capture_aside_jpeg(quality) {
+                .unwrap_or(64);
+            let max_w = query_param(query, "max_w")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1280);
+            match win_aside_remote::capture_aside_jpeg(quality, max_w) {
                 Ok(frame) => HttpResponse {
                     status: 200,
                     content_type: "image/jpeg",

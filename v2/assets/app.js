@@ -9645,26 +9645,29 @@
   function stExtractCorePromptClean(desc, fallbackTitle) {
     const src = String(desc || "").trim();
     if (!src) return String(fallbackTitle || "").trim();
-    const outer = src.split("[원래 지시 내용]")[0];
-    let picked = outer;
-    for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
-      const idx = outer.lastIndexOf(mk);
-      if (idx !== -1) {
-        picked = outer.slice(idx + mk.length).trim();
-        break;
-      }
-    }
+    // 반드시 [이전 대화 맥락]·[첨부] 등 후행 맥락 블록을 먼저 잘라낸 뒤 [대표님 답변·추가 지시]/[대표님 원문]을 찾는다.
+    // 그렇지 않으면 이전 대화 맥락 속에 인용된 직전 "[대표님 답변·추가 지시]"가 lastIndexOf에 잡혀 방금 보낸 말이 사라진다.
+    let active = src;
     for (const sm of [
       "[이전 대화 맥락",
       "[이전 작업 ID:",
       "[원래 지시 내용]",
       "[직전 보고·질문 내용]",
+      "[직전 보고·질문 핵심]",
       "[직전 멈춤·회의 질문]",
       "[실시간 프로젝트 ",
       "[첨부 ",
     ]) {
-      const pos = picked.indexOf(sm);
-      if (pos > 0) picked = picked.slice(0, pos);
+      const pos = active.indexOf(sm);
+      if (pos > 0) active = active.slice(0, pos);
+    }
+    let picked = active;
+    for (const mk of ["[대표님 답변·추가 지시]", "[대표님 원문]"]) {
+      const idx = active.lastIndexOf(mk);
+      if (idx !== -1) {
+        picked = active.slice(idx + mk.length).trim();
+        break;
+      }
     }
     const cleaned = picked
       .replace(/^\[(?:기획·상담·체크리스트 전용|재시작 자동 이어받기|타 프로젝트 자율 인계|다시 맡김)[^\]]*\]\s*/g, "")
@@ -13095,10 +13098,11 @@
     return true;
   }
 
-  // 지휘소 중앙 무대 내장 실시간 어사이드(Aside 2.0) 뷰어 (서버 PC Aside.exe 창을 실시간 캡처·조작)
+  // 지휘소 중앙 무대 내장 실시간 어사이드(Aside 2.0) 뷰어 (MJPEG 연속 스트림 + 즉시 입력)
   const stEgoViewer = {
     open: false,
     fullscreen: false,
+    streamActive: false,
     title: "",
     url: "",
     viewportW: 1920,
@@ -13124,15 +13128,62 @@
       clearTimeout(stEgoViewer.pollTimer);
       stEgoViewer.pollTimer = 0;
     }
+    if (stEgoViewer.streamActive && stEgoViewer.el) {
+      const img = stEgoViewer.el.querySelector("#stEgoFrameImg");
+      if (img) img.removeAttribute("src");
+    }
+    stEgoViewer.streamActive = false;
   }
 
-  function stEgoSchedulePoll(delayMs = 280) {
-    stEgoStopPolling();
+  function stEgoSchedulePoll(delayMs = 80) {
+    if (stEgoViewer.streamActive) return;
+    if (stEgoViewer.pollTimer) {
+      clearTimeout(stEgoViewer.pollTimer);
+      stEgoViewer.pollTimer = 0;
+    }
     if (!stEgoViewer.open) return;
     stEgoViewer.pollTimer = setTimeout(() => {
       stEgoViewer.pollTimer = 0;
       void stEgoFetchFrame();
     }, delayMs);
+  }
+
+  function stEgoStartStream() {
+    if (!stEgoViewer.open || !stEgoViewer.el) return;
+    // Bearer 토큰 전용 접속은 헤더가 필요하므로 빠른 폴백 폴링 사용, 쿠키/로컬 접속은 연속 MJPEG 스트림 사용
+    if (state.token) {
+      stEgoViewer.streamActive = false;
+      void stEgoFetchFrame();
+      return;
+    }
+    const img = stEgoViewer.el.querySelector("#stEgoFrameImg");
+    if (!img) return;
+    stEgoViewer.streamActive = true;
+    img.onload = () => {
+      const ph = stEgoViewer.el && stEgoViewer.el.querySelector(".st-ego-empty");
+      if (ph) ph.style.display = "none";
+      stEgoSetStatus(stEgoViewer.title || "실시간 스트림 연결됨");
+    };
+    img.onerror = () => {
+      if (!stEgoViewer.open) return;
+      stEgoViewer.streamActive = false;
+      void stEgoFetchFrame();
+    };
+    img.src = `/api/v1/aside/stream?quality=62&max_w=1280&t=${Date.now()}`;
+  }
+
+  async function stEgoRefreshStatusMeta() {
+    try {
+      const stData = await api("/api/v1/aside/status");
+      if (stData && stData.window) {
+        if (stData.window.width >= 64) stEgoViewer.viewportW = Number(stData.window.width);
+        if (stData.window.height >= 64) stEgoViewer.viewportH = Number(stData.window.height);
+        if (stData.window.title) {
+          stEgoViewer.title = String(stData.window.title);
+          stEgoSetStatus(stEgoViewer.title);
+        }
+      }
+    } catch (_) {}
   }
 
   function stEgoSetStatus(text, isErr = false) {
@@ -13172,7 +13223,7 @@
     if (stEgoViewer.frameInFlight) return;
     stEgoViewer.frameInFlight = true;
     try {
-      const res = await fetch(`/api/v1/aside/frame?quality=72&t=${Date.now()}`, {
+      const res = await fetch(`/api/v1/aside/frame?quality=62&max_w=1280&t=${Date.now()}`, {
         credentials: "same-origin",
         headers: stEgoAuthHeaders(),
       });
@@ -13216,7 +13267,7 @@
       stEgoSetStatus(`화면 갱신 지연: ${err.message || err}`, true);
     } finally {
       stEgoViewer.frameInFlight = false;
-      if (stEgoViewer.open) stEgoSchedulePoll(280);
+      if (stEgoViewer.open && !stEgoViewer.streamActive) stEgoSchedulePoll(60);
     }
   }
 
@@ -13230,9 +13281,12 @@
       if (data && data.window) {
         if (data.window.width) stEgoViewer.viewportW = Number(data.window.width) || stEgoViewer.viewportW;
         if (data.window.height) stEgoViewer.viewportH = Number(data.window.height) || stEgoViewer.viewportH;
-        if (data.window.title) stEgoViewer.title = String(data.window.title);
+        if (data.window.title) {
+          stEgoViewer.title = String(data.window.title);
+          stEgoSetStatus(stEgoViewer.title);
+        }
       }
-      stEgoSchedulePoll(65);
+      if (!stEgoViewer.streamActive) stEgoSchedulePoll(25);
       return data;
     } catch (err) {
       stEgoSetStatus(`조작 실패: ${err.message}`, true);
@@ -13457,7 +13511,8 @@
       } else {
         await stEgoSendAction({ type: "launch" });
       }
-      await stEgoFetchFrame();
+      await stEgoRefreshStatusMeta();
+      stEgoStartStream();
       return true;
     } catch (err) {
       stEgoSetStatus(`연결 실패: ${err.message}`, true);
