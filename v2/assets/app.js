@@ -7557,19 +7557,22 @@
         ? `<p class="st-study-loading">엘빈이 이 작업의 중간 과정 흐름과 핵심 개념을 3분 공부용으로 정리하고 있습니다... (약 10~20초)</p>`
         : `<p class="st-hint">공부 노트를 불러오는 중입니다...</p>`;
     const loadingMore = loading && msgs.length
-      ? `<p class="st-study-loading">엘빈이 답변을 정리하고 있습니다...</p>`
+      ? `<p class="st-study-loading">엘빈이 1:1 직통으로 답변 중... (원탁회의 없음 · 약 5~10초)</p>`
       : "";
     drawer.innerHTML = `
       <header class="st-study-head">
         <div>
           <strong>원리 3분 공부방</strong>
-          <span class="st-study-sub">코드 수정 없음 · 이 창 안에서 바로 확인</span>
+          <span class="st-study-sub">원탁회의 없음 · 엘빈 1:1 직통 · 코드 수정 없음</span>
         </div>
-        <button type="button" class="st-study-close" data-st="close-study" aria-label="공부방 접기">접기</button>
+        <div class="st-study-head-actions">
+          <button type="button" class="st-study-rederive" data-st="study-rederive" ${loading ? "disabled" : ""} title="설명을 듣기 전에 대표님이 직접 설계 문제를 풀어보는 1:1 역질문 훈련">역질문 훈련</button>
+          <button type="button" class="st-study-close" data-st="close-study" aria-label="공부방 접기">접기</button>
+        </div>
       </header>
       <div class="st-study-body">${msgsHtml}${loadingMore}</div>
       <form class="st-study-form" id="stStudyForm" data-job="${esc(jobId)}">
-        <input type="text" id="stStudyInput" name="question" placeholder="30초 질문에 한 줄로 답하거나, 궁금한 단어에 '왜?' 꼬리 질문을 적고 Enter..." autocomplete="off" ${loading ? "disabled" : ""}>
+        <input type="text" id="stStudyInput" name="question" placeholder="30초 질문에 답하거나 궁금한 단어에 '왜?'를 물어보세요 (원탁회의 없이 바로 1:1 답변)..." autocomplete="off" ${loading ? "disabled" : ""}>
         <button type="submit" class="btn btn-brass st-study-send" ${loading ? "disabled" : ""}>${loading ? "생각 중..." : "물어보기"}</button>
       </form>`;
     const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
@@ -10515,6 +10518,13 @@
         } else {
           stToggleInlineStudy(st.openJobId);
         }
+      }
+    } else if (act === "study-rederive") {
+      if (st.openJobId) {
+        stSendInlineStudyQuestion(
+          st.openJobId,
+          "[역질문 훈련] 설명부터 하지 말고 이 작업의 핵심 설계 문제 1개를 전문 용어 없이 내 줘. 내가 직접 풀면서 배워볼게!"
+        );
       }
     } else if (act === "close-study") {
       if (st.openJobId) {

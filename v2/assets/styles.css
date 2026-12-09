@@ -2921,6 +2921,13 @@ button, input, select, textarea, dialog { font-family: inherit; }
   font-size: 0.78rem;
   color: #7c5b24;
 }
+.st-study-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: none;
+}
+.st-study-rederive,
 .st-study-close {
   flex: none;
   padding: 0.22rem 0.65rem;
@@ -2932,7 +2939,13 @@ button, input, select, textarea, dialog { font-family: inherit; }
   border-radius: 999px;
   cursor: pointer;
 }
+.st-study-rederive {
+  background: rgba(173, 126, 38, 0.22);
+  border-color: rgba(173, 126, 38, 0.65);
+}
+.st-study-rederive:hover,
 .st-study-close:hover { background: #8a5d12; color: #fff; border-color: #8a5d12; }
+.st-study-rederive:disabled { opacity: 0.5; cursor: not-allowed; }
 .st-study-body {
   padding: 0.9rem 1.05rem;
   display: flex;
@@ -5964,7 +5977,9 @@ dialog.st-modal {
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-head strong { color: #f5dfab; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-sub,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-loading { color: #d8c395; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-rederive,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-rederive { background: rgba(224, 186, 108, 0.22); border-color: rgba(224, 186, 108, 0.65); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-modal-composer { background: #1c241e; border-top-color: rgba(224, 186, 108, 0.38); }
@@ -5990,7 +6005,9 @@ dialog.st-modal {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-head strong { color: #f5dfab; }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-sub,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-loading { color: #d8c395; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-rederive,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-close { color: #f5dfab; background: rgba(0, 0, 0, 0.25); border-color: rgba(224, 186, 108, 0.4); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-rederive { background: rgba(224, 186, 108, 0.22); border-color: rgba(224, 186, 108, 0.65); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.2); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-study-form input { background: #1e241f; color: #f4efe3; border-color: rgba(224, 186, 108, 0.4); }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-modal-composer { background: #1c241e; border-top-color: rgba(224, 186, 108, 0.38); }

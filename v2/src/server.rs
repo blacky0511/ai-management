@@ -3061,13 +3061,18 @@ fn run_inline_task_study(
         }));
     }
 
+    let is_followup = trimmed_q.is_some();
+    let is_rederive = trimmed_q
+        .is_some_and(|q| q.contains("역질문") || q.to_ascii_lowercase().contains("rederive"));
+    let study_effort = if is_followup { "low" } else { "medium" };
+
     let elvin_emp = ledger
         .get_employee("elvin")?
         .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
     let adapter = resolve_provider_with_effort(
         &elvin_emp.default_provider,
         &elvin_emp.default_model_id,
-        Some(&elvin_emp.default_reasoning_effort),
+        Some(study_effort),
     )
     .map_err(CoreError::InvalidState)?;
 
@@ -3093,28 +3098,37 @@ fn run_inline_task_study(
         })
         .unwrap_or_default();
 
-    let is_followup = trimmed_q.is_some();
-    let system_prompt = if is_followup {
+    let system_prompt = if is_rederive {
         "\
-당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 현재 모달 안의 '원리 3분 공부방'에서 대표님의 30초 퀴즈 답변이나 꼬리 질문('왜?')에 답하고 있습니다.\n\
+당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 현재 모달 안의 '원리 3분 공부방'에서 **원탁회의 없이 1:1 직통으로 `rederive (설계 역도출)` 훈련**을 진행 중입니다.\n\
 \n\
-## 규칙 (Be direct and concrete. Show all intermediate states. Explain like I'm 12.)\n\
+## 규칙 (설명 먼저 하지 말고, 대표님이 직접 원리를 발명하게 유도)\n\
 1. **읽기 전용**: 파일을 절대 수정·삭제하지 마세요. 실제 코드 확인이 필요하면 읽기 전용으로만 확인하세요.\n\
-2. 대표님이 퀴즈에 답했으면: 맞은 부분과 살짝 놓친 부분을 구체적으로 짚어 칭찬·교정해 주세요.\n\
-3. 대표님이 꼬리 질문('왜?', '없으면 어떡해?')을 했으면: 12살도 바로 이해할 비유 + 실제 중간 과정 2~3단계 + 우리 사업에서 왜 중요한지 짧고 명확하게 설명하세요.\n\
-4. 한 문단 3줄 이하, 개발 용어마다 괄호 비유 필수, 장황한 서론·JSON 태그·`[[V2_NEXT_CHOICES:...]]` 출력 금지."
+2. **정답·전문 용어를 먼저 말하지 마세요**: 이 작업의 핵심 설계 문제 딱 1개를 골라, 기술 용어 없이 현실 상황 2~3줄로 던지고 \"대표님이라면 처음에 어떻게 푸시겠어요?\"라고 물어보세요.\n\
+3. 대표님이 답하면: 맞은 점 1줄 칭찬 → 현실 제약 조건 1개 추가(\"만약 동시에 2명이 누르면 ~ 문제가 생겨요. 어떻게 보완할까요?\"). 막히면 쉬운 선택지 2~3개를 제시하세요.\n\
+4. 대표님이 실제 구조에 도달하면 즉시 축하하며 **정식 영문 용어 = 1줄 비유**, 우리 실제 파일 위치, 그리고 `다음에 이렇게 시켜 보세요:` 주문 문장 1줄을 알려 주세요.\n\
+5. 한 문단 3줄 이하, 자연스러운 한국어 문장, 장황한 서론·JSON 태그·`[[V2_NEXT_CHOICES:...]]` 출력 금지."
+    } else if is_followup {
+        "\
+당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 현재 모달 안의 '원리 3분 공부방'에서 원탁회의 없이 대표님의 30초 퀴즈 답변이나 꼬리 질문('왜?')에 1:1 직통으로 답하고 있습니다.\n\
+\n\
+## 규칙 (CTO 오케스트레이터 1:1 직통 튜터)\n\
+1. **읽기 전용**: 파일을 절대 수정·삭제하지 마세요. 실제 코드 확인이 필요하면 읽기 전용으로만 확인하세요.\n\
+2. 대표님이 퀴즈·역질문에 답했으면: 맞은 부분과 놓친 부분을 구체적으로 짚어 칭찬·교정하고, 자연스럽게 다음 1단계(또는 정식 영문 용어)로 이어 주세요.\n\
+3. 대표님이 꼬리 질문('왜?', '없으면 어떡해?')을 했으면: 일상 비유 1~2줄 + **5층 지도(1층 UI / 2층 API / 3층 로직 / 4층 DB / 5층 환경)** 중 어느 층 문제인지 + 실제 중간 과정 2~3단계 + 우리 사업에서 왜 중요한지 짧고 명확하게 설명하세요.\n\
+4. 처음 나오는 핵심 개발 용어는 반드시 `정식 영문 용어 = 1줄 비유` 형식으로 쓰고, 한 문단 3줄 이하로 간결하게 답하세요. 장황한 서론·JSON 태그·`[[V2_NEXT_CHOICES:...]]` 출력 금지."
     } else {
         "\
 당신은 비개발자 대표님 전담 CTO 튜터 '엘빈'입니다. 대표님이 방금 보고 있는 작업 창 안에서 바로 읽는 **'원리 3분 공부 노트'**를 작성하세요.\n\
 \n\
-## 규칙 (Be direct and concrete. Show all intermediate states. Explain like I'm 12.)\n\
+## 규칙 (CTO 오케스트레이터 실전 학습 — 문법 암기 금지, 시스템 감각 집중)\n\
 1. **실제 코드 기반 (읽기 전용)**: 파일을 수정하지 말고, 필요하면 프로젝트 폴더에서 관련 파일만 읽기 전용으로 확인해 우리 실제 사업 코드 기준으로 설명하세요. (`.env`·비밀키는 절대 열거나 출력 금지)\n\
-2. **정확히 4단 구성으로 3분 안에 읽히게 작성**:\n\
-   - `### 1. 쉬운 비유 2줄`: 이 작업이 하는 일을 12살 눈높이 일상 비유 2줄로 요약\n\
-   - `### 2. 중간 과정 흐름`: 데이터가 어디서 들어와 → 어떤 중간 단계를 거쳐 → 어디서 바뀌었는지(또는 왜 문제가 생겼는지) 3~5단계 화살표 흐름으로 구체적으로 표시\n\
-   - `### 3. 오늘의 핵심 개발 개념 1개`: 이 작업에서 비개발자 대표님이 꼭 알면 좋은 핵심 개념 **딱 1개**만 골라 (왜 필요한지 / 없으면 우리 사업에서 어떤 사고가 나는지 / 대안과의 차이) 정리\n\
-   - `### 4. 30초 확인 질문 1개`: 대표님이 한 줄로 바로 답해볼 수 있는 쉽고 구체적인 질문 1개 (아래 입력창에 바로 답하실 수 있게)\n\
-3. **금지**: 코드 문법 암기식 설명, 긴 코드 덤프, `[[V2_NEXT_CHOICES:...]]`, JSON 껍데기, 내부 도구 태그."
+2. **정확히 4단 구성으로 3분 안에 읽히게 작성 (컨셉 예산 = 딱 1개)**:\n\
+   - `### 1. 쉬운 비유 2줄`: 이 작업이 하는 일을 일상 비유 2줄로 요약\n\
+   - `### 2. 5층 지도 위치 & 중간 과정 흐름`: 먼저 `1층 UI / 2층 API / 3층 로직 / 4층 DB / 5층 환경` 중 어느 층을 건드렸는지 1줄로 찍고, 데이터가 어디서 들어와 → 어떤 중간 단계를 거쳐 → 어디서 바뀌었는지(또는 막혔는지) 3~5단계 화살표로 구체적으로 표시\n\
+   - `### 3. 오늘의 핵심 개발 개념 1개`: 이 작업에서 대표님이 꼭 알면 좋은 핵심 개념 **딱 1개**만 골라 첫 줄에 `- **오늘의 핵심 개념:** `정식 영문 용어` = 쉬운 1줄 비유` 형식으로 적고, 아래에 ① 없으면 우리 사업에서 나는 사고 ② `Blast Radius (폭발 반경)` 또는 대안 트레이드오프 1줄 ③ `- **다음에 이렇게 시켜 보세요:** \"...\"` 실전 주문 문장 1줄을 정리\n\
+   - `### 4. 30초 확인 질문 1개`: 대표님이 아래 입력창에 한 줄로 바로 답해볼 수 있는 쉽고 구체적인 질문 1개 (원탁회의 없이 바로 1:1 피드백)\n\
+3. **금지**: 조사 생략·번역투 명사 나열, 코드 문법 암기식 설명, 긴 코드 덤프, `[[V2_NEXT_CHOICES:...]]`, JSON 껍데기, 내부 도구 태그."
     };
 
     let mut ctx_parts = vec![
@@ -3195,7 +3209,7 @@ fn run_inline_task_study(
             "channel": "task_study",
             READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
             ALLOW_EXTERNAL_TOOLS_METADATA_KEY: false,
-            "reasoning_effort": elvin_emp.default_reasoning_effort,
+            "reasoning_effort": study_effort,
         }),
     };
 
@@ -3218,6 +3232,7 @@ fn run_inline_task_study(
         ledger.append_task_study_message(task_id, "ceo", q)?;
     }
     ledger.append_task_study_message(task_id, "elvin", &safe_reply)?;
+    let _ = record_learning_journal_from_markdown(&project.id, &safe_reply);
     let updated = ledger.list_task_study_messages(task_id)?;
     Ok(json!({
         "task_id": task_id,
@@ -3225,6 +3240,155 @@ fn run_inline_task_study(
         "reply_md": safe_reply,
         "messages": updated,
     }))
+}
+
+fn default_learning_journal_path() -> Option<std::path::PathBuf> {
+    if let Ok(custom) = std::env::var("V2_LEARNING_JOURNAL_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(trimmed)
+            .join(".gemini")
+            .join("config")
+            .join("LEARNING_JOURNAL.md"),
+    )
+}
+
+fn sanitize_md_cell(raw: &str, max_chars: usize) -> String {
+    raw.replace('|', "/")
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn extract_learning_journal_entry(markdown: &str) -> Option<(String, String, String)> {
+    let mut concept_line: Option<String> = None;
+    let mut next_prompt = String::new();
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        if concept_line.is_none()
+            && (trimmed.contains("오늘의 핵심 개념") || trimmed.contains("핵심 개발 개념"))
+        {
+            if let Some((_, after)) = trimmed.split_once(':') {
+                let candidate = after.trim().trim_matches('*').trim();
+                if candidate.chars().count() >= 4 {
+                    concept_line = Some(candidate.to_string());
+                }
+            }
+        }
+        if next_prompt.is_empty()
+            && (trimmed.contains("다음에 이렇게 시켜 보세요") || trimmed.contains("다음 주문 문장"))
+        {
+            if let Some((_, after)) = trimmed.split_once(':') {
+                let candidate = after.trim().trim_matches(['*', '"', '\'']).trim();
+                if !candidate.is_empty() {
+                    next_prompt = candidate.to_string();
+                }
+            }
+        }
+    }
+    let raw_concept = concept_line?;
+    // Split into term + analogy/summary by `=`, `—`, or ` - `
+    let (term_raw, summary_raw) = if let Some((lhs, rhs)) = raw_concept.split_once('=') {
+        (lhs, rhs)
+    } else if let Some((lhs, rhs)) = raw_concept.split_once('—') {
+        (lhs, rhs)
+    } else if let Some((lhs, rhs)) = raw_concept.split_once(" - ") {
+        (lhs, rhs)
+    } else if let Some(idx) = raw_concept.find('(') {
+        (&raw_concept[..idx], &raw_concept[idx..])
+    } else {
+        (raw_concept.as_str(), raw_concept.as_str())
+    };
+    let term = sanitize_md_cell(term_raw.trim().trim_matches(['*', '`', ' ']), 72);
+    if term.chars().count() < 2 {
+        return None;
+    }
+    let summary = sanitize_md_cell(summary_raw.trim().trim_matches(['*', ' ']), 140);
+    let prompt = if next_prompt.is_empty() {
+        "-".to_string()
+    } else {
+        sanitize_md_cell(&next_prompt, 120)
+    };
+    Some((term, summary, prompt))
+}
+
+pub(crate) fn record_learning_journal_to_path(
+    journal_path: &std::path::Path,
+    project_id: &str,
+    markdown: &str,
+) -> bool {
+    let Some((term, summary, next_prompt)) = extract_learning_journal_entry(markdown) else {
+        return false;
+    };
+    if !journal_path.exists() {
+        return false;
+    }
+    let Ok(existing) = std::fs::read_to_string(journal_path) else {
+        return false;
+    };
+    let norm_term = term.to_ascii_lowercase();
+    if existing
+        .to_ascii_lowercase()
+        .contains(&format!("`{norm_term}`"))
+        || existing
+            .to_ascii_lowercase()
+            .contains(&format!("| {norm_term} "))
+    {
+        return false;
+    }
+    let day = today_kst_ymd();
+    let proj = sanitize_md_cell(project_id, 40);
+    let row = format!("| {day} | {proj} | `{term}` | {summary} | {next_prompt} |\n");
+    let mut updated = existing;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&row);
+    std::fs::write(journal_path, updated).is_ok()
+}
+
+fn today_kst_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 9 * 3600;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub(crate) fn record_learning_journal_from_markdown(project_id: &str, markdown: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Some(path) = default_learning_journal_path() else {
+        return false;
+    };
+    record_learning_journal_to_path(&path, project_id, markdown)
 }
 
 #[cfg(test)]
@@ -5436,5 +5600,33 @@ mod tests {
             post_json["suggestions"]["ceo_request_ko"],
             "로그인 헤더 테스트 실패 원인을 바로 고칠지 선택해 주세요."
         );
+    }
+
+    #[test]
+    fn learning_journal_recorder_extracts_and_deduplicates_concepts() {
+        let dir =
+            std::env::temp_dir().join(format!("v2-learning-journal-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("LEARNING_JOURNAL.md");
+        std::fs::write(
+            &path,
+            "# CTO 교과서\n\n| 날짜 | 프로젝트 | 정식 용어 · 개념 | 1줄 비유 | 다음 주문 |\n| :--- | :--- | :--- | :--- | :--- |\n",
+        )
+        .unwrap();
+
+        let md = "\
+### 오늘의 1분 원리
+- **전체 흐름:** `브라우저 요청 → API → DB`
+- **오늘의 핵심 개념:** `Idempotency Key` = 같은 버튼을 두 번 눌러도 결제가 한 번만 되게 막는 번호표
+- **다음에 이렇게 시켜 보세요:** \"결제 요청에 Idempotency Key를 넣어서 중복 결제를 막아 줘.\"
+";
+        assert!(record_learning_journal_to_path(&path, "ai-management", md));
+        // Duplicate insert must be skipped
+        assert!(!record_learning_journal_to_path(&path, "ai-management", md));
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("`Idempotency Key`"));
+        assert!(content.contains("중복 결제를 막아 줘."));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
