@@ -2158,6 +2158,7 @@ fn stop_for_pre_coding_ask_ceo(
     task_id: &str,
     project_id: &str,
     question_ko: String,
+    skip_decision: &CouncilSkipDecision,
 ) -> CoreResult<&'static str> {
     let session = match ledger.record_elvin_pre_coding_ask_user(task_id, &question_ko) {
         Ok(s) => s,
@@ -2175,6 +2176,9 @@ fn stop_for_pre_coding_ask_ceo(
             "mode": "elvin_pre_coding_gate",
             "proceed": false,
             "report_ko": question_ko,
+            "classifier_skip": skip_decision.skip,
+            "classifier_stage": skip_decision.stage,
+            "classifier_reason": skip_decision.reason,
         }),
     )?;
     stop(ledger, task_id, project_id, "ask_user", question_ko)
@@ -2679,20 +2683,26 @@ fn run_job_with_config(
     }
 
     // 1. Council. A task the council already left ready (sent again after a stop) goes on.
-    // - `job.solo`: explicit CEO solo bypass (e.g. already briefed in Elvin direct chat).
+    // - Manual `[회의]` tag (`manual_council`): highest priority, overrides even `job.solo` and
+    //   `direct_autopilot` (runs MoA advisory when enabled, otherwise full 3-way council).
+    // - `job.solo`: explicit CEO solo bypass when no `[회의]` tag is present.
     // - `auto_fast_track`: Elvin inspects read-only and writes a grounded AI-to-AI work order
     //   (`solo_briefing`) before dispatching to the assigned employee, skipping 3-way council.
     // - High-risk / long tasks: full 3-way council with Levi and Hange.
     if manual_conflict_run_id.is_none() && task.state != "ready" {
-        let direct_bypass = direct_autopilot && !job.plan_only;
-        let auto_fast_track = !job.solo
+        let skip_decision = classify_council_skip(&task.title, &task.description);
+        let manual_council = skip_decision.stage == "manual_council";
+        let effective_solo = job.solo && !manual_council;
+        let direct_bypass =
+            direct_autopilot && !job.plan_only && (!manual_council || moa_advisory_enabled);
+        let auto_fast_track = !effective_solo
             && !direct_bypass
             && !job.plan_only
             && fast_track_enabled
             && should_fast_track_elvin_solo(&task.title, &task.description);
-        if job.solo || direct_bypass {
+        if effective_solo || direct_bypass {
             let run_moa = direct_bypass
-                && !job.solo
+                && !effective_solo
                 && moa_advisory_enabled
                 && should_run_moa_advisory(&task.title, &task.description);
             let moa_briefing = if run_moa {
@@ -2703,7 +2713,13 @@ fn run_job_with_config(
                     project_id,
                     None,
                     EVENT_COUNCIL_STARTED,
-                    json!({ "plan_only": false, "mode": "moa_advisory" }),
+                    json!({
+                        "plan_only": false,
+                        "mode": "moa_advisory",
+                        "classifier_skip": skip_decision.skip,
+                        "classifier_stage": skip_decision.stage,
+                        "classifier_reason": skip_decision.reason,
+                    }),
                 )?;
                 // Non-blocking: any error or timeout gracefully falls back to direct dispatch.
                 let opt = steps.moa_advisory(ledger, task_id).ok().flatten();
@@ -2746,7 +2762,10 @@ fn run_job_with_config(
                     "direct_autopilot": direct_bypass,
                     "moa_advisory": run_moa,
                     "briefing": has_briefing,
-                    "proceed": true
+                    "proceed": true,
+                    "classifier_skip": skip_decision.skip,
+                    "classifier_stage": skip_decision.stage,
+                    "classifier_reason": skip_decision.reason,
                 }),
             )?;
         } else if auto_fast_track {
@@ -2759,7 +2778,13 @@ fn run_job_with_config(
                     project_id,
                     None,
                     EVENT_COUNCIL_STARTED,
-                    json!({ "plan_only": false, "mode": "elvin_solo_briefing" }),
+                    json!({
+                        "plan_only": false,
+                        "mode": "elvin_solo_briefing",
+                        "classifier_skip": skip_decision.skip,
+                        "classifier_stage": skip_decision.stage,
+                        "classifier_reason": skip_decision.reason,
+                    }),
                 )?;
                 let result = match steps.solo_briefing(ledger, task_id) {
                     Ok(opt) => opt,
@@ -2785,6 +2810,7 @@ fn run_job_with_config(
                             task_id,
                             project_id,
                             question_ko,
+                            &skip_decision,
                         );
                     }
                     ElvinBriefingOutcome::WorkOrder(order) => Some(order),
@@ -2812,7 +2838,10 @@ fn run_job_with_config(
                     "mode": if has_briefing { "elvin_solo_briefing" } else { "elvin_solo_fast_track" },
                     "fast_track": true,
                     "briefing": has_briefing,
-                    "proceed": true
+                    "proceed": true,
+                    "classifier_skip": skip_decision.skip,
+                    "classifier_stage": skip_decision.stage,
+                    "classifier_reason": skip_decision.reason,
                 }),
             )?;
         } else if job.plan_only {
@@ -2897,7 +2926,12 @@ fn run_job_with_config(
                 project_id,
                 None,
                 EVENT_COUNCIL_STARTED,
-                json!({ "plan_only": false }),
+                json!({
+                    "plan_only": false,
+                    "classifier_skip": skip_decision.skip,
+                    "classifier_stage": skip_decision.stage,
+                    "classifier_reason": skip_decision.reason,
+                }),
             )?;
             let scout_work_order = if solo_briefing_enabled {
                 let raw_scout = match steps.council_scout(ledger, task_id) {
@@ -2920,6 +2954,7 @@ fn run_job_with_config(
                                 task_id,
                                 project_id,
                                 question_ko,
+                                &skip_decision,
                             );
                         }
                         ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
@@ -2964,7 +2999,10 @@ fn run_job_with_config(
                     "decision": step.decision,
                     "proceed": step.proceed,
                     "plan_only": false,
-                    "grounded_briefing": has_grounded_briefing
+                    "grounded_briefing": has_grounded_briefing,
+                    "classifier_skip": skip_decision.skip,
+                    "classifier_stage": skip_decision.stage,
+                    "classifier_reason": skip_decision.reason,
                 }),
             )?;
             if !step.proceed {
@@ -9402,5 +9440,426 @@ mod tests {
         assert!(d_probe.skip);
         assert_eq!(d_probe.stage, "simple_copy_or_ui");
         assert!(d_probe.to_string().contains("simple_copy_or_ui"));
+    }
+
+    #[test]
+    fn council_events_record_five_stage_classifier_stage_and_reason_across_paths() {
+        let (_dir, mut ledger, short_task_id) = setup();
+        assign(&mut ledger, "jean", None);
+
+        // 1) Direct autopilot + MoA on a high-risk task records `high_risk` on started & finished.
+        let risky_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 오류 수정".to_string(),
+                description: "환불 계산 보정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("risky task");
+        let moa_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("## 1. 방향\n결제 정산 분기 보정".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last_moa = run_job_with_config(
+            &mut ledger,
+            &job(&risky_task.id, None),
+            &moa_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("moa job");
+        assert_eq!(last_moa, EVENT_FINISHED);
+        assert_eq!(*moa_steps.moa_calls.borrow(), 1);
+        let moa_evs = events(&ledger, &risky_task.id);
+        let moa_started = &moa_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("moa started")
+            .1;
+        let moa_finished = &moa_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("moa finished")
+            .1;
+        for detail in [moa_started, moa_finished] {
+            assert_eq!(detail["mode"], "moa_advisory");
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "high_risk");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("payments"));
+        }
+
+        // 2) Direct autopilot + MoA skipping a simple copy task records `simple_copy_or_ui`.
+        let copy_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 문구 오타 수정".to_string(),
+                description: "확인 글자만 저장으로 변경".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("copy task");
+        let skip_moa_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("unused".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last_copy = run_job_with_config(
+            &mut ledger,
+            &job(&copy_task.id, None),
+            &skip_moa_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("copy job");
+        assert_eq!(last_copy, EVENT_FINISHED);
+        assert_eq!(*skip_moa_steps.moa_calls.borrow(), 0);
+        let copy_finished = events(&ledger, &copy_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("copy finished")
+            .1;
+        assert_eq!(copy_finished["mode"], "direct_autopilot");
+        assert_eq!(copy_finished["classifier_skip"], true);
+        assert_eq!(copy_finished["classifier_stage"], "simple_copy_or_ui");
+        assert!(copy_finished["classifier_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("오타"));
+
+        // 3) Fast-track solo briefing records `short_default` on started & finished.
+        let brief_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Ok(Some("1. 목표: 단순 수정".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_short = run_job_with_elvin_flags(
+            &mut ledger,
+            &job(&short_task_id, None),
+            &brief_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("short fast-track job");
+        assert_eq!(last_short, EVENT_FINISHED);
+        assert_eq!(*brief_steps.briefing_calls.borrow(), 1);
+        assert_eq!(*brief_steps.council_calls.borrow(), 0);
+        let short_evs = events(&ledger, &short_task_id);
+        let short_started = &short_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("short started")
+            .1;
+        let short_finished = &short_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("short finished")
+            .1;
+        for detail in [short_started, short_finished] {
+            assert_eq!(detail["mode"], "elvin_solo_briefing");
+            assert_eq!(detail["classifier_skip"], true);
+            assert_eq!(detail["classifier_stage"], "short_default");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("< 180"));
+        }
+
+        // 4) Full 3-way council on 180+ char CEO raw text records `long_ceo_raw`.
+        let long_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "목록 정렬 개선".to_string(),
+                description: "가".repeat(185),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("long task");
+        let council_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Ok(Some("unused".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_long = run_job_with_elvin_flags(
+            &mut ledger,
+            &job(&long_task.id, None),
+            &council_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+        )
+        .expect("long council job");
+        assert_eq!(last_long, EVENT_FINISHED);
+        assert_eq!(*council_steps.council_calls.borrow(), 1);
+        assert_eq!(*council_steps.briefing_calls.borrow(), 0);
+        let long_evs = events(&ledger, &long_task.id);
+        let long_started = &long_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("long started")
+            .1;
+        let long_finished = &long_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("long finished")
+            .1;
+        for detail in [long_started, long_finished] {
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "long_ceo_raw");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains(">= 180"));
+        }
+    }
+
+    #[test]
+    fn manual_council_tag_overrides_solo_across_council_and_moa_paths() {
+        let (_dir, mut ledger, _default_task) = setup();
+        assign(&mut ledger, "jean", None);
+
+        // 1) `solo: true` + `[회의]` in title with direct autopilot OFF runs 3-way council.
+        let solo_council_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 버튼 오타 수정".to_string(),
+                description: "글자만 바꿔 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("solo council task");
+        let council_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Ok(Some("should not run".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last1 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: solo_council_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &council_steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+            true,
+            false,
+            0,
+        )
+        .expect("solo overridden by [회의]");
+        assert_eq!(last1, EVENT_STOPPED);
+        assert_eq!(*council_steps.council_calls.borrow(), 1);
+        assert_eq!(*council_steps.briefing_calls.borrow(), 0);
+        assert!(council_steps.inner.worked.borrow().is_empty());
+        let evs1 = events(&ledger, &solo_council_task.id);
+        let started1 = &evs1
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("started1")
+            .1;
+        let finished1 = &evs1
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("finished1")
+            .1;
+        for detail in [started1, finished1] {
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "manual_council");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("title"));
+        }
+
+        // 2) `solo: true` + `[바로] [회의]` in CEO raw text with direct autopilot + MoA ON runs MoA.
+        let solo_moa_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 오타 수정".to_string(),
+                description: "[바로] [회의] 글자만 바꿔 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("solo moa task");
+        let moa_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("## 1. 방향\n검토 완료".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last2 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: solo_moa_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &moa_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("solo moa overridden by [회의]");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(*moa_steps.moa_calls.borrow(), 1);
+        assert_eq!(moa_steps.inner.worked.borrow().len(), 1);
+        let evs2 = events(&ledger, &solo_moa_task.id);
+        let started2 = &evs2
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("started2")
+            .1;
+        let finished2 = &evs2
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("finished2")
+            .1;
+        assert_eq!(started2["mode"], "moa_advisory");
+        assert_eq!(finished2["mode"], "moa_advisory");
+        assert_eq!(finished2["moa_advisory"], true);
+        for detail in [started2, finished2] {
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "manual_council");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ceo_raw"));
+        }
+
+        // 3) `solo: true` + `[회의]` with direct autopilot ON and MoA OFF still falls through to 3-way council.
+        let solo_direct_no_moa_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 버튼 색상 조정".to_string(),
+                description: "파란색으로 변경".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("solo direct no-moa task");
+        let direct_council_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            briefing: Ok(Some("unused".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last3 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: solo_direct_no_moa_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &direct_council_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            true,
+            false,
+            0,
+        )
+        .expect("solo direct no-moa overridden by [회의]");
+        assert_eq!(last3, EVENT_FINISHED);
+        assert_eq!(*direct_council_steps.council_calls.borrow(), 1);
+        assert_eq!(direct_council_steps.inner.worked.borrow().len(), 1);
+        let evs3 = events(&ledger, &solo_direct_no_moa_task.id);
+        let finished3 = &evs3
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("finished3")
+            .1;
+        assert_eq!(finished3["classifier_skip"], false);
+        assert_eq!(finished3["classifier_stage"], "manual_council");
+
+        // 4) `[회의]` buried only inside prior conversation context does NOT override `solo: true`.
+        let solo_history_only_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 정렬 보정".to_string(),
+                description:
+                    "[대표님 원문]\n여백만 2px 줄여 줘\n\n[이전 대화 맥락]\n- 직전 요청: [회의] 구조 개편"
+                        .to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("solo history only task");
+        let history_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Ok(Some("unused".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last4 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: solo_history_only_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &history_steps,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+            true,
+            false,
+            0,
+        )
+        .expect("history [회의] stays solo");
+        assert_eq!(last4, EVENT_FINISHED);
+        assert_eq!(*history_steps.council_calls.borrow(), 0);
+        assert_eq!(history_steps.inner.worked.borrow().len(), 1);
+        let finished4 = events(&ledger, &solo_history_only_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("finished4")
+            .1;
+        assert_eq!(finished4["mode"], "elvin_solo");
+        assert_eq!(finished4["classifier_skip"], true);
+        assert_eq!(finished4["classifier_stage"], "simple_copy_or_ui");
     }
 }
