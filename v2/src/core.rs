@@ -363,6 +363,7 @@ pub struct TaskRecord {
     pub policy_state: String,
     pub parent_task_id: Option<String>,
     pub task_kind: String,
+    pub thread_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -795,6 +796,7 @@ impl Ledger {
                 policy_state TEXT NOT NULL,
                 parent_task_id TEXT REFERENCES tasks(id),
                 task_kind TEXT NOT NULL DEFAULT 'standard',
+                thread_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1644,10 +1646,137 @@ impl Ledger {
                 [],
             )?;
         }
+        if !existing.iter().any(|c| c == "thread_id") {
+            self.conn
+                .execute("ALTER TABLE tasks ADD COLUMN thread_id TEXT", [])?;
+        }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, created_at)",
             [],
         )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(thread_id, created_at)",
+            [],
+        )?;
+        self.backfill_task_thread_ids()?;
+        Ok(())
+    }
+
+    fn backfill_task_thread_ids(&self) -> CoreResult<()> {
+        let missing_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE thread_id IS NULL OR TRIM(thread_id) = ''",
+            [],
+            |row| row.get(0),
+        )?;
+        if missing_count == 0 {
+            return Ok(());
+        }
+        struct RowInfo {
+            id: String,
+            project_id: String,
+            title: String,
+            description: String,
+            parent_task_id: Option<String>,
+            thread_id: Option<String>,
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, title, description, parent_task_id, thread_id
+             FROM tasks
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows: Vec<RowInfo> = stmt
+            .query_map([], |row| {
+                Ok(RowInfo {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    title: row.get(2)?,
+                    description: row.get(3)?,
+                    parent_task_id: row.get(4)?,
+                    thread_id: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut resolved_by_id: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(rows.len());
+        let mut seen: Vec<(String, String, String)> = Vec::with_capacity(rows.len());
+        let mut updates: Vec<(String, String)> = Vec::new();
+
+        for row in &rows {
+            let existing_tid = row
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tid = if let Some(t) = existing_tid {
+                t
+            } else {
+                let mut found: Option<String> = None;
+                if let Some(ref pid) = row.parent_task_id {
+                    if let Some(pt) = resolved_by_id.get(pid) {
+                        found = Some(pt.clone());
+                    }
+                }
+                if found.is_none() {
+                    if let Some(explicit_tid) = extract_explicit_thread_id(&row.description) {
+                        found = Some(explicit_tid);
+                    }
+                }
+                if found.is_none() {
+                    if let Some(prev_id) = extract_prev_task_uuid(&row.description) {
+                        if let Some(pt) = resolved_by_id.get(&prev_id) {
+                            found = Some(pt.clone());
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Some(pref8) = extract_prev_task_prefix8(&row.description) {
+                        if let Some((mid, _, _)) = seen
+                            .iter()
+                            .rev()
+                            .find(|(id, _, _)| id.to_ascii_lowercase().starts_with(&pref8))
+                        {
+                            if let Some(pt) = resolved_by_id.get(mid) {
+                                found = Some(pt.clone());
+                            }
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Some(ref_title) = extract_prev_context_title(&row.description) {
+                        let same_proj = seen.iter().rev().find(|(_, pid, t)| {
+                            pid == &row.project_id && normalize_thread_title(t) == ref_title
+                        });
+                        let any_proj = same_proj.or_else(|| {
+                            seen.iter()
+                                .rev()
+                                .find(|(_, _, t)| normalize_thread_title(t) == ref_title)
+                        });
+                        if let Some((mid, _, _)) = any_proj {
+                            if let Some(pt) = resolved_by_id.get(mid) {
+                                found = Some(pt.clone());
+                            }
+                        }
+                    }
+                }
+                let chosen = found.unwrap_or_else(|| row.id.clone());
+                updates.push((row.id.clone(), chosen.clone()));
+                chosen
+            };
+            resolved_by_id.insert(row.id.clone(), tid);
+            seen.push((row.id.clone(), row.project_id.clone(), row.title.clone()));
+        }
+
+        if !updates.is_empty() {
+            let mut up_stmt = self
+                .conn
+                .prepare("UPDATE tasks SET thread_id = ? WHERE id = ?")?;
+            for (id, tid) in updates {
+                up_stmt.execute(params![tid, id])?;
+            }
+        }
         Ok(())
     }
 
@@ -1986,16 +2115,29 @@ impl Ledger {
         parent_task_id: Option<&str>,
         task_kind: &str,
     ) -> CoreResult<TaskRecord> {
+        self.create_task_with_hierarchy_and_thread(input, parent_task_id, task_kind, None)
+    }
+
+    pub fn create_task_with_hierarchy_and_thread(
+        &mut self,
+        input: TaskInput,
+        parent_task_id: Option<&str>,
+        task_kind: &str,
+        thread_id: Option<&str>,
+    ) -> CoreResult<TaskRecord> {
         validate_policy_state(&input.policy_state)?;
         let clean_parent = parent_task_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(ref pid) = clean_parent {
-            if self.get_task(pid)?.is_none() {
+        let parent_record = if let Some(ref pid) = clean_parent {
+            let Some(parent) = self.get_task(pid)? else {
                 return Err(CoreError::NotFound(format!("parent task {pid}")));
-            }
-        }
+            };
+            Some(parent)
+        } else {
+            None
+        };
         let clean_kind = match task_kind.trim().to_ascii_lowercase().as_str() {
             "master" => "master",
             "child" => "child",
@@ -2029,10 +2171,16 @@ impl Ledger {
             request_hash = hash_text(&format!("{request_hash}|retry|{}", new_id()));
         }
         let id = new_id();
+        let resolved_thread_id = self.resolve_thread_id_for_new_task(
+            &id,
+            &input.description,
+            parent_record.as_ref(),
+            thread_id,
+        )?;
         let timestamp = now();
         let tx = self.immediate_transaction()?;
         tx.execute(
-            "INSERT INTO tasks (id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, thread_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 input.project_id,
@@ -2044,6 +2192,7 @@ impl Ledger {
                 input.policy_state,
                 clean_parent,
                 clean_kind,
+                resolved_thread_id,
                 timestamp,
                 timestamp
             ],
@@ -2059,12 +2208,63 @@ impl Ledger {
             json!({
                 "request_hash": request_hash,
                 "parent_task_id": clean_parent,
-                "task_kind": clean_kind
+                "task_kind": clean_kind,
+                "thread_id": resolved_thread_id
             }),
         )?;
         tx.commit()?;
         self.get_task(&id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {id} after creation")))
+    }
+
+    fn resolve_thread_id_for_new_task(
+        &self,
+        new_task_id: &str,
+        description: &str,
+        parent: Option<&TaskRecord>,
+        explicit_thread_id: Option<&str>,
+    ) -> CoreResult<String> {
+        if let Some(tid) = explicit_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(tid.to_string());
+        }
+        if let Some(p) = parent {
+            if let Some(pt) = p
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(pt.to_string());
+            }
+            return Ok(p.id.clone());
+        }
+        if let Some(tid) = extract_explicit_thread_id(description) {
+            return Ok(tid);
+        }
+        if let Some(prev_id) = extract_prev_task_uuid(description) {
+            if let Some(prev) = self.get_task(&prev_id)? {
+                return Ok(prev
+                    .thread_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(prev.id));
+            }
+        }
+        Ok(new_task_id.to_string())
+    }
+
+    pub fn set_task_thread_id(&mut self, task_id: &str, thread_id: &str) -> CoreResult<()> {
+        let clean = thread_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE tasks SET thread_id = ?, updated_at = ? WHERE id = ? OR parent_task_id = ?",
+            params![clean, timestamp, task_id, task_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_task_state(&mut self, task_id: &str, state: &str) -> CoreResult<()> {
@@ -2080,7 +2280,7 @@ impl Ledger {
 
     pub fn list_child_tasks(&self, parent_task_id: &str) -> CoreResult<Vec<TaskRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE parent_task_id = ? ORDER BY created_at, id",
+            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, thread_id, created_at, updated_at FROM tasks WHERE parent_task_id = ? ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([parent_task_id], task_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -4615,7 +4815,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE id = ?",
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, thread_id, created_at, updated_at FROM tasks WHERE id = ?",
                 [id],
                 task_from_row,
             )
@@ -5013,7 +5213,7 @@ impl Ledger {
 
     pub fn list_tasks_for_project(&self, project_id: &str) -> CoreResult<Vec<TaskRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE project_id = ? ORDER BY created_at, id",
+            "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, thread_id, created_at, updated_at FROM tasks WHERE project_id = ? ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([project_id], task_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -5250,7 +5450,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, created_at, updated_at FROM tasks WHERE request_hash = ?",
+                "SELECT id, project_id, goal_version_id, origin, request_hash, title, description, state, policy_state, parent_task_id, task_kind, thread_id, created_at, updated_at FROM tasks WHERE request_hash = ?",
                 [request_hash],
                 task_from_row,
             )
@@ -5421,9 +5621,88 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         task_kind: row
             .get::<_, Option<String>>(10)?
             .unwrap_or_else(|| "standard".to_string()),
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        thread_id: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
+}
+
+fn extract_explicit_thread_id(desc: &str) -> Option<String> {
+    let head = desc.split("[원래 지시 내용]").next().unwrap_or(desc);
+    for marker in ["[스레드 ID:", "[대화방 ID:"] {
+        if let Some(pos) = head.find(marker) {
+            let rest = &head[pos + marker.len()..];
+            if let Some(end) = rest.find(']') {
+                let candidate = rest[..end].trim();
+                if candidate.len() >= 8
+                    && candidate.len() <= 64
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_prev_task_uuid(desc: &str) -> Option<String> {
+    let head = desc.split("[원래 지시 내용]").next().unwrap_or(desc);
+    for marker in [
+        "[이전 작업 ID:",
+        "이전 작업(ID:",
+        "직전 작업(ID:",
+        "원본 과제(ID:",
+    ] {
+        if let Some(pos) = head.find(marker) {
+            let rest = head[pos + marker.len()..].trim_start();
+            let tok: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+                .collect();
+            if tok.len() >= 20 && tok.len() <= 64 {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn extract_prev_task_prefix8(desc: &str) -> Option<String> {
+    let head = desc.split("[원래 지시 내용]").next().unwrap_or(desc);
+    for marker in ["이전 작업(", "직전 작업(", "원본 과제("] {
+        if let Some(pos) = head.find(marker) {
+            let rest = head[pos + marker.len()..].trim_start();
+            let rest = rest.strip_prefix("ID:").unwrap_or(rest).trim_start();
+            let tok: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if tok.len() == 8 {
+                return Some(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn extract_prev_context_title(desc: &str) -> Option<String> {
+    let head = desc.split("[원래 지시 내용]").next().unwrap_or(desc);
+    for marker in ["이전 대화 맥락 · 「", "이전 대화 맥락(「", "[「"] {
+        if let Some(pos) = head.find(marker) {
+            let rest = &head[pos + marker.len()..];
+            if let Some(end) = rest.find('」') {
+                let t = normalize_thread_title(&rest[..end]);
+                if !t.is_empty() && t != "[대표님 답변·추가 지시]" {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_thread_title(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {

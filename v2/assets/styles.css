@@ -7736,3 +7736,938 @@ dialog.st-modal {
     color: #b7c2ba;
   }
 }
+
+/* ============================================================================
+   A안 3단 지휘소 레이아웃: 왼쪽 [대화방 | 자동화] · 가운데 병단 마을 · 오른쪽 엘빈 1:1 채팅창
+   ============================================================================ */
+.st-wrap.st-layout-a {
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr) 432px;
+  gap: 0.65rem;
+  align-items: stretch;
+  height: calc(100vh - var(--topbar-h, 60px) - 24px);
+  min-height: 560px;
+}
+
+.st-wrap.st-layout-a .st-stage {
+  aspect-ratio: auto;
+  height: 100%;
+  min-height: 460px;
+}
+
+.st-wrap.st-layout-a.is-chat-expanded {
+  grid-template-columns: 276px minmax(0, 1fr);
+}
+.st-wrap.st-layout-a.is-chat-expanded .st-stage {
+  display: none;
+}
+
+.st-wrap.st-layout-a.is-chat-hidden {
+  grid-template-columns: 276px minmax(0, 1fr);
+}
+.st-wrap.st-layout-a.is-chat-hidden .st-chat-dock {
+  display: none;
+}
+
+.st-chat-reopen-tab {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 25;
+  padding: 0.55rem 0.85rem;
+  border-radius: 999px;
+  border: 1.5px solid var(--brass);
+  background: rgba(29, 59, 44, 0.94);
+  color: var(--parchment);
+  font: 700 0.82rem/1 var(--font-ui);
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.st-chat-reopen-tab:hover {
+  background: var(--scout-green-light);
+}
+
+/* ---------- 1단: 왼쪽 통합 레일 ([대화방 | 자동화]) ---------- */
+.st-left-rail {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.st-left-rail .st-rail-in {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--parchment);
+  border: 2px solid var(--brass);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+
+.st-rail-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--scout-green);
+  border-bottom: 1.5px solid var(--brass);
+  padding: 5px 5px 0;
+  gap: 4px;
+}
+.st-rail-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0.55rem 0.5rem;
+  border: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: rgba(243, 234, 216, 0.78);
+  font: 700 0.86rem/1 var(--font-ui);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.st-rail-tab[aria-selected="true"] {
+  background: var(--parchment);
+  color: var(--ink);
+}
+.st-rail-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(30, 36, 33, 0.14);
+  color: inherit;
+}
+.st-rail-badge.is-hot {
+  background: var(--crimson);
+  color: #fff;
+}
+.st-rail-badge.is-work {
+  background: #2f7d52;
+  color: #fff;
+}
+
+.st-rail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.st-rail-actions {
+  padding: 0.55rem 0.6rem 0.35rem;
+}
+.st-new-thread-btn {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  border: 1.5px solid var(--brass);
+  background: var(--scout-green);
+  color: var(--parchment);
+  font: 700 0.84rem/1.2 var(--font-ui);
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+.st-new-thread-btn:hover,
+.st-new-thread-btn.is-active {
+  background: var(--scout-green-light);
+}
+
+.st-th-filters {
+  display: flex;
+  gap: 4px;
+  padding: 0.25rem 0.6rem 0.45rem;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.14);
+}
+.st-th-filter {
+  flex: 1 1 0;
+  padding: 0.32rem 0.25rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font: 600 0.74rem/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.st-th-filter b {
+  font-weight: 700;
+  color: var(--crimson);
+}
+.st-th-filter.is-on {
+  background: rgba(194, 150, 66, 0.22);
+  border-color: rgba(194, 150, 66, 0.55);
+  color: var(--ink);
+}
+
+.st-rail-alert-banner {
+  margin: 0.45rem 0.6rem 0.15rem;
+  padding: 0.42rem 0.6rem;
+  border-radius: 7px;
+  border: 1px solid rgba(166, 44, 43, 0.45);
+  background: rgba(166, 44, 43, 0.1);
+  color: #8f1f1e;
+  font: 700 0.75rem/1.2 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.st-thread-nav-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0.35rem 0.45rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.st-thread-nav-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0.52rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.st-thread-nav-item:hover {
+  background: rgba(90, 62, 40, 0.08);
+}
+.st-thread-nav-item.is-active {
+  background: #ffffff;
+  border-color: var(--brass);
+  box-shadow: 0 2px 6px rgba(30, 36, 33, 0.08);
+}
+.st-tn-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.st-tn-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9aa39d;
+}
+.st-tn-dot.is-work {
+  background: #2f855a;
+}
+.st-tn-dot.is-need {
+  background: #c58a17;
+}
+.st-tn-dot.is-stuck {
+  background: var(--crimson);
+}
+.st-tn-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.83rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.st-tn-age {
+  flex: 0 0 auto;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.st-tn-sub {
+  padding-left: 14px;
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 왼쪽 [자동화] 탭 내부 */
+.st-rail-auto-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0.55rem 0.6rem;
+  gap: 0.45rem;
+}
+.st-rail-auto-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  color: var(--ink);
+  padding: 0.35rem 0.5rem;
+  border-radius: 7px;
+  background: rgba(90, 62, 40, 0.08);
+}
+.st-rail-auto-ok {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #246a45;
+}
+.st-rail-auto-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  max-height: none;
+}
+.st-rail-auto-wrap .st-auto-row {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.65);
+  border: 1px solid rgba(90, 62, 40, 0.14);
+}
+.st-rail-auto-wrap .st-auto-row:hover {
+  background: #ffffff;
+  border-color: var(--brass);
+}
+.st-rail-auto-wrap .st-auto-title,
+.st-rail-auto-wrap .st-auto-num,
+.st-rail-auto-wrap .st-auto-time {
+  color: var(--ink);
+}
+.st-rail-auto-wrap .st-auto-foot {
+  border-top: 1px solid rgba(90, 62, 40, 0.15);
+  color: var(--ink-muted);
+  padding-top: 0.45rem;
+}
+
+/* ---------- 3단: 오른쪽 동물의 숲식 엘빈 1:1 도킹 채팅창 ---------- */
+.st-chat-dock {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #faf5e8;
+  border: 2px solid var(--brass);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+}
+.st-chat-dock.is-drop {
+  outline: 3px dashed var(--brass-bright);
+  outline-offset: -4px;
+}
+
+.st-cd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0.55rem 0.75rem;
+  background: var(--scout-green);
+  color: var(--parchment);
+  border-bottom: 1.5px solid var(--brass);
+}
+.st-cd-who {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.st-cd-av {
+  border-radius: 7px;
+  background: rgba(243, 234, 216, 0.14);
+  border: 1px solid rgba(224, 186, 108, 0.45);
+}
+.st-cd-who-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.st-cd-who-txt strong {
+  font-size: 0.92rem;
+  color: var(--parchment);
+  white-space: nowrap;
+}
+.st-cd-who-txt small {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: rgba(243, 234, 216, 0.78);
+  margin-left: 3px;
+}
+.st-cd-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  color: rgba(243, 234, 216, 0.85);
+}
+.st-cd-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a5b8ad;
+}
+.st-cd-status.is-work i {
+  background: #4ade80;
+}
+.st-cd-status.is-need i {
+  background: #f5b942;
+}
+
+.st-cd-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.st-cd-icon-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid rgba(243, 234, 216, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--parchment);
+  font-size: 0.9rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.st-cd-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.st-cd-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0.42rem 0.75rem;
+  background: #f2e8d2;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.16);
+}
+.st-cd-room-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.st-cd-room-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-cd-proj {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(29, 59, 44, 0.1);
+  color: var(--scout-green);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+.st-cd-room-acts {
+  flex-shrink: 0;
+}
+
+/* 메시지 타임라인 */
+.st-cd-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.85rem 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.st-cb-row {
+  display: flex;
+  flex-direction: column;
+}
+.st-cb-row.is-ceo {
+  align-items: flex-end;
+}
+.st-cb-row.is-elvin {
+  align-items: flex-start;
+}
+
+.st-cb-bubble {
+  max-width: 92%;
+  border-radius: 11px;
+  padding: 0.65rem 0.82rem;
+  line-height: 1.55;
+  font-size: 0.86rem;
+  color: var(--ink);
+  word-break: break-word;
+}
+.st-cb-bubble.is-ceo {
+  background: #f5df9f;
+  border: 1px solid #d4ae57;
+  max-width: 84%;
+}
+.st-cb-text {
+  white-space: pre-wrap;
+}
+.st-cb-time {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.68rem;
+  color: rgba(30, 36, 33, 0.58);
+  text-align: right;
+}
+
+/* 팀원 분배 점선 칩 (동물의 숲 스타일) */
+.st-cb-divider {
+  display: flex;
+  justify-content: center;
+  margin: 0.1rem 0;
+}
+.st-cb-divider span {
+  display: inline-block;
+  padding: 0.32rem 0.72rem;
+  border-radius: 8px;
+  border: 1px dashed rgba(90, 62, 40, 0.35);
+  background: rgba(243, 234, 216, 0.75);
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+/* 엘빈 말풍선 */
+.st-cb-bubble.is-elvin {
+  width: 100%;
+  max-width: 100%;
+  background: #ffffff;
+  border: 1px solid rgba(90, 62, 40, 0.22);
+  box-shadow: 0 2px 6px rgba(30, 36, 33, 0.05);
+}
+.st-cb-sender {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 0.4rem;
+}
+.st-cb-av {
+  border-radius: 5px;
+}
+.st-cb-sender b {
+  font-size: 0.82rem;
+  color: var(--ink);
+}
+.st-cb-role {
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+}
+.st-cb-live-pill {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(47, 133, 90, 0.14);
+  color: #1f6b43;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.st-cb-stat {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.st-cb-stat.is-need {
+  background: rgba(194, 150, 66, 0.22);
+  color: #7a560b;
+}
+.st-cb-stat.is-stuck {
+  background: rgba(166, 44, 43, 0.14);
+  color: #932120;
+}
+.st-cb-stat.is-done {
+  background: rgba(47, 133, 90, 0.12);
+  color: #1f6b43;
+}
+
+.st-cb-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.st-cb-lead {
+  margin: 0;
+  font-size: 0.87rem;
+  color: var(--ink);
+}
+.st-cb-lead.is-warn {
+  color: #8f1f1e;
+  font-weight: 700;
+}
+.st-cb-sub {
+  margin: 0;
+  font-size: 0.81rem;
+  color: var(--ink-muted);
+}
+.st-cb-bullets {
+  margin: 0.15rem 0 0;
+  padding-left: 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  font-size: 0.82rem;
+}
+.st-cb-mini-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.69rem;
+  font-weight: 700;
+  vertical-align: 1px;
+}
+.st-cb-mini-badge.is-done {
+  background: rgba(47, 133, 90, 0.14);
+  color: #1f6b43;
+}
+.st-cb-mini-badge.is-need {
+  background: rgba(194, 150, 66, 0.24);
+  color: #7a560b;
+}
+.st-cb-mini-badge.is-stuck {
+  background: rgba(166, 44, 43, 0.14);
+  color: #932120;
+}
+
+/* '>' 토글 (진행 중 표시 / 완료 후 기본 접힘) */
+.st-chat-fold {
+  margin-top: 0.5rem;
+  border-top: 1px solid rgba(90, 62, 40, 0.12);
+  padding-top: 0.38rem;
+}
+.st-chat-fold.is-live {
+  margin-top: 0.2rem;
+  border-top: 0;
+  padding: 0.42rem 0.55rem;
+  border-radius: 8px;
+  background: rgba(47, 133, 90, 0.08);
+  border: 1px solid rgba(47, 133, 90, 0.25);
+}
+.st-chat-fold > summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.77rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+  user-select: none;
+}
+.st-chat-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.st-chat-fold > summary::before {
+  content: "▸";
+  font-size: 0.78rem;
+  transition: transform 0.14s ease;
+}
+.st-chat-fold[open] > summary::before {
+  transform: rotate(90deg);
+}
+.st-chat-fold > summary:hover {
+  color: var(--ink);
+}
+.st-chat-fold-body {
+  margin-top: 0.5rem;
+  padding-top: 0.45rem;
+  border-top: 1px dashed rgba(90, 62, 40, 0.18);
+  font-size: 0.82rem;
+}
+.st-cb-live-list {
+  margin: 0.4rem 0 0;
+  padding-left: 1rem;
+  font-size: 0.78rem;
+  color: var(--ink);
+}
+
+/* 말풍선 하단 가벼운 액션 바 */
+.st-cb-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 0.52rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(90, 62, 40, 0.1);
+}
+.st-cb-study-btn {
+  padding: 0.28rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid rgba(29, 59, 44, 0.25);
+  background: rgba(29, 59, 44, 0.06);
+  color: var(--scout-green);
+  font: 700 0.74rem/1.1 var(--font-ui);
+  cursor: pointer;
+}
+.st-cb-study-btn:hover {
+  background: rgba(29, 59, 44, 0.14);
+}
+.st-cb-study-btn.is-rederive {
+  border-color: rgba(194, 150, 66, 0.45);
+  background: rgba(194, 150, 66, 0.12);
+  color: #6f4c09;
+}
+
+/* 하단 입력창 (동물의 숲 스타일) */
+.st-cd-composer {
+  border-top: 1.5px solid rgba(90, 62, 40, 0.22);
+  background: #f3ead8;
+  padding: 0.5rem 0.65rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.st-cd-chips {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 5px;
+  padding-bottom: 2px;
+}
+.st-cd-chips .st-quick-chip {
+  flex: 0 0 auto;
+  font-size: 0.73rem;
+  padding: 0.26rem 0.5rem;
+}
+.st-cd-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+.st-cd-input {
+  width: 100%;
+  min-height: 54px;
+  max-height: 130px;
+  resize: none;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  border: 1.5px solid rgba(30, 36, 33, 0.32);
+  background: #ffffff;
+  color: var(--ink);
+  font: 400 0.86rem/1.45 var(--font-ui);
+}
+.st-cd-input:focus {
+  outline: none;
+  border-color: var(--scout-green);
+}
+
+.st-cd-footbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.st-cd-tool-btn {
+  padding: 0.36rem 0.55rem;
+  border-radius: 7px;
+  border: 1px solid rgba(30, 36, 33, 0.28);
+  background: #ffffff;
+  color: var(--ink);
+  font: 700 0.76rem/1 var(--font-ui);
+  cursor: pointer;
+}
+.st-cd-tool-btn:hover {
+  background: #f8f2e4;
+}
+
+.st-cd-mode-seg {
+  display: inline-flex;
+  border: 1px solid rgba(30, 36, 33, 0.28);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #ffffff;
+}
+.st-cd-mode-btn {
+  padding: 0.36rem 0.55rem;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font: 700 0.75rem/1 var(--font-ui);
+  cursor: pointer;
+}
+.st-cd-mode-btn.is-on {
+  background: var(--leather);
+  color: #fff;
+}
+
+.st-cd-foot-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.st-cd-send {
+  padding: 0.42rem 0.85rem;
+  font-weight: 700;
+}
+
+/* ---------- 반응형 (노트북 / 태블릿 / 모바일) ---------- */
+@media (max-width: 1180px) {
+  .st-wrap.st-layout-a {
+    grid-template-columns: 240px minmax(0, 1fr) 365px;
+  }
+  .st-wrap.st-layout-a.is-chat-expanded,
+  .st-wrap.st-layout-a.is-chat-hidden {
+    grid-template-columns: 240px minmax(0, 1fr);
+  }
+}
+
+.st-mp-tabs {
+  display: none;
+}
+
+@media (max-width: 920px) {
+  .st-wrap.st-layout-a {
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - var(--topbar-h, 60px) - 10px);
+    min-height: 0;
+    gap: 0.4rem;
+  }
+  .st-mp-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    background: var(--scout-green);
+    padding: 4px;
+    border-radius: 9px;
+    border: 1.5px solid var(--brass);
+  }
+  .st-mp-tab {
+    padding: 0.44rem 0.25rem;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: rgba(243, 234, 216, 0.82);
+    font: 700 0.78rem/1 var(--font-ui);
+    cursor: pointer;
+  }
+  .st-mp-tab.is-on {
+    background: var(--parchment);
+    color: var(--ink);
+  }
+  .st-mp-tab b {
+    margin-left: 3px;
+    color: var(--crimson);
+  }
+  .st-wrap.st-layout-a .st-left-rail,
+  .st-wrap.st-layout-a .st-stage,
+  .st-wrap.st-layout-a .st-chat-dock {
+    display: none;
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+  }
+  .st-wrap.st-layout-a[data-mobile-pane="rail"] .st-left-rail {
+    display: block;
+  }
+  .st-wrap.st-layout-a[data-mobile-pane="stage"] .st-stage {
+    display: block;
+    min-height: 360px;
+  }
+  .st-wrap.st-layout-a[data-mobile-pane="chat"] .st-chat-dock {
+    display: flex;
+  }
+}
+
+/* ---------- 다크모드 대응 (수동 밤 모드 + 시스템 다크모드, 수동 낮 모드 우선) ---------- */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-left-rail .st-rail-in { background: #17201c; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-tab[aria-selected="true"] { background: #17201c; color: #efe7d5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-nav-item { color: #e6dfd0; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-nav-item:hover { background: rgba(255, 255, 255, 0.06); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-thread-nav-item.is-active { background: #213029; border-color: var(--brass); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tn-title { color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tn-age,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-tn-sub,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-filter { color: #a8b5ad; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-th-filter.is-on { color: #f3ead8; background: rgba(194, 150, 66, 0.25); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-auto-summary { background: rgba(255, 255, 255, 0.06); color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-auto-wrap .st-auto-row { background: rgba(255, 255, 255, 0.05); border-color: rgba(194, 150, 66, 0.2); color: #efe7d5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-auto-wrap .st-auto-title,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-auto-wrap .st-auto-num,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-rail-auto-wrap .st-auto-time { color: #efe7d5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-chat-dock { background: #141c18; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-subbar { background: #1b2621; border-bottom-color: rgba(194, 150, 66, 0.22); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-room-title { color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-proj { background: rgba(224, 186, 108, 0.16); color: #e0ba6c; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-bubble.is-ceo { background: #46381b; border-color: #9e7a30; color: #f8f0dc; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-time { color: rgba(248, 240, 220, 0.65); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-divider span { background: rgba(255, 255, 255, 0.05); border-color: rgba(194, 150, 66, 0.35); color: #c2ccc5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-bubble.is-elvin { background: #1d2923; border-color: rgba(194, 150, 66, 0.24); color: #efe7d5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-sender b,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-lead,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-live-list { color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-role,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-sub,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-chat-fold > summary { color: #a9b6ae; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-btn { background: rgba(224, 186, 108, 0.12); border-color: rgba(224, 186, 108, 0.35); color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-composer { background: #19241e; border-top-color: rgba(194, 150, 66, 0.24); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-input { background: #111815; border-color: rgba(194, 150, 66, 0.35); color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-tool-btn,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn { color: #a9b6ae; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-left-rail .st-rail-in { background: #17201c; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-tab[aria-selected="true"] { background: #17201c; color: #efe7d5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-nav-item { color: #e6dfd0; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-thread-nav-item.is-active { background: #213029; border-color: var(--brass); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tn-title { color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tn-age,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-tn-sub,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-filter { color: #a8b5ad; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-th-filter.is-on { color: #f3ead8; background: rgba(194, 150, 66, 0.25); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-auto-summary { background: rgba(255, 255, 255, 0.06); color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-auto-wrap .st-auto-row { background: rgba(255, 255, 255, 0.05); border-color: rgba(194, 150, 66, 0.2); color: #efe7d5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-auto-wrap .st-auto-title,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-auto-wrap .st-auto-num,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-rail-auto-wrap .st-auto-time { color: #efe7d5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-chat-dock { background: #141c18; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-subbar { background: #1b2621; border-bottom-color: rgba(194, 150, 66, 0.22); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-room-title { color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-proj { background: rgba(224, 186, 108, 0.16); color: #e0ba6c; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-bubble.is-ceo { background: #46381b; border-color: #9e7a30; color: #f8f0dc; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-time { color: rgba(248, 240, 220, 0.65); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-divider span { background: rgba(255, 255, 255, 0.05); border-color: rgba(194, 150, 66, 0.35); color: #c2ccc5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-bubble.is-elvin { background: #1d2923; border-color: rgba(194, 150, 66, 0.24); color: #efe7d5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-sender b,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-lead,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-live-list { color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-role,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-sub,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-chat-fold > summary { color: #a9b6ae; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-study-btn { background: rgba(224, 186, 108, 0.12); border-color: rgba(224, 186, 108, 0.35); color: #e6c67d; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-composer { background: #19241e; border-top-color: rgba(194, 150, 66, 0.24); }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-input { background: #111815; border-color: rgba(194, 150, 66, 0.35); color: #f3ead8; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-tool-btn,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-btn { color: #a9b6ae; }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
+}

@@ -2800,6 +2800,16 @@
     scene: "village",
     tab: "working",
     tabTouched: false,
+    railTab: localStorage.getItem("v2_left_rail_tab") === "auto" ? "auto" : "threads",
+    threadFilter: "all",
+    activeThreadId: "",
+    chatNewMode: false,
+    chatMode: localStorage.getItem("v2_chat_mode") === "plan" ? "plan" : "exec",
+    chatExpanded: localStorage.getItem("v2_chat_expanded") === "1",
+    chatHidden: localStorage.getItem("v2_chat_hidden") === "1",
+    chatExpandedFolds: new Set(),
+    chatSig: "",
+    mobilePane: "chat",
     openJobId: "",
     openEmpId: "",
     descExpanded: new Set(),
@@ -3301,6 +3311,7 @@
       description: task.description || "",
       parentTaskId: task.parent_task_id || "",
       taskKind: task.task_kind || "standard",
+      threadId: task.thread_id || "",
       isMaster,
       employeeId: isMaster ? ST_CHIEF : (run && run.employee_id) || ownerId || "",
       runId: run ? run.id : "",
@@ -5363,9 +5374,16 @@
         if (isTerminal) {
           doneCount += 1;
           pctSum += 100;
+          const mergeKind = (c.merge && c.merge.kind) || "";
+          const isReadyMergeClean =
+            c.runState === "ready_for_human_merge" &&
+            !["conflict", "branch_moved", "review_failed", "weakening_blocked"].includes(mergeKind);
           const hasErr = Boolean(
-            (c.stuck && !c.cancelled && !(c.merge && c.merge.status === "needs_ceo" && c.merge.kind === "auto_merge_off")) ||
-            (c.merge && c.merge.status === "needs_ceo" && ["conflict", "branch_moved", "review_failed"].includes(c.merge.kind))
+            !isReadyMergeClean &&
+            (
+              (c.stuck && !c.cancelled && !(c.merge && c.merge.status === "needs_ceo" && mergeKind === "auto_merge_off")) ||
+              (c.merge && c.merge.status === "needs_ceo" && ["conflict", "branch_moved", "review_failed", "weakening_blocked"].includes(mergeKind))
+            )
           );
           if (hasErr) {
             failedCount += 1;
@@ -5377,6 +5395,14 @@
           pctSum += Math.max(10, Math.min(90, Number(c.progress || 15)));
         }
       });
+      // 서버 master-view 캐시가 있으면 백엔드 계산값을 단일 진실 공급원(SSOT)으로 우선 반영
+      const cachedMaster = st.masterViewCache && st.masterViewCache.get(j.id);
+      if (cachedMaster && typeof cachedMaster.total_count === "number" && cachedMaster.total_count === totalCount) {
+        doneCount = Number(cachedMaster.done_count || doneCount);
+        succeededCount = Number(cachedMaster.succeeded_count ?? succeededCount);
+        failedCount = Number(cachedMaster.failed_count ?? failedCount);
+        needsMergeCount = Number(cachedMaster.needs_merge_count ?? needsMergeCount);
+      }
       j.masterLive = { totalCount, doneCount, succeededCount, failedCount, needsMergeCount };
       if (j.status === "working") {
         const isAgg = j.autoStage === "merge";
@@ -5466,120 +5492,33 @@
     st.dom.panelTab.innerHTML = `‹ 상태창${totalBadge ? `<i class="st-dot">확인 대기 ${totalBadge}</i>` : ""}`;
     stSyncBellBadge();
     if (st.dom.mobileBar) {
-      const stageOpen = Boolean(st.root && !st.root.classList.contains("is-mobile-stage-collapsed"));
       const board = st.todayAutomations;
-      const autoDone = board ? Number(board.done_count || 0) : 0;
-      const autoTotal = board ? Number(board.total || 0) : 0;
       const autoAlertCount = board ? Number(board.alert_count || 0) : autoAlerts.length;
-      const autoItems = board && Array.isArray(board.items) ? board.items : [];
-      const autoOpen = Boolean(st.mobileAutoOpen);
-      const autoListHtml = autoOpen
-        ? `<div class="st-mobile-auto-body">
-            ${
-              autoItems.length
-                ? `<ol class="st-mobile-auto-list">${autoItems
-                    .map((item) => {
-                      const m = stAutomationMeta(item.status, item.delayed_minutes);
-                      return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines">
-                        <span class="st-auto-num">${Number(item.order || 0)}.</span>
-                        <span class="st-auto-time">${esc(item.schedule_time)}</span>
-                        <span class="st-auto-title">${esc(item.title)}</span>
-                        <span class="st-auto-stat">${esc(m.stat)}</span>
-                      </button></li>`;
-                    })
-                    .join("")}</ol>`
-                : `<p class="st-mobile-auto-empty">오늘 예정된 자동화가 없습니다.</p>`
-            }
-            <div class="st-mobile-auto-foot">
-              <span>${board && board.date_kst ? `${esc(board.date_kst)} KST` : "오늘 KST"}</span>
-              <button type="button" class="st-auto-link" data-st="open-routines">루틴 탭에서 관리</button>
-            </div>
-          </div>`
-        : "";
+      const mp = st.mobilePane || "chat";
+      const mBtn = (id, label, badge) =>
+        `<button type="button" class="st-mp-tab${mp === id ? " is-on" : ""}" data-st="mobile-pane" data-mpane="${id}" aria-selected="${mp === id}">${label}${badge ? ` <b>${badge}</b>` : ""}</button>`;
       st.dom.mobileBar.innerHTML = `
-        <div class="st-mobile-auto ${autoAlertCount ? "has-alert" : ""}">
-          <button type="button" class="st-mobile-auto-btn" data-st="mobile-auto-toggle" aria-expanded="${autoOpen}">
-            <span class="st-mobile-auto-title"><i class="st-mobile-dot ${autoAlertCount ? "is-alert" : autoDone === autoTotal && autoTotal > 0 ? "is-done" : "is-live"}"></i>오늘의 자동화</span>
-            <span class="st-mobile-auto-meta">
-              ${autoAlertCount ? `<b class="st-mobile-auto-alert">경보 ${autoAlertCount}</b> · ` : ""}오늘 <b>${autoDone}</b>/${autoTotal} 완료 · ${autoOpen ? "접기 ▴" : "펼치기 ▾"}
-            </span>
-          </button>
-          ${autoListHtml}
-        </div>
-        <button type="button" class="st-mobile-stage-btn" data-st="mobile-stage-toggle" aria-expanded="${stageOpen}">
-          <span class="st-mobile-stage-title"><i class="st-mobile-dot ${c.out ? "is-live" : ""}"></i>병단 마을 · 전장 지도 보기</span>
-          <span class="st-mobile-stage-meta">출격 <b>${c.out}</b>/${total} · ${stageOpen ? "접기 ▴" : "펼치기 ▾"}</span>
-        </button>`;
+        <nav class="st-mp-tabs" role="tablist" aria-label="모바일 화면 전환">
+          ${mBtn("threads", "대화방", c.approval || "")}
+          ${mBtn("auto", "자동화", autoAlertCount || "")}
+          ${mBtn("stage", "마을", c.out ? `${c.out}` : "")}
+          ${mBtn("chat", "엘빈 채팅", "")}
+        </nav>`;
     }
     stRenderRosterDock(false);
     renderClock();
   }
 
   function stRenderRosterDock(force) {
+    // A안: '오늘의 자동화 체크판'은 왼쪽 통합 레일의 [자동화] 탭으로 통합되어 마을 시야를 넓게 유지한다.
     const dock = st.dom && st.dom.rosterDock;
-    if (!dock) return;
-    if (st.automationDockCollapsed === undefined) {
-      try {
-        st.automationDockCollapsed = localStorage.getItem("v2_automation_dock_collapsed") === "1";
-      } catch (_) {
-        st.automationDockCollapsed = false;
-      }
+    if (dock) {
+      dock.hidden = true;
+      dock.innerHTML = "";
     }
-    const collapsed = Boolean(st.automationDockCollapsed);
-    const board = st.todayAutomations;
-    const items = board && Array.isArray(board.items) ? board.items : [];
-    const doneCount = board ? Number(board.done_count || 0) : 0;
-    const totalCount = board ? Number(board.total || 0) : 0;
-    const alertCount = board ? Number(board.alert_count || 0) : 0;
-    const dateKst = board && board.date_kst ? String(board.date_kst) : "";
-
-    const sig = `${collapsed ? 1 : 0}|${board ? 1 : 0}|${dateKst}|${doneCount}|${totalCount}|${alertCount}|${items
-      .map((i) => `${i.order}:${i.routine_id}:${i.schedule_time}:${i.title}:${i.status}:${i.delayed_minutes || 0}`)
-      .join(",")}`;
-    if (!force && sig === st.rosterDockSig) return;
-    st.rosterDockSig = sig;
-    dock.classList.toggle("is-collapsed", collapsed);
-    dock.classList.toggle("has-alert", alertCount > 0);
-
-    const rowsHtml = items.map((item) => {
-      const m = stAutomationMeta(item.status, item.delayed_minutes);
-      const tipParts = [
-        `${item.order}. ${item.schedule_time} ${item.title}`,
-        `상태: ${m.label}`,
-        item.employee_name ? `담당: ${item.employee_name}` : "",
-        item.project_name ? `대상: ${item.project_name}` : "",
-        item.last_report_summary ? `요약: ${item.last_report_summary}` : "",
-      ].filter(Boolean);
-      return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines" title="${esc(tipParts.join(" · "))}">
-        <span class="st-auto-num">${Number(item.order || 0)}.</span>
-        <span class="st-auto-time">${esc(item.schedule_time)}</span>
-        <span class="st-auto-title">${esc(item.title)}</span>
-        <span class="st-auto-stat" aria-label="${esc(m.label)}">${esc(m.stat)}</span>
-      </button></li>`;
-    });
-
-    const bodyHtml = !board
-      ? `<p class="st-auto-empty">오늘 자동화 현황을 불러오는 중입니다…</p>`
-      : items.length
-        ? `<ol class="st-rd-list st-auto-list">${rowsHtml.join("")}</ol>`
-        : `<div class="st-auto-empty"><p>오늘 예정된 자동화가 없습니다.</p><button type="button" class="st-auto-link" data-st="open-routines">루틴 등록하기</button></div>`;
-
-    dock.innerHTML = `
-      <div class="st-rd-head st-auto-head">
-        <span class="st-rd-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 5.8v4.5l3.1 1.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>오늘의 자동화</span>
-        <span class="st-auto-head-meta">
-          ${alertCount ? `<span class="st-auto-alert-pill" title="실패·지연 항목 확인 필요">경보 ${alertCount}</span>` : ""}
-          <span class="st-rd-count">오늘 <b>${doneCount}</b>/${totalCount} 완료</span>
-        </span>
-        <button type="button" class="st-rd-toggle" data-st="automation-toggle" aria-expanded="${String(!collapsed)}" title="${collapsed ? "오늘의 자동화 펼치기" : "오늘의 자동화 접기"}">${collapsed ? "▾" : "▴"}</button>
-      </div>
-      <div class="st-auto-body" ${collapsed ? "hidden" : ""}>
-        ${bodyHtml}
-        <div class="st-auto-foot">
-          <span class="st-auto-date">${dateKst ? `${esc(dateKst)} KST` : "KST 기준"}</span>
-          <button type="button" class="st-auto-link" data-st="open-routines">루틴 관리</button>
-        </div>
-      </div>`;
+    if (force && st.railTab === "auto") {
+      stRenderPanel(true);
+    }
   }
 
   function stEffectiveTod(hour) {
@@ -5805,74 +5744,920 @@
     </button>${showQuickCancel ? `<button type="button" class="st-row-cancel" data-st="cancel-task" data-job="${esc(j.id)}" title="이 맡긴 일 취소" aria-label="이 맡긴 일 취소">취소</button>` : ""}</li>`;
   }
 
+  function stCompactAge(ts) {
+    const ms = stParseMs(ts);
+    if (!ms) return "";
+    const diff = Math.max(0, Date.now() - ms);
+    const min = Math.floor(diff / 60000);
+    if (min < 1) return "방금";
+    if (min < 60) return `${min}m`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr}h`;
+    const day = Math.floor(hr / 24);
+    return `${day}d`;
+  }
+
+  function stIsGenericFollowupTitle(t) {
+    const s = String(t || "").trim();
+    if (!s || s.length < 3) return true;
+    return /^(?:방금\s*(?:제안해\s*준|말한)|추천\s*(?:방향|안)대로|그대로\s*(?:진행|해\s*줘)|진행해\s*줘|확인했어|오류.*재시도|다시\s*시켜|응\s|네\s|좋아|\[대표님|\[이전)/.test(s) ||
+      /^실패가\s*0건인\s*걸\s*확인했어/.test(s);
+  }
+
+  function stPickCleanRoomTitle(turns) {
+    for (const t of turns) {
+      const pt = stCleanSummaryInline(stPlainTitle(t));
+      if (pt && !stIsGenericFollowupTitle(pt)) return stClipSummary(pt, 46);
+    }
+    for (const t of turns) {
+      const desc = String(t.description || "");
+      const mCtx = desc.match(/이전 대화 맥락(?:\s*·\s*|\()「([^」]+)」/);
+      if (mCtx) {
+        const cand = stCleanSummaryInline(mCtx[1]);
+        if (cand && !stIsGenericFollowupTitle(cand)) return stClipSummary(cand, 46);
+      }
+      const mReq = desc.match(/(?:^|\n)-\s*직전 요청 핵심:\s*([^\r\n]+)/);
+      if (mReq) {
+        const cand = stCleanSummaryInline(mReq[1]);
+        if (cand && !stIsGenericFollowupTitle(cand)) return stClipSummary(cand, 46);
+      }
+      const core = stCleanSummaryInline(stExtractCorePromptClean(desc, ""));
+      if (core && !stIsGenericFollowupTitle(core)) return stClipSummary(core, 46);
+    }
+    const first = turns[0];
+    return stClipSummary(stCleanSummaryInline(first ? stPlainTitle(first) : "새 대화"), 46);
+  }
+
+  function stBuildThreads() {
+    const topJobs = (st.jobs || [])
+      .filter((j) => j && !stIsChildJob(j))
+      .slice()
+      .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    const groups = new Map();
+    const idToKey = new Map();
+    topJobs.forEach((j) => {
+      let key = (j.threadId && String(j.threadId).trim()) || "";
+      if (!key) {
+        const origin = st.sentOriginByTaskId && st.sentOriginByTaskId.get(j.id);
+        if (origin && origin.threadId) key = origin.threadId;
+        else if (origin && origin.fromJobId && idToKey.has(origin.fromJobId)) key = idToKey.get(origin.fromJobId);
+      }
+      if (!key && !j.demo) {
+        const th = stBuildJobThread(j);
+        if (th && th.rootId) key = th.rootId;
+      }
+      if (!key) key = j.id;
+      idToKey.set(j.id, key);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(j);
+    });
+
+    const rooms = [];
+    groups.forEach((turns, key) => {
+      turns.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+      const latest = turns[turns.length - 1];
+      const root = turns[0];
+      const buckets = turns.map(stBucket);
+      let bucket = "done";
+      if (buckets.includes("working")) bucket = "working";
+      else if (buckets.includes("given")) bucket = "given";
+      else if (buckets.includes("approval")) bucket = "approval";
+      const projSet = [];
+      turns.forEach((t) => {
+        if (t.isMaster && Array.isArray(t.childJobs) && t.childJobs.length) {
+          t.childJobs.forEach((c) => {
+            if (c.projectName && !projSet.includes(c.projectName)) projSet.push(c.projectName);
+          });
+        } else if (t.projectName && t.projectName !== "엘빈 자동 분류" && !projSet.includes(t.projectName)) {
+          projSet.push(t.projectName);
+        }
+      });
+      const updatedAt = latest.createdAt || root.createdAt;
+      rooms.push({
+        id: key,
+        title: stPickCleanRoomTitle(turns),
+        turns,
+        root,
+        latest,
+        bucket,
+        projectNames: projSet,
+        updatedAt,
+        turnCount: turns.length,
+        hasUnread: bucket === "approval",
+      });
+    });
+
+    const rank = { working: 0, given: 1, approval: 2, done: 3 };
+    rooms.sort((a, b) => {
+      const ra = a.bucket === "done" ? 1 : 0;
+      const rb = b.bucket === "done" ? 1 : 0;
+      if (ra !== rb) return ra - rb;
+      const dt = Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+      if (dt !== 0) return dt;
+      return (rank[a.bucket] ?? 9) - (rank[b.bucket] ?? 9);
+    });
+    return rooms;
+  }
+
+  function stRenderAutomationRailHtml() {
+    const board = st.todayAutomations;
+    const items = board && Array.isArray(board.items) ? board.items : [];
+    const doneCount = board ? Number(board.done_count || 0) : 0;
+    const totalCount = board ? Number(board.total || 0) : 0;
+    const alertCount = board ? Number(board.alert_count || 0) : 0;
+    const dateKst = board && board.date_kst ? String(board.date_kst) : "";
+    const rowsHtml = items.map((item) => {
+      const m = stAutomationMeta(item.status, item.delayed_minutes);
+      const tipParts = [
+        `${item.order}. ${item.schedule_time} ${item.title}`,
+        `상태: ${m.label}`,
+        item.employee_name ? `담당: ${item.employee_name}` : "",
+        item.project_name ? `대상: ${item.project_name}` : "",
+        item.last_report_summary ? `요약: ${item.last_report_summary}` : "",
+      ].filter(Boolean);
+      return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines" title="${esc(tipParts.join(" · "))}">
+        <span class="st-auto-num">${Number(item.order || 0)}.</span>
+        <span class="st-auto-time">${esc(item.schedule_time)}</span>
+        <span class="st-auto-title">${esc(item.title)}</span>
+        <span class="st-auto-stat" aria-label="${esc(m.label)}">${esc(m.stat)}</span>
+      </button></li>`;
+    });
+    const listBody = !board
+      ? `<p class="st-auto-empty">오늘 자동화 현황을 불러오는 중입니다…</p>`
+      : items.length
+        ? `<ol class="st-rd-list st-auto-list st-rail-auto-list">${rowsHtml.join("")}</ol>`
+        : `<div class="st-auto-empty"><p>오늘 예정된 자동화가 없습니다.</p><button type="button" class="st-auto-link" data-st="open-routines">루틴 등록하기</button></div>`;
+    return `<div class="st-rail-auto-wrap">
+      <div class="st-rail-auto-summary">
+        <span>오늘 <b>${doneCount}</b>/${totalCount} 완료</span>
+        ${alertCount ? `<span class="st-auto-alert-pill">경보 ${alertCount}</span>` : `<span class="st-rail-auto-ok">정상</span>`}
+      </div>
+      ${listBody}
+      <div class="st-auto-foot">
+        <span class="st-auto-date">${dateKst ? `${esc(dateKst)} KST` : "KST 기준"}</span>
+        <button type="button" class="st-auto-link" data-st="open-routines">루틴 관리</button>
+      </div>
+    </div>`;
+  }
+
   function stRenderPanel(force) {
-    const c = stCounts();
-    if (!st.tabTouched) st.tab = c.approval ? "approval" : c.active ? "working" : c.given ? "given" : "done";
-    if (!["given", "working", "approval", "done"].includes(st.tab)) st.tab = "approval";
-    const all = stRowsFor(st.tab);
-    const rows = st.tab === "done" ? all.slice(0, ST_DONE_LIMIT) : all;
+    if (!st.dom || !st.dom.panel) return;
+    const rooms = stBuildThreads();
+    st.threadRooms = rooms;
     const autoAlerts = stAutomationAlertItems();
+    const autoBoard = st.todayAutomations;
+    const autoDone = autoBoard ? Number(autoBoard.done_count || 0) : 0;
+    const autoTotal = autoBoard ? Number(autoBoard.total || 0) : 0;
+
+    // 초기 진입 시 열린 방이 없고 새 대화 모드가 아니면 가장 시급한 방 1개를 자동 선택
+    if (!st.chatNewMode) {
+      const stillExists = st.activeThreadId && rooms.some((r) => r.id === st.activeThreadId);
+      if (!stillExists && rooms.length) {
+        st.activeThreadId = rooms[0].id;
+      }
+    }
+
+    const cnt = {
+      all: rooms.length,
+      approval: rooms.filter((r) => r.bucket === "approval").length,
+      working: rooms.filter((r) => r.bucket === "working" || r.bucket === "given").length,
+      done: rooms.filter((r) => r.bucket === "done").length,
+    };
+    const filter = ["all", "approval", "working", "done"].includes(st.threadFilter) ? st.threadFilter : "all";
+    const filtered = rooms.filter((r) => {
+      if (filter === "approval") return r.bucket === "approval";
+      if (filter === "working") return r.bucket === "working" || r.bucket === "given";
+      if (filter === "done") return r.bucket === "done";
+      return true;
+    });
+    const visibleRooms = filter === "done" ? filtered.slice(0, ST_DONE_LIMIT) : filtered.slice(0, 60);
+
     const sig = JSON.stringify([
-      st.tab,
-      c,
-      rows.map((j) => [j.id, j.status, j.stuck, st.acked.has(j.id), j.title, j.employeeId, j.runState]),
-      autoAlerts.map((a) => [a.routine_id, a.status, a.delayed_minutes]),
+      st.railTab,
+      filter,
+      st.activeThreadId,
+      st.chatNewMode,
+      cnt,
+      autoDone,
+      autoTotal,
+      autoAlerts.length,
+      visibleRooms.map((r) => [r.id, r.title, r.bucket, r.turnCount, r.updatedAt, r.latest && r.latest.stageLabel, r.latest && Math.floor(r.latest.progress || 0)]),
     ]);
     if (!force && sig === st.listSig) {
       stPatchProgress();
+      stRenderChatDock(false);
       return;
     }
     st.listSig = sig;
-    const tabBtn = (id, label, n, hot) =>
-      `<button type="button" class="st-tab" role="tab" data-st="tab" data-tab="${id}" aria-selected="${st.tab === id}">${label} <b class="${hot && n ? "is-hot" : ""}">${n}</b></button>`;
-    const empty = {
-      given: "맡겨 두고 아직 시작하지 않은 일이 없습니다.",
-      approval: "지금 확인할 일이 없습니다.",
-      working: "지금 진행 중인 일이 없습니다.",
-      done: "확인을 끝낸 일이 아직 없습니다.",
-    }[st.tab];
-    const guide = {
-      given: "엘빈이 분류·원탁 회의를 진행하거나 대원 출격을 준비 중인 일입니다.",
-      approval: "귀환 보고를 확인해 주세요. 대표님 결정이 필요한 일입니다.",
-      working: "원탁 회의를 마친 대원들이 벽외에서 실제 작업을 수행 중입니다.",
-      done: all.length > ST_DONE_LIMIT ? `종료된 작전 ${all.length}건 중 최근 ${ST_DONE_LIMIT}건만 보여 줍니다.` : "대표님이 확인을 끝낸 작전입니다.",
-    }[st.tab];
-    const autoAlertHtml = st.tab === "approval" && autoAlerts.length
-      ? `<div class="st-panel-auto-alert" role="region" aria-label="자동화 실패·지연 알림">
-          <div class="st-panel-auto-head">
-            <strong>자동화 경보 ${autoAlerts.length}건</strong>
-            <button type="button" class="st-auto-link" data-st="open-routines">루틴 탭 열기</button>
-          </div>
-          <ul class="st-panel-auto-list">
-            ${autoAlerts
-              .map((item) => {
-                const m = stAutomationMeta(item.status, item.delayed_minutes);
-                return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines">
-                  <span class="st-auto-num">${Number(item.order || 0)}.</span>
-                  <span class="st-auto-time">${esc(item.schedule_time)}</span>
-                  <span class="st-auto-title">${esc(item.title)}</span>
-                  <span class="st-auto-stat">${esc(m.stat)}</span>
-                </button></li>`;
-              })
-              .join("")}
-          </ul>
-        </div>`
-      : "";
+
+    const railTabBtn = (id, label, badgeHtml) =>
+      `<button type="button" class="st-rail-tab" role="tab" data-st="rail-tab" data-rtab="${id}" aria-selected="${st.railTab === id}"><span>${label}</span>${badgeHtml}</button>`;
+
+    const filterBtn = (id, label, n) =>
+      `<button type="button" class="st-th-filter${filter === id ? " is-on" : ""}" data-st="thread-filter" data-tf="${id}">${label}${n ? ` <b>${n}</b>` : ""}</button>`;
+
+    const threadRowHtml = (r) => {
+      const isSel = !st.chatNewMode && st.activeThreadId === r.id;
+      const dotCls =
+        r.bucket === "working" || r.bucket === "given"
+          ? "is-work"
+          : r.bucket === "approval"
+            ? (stIsRealStuck(r.latest) ? "is-stuck" : "is-need")
+            : "is-done";
+      const projTxt = r.projectNames.length
+        ? (r.projectNames.length > 2 ? `${r.projectNames[0]} 외 ${r.projectNames.length - 1}` : r.projectNames.join(" · "))
+        : (r.latest.projectName || "총괄");
+      const statusMini =
+        r.bucket === "working"
+          ? `진행 중 ${Math.floor(r.latest.progress || 0)}%`
+          : r.bucket === "given"
+            ? "접수·준비 중"
+            : r.bucket === "approval"
+              ? stStateText(r.latest)
+              : "완료";
+      const turnTag = r.turnCount > 1 ? ` · 대화 ${r.turnCount}` : "";
+      const age = stCompactAge(r.updatedAt);
+      return `<li><button type="button" class="st-thread-nav-item${isSel ? " is-active" : ""} ${dotCls}" data-st="open-thread" data-thread="${esc(r.id)}" title="${esc(r.title)}">
+        <span class="st-tn-top">
+          <i class="st-tn-dot ${dotCls}" aria-hidden="true"></i>
+          <b class="st-tn-title">${esc(r.title)}</b>
+          <time class="st-tn-age">${esc(age)}</time>
+        </span>
+        <span class="st-tn-sub">${esc(projTxt)}${esc(turnTag)} · ${esc(statusMini)}</span>
+      </button></li>`;
+    };
+
+    const threadsBodyHtml = `
+      <div class="st-rail-actions">
+        <button type="button" class="st-new-thread-btn${st.chatNewMode ? " is-active" : ""}" data-st="new-thread">＋ 엘빈과 새 대화</button>
+      </div>
+      <div class="st-th-filters" role="tablist" aria-label="대화방 분류">
+        ${filterBtn("all", "전체", 0)}
+        ${filterBtn("approval", "확인", cnt.approval)}
+        ${filterBtn("working", "진행", cnt.working)}
+        ${filterBtn("done", "완료", 0)}
+      </div>
+      ${
+        autoAlerts.length && filter !== "done"
+          ? `<button type="button" class="st-rail-alert-banner" data-st="rail-tab" data-rtab="auto">자동화 경보 ${autoAlerts.length}건 확인 필요</button>`
+          : ""
+      }
+      <ul class="st-thread-nav-list">
+        ${
+          visibleRooms.length
+            ? visibleRooms.map(threadRowHtml).join("")
+            : `<li class="st-empty-row">${filter === "approval" ? "지금 확인할 대화가 없습니다." : filter === "working" ? "진행 중인 대화가 없습니다." : "아직 대화가 없습니다. 위 버튼으로 엘빈에게 일을 시켜 보세요."}</li>`
+        }
+      </ul>`;
+
+    const threadBadge = cnt.approval ? `<b class="st-rail-badge is-hot">${cnt.approval}</b>` : cnt.working ? `<b class="st-rail-badge is-work">${cnt.working}</b>` : "";
+    const autoBadge = autoAlerts.length
+      ? `<b class="st-rail-badge is-hot">${autoAlerts.length}</b>`
+      : autoTotal > 0
+        ? `<b class="st-rail-badge">${autoDone}/${autoTotal}</b>`
+        : "";
+
     st.dom.panel.innerHTML = `
-      <div class="st-panel-in">
-        <header class="st-panel-head"><h2>작전 상태창</h2><span>전체 ${st.jobs.filter((j) => !stIsChildJob(j)).length}건</span><button type="button" class="st-panel-close" data-st="panel-toggle" title="상태창을 접고 마을을 넓게 봅니다">접기 ›</button></header>
-        <div class="st-tabs" role="tablist" aria-label="작업 상태">
-          ${tabBtn("given", "맡긴 일", c.given)}
-          ${tabBtn("working", "진행 중", c.active)}
-          ${tabBtn("approval", "확인 대기", c.approval + autoAlerts.length, true)}
-          ${tabBtn("done", "완료", c.closed)}
+      <div class="st-panel-in st-rail-in">
+        <div class="st-rail-tabs" role="tablist" aria-label="왼쪽 메뉴 전환">
+          ${railTabBtn("threads", "대화방", threadBadge)}
+          ${railTabBtn("auto", "자동화", autoBadge)}
         </div>
-        <p class="st-panel-guide">${esc(guide)}</p>
-        ${autoAlertHtml}
-        <ul class="st-rows">
-          ${rows.length ? rows.map(stRowHtml).join("") : `<li class="st-empty-row">${empty}</li>`}
-        </ul>
+        <div class="st-rail-body">
+          ${st.railTab === "auto" ? stRenderAutomationRailHtml() : threadsBodyHtml}
+        </div>
       </div>`;
+
+    stRenderChatDock(false);
+  }
+
+  function stChatFriendlyTextFromMarkdown(md) {
+    const clean = String(md || "")
+      .replace(/\[\[V2_NEXT_CHOICES:[\s\S]*?\]\]/g, "")
+      .replace(/\[\[V2_CHOICES_START\]\][\s\S]*?(?:\[\[V2_CHOICES_END\]\]|$)/g, "")
+      .replace(/\r\n/g, "\n")
+      .trim();
+    if (!clean) return "";
+    const paras = [];
+    let inCode = false;
+    let inTable = false;
+    for (const rawLine of clean.split("\n")) {
+      const ln = rawLine.trim();
+      if (ln.startsWith("```")) {
+        inCode = !inCode;
+        continue;
+      }
+      if (inCode || !ln) {
+        inTable = false;
+        continue;
+      }
+      if (ln.startsWith("|")) {
+        inTable = true;
+        continue;
+      }
+      if (inTable) inTable = false;
+      if (/^[-*_]{3,}$/.test(ln)) {
+        if (paras.length >= 2) break;
+        continue;
+      }
+      if (/^#{1,4}\s+/.test(ln)) {
+        if (/오늘의 1분 원리|상세|세부|전체|원문/.test(ln) && paras.length > 0) break;
+        if (/쉬운 비유|쉬운 요약|핵심 요약|결론/.test(ln)) continue;
+        if (paras.length >= 2) break;
+        continue;
+      }
+      const lineClean = stCleanSummaryInline(ln.replace(/^(?:[-*•>]|\d+[.)])\s*/, ""));
+      if (!lineClean) continue;
+      if (/^사전 안내:/.test(lineClean) && paras.length >= 2) continue;
+      paras.push(lineClean);
+      if (paras.length >= 4 || paras.join(" ").length > 260) break;
+    }
+    return paras.join("\n");
+  }
+
+  function stSyncMasterCountsFromView(j, view) {
+    if (!j || !view) return;
+    const totalCount = Number(view.total_count ?? (Array.isArray(view.children) ? view.children.length : 0));
+    const doneCount = Number(view.done_count ?? 0);
+    const succeededCount = Number(view.succeeded_count ?? 0);
+    const failedCount = Number(view.failed_count ?? 0);
+    const needsMergeCount = Number(view.needs_merge_count ?? 0);
+    j.masterLive = { totalCount, doneCount, succeededCount, failedCount, needsMergeCount };
+    j.masterMeta = Object.assign({}, j.masterMeta || {}, {
+      total_count: totalCount,
+      done_count: doneCount,
+      succeeded_count: succeededCount,
+      failed_count: failedCount,
+      needs_merge_count: needsMergeCount,
+    });
+    if (j.masterCompleted) {
+      j.stuck = failedCount > 0;
+    }
+  }
+
+  async function stHydrateChatThread(room) {
+    if (!room || !Array.isArray(room.turns) || !room.turns.length) return;
+    if (!st.masterViewCache) st.masterViewCache = new Map();
+    if (!st.threadRunCache) st.threadRunCache = new Map();
+    if (!st.chatHydrating) st.chatHydrating = new Set();
+    let changed = false;
+    const targets = room.turns.slice(-3); // 최근 3턴 상세 데이터 백그라운드 동기화
+    await Promise.all(
+      targets.map(async (t) => {
+        if (!t || t.demo || t.pending) return;
+        if (t.isMaster && !st.masterViewCache.has(t.id) && !st.chatHydrating.has(`m:${t.id}`)) {
+          st.chatHydrating.add(`m:${t.id}`);
+          try {
+            const view = await api(`/api/v1/tasks/${stEnc(t.id)}/master`);
+            if (view) {
+              st.masterViewCache.set(t.id, view);
+              stSyncMasterCountsFromView(t, view);
+              changed = true;
+            }
+          } catch (_) {
+          } finally {
+            st.chatHydrating.delete(`m:${t.id}`);
+          }
+        } else if (t.runId && !st.threadRunCache.has(t.runId) && !st.chatHydrating.has(`r:${t.runId}`)) {
+          st.chatHydrating.add(`r:${t.runId}`);
+          try {
+            const d = await api(`/api/v1/runs/${stEnc(t.runId)}`);
+            if (d) {
+              st.threadRunCache.set(t.runId, d);
+              changed = true;
+            }
+          } catch (_) {
+          } finally {
+            st.chatHydrating.delete(`r:${t.runId}`);
+          }
+        }
+      })
+    );
+    if (changed && st.activeThreadId === room.id) {
+      stRenderPanel(true);
+      stRenderChatDock(true);
+    }
+  }
+
+  function stRenderChatTurnHtml(turn, isLatestTurn) {
+    const userPrompt = stExtractCorePromptClean(turn.description, stPlainTitle(turn)) || stPlainTitle(turn);
+    const timeTxt = stCompactAge(turn.createdAt);
+    const isWorking = turn.status === "working" || stIsPreDeploy(turn) || turn.pending;
+    const cachedMaster = turn.isMaster && st.masterViewCache ? st.masterViewCache.get(turn.id) : null;
+    const cachedRun = turn.runId && st.threadRunCache ? st.threadRunCache.get(turn.runId) : null;
+    const acked = st.acked.has(turn.id);
+    const foldKey = `turn:${turn.id}`;
+    const isFoldOpen = st.chatExpandedFolds && st.chatExpandedFolds.has(foldKey);
+
+    // 1) 대표님 말풍선 (오른쪽)
+    const userBubbleHtml = `
+      <div class="st-cb-row is-ceo">
+        <div class="st-cb-bubble is-ceo">
+          <div class="st-cb-text">${esc(userPrompt)}</div>
+          ${timeTxt ? `<span class="st-cb-time">${esc(timeTxt)}</span>` : ""}
+        </div>
+      </div>`;
+
+    // 2) 분배 점선 칩 (가운데 1줄 — 동물의 숲 스타일)
+    let dividerChipHtml = "";
+    if (turn.isMaster) {
+      const childList =
+        (cachedMaster && Array.isArray(cachedMaster.children) && cachedMaster.children) ||
+        (Array.isArray(turn.childJobs) && turn.childJobs) ||
+        [];
+      if (childList.length) {
+        const whoList = childList
+          .map((c) => {
+            const eid = c.employee_id || c.employeeId || "";
+            const nm = stName(eid) || c.employee_name || eid || "직원";
+            const pn = c.project_name || c.projectName || "";
+            return pn ? `${nm}(${pn})` : nm;
+          })
+          .join(", ");
+        dividerChipHtml = `<div class="st-cb-divider"><span>팀원에게 일을 나눠줬어요: ${esc(whoList)}</span></div>`;
+      }
+    } else if (!turn.consultCompleted && turn.employeeId && turn.employeeId !== ST_CHIEF) {
+      const nm = stName(turn.employeeId);
+      const pn = turn.projectName && turn.projectName !== "엘빈 자동 분류" ? `(${turn.projectName})` : "";
+      dividerChipHtml = `<div class="st-cb-divider"><span>${esc(nm)}${esc(pn)}에게 맡겼어요</span></div>`;
+    }
+
+    // 3) 진행 중일 때만 보이는 실시간 '>' 토글 (대표님 지시: 진행할 때만 표시, 완료 후 기본 접힘!)
+    if (isWorking) {
+      const pct = Math.floor(turn.progress || 0);
+      let liveLabel = turn.stageLabel || "진행 중";
+      let liveDetailHtml = `<p class="st-hint">${esc(stLeadText(turn, null))}</p>`;
+      if (turn.isMaster) {
+        const children = (cachedMaster && cachedMaster.children) || turn.childJobs || [];
+        if (children.length) {
+          const brief = children
+            .map((c) => {
+              const eid = c.employee_id || c.employeeId || "";
+              const nm = stName(eid) || eid;
+              const stLabel = c.status === "working" || c.status === "running"
+                ? `${Math.floor(c.progress || 40)}%`
+                : c.status === "done" || c.status === "merged" || c.status === "ready_to_merge" || c.status === "completed"
+                  ? "완료"
+                  : c.stuck || c.has_error
+                    ? "오류"
+                    : "대기";
+              return `${nm} ${stLabel}`;
+            })
+            .join(" · ");
+          liveLabel = `진행 중 · ${brief}`;
+          liveDetailHtml = `<ul class="st-cb-live-list">${children
+            .map((c) => {
+              const eid = c.employee_id || c.employeeId || "";
+              const nm = stName(eid) || eid;
+              const pn = c.project_name || c.projectName || "";
+              return `<li><b>${esc(nm)}</b>${pn ? ` <small>(${esc(pn)})</small>` : ""} — ${esc(c.stageLabel || c.status || "작업 중")}</li>`;
+            })
+            .join("")}</ul>`;
+        }
+      }
+      const progToggleHtml = `
+        <div class="st-cb-row is-elvin">
+          <div class="st-cb-bubble is-elvin is-working">
+            <div class="st-cb-sender">
+              ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+              <b>${esc(stName(ST_CHIEF))}</b>
+              <span class="st-cb-role">총괄</span>
+              <span class="st-cb-live-pill">진행 중 ${pct}%</span>
+            </div>
+            <details class="st-chat-fold is-live" data-fold-key="${esc(foldKey)}"${isFoldOpen ? " open" : ""}>
+              <summary>${esc(liveLabel)}</summary>
+              <div class="st-chat-fold-body">
+                <div class="st-progress"><i class="st-bar"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>
+                ${liveDetailHtml}
+              </div>
+            </details>
+            ${
+              !turn.demo
+                ? `<div class="st-cb-acts"><button type="button" class="btn btn-quiet btn-xs" data-st="cancel-task" data-job="${esc(turn.id)}">작업 취소</button></div>`
+                : ""
+            }
+          </div>
+        </div>`;
+      return `${userBubbleHtml}${dividerChipHtml}${progToggleHtml}`;
+    }
+
+    // 4) 완료 / 확인 대기 / 막힘 — 엘빈의 짧은 한글 대화체 말풍선 (3~5줄) + 상세는 '>' 기본 접힘!
+    let summaryHtml = "";
+    let detailLabel = "상세 보고서 · 실행 기록 보기";
+    let detailBodyHtml = "";
+    const actBtns = [];
+
+    if (turn.isMaster) {
+      const view = cachedMaster;
+      const children = (view && Array.isArray(view.children) ? view.children : turn.childJobs || []);
+      const okN = Number((view && view.succeeded_count) ?? (turn.masterLive && turn.masterLive.succeededCount) ?? 0);
+      const errN = Number((view && view.failed_count) ?? (turn.masterLive && turn.masterLive.failedCount) ?? 0);
+      const mergeN = Number((view && view.needs_merge_count) ?? (turn.masterLive && turn.masterLive.needsMergeCount) ?? 0);
+      const totN = Number((view && view.total_count) ?? children.length ?? 0);
+      let leadLine = "";
+      if (errN === 0 && mergeN === 0) {
+        leadLine = `팀원 ${totN}명 작업과 합병까지 모두 깔끔하게 끝났어요.`;
+      } else if (errN === 0) {
+        leadLine = `팀원 ${totN}명 모두 통과했어요! 합병 대기 ${mergeN}건을 바로 반영할 수 있어요.`;
+      } else {
+        leadLine = `취합 끝났어요. 총 ${totN}건 중 ${okN}건 성공${mergeN ? `(합병 대기 ${mergeN}건)` : ""}, ${errN}건은 확인이 필요해요.`;
+      }
+      const childBullets = children
+        .map((c) => {
+          const eid = c.employee_id || c.employeeId || "";
+          const nm = stName(eid) || c.employee_name || eid;
+          const pn = c.project_name || c.projectName || "";
+          const stMeta = view
+            ? stMasterStatusMeta(c)
+            : c.stuck
+              ? { badge: "오류", cls: "stuck" }
+              : c.runState === "ready_for_human_merge"
+                ? { badge: "합병 대기", cls: "need" }
+                : { badge: "완료", cls: "done" };
+          const oneLine =
+            (c.receipt_lines && c.receipt_lines[0] && String(c.receipt_lines[0]).replace(/^①\s*무엇을 바꿨나:\s*/, "")) ||
+            (c.failure_reason && String(c.failure_reason).split("\n")[0]) ||
+            c.title ||
+            "";
+          return `<li><b>${esc(nm)}${pn ? ` (${esc(pn)})` : ""}</b> <span class="st-cb-mini-badge is-${stMeta.cls}">${esc(stMeta.badge)}</span> ${esc(stClipSummary(stCleanSummaryInline(oneLine), 68))}</li>`;
+        })
+        .join("");
+      summaryHtml = `<p class="st-cb-lead">${esc(leadLine)}</p>${childBullets ? `<ul class="st-cb-bullets">${childBullets}</ul>` : ""}`;
+      detailLabel = `상세 보고서 · 직원별 내역 보기 (${totN}건)`;
+      detailBodyHtml = view
+        ? `<div class="st-master-host" id="stMasterHost-${esc(turn.id)}">${stRenderMasterViewHtml(turn, view)}</div>`
+        : `<p class="st-hint">직원별 상세 보고를 불러오는 중입니다...</p>`;
+
+      if (view) {
+        const mergeableClean = (view.children || []).filter(
+          (c) =>
+            c.status === "ready_to_merge" &&
+            c.merge_queue_id &&
+            !c.weakening_approval_blocked &&
+            !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+        );
+        if (mergeableClean.length >= 1) {
+          actBtns.push(
+            `<button type="button" class="btn btn-brass btn-xs" data-st="master-bulk-merge" data-master="${esc(turn.id)}">${mergeableClean.length > 1 ? `성공 ${mergeableClean.length}건 합병` : "성공 1건 합병"}</button>`
+          );
+        }
+        if (errN > 0 && Number(view.running_count || 0) === 0) {
+          actBtns.push(
+            `<button type="button" class="btn btn-quiet btn-xs" data-st="master-retry-all" data-master="${esc(turn.id)}">오류 ${errN}건만 다시 시키기</button>`
+          );
+        }
+      }
+    } else if (turn.consultCompleted && !turn.runId) {
+      const parsed = stParseConsultReportAndChoices(turn.consultReport || "");
+      const friendly = stChatFriendlyTextFromMarkdown(parsed.markdown);
+      const lines = friendly ? friendly.split("\n").slice(0, 4) : ["보고서 정리를 마쳤어요. 아래 토글을 열면 전체 표와 세부 내용을 보실 수 있어요."];
+      summaryHtml = lines.map((l) => `<p class="st-cb-lead">${esc(l)}</p>`).join("");
+      detailLabel = "전체 보고서 펼쳐 보기";
+      detailBodyHtml = `<div class="st-md">${stMarkdownHtml(parsed.markdown || "보고 내용이 비어 있습니다.", { withJump: false })}</div>`;
+    } else if (stIsRealStuck(turn)) {
+      const fd = stExtractFailureDetail(turn, cachedRun, {});
+      const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다.";
+      const sub = fd.workerSummary ? stClipSummary(stCleanSummaryInline(fd.workerSummary), 130) : "";
+      summaryHtml = `<p class="st-cb-lead is-warn">${esc(head)}</p>${sub && sub !== head ? `<p class="st-cb-sub">${esc(sub)}</p>` : ""}`;
+      detailLabel = "오류 원인 · 실행 로그 · 원탁 기록 보기";
+      detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
+    } else {
+      const rcpt = cachedRun && cachedRun.receipt ? cachedRun.receipt : null;
+      if (rcpt && (rcpt.line1_what || rcpt.line2_verified)) {
+        const pts = [];
+        if (rcpt.line1_what) pts.push(`<li><b>바뀐 것</b> ${esc(String(rcpt.line1_what).replace(/^①\s*무엇을 바꿨나:\s*/, ""))}</li>`);
+        if (rcpt.line2_verified) pts.push(`<li><b>검증</b> ${esc(String(rcpt.line2_verified).replace(/^②\s*어떻게 확인했나:\s*/, ""))}</li>`);
+        if (rcpt.line3_open) pts.push(`<li><b>남은 것</b> ${esc(String(rcpt.line3_open).replace(/^③\s*남은 것:\s*/, ""))}</li>`);
+        summaryHtml = `<ul class="st-cb-bullets">${pts.join("")}</ul>`;
+      } else {
+        summaryHtml = `<p class="st-cb-lead">${esc(stLeadText(turn, null))}</p>`;
+      }
+      detailLabel = "바뀐 파일 · 검증 · 원탁 기록 보기";
+      detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
+    }
+
+    // 단일 작업 액션 버튼 (합병 / 충돌 해결 / 되돌리기 등)
+    if (!turn.isMaster) {
+      const singleActs = stAutoActions(turn);
+      if (singleActs) actBtns.push(singleActs);
+    }
+    // CTO 공부 버튼 (원탁회의 없는 초고속 1:1 직통)
+    if (!turn.demo && !turn.pending) {
+      const hasStudy = Boolean(st.studyCache && (st.studyCache.get(turn.id) || []).length > 0);
+      const isStudyOpen = Boolean(st.studyOpen && st.studyOpen.has(turn.id));
+      actBtns.push(
+        `<button type="button" class="st-cb-study-btn" data-st="toggle-study" data-job="${esc(turn.id)}"><span>${isStudyOpen ? "원리 공부 접기" : hasStudy ? "원리 3분 공부 열기" : "원리 3분 공부"}</span></button>`
+      );
+      actBtns.push(
+        `<button type="button" class="st-cb-study-btn is-rederive" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련</button>`
+      );
+    }
+    // 최신 확인 대기 턴에는 확인 완료 버튼
+    if (isLatestTurn && !acked && stBucket(turn) === "approval") {
+      actBtns.push(
+        `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
+      );
+    }
+
+    const senderProj =
+      !turn.isMaster && turn.projectName && turn.projectName !== "엘빈 자동 분류"
+        ? `총괄 · ${turn.projectName}`
+        : "총괄";
+    const statusChip = stBucket(turn) === "approval"
+      ? `<span class="st-cb-stat is-${stIsRealStuck(turn) ? "stuck" : "need"}">${esc(stStateText(turn))}</span>`
+      : acked
+        ? `<span class="st-cb-stat is-done">확인 완료</span>`
+        : "";
+
+    const elvinBubbleHtml = `
+      <div class="st-cb-row is-elvin">
+        <div class="st-cb-bubble is-elvin">
+          <div class="st-cb-sender">
+            ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+            <b>${esc(stName(ST_CHIEF))}</b>
+            <span class="st-cb-role">${esc(senderProj)}</span>
+            ${statusChip}
+          </div>
+          <div class="st-cb-body">${summaryHtml}</div>
+          <details class="st-chat-fold" data-fold-key="${esc(foldKey)}" data-fold-job="${esc(turn.id)}"${isFoldOpen ? " open" : ""}>
+            <summary>${esc(detailLabel)}</summary>
+            <div class="st-chat-fold-body" id="stChatFoldBody-${esc(turn.id)}">${detailBodyHtml}</div>
+          </details>
+          ${actBtns.length ? `<div class="st-cb-acts">${actBtns.join("")}</div>` : ""}
+          <div id="stStudyDrawer-${esc(turn.id)}" class="st-study-drawer" hidden></div>
+        </div>
+      </div>`;
+
+    return `${userBubbleHtml}${dividerChipHtml}${elvinBubbleHtml}`;
+  }
+
+  function stBuildSingleTurnFoldHtml(turn, detail) {
+    if (!detail) {
+      return `<p class="st-hint">세부 실행 기록을 불러오는 중입니다...</p>`;
+    }
+    const parts = [];
+    if (detail.receipt) {
+      parts.push(stReceiptHtml(detail));
+    }
+    const gate = stGateHtml(turn, detail);
+    if (gate) parts.push(gate);
+    const arts = Array.isArray(detail.artifacts) ? detail.artifacts : [];
+    const lastArt = arts.length ? arts[arts.length - 1] : null;
+    const payload = lastArt ? stParse(lastArt.fixture_payload_json) : null;
+    const files = (payload && Array.isArray(payload.changed_files) && payload.changed_files) || [];
+    if (files.length) {
+      parts.push(`<div class="st-fold-block"><h4>바뀐 파일 (${files.length}개)</h4><p>${files.map((f) => `<code>${esc(f)}</code>`).join(", ")}</p></div>`);
+    }
+    const checks = (payload && Array.isArray(payload.verification_checks) && payload.verification_checks) || [];
+    if (checks.length) {
+      parts.push(`<div class="st-fold-block"><h4>검증 결과</h4><ul class="st-list">${checks.map((ck) => `<li>${ck.passed ? "통과" : `실패 (${esc(ck.exit_code)})`} — <code>${esc(ck.command || "")}</code></li>`).join("")}</ul></div>`);
+    }
+    if (detail.failure_reason) {
+      parts.push(`<div class="st-err-box"><div class="st-err-box-head">오류 원문</div><pre class="st-err-log">${esc(String(detail.failure_reason).slice(0, 1200))}</pre></div>`);
+    }
+    if (payload && payload.summary) {
+      parts.push(`<div class="st-fold-block"><h4>작업 메모</h4><div class="st-md">${stMarkdownHtml(payload.summary, { withJump: false })}</div></div>`);
+    }
+    return parts.join("") || `<p class="st-hint">추가 세부 기록이 없습니다.</p>`;
+  }
+
+  function stRenderChatDock(force) {
+    const dock = st.dom && st.dom.chatDock;
+    if (!dock) return;
+    const rooms = st.threadRooms || stBuildThreads();
+    const room = !st.chatNewMode && st.activeThreadId
+      ? rooms.find((r) => r.id === st.activeThreadId) || null
+      : null;
+    const latest = room ? room.latest : null;
+    const chiefEmp = stEmp(ST_CHIEF);
+
+    if (st.root) {
+      st.root.classList.toggle("is-chat-expanded", Boolean(st.chatExpanded));
+      st.root.classList.toggle("is-chat-hidden", Boolean(st.chatHidden));
+      st.root.dataset.mobilePane = st.mobilePane || "chat";
+    }
+    if (st.dom.chatReopenBtn) {
+      st.dom.chatReopenBtn.hidden = !st.chatHidden;
+    }
+
+    const headStatus = !room
+      ? { cls: "is-idle", label: "대기 중" }
+      : room.bucket === "working" || room.bucket === "given"
+        ? { cls: "is-work", label: "작업 진행 중" }
+        : room.bucket === "approval"
+          ? { cls: "is-need", label: "확인 대기" }
+          : { cls: "is-done", label: "완료" };
+
+    // 채팅창 뼈대가 아직 없거나(최초 마운트) force일 때 기본 구조 생성 — 입력창은 타이핑 중 보존!
+    const existingInput = dock.querySelector("#stReorderText");
+    const isTyping = Boolean(existingInput && existingInput.value.trim());
+    const composerKey = `${room ? room.id : "__new__"}|${latest ? `${latest.id}:${latest.status}:${latest.stuck}:${latest.isMaster ? (latest.masterLive && latest.masterLive.failedCount) || 0 : 0}` : ""}|${st.chatMode}`;
+    const msgSig = JSON.stringify([
+      room ? room.id : "__new__",
+      st.chatExpanded,
+      st.chatHidden,
+      room ? room.turns.map((t) => {
+        const mv = t.isMaster && st.masterViewCache ? st.masterViewCache.get(t.id) : null;
+        const rv = t.runId && st.threadRunCache ? st.threadRunCache.get(t.runId) : null;
+        return [
+          t.id,
+          t.status,
+          t.stuck,
+          st.acked.has(t.id),
+          Math.floor(t.progress || 0),
+          t.stageLabel,
+          t.consultCompleted,
+          mv ? `${mv.succeeded_count}:${mv.failed_count}:${mv.needs_merge_count}:${mv.done_count}` : "",
+          rv && rv.receipt ? rv.receipt.line1_what : "",
+        ];
+      }) : [],
+      st.chatExpandedFolds ? Array.from(st.chatExpandedFolds) : [],
+    ]);
+
+    const needScaffold = !dock.querySelector("#stChatMessages");
+    if (!force && !needScaffold && msgSig === st.chatSig && dock.dataset.composerKey === composerKey) {
+      return;
+    }
+    st.chatSig = msgSig;
+
+    // 1) 뼈대 생성 (최초 1회)
+    if (needScaffold) {
+      dock.innerHTML = `
+        <header class="st-cd-head" id="stChatHead"></header>
+        <div class="st-cd-subbar" id="stChatSubbar" hidden></div>
+        <div class="st-cd-messages" id="stChatMessages" aria-live="polite"></div>
+        <div class="st-cd-composer" id="stChatComposer"></div>`;
+    }
+
+    // 2) 헤더 업데이트
+    const headEl = dock.querySelector("#stChatHead");
+    if (headEl) {
+      headEl.innerHTML = `
+        <div class="st-cd-who">
+          ${stAvatar(ST_CHIEF, 34, 26, "st-cd-av")}
+          <div class="st-cd-who-txt">
+            <strong>${esc(stName(ST_CHIEF))} <small>총괄 · 업무 분배</small></strong>
+            <span class="st-cd-status ${headStatus.cls}"><i></i>${esc(headStatus.label)}</span>
+          </div>
+        </div>
+        <div class="st-cd-controls">
+          ${chiefEmp ? stAiForm(chiefEmp) : ""}
+          <button type="button" class="st-cd-icon-btn" data-st="chat-expand" title="${st.chatExpanded ? "원래 크기로" : "채팅창 크게 보기"}" aria-label="채팅창 크기 전환">${st.chatExpanded ? "❐" : "□"}</button>
+          <button type="button" class="st-cd-icon-btn" data-st="chat-hide" title="채팅창 접기" aria-label="채팅창 접기">×</button>
+        </div>`;
+    }
+
+    // 3) 방 서브 헤더 (현재 열린 방 제목 + 빠른 확인/취소)
+    const subEl = dock.querySelector("#stChatSubbar");
+    if (subEl) {
+      if (room) {
+        const projBadges = room.projectNames.slice(0, 3).map((p) => `<span class="st-cd-proj">${esc(p)}</span>`).join("");
+        const subAct =
+          room.bucket === "approval" && latest
+            ? `<button type="button" class="btn btn-brass btn-xs" data-st="ack-thread" data-thread="${esc(room.id)}">방 확인 완료</button>`
+            : "";
+        subEl.hidden = false;
+        subEl.innerHTML = `
+          <div class="st-cd-room-meta">
+            <b class="st-cd-room-title" title="${esc(room.title)}">${esc(room.title)}</b>
+            ${projBadges}
+          </div>
+          <div class="st-cd-room-acts">${subAct}</div>`;
+      } else {
+        subEl.hidden = true;
+        subEl.innerHTML = "";
+      }
+    }
+
+    // 4) 메시지 타임라인 업데이트
+    const msgEl = dock.querySelector("#stChatMessages");
+    if (msgEl) {
+      const prevRoomId = msgEl.dataset.roomId || "";
+      const wasNearBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 90;
+      const prevScrollTop = msgEl.scrollTop;
+      if (!room) {
+        msgEl.innerHTML = `
+          <div class="st-cb-row is-elvin">
+            <div class="st-cb-bubble is-elvin">
+              <div class="st-cb-sender">
+                ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+                <b>${esc(stName(ST_CHIEF))}</b>
+                <span class="st-cb-role">총괄</span>
+              </div>
+              <div class="st-cb-body">
+                <p class="st-cb-lead">대표님, 어떤 일을 맡기실까요?</p>
+                <p class="st-cb-sub">기획·점검부터 여러 프로젝트 동시 작업까지 여기서 편하게 말씀해 주세요. 제가 팀원에게 나눠 맡기고 끝나면 취합해서 바로 보고드릴게요.</p>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        msgEl.innerHTML = room.turns
+          .map((t, idx) => stRenderChatTurnHtml(t, idx === room.turns.length - 1))
+          .join("");
+        // 열려 있던 인라인 공부방 복원
+        room.turns.forEach((t) => {
+          if (st.studyOpen && st.studyOpen.has(t.id)) {
+            stRenderStudyDrawer(t.id);
+          }
+        });
+        stHydrateAtts(msgEl);
+      }
+      msgEl.dataset.roomId = room ? room.id : "__new__";
+      if (prevRoomId !== msgEl.dataset.roomId || wasNearBottom) {
+        msgEl.scrollTop = msgEl.scrollHeight;
+      } else {
+        msgEl.scrollTop = prevScrollTop;
+      }
+    }
+
+    // 5) 하단 입력창 업데이트 (타이핑 중이면 유지!)
+    const compEl = dock.querySelector("#stChatComposer");
+    if (compEl && (!isTyping || needScaffold) && (needScaffold || dock.dataset.composerKey !== composerKey || force)) {
+      const draftVal = existingInput ? existingInput.value : "";
+      dock.dataset.composerKey = composerKey;
+      let chipsHtml = "";
+      let masterRetryBar = "";
+      if (latest && !latest.pending) {
+        if (latest.isMaster) {
+          const mv = st.masterViewCache && st.masterViewCache.get(latest.id);
+          const parsedM = stParseConsultReportAndChoices((mv && mv.report_ko) || latest.consultReport || "");
+          if (parsedM.choices.length) chipsHtml = stRenderConsultChipsHtml(parsedM.choices, latest.id);
+          const errN = Number((mv && mv.failed_count) ?? (latest.masterLive && latest.masterLive.failedCount) ?? 0);
+          const okN = Number((mv && mv.succeeded_count) ?? (latest.masterLive && latest.masterLive.succeededCount) ?? 0);
+          if (errN > 0 && latest.status !== "working") {
+            masterRetryBar = `<label class="st-master-retry-opt" for="stMasterRetryOnly">
+              <input type="checkbox" id="stMasterRetryOnly" checked>
+              <span><b>오류 난 ${errN}건만</b> 다시 해결 지시 <small>(성공 ${okN}건 유지)</small></span>
+            </label>`;
+          }
+        } else if (latest.consultCompleted && !latest.runId) {
+          const parsedC = stParseConsultReportAndChoices(latest.consultReport || "");
+          if (parsedC.choices.length) chipsHtml = stRenderConsultChipsHtml(parsedC.choices, latest.id);
+        } else {
+          const wb = stComputeElvinBrief(latest, null, {});
+          if (wb && wb.chips && wb.chips.length) chipsHtml = stRenderConsultChipsHtml(wb.chips, latest.id);
+        }
+      }
+      const modeIsPlan = st.chatMode === "plan";
+      const ph = room
+        ? (modeIsPlan ? "엘빈에게 점검·기획만 물어보기 (파일 수정 없음) · Enter 전송" : "엘빈에게 이어서 말하기 (Enter 전송, Shift+Enter 줄바꿈)")
+        : (modeIsPlan ? "기획·점검·질문 내용을 적어 주세요 (파일 수정 없음) · Enter 전송" : "엘빈에게 일 시키기... (Enter 전송, Shift+Enter 줄바꿈)");
+      compEl.innerHTML = `
+        ${chipsHtml ? `<div id="stModalConsultChips" class="st-quick-chips st-cd-chips">${chipsHtml}</div>` : ""}
+        ${masterRetryBar}
+        <form class="st-cd-form" id="stReorderForm" data-chat-dock="1" data-thread="${esc(room ? room.id : "")}" data-from-job="${esc(latest ? latest.id : "")}" data-project="${esc(latest && latest.projectId ? latest.projectId : "__auto__")}">
+          <input type="file" id="stAttachInput" multiple accept="image/*,.pdf,.txt,.md,.json,.csv,.log,.html,.css,.js,.ts,.py,.rs" hidden>
+          <div class="st-attach-list" id="stAttachList"></div>
+          <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
+          <div class="st-cd-footbar">
+            <button type="button" class="st-cd-tool-btn" data-st="attach-pick" title="스크린샷·파일 첨부">📎 첨부</button>
+            <div class="st-cd-mode-seg" role="group" aria-label="실행 방식 선택">
+              <button type="button" class="st-cd-mode-btn${!modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="exec" title="엘빈이 분류해 실제 작업까지 진행합니다">바로 실행</button>
+              <button type="button" class="st-cd-mode-btn${modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="plan" title="파일 수정 없이 점검·기획·보고만 받습니다">기획 먼저</button>
+            </div>
+            <div class="st-cd-foot-right">
+              <button type="button" class="st-cd-tool-btn" data-st="new-thread" title="현재 대화를 비우고 새 대화 시작">새 대화</button>
+              <button type="submit" class="btn btn-brass btn-sm st-cd-send">보내기</button>
+            </div>
+          </div>
+        </form>`;
+      stRenderAttach();
+    }
+
+    if (room) {
+      void stHydrateChatThread(room);
+      if (latest && stCanAutoSuggestElvin(latest)) {
+        void stEnsureElvinSuggestions(latest, null, {}, false);
+      }
+    }
+  }
+
+  function stOpenThread(threadId) {
+    st.chatNewMode = false;
+    st.activeThreadId = threadId;
+    st.chatHidden = false;
+    st.mobilePane = "chat";
+    try {
+      localStorage.setItem("v2_chat_hidden", "0");
+    } catch (_) {}
+    stRenderPanel(true);
+    stRenderChatDock(true);
+  }
+
+  function stStartNewThread(focusInput = true) {
+    st.chatNewMode = true;
+    st.activeThreadId = "";
+    st.chatHidden = false;
+    st.mobilePane = "chat";
+    try {
+      localStorage.setItem("v2_chat_hidden", "0");
+    } catch (_) {}
+    stRenderPanel(true);
+    stRenderChatDock(true);
+    if (focusInput) {
+      const box = st.dom.chatDock && st.dom.chatDock.querySelector("#stReorderText");
+      if (box) box.focus();
+    }
   }
 
   function stPatchProgress() {
@@ -7741,10 +8526,19 @@
     if (!st.studyLoading) st.studyLoading = new Set();
   }
 
+  function stFindStudyDrawerEl(jobId) {
+    return (
+      (jobId && document.getElementById(`stStudyDrawer-${jobId}`)) ||
+      document.getElementById("stStudyDrawer")
+    );
+  }
+
   function stRenderStudyDrawer(jobId) {
     stEnsureStudyState();
-    const drawer = document.getElementById("stStudyDrawer");
-    if (!drawer || st.openJobId !== jobId) return;
+    const drawer = stFindStudyDrawerEl(jobId);
+    if (!drawer) return;
+    const isChatDrawer = drawer.id === `stStudyDrawer-${jobId}`;
+    if (!isChatDrawer && st.openJobId !== jobId) return;
     const isOpen = st.studyOpen.has(jobId);
     drawer.hidden = !isOpen;
     if (!isOpen) return;
@@ -7771,8 +8565,8 @@
           <span class="st-study-sub">원탁회의 없음 · 엘빈 1:1 직통 · 코드 수정 없음</span>
         </div>
         <div class="st-study-head-actions">
-          <button type="button" class="st-study-rederive" data-st="study-rederive" ${loading ? "disabled" : ""} title="설명을 듣기 전에 대표님이 직접 설계 문제를 풀어보는 1:1 역질문 훈련">역질문 훈련</button>
-          <button type="button" class="st-study-close" data-st="close-study" aria-label="공부방 접기">접기</button>
+          <button type="button" class="st-study-rederive" data-st="study-rederive" data-job="${esc(jobId)}" ${loading ? "disabled" : ""} title="설명을 듣기 전에 대표님이 직접 설계 문제를 풀어보는 1:1 역질문 훈련">역질문 훈련</button>
+          <button type="button" class="st-study-close" data-st="close-study" data-job="${esc(jobId)}" aria-label="공부방 접기">접기</button>
         </div>
       </header>
       <div class="st-study-body">${msgsHtml}${loadingMore}</div>
@@ -7780,7 +8574,8 @@
         <input type="text" id="stStudyInput" name="question" placeholder="30초 질문에 답하거나 궁금한 단어에 '왜?'를 물어보세요 (원탁회의 없이 바로 1:1 답변)..." autocomplete="off" ${loading ? "disabled" : ""}>
         <button type="submit" class="btn btn-brass st-study-send" ${loading ? "disabled" : ""}>${loading ? "생각 중..." : "물어보기"}</button>
       </form>`;
-    const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+    const studyBtn = document.querySelector(`button[data-st="toggle-study"][data-job="${CSS.escape(jobId)}"] span`) ||
+      (st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span'));
     if (studyBtn && msgs.length > 0) studyBtn.textContent = "원리 3분 공부 접기";
   }
 
@@ -7790,7 +8585,8 @@
     if (st.studyOpen.has(jobId)) {
       st.studyOpen.delete(jobId);
       stRenderStudyDrawer(jobId);
-      const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+      const studyBtn = document.querySelector(`button[data-st="toggle-study"][data-job="${CSS.escape(jobId)}"] span`) ||
+        (st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span'));
       if (studyBtn) {
         const hasSaved = (st.studyCache.get(jobId) || []).length > 0;
         studyBtn.textContent = hasSaved ? "원리 3분 공부 열기" : ST_STUDY_CHIP_LABEL;
@@ -7801,13 +8597,13 @@
     const cached = st.studyCache.get(jobId) || [];
     if (cached.length > 0) {
       stRenderStudyDrawer(jobId);
-      const drawer = document.getElementById("stStudyDrawer");
+      const drawer = stFindStudyDrawerEl(jobId);
       if (drawer) drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
       return;
     }
     st.studyLoading.add(jobId);
     stRenderStudyDrawer(jobId);
-    const drawer = document.getElementById("stStudyDrawer");
+    const drawer = stFindStudyDrawerEl(jobId);
     if (drawer) drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
     try {
       const res = await api(`/api/v1/tasks/${stEnc(jobId)}/study`, {
@@ -7823,7 +8619,8 @@
     } finally {
       st.studyLoading.delete(jobId);
       stRenderStudyDrawer(jobId);
-      const input = document.getElementById("stStudyInput");
+      const drawerEl = stFindStudyDrawerEl(jobId);
+      const input = drawerEl ? drawerEl.querySelector("#stStudyInput") : document.getElementById("stStudyInput");
       if (input && st.studyOpen.has(jobId)) input.focus();
     }
   }
@@ -7832,11 +8629,14 @@
     stEnsureStudyState();
     const q = String(question || "").trim();
     if (!jobId || !q || st.studyLoading.has(jobId)) return;
+    st.studyOpen.add(jobId);
     const prev = (st.studyCache.get(jobId) || []).slice();
     prev.push({ id: `tmp-${Date.now()}`, task_id: jobId, role: "ceo", body_text: q });
     st.studyCache.set(jobId, prev);
     st.studyLoading.add(jobId);
     stRenderStudyDrawer(jobId);
+    const drawer = stFindStudyDrawerEl(jobId);
+    if (drawer) drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
     try {
       const res = await api(`/api/v1/tasks/${stEnc(jobId)}/study`, {
         method: "POST",
@@ -7850,7 +8650,8 @@
     } finally {
       st.studyLoading.delete(jobId);
       stRenderStudyDrawer(jobId);
-      const input = document.getElementById("stStudyInput");
+      const drawerEl = stFindStudyDrawerEl(jobId);
+      const input = drawerEl ? drawerEl.querySelector("#stStudyInput") : document.getElementById("stStudyInput");
       if (input && st.studyOpen.has(jobId)) input.focus();
     }
   }
@@ -8988,36 +9789,45 @@
   }
 
   function stSelectMasterTab(masterId, tabKey, focusTab) {
-    if (!st.dom || !st.dom.modal) return;
-    const host = st.dom.modal.querySelector("#stMasterHost");
-    if (!host) return;
+    const hosts = [];
+    if (st.dom && st.dom.modal) {
+      const mh = st.dom.modal.querySelector("#stMasterHost");
+      if (mh) hosts.push(mh);
+    }
+    if (st.dom && st.dom.chatDock && masterId) {
+      const ch = st.dom.chatDock.querySelector(`#stMasterHost-${CSS.escape(masterId)}`);
+      if (ch) hosts.push(ch);
+    }
+    if (!hosts.length) return;
     if (!st.masterTabByJob) st.masterTabByJob = new Map();
     st.masterTabByJob.set(masterId, tabKey);
-    const tabs = Array.from(host.querySelectorAll('.st-master-tab[role="tab"]'));
-    let pickedTab = null;
-    tabs.forEach((tab) => {
-      const match = tab.dataset.mtab === tabKey;
-      tab.setAttribute("aria-selected", match ? "true" : "false");
-      tab.toggleAttribute("focusgroupstart", match);
-      if (match) pickedTab = tab;
-    });
-    if (pickedTab) {
-      try {
-        pickedTab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
-      } catch (_) {
-        pickedTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    hosts.forEach((host) => {
+      const tabs = Array.from(host.querySelectorAll('.st-master-tab[role="tab"]'));
+      let pickedTab = null;
+      tabs.forEach((tab) => {
+        const match = tab.dataset.mtab === tabKey;
+        tab.setAttribute("aria-selected", match ? "true" : "false");
+        tab.toggleAttribute("focusgroupstart", match);
+        if (match) pickedTab = tab;
+      });
+      if (pickedTab) {
+        try {
+          pickedTab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+        } catch (_) {
+          pickedTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        if (focusTab) pickedTab.focus();
       }
-      if (focusTab) pickedTab.focus();
-    }
-    host.querySelectorAll('.st-master-panel[role="tabpanel"]').forEach((panel) => {
-      const match = panel.dataset.mpanel === tabKey;
-      if (match) {
-        panel.removeAttribute("hidden");
-        panel.setAttribute("tabindex", "0");
-      } else {
-        panel.setAttribute("hidden", "until-found");
-        panel.removeAttribute("tabindex");
-      }
+      host.querySelectorAll('.st-master-panel[role="tabpanel"]').forEach((panel) => {
+        const match = panel.dataset.mpanel === tabKey;
+        if (match) {
+          panel.removeAttribute("hidden");
+          panel.setAttribute("tabindex", "0");
+        } else {
+          panel.setAttribute("hidden", "until-found");
+          panel.removeAttribute("tabindex");
+        }
+      });
     });
   }
 
@@ -9073,22 +9883,26 @@
   async function stLoadMasterModal(j) {
     try {
       const view = await api(`/api/v1/tasks/${stEnc(j.id)}/master`);
-      if (st.openJobId !== j.id) return;
       if (!st.masterViewCache) st.masterViewCache = new Map();
       st.masterViewCache.set(j.id, view);
-      const host = document.getElementById("stMasterHost");
-      if (host) {
-        host.innerHTML = stRenderMasterViewHtml(j, view);
-        stHydrateAtts(host);
-        stBindMasterTabs(st.dom.modal);
-      }
-      if (view && view.report_ko) {
-        const parsed = stParseConsultReportAndChoices(view.report_ko);
-        const chipHost = document.getElementById("stModalConsultChips");
-        if (chipHost && parsed.choices && parsed.choices.length) {
-          chipHost.innerHTML = stRenderConsultChipsHtml(parsed.choices, j.id);
+      stSyncMasterCountsFromView(j, view);
+      if (st.openJobId === j.id) {
+        const host = document.getElementById("stMasterHost");
+        if (host) {
+          host.innerHTML = stRenderMasterViewHtml(j, view);
+          stHydrateAtts(host);
+          stBindMasterTabs(st.dom.modal);
+        }
+        if (view && view.report_ko) {
+          const parsed = stParseConsultReportAndChoices(view.report_ko);
+          const chipHost = document.getElementById("stModalConsultChips");
+          if (chipHost && parsed.choices && parsed.choices.length) {
+            chipHost.innerHTML = stRenderConsultChipsHtml(parsed.choices, j.id);
+          }
         }
       }
+      stRenderPanel(true);
+      stRenderChatDock(true);
     } catch (err) {
       const host = document.getElementById("stMasterHost");
       if (host) host.innerHTML = `<p class="st-hint st-stuck">묶음 보고를 불러오지 못했습니다: ${esc(err.message)}</p>`;
@@ -9383,17 +10197,21 @@
   function stOpenJob(jobId) {
     const j = st.jobs.find((x) => x.id === jobId);
     if (!j) return;
-    if (j.parentTaskId && st.jobs.some((x) => x.id === j.parentTaskId)) {
+    const target = j.parentTaskId && st.jobs.some((x) => x.id === j.parentTaskId)
+      ? st.jobs.find((x) => x.id === j.parentTaskId)
+      : j;
+    if (j.parentTaskId && target && target.id === j.parentTaskId) {
       if (!st.masterTabByJob) st.masterTabByJob = new Map();
-      st.masterTabByJob.set(j.parentTaskId, j.id);
-      st.openEmpId = "";
-      st.openJobId = j.parentTaskId;
-      stRenderModal();
+      st.masterTabByJob.set(target.id, j.id);
+    }
+    const rooms = st.threadRooms || stBuildThreads();
+    const matchedRoom = rooms.find((r) => r.turns.some((t) => t.id === target.id));
+    if (matchedRoom) {
+      stOpenThread(matchedRoom.id);
       return;
     }
-    st.openEmpId = "";
-    st.openJobId = jobId;
-    stRenderModal();
+    const tid = (target.threadId && String(target.threadId).trim()) || target.id;
+    stOpenThread(tid);
   }
 
   function stRenderAutoClarifyBox(box) {
@@ -9426,19 +10244,19 @@
     stRenderModal();
   }
 
-  // 일은 총괄(엘빈)에게 시킨다. 총괄 창을 열고 입력칸에 바로 커서를 둔다.
+  // 일은 총괄(엘빈)에게 시킨다. 오른쪽 엘빈 채팅창에서 새 대화를 열고 입력칸에 커서를 둔다.
   function stOpenOrder() {
     if (!stEmp(ST_CHIEF)) {
       showToast("총괄(엘빈)이 병단 명부에 없습니다. 병단 명부에서 팀장을 먼저 등록해 주세요.", true);
       return;
     }
-    stOpenEmp(ST_CHIEF);
-    const box = document.getElementById("stReorderText");
-    if (box) box.focus();
+    stCloseModal();
+    stStartNewThread(true);
   }
 
   // 새 데이터가 들어왔을 때: 열려 있는 창의 일이 달라졌으면 다시 그린다 (의견을 적거나 파일을 붙이는 중이면 건드리지 않는다).
   function stSyncModal() {
+    stRenderChatDock(false);
     const m = st.dom.modal;
     if (!m || !m.open) return;
     if (st.openEmpId === ST_CHIEF && st.chiefDirect) {
@@ -10242,22 +11060,24 @@
   function stMount() {
     stUnmount();
     st.rosterDockSig = "";
+    st.chatSig = "";
     els.viewHost.innerHTML = `
-      <div class="st-wrap is-mobile-stage-collapsed" id="stRoot" aria-live="off">
+      <div class="st-wrap st-layout-a is-mobile-stage-collapsed" id="stRoot" data-mobile-pane="${esc(st.mobilePane || "chat")}" aria-live="off">
         <div class="st-mobile-bar" id="stMobileBar"></div>
+        <aside class="st-panel st-left-rail" id="stPanel" aria-label="대화방 및 오늘의 자동화"></aside>
         <div class="st-stage" id="stStage">
           <div class="st-world" id="stWorld">
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
             <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
           <div class="st-switch" id="stSwitch" aria-label="화면 전환 및 표시 설정"></div>
-          <aside class="st-roster-dock st-auto-dock" id="stRosterDock" aria-label="오늘의 자동화"></aside>
+          <aside class="st-roster-dock st-auto-dock" id="stRosterDock" aria-label="오늘의 자동화" hidden></aside>
           <div class="st-hud" id="stHud"></div>
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
+          <button type="button" class="st-chat-reopen-tab" id="stChatReopenBtn" data-st="chat-reopen" hidden>엘빈 채팅 열기</button>
         </div>
-        <aside class="st-panel" id="stPanel" aria-label="작전 상태창"></aside>
-        <div class="st-mobile-fab"><button type="button" class="st-mobile-order-btn" data-st="order">＋ ${esc(stName(ST_CHIEF))}에게 일 시키기</button></div>
-        <dialog class="st-modal" id="stModal" aria-label="일 내용"></dialog>
+        <aside class="st-chat-dock" id="stChatDock" aria-label="엘빈 작전 채팅창"></aside>
+        <dialog class="st-modal" id="stModal" aria-label="대원 정보"></dialog>
       </div>`;
     st.root = document.getElementById("stRoot");
     st.dom = {
@@ -10265,6 +11085,7 @@
       stage: document.getElementById("stStage"),
       world: document.getElementById("stWorld"),
       panelTab: document.getElementById("stPanelTab"),
+      chatReopenBtn: document.getElementById("stChatReopenBtn"),
       village: document.getElementById("stVillage"),
       battle: document.getElementById("stBattle"),
       villageAmbient: document.getElementById("stVillageAmbient"),
@@ -10277,8 +11098,59 @@
       rosterDock: document.getElementById("stRosterDock"),
       hud: document.getElementById("stHud"),
       panel: document.getElementById("stPanel"),
+      chatDock: document.getElementById("stChatDock"),
       modal: document.getElementById("stModal"),
     };
+    // 오른쪽 채팅창: 접이식 토글 상태 기억 + 열릴 때 마스터/실행 기록 지연 로드 + 드래그 첨부
+    if (st.dom.chatDock) {
+      st.dom.chatDock.addEventListener(
+        "toggle",
+        (e) => {
+          const det = e.target;
+          if (!det || !det.classList || !det.classList.contains("st-chat-fold")) return;
+          const key = det.dataset.foldKey;
+          if (!st.chatExpandedFolds) st.chatExpandedFolds = new Set();
+          if (det.open && key) st.chatExpandedFolds.add(key);
+          else if (key) st.chatExpandedFolds.delete(key);
+          const fid = det.dataset.foldJob;
+          if (det.open && fid) {
+            const job = st.jobs.find((x) => x.id === fid);
+            if (job && job.isMaster && (!st.masterViewCache || !st.masterViewCache.has(job.id))) {
+              void stLoadMasterModal(job);
+            } else if (job && job.runId && (!st.threadRunCache || !st.threadRunCache.has(job.runId))) {
+              void api(`/api/v1/runs/${stEnc(job.runId)}`).then((d) => {
+                if (d) {
+                  if (!st.threadRunCache) st.threadRunCache = new Map();
+                  st.threadRunCache.set(job.runId, d);
+                  stRenderChatDock(true);
+                }
+              }).catch(() => {});
+            }
+          }
+        },
+        true
+      );
+      st.dom.chatDock.addEventListener("dragover", (e) => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+        e.preventDefault();
+        st.dom.chatDock.classList.add("is-drop");
+      });
+      st.dom.chatDock.addEventListener("dragleave", (e) => {
+        if (!st.dom.chatDock.contains(e.relatedTarget)) st.dom.chatDock.classList.remove("is-drop");
+      });
+      st.dom.chatDock.addEventListener("drop", (e) => {
+        st.dom.chatDock.classList.remove("is-drop");
+        if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        stAddFiles(e.dataTransfer.files);
+      });
+      st.dom.chatDock.addEventListener("click", (e) => {
+        const pop = st.dom.chatDock.querySelector("#stAiPop");
+        if (pop && pop.open && !pop.contains(e.target)) {
+          pop.removeAttribute("open");
+        }
+      });
+    }
     stApplyTod();
     // 가운데 창: Esc·바깥(어두운 부분)을 누르면 닫힌다.
     st.dom.modal.addEventListener("click", (e) => {
@@ -10615,9 +11487,15 @@
       }
     } else if (act === "tab") {
       stShowPanel();
-      st.tab = t.dataset.tab;
+      const dt = t.dataset.tab;
+      st.tab = dt;
       st.tabTouched = true;
+      st.railTab = "threads";
+      st.threadFilter = dt === "approval" ? "approval" : (dt === "working" || dt === "given") ? "working" : dt === "done" ? "done" : "all";
+      st.mobilePane = "rail";
+      stRenderHud();
       stRenderPanel(true);
+      stRenderChatDock(true);
     } else if (act === "open") {
       stOpenJob(t.dataset.job);
     } else if (act === "desc-toggle") {
@@ -10649,16 +11527,22 @@
       stRenderAutoClarifyBox(document.getElementById("stAutoClarify"));
     } else if (act === "ack") {
       const id = t.dataset.job;
+      const inChat = Boolean(t.closest && t.closest("#stChatDock"));
       const nextAcked = !st.acked.has(id);
       if (nextAcked) st.acked.add(id);
       else st.acked.delete(id);
       stSaveAcked(id, nextAcked);
       if (nextAcked) stFireFlare("gold");
       renderAlerts(state.lastBlockedRuns || []);
-      const left = nextAcked ? stAdvanceOrCloseApproval(id) : (stCloseModal(), 0);
-      if (nextAcked && left > 0) showToast(`확인 완료 · 다음 확인 대기 건 (남은 ${left}건)`);
+      if (inChat) {
+        if (nextAcked) showToast("확인 완료로 정리했습니다.");
+      } else {
+        const left = nextAcked ? stAdvanceOrCloseApproval(id) : (stCloseModal(), 0);
+        if (nextAcked && left > 0) showToast(`확인 완료 · 다음 확인 대기 건 (남은 ${left}건)`);
+      }
       stRefresh();
       stRenderPanel(true);
+      stRenderChatDock(true);
     } else if (act === "actor") {
       const a = st.actors.get(t.dataset.emp);
       if (!a) return;
@@ -10669,7 +11553,13 @@
         clearTimeout(st.elvinClickTimer);
         st.elvinClickTimer = setTimeout(() => {
           st.elvinClickTimer = 0;
-          if (st.mounted) stOpenEmp(a.id);
+          if (st.mounted) {
+            st.chatHidden = false;
+            st.mobilePane = "chat";
+            stRenderChatDock(true);
+            const box = st.dom.chatDock && st.dom.chatDock.querySelector("#stReorderText");
+            if (box) box.focus();
+          }
         }, 230);
       } else {
         stOpenEmp(a.id);
@@ -10684,8 +11574,87 @@
       stRenderRosterDock(true);
     } else if (act === "order") {
       stOpenOrder();
+    } else if (act === "rail-tab") {
+      const rt = t.dataset.rtab === "auto" ? "auto" : "threads";
+      st.railTab = rt;
+      try {
+        localStorage.setItem("v2_left_rail_tab", rt);
+      } catch (_) {}
+      stRenderPanel(true);
+    } else if (act === "thread-filter") {
+      const tf = t.dataset.tf || "all";
+      st.threadFilter = ["all", "approval", "working", "done"].includes(tf) ? tf : "all";
+      stRenderPanel(true);
+    } else if (act === "open-thread") {
+      if (t.dataset.thread) stOpenThread(t.dataset.thread);
+    } else if (act === "new-thread") {
+      stStartNewThread(true);
+    } else if (act === "chat-expand") {
+      st.chatExpanded = !st.chatExpanded;
+      try {
+        localStorage.setItem("v2_chat_expanded", st.chatExpanded ? "1" : "0");
+      } catch (_) {}
+      stRenderChatDock(true);
+      stLayout();
+    } else if (act === "chat-hide") {
+      st.chatHidden = true;
+      st.chatExpanded = false;
+      try {
+        localStorage.setItem("v2_chat_hidden", "1");
+        localStorage.setItem("v2_chat_expanded", "0");
+      } catch (_) {}
+      stRenderChatDock(true);
+      stLayout();
+    } else if (act === "chat-reopen") {
+      st.chatHidden = false;
+      try {
+        localStorage.setItem("v2_chat_hidden", "0");
+      } catch (_) {}
+      stRenderChatDock(true);
+      stLayout();
+    } else if (act === "chat-mode") {
+      const nextMode = t.dataset.mode === "plan" ? "plan" : "exec";
+      st.chatMode = nextMode;
+      try {
+        localStorage.setItem("v2_chat_mode", nextMode);
+      } catch (_) {}
+      stRenderChatDock(true);
+    } else if (act === "mobile-pane") {
+      const mp = t.dataset.mpane || "chat";
+      if (mp === "threads") {
+        st.railTab = "threads";
+        st.mobilePane = "rail";
+      } else if (mp === "auto") {
+        st.railTab = "auto";
+        st.mobilePane = "rail";
+      } else if (mp === "stage") {
+        st.mobilePane = "stage";
+      } else {
+        st.mobilePane = "chat";
+      }
+      stRenderHud();
+      stRenderPanel(true);
+      stRenderChatDock(true);
+      stLayout();
+    } else if (act === "ack-thread") {
+      const tid = t.dataset.thread || "";
+      const room = (st.threadRooms || []).find((r) => r.id === tid);
+      if (room) {
+        for (const turn of room.turns) {
+          if (stBucket(turn) === "approval" && !st.acked.has(turn.id)) {
+            st.acked.add(turn.id);
+            void stSaveAcked(turn.id, true);
+          }
+        }
+        showToast("이 대화방을 확인 완료로 정리했습니다.");
+        stRefresh();
+        stRenderPanel(true);
+        stRenderChatDock(true);
+      }
     } else if (act === "attach-pick") {
-      const input = document.getElementById("stAttachInput");
+      const input =
+        (t.closest("form") && t.closest("form").querySelector("#stAttachInput")) ||
+        document.getElementById("stAttachInput");
       if (input) input.click();
     } else if (act === "attach-del") {
       const gone = st.files.splice(Number(t.dataset.i), 1)[0];
@@ -10721,29 +11690,34 @@
         t.textContent = nextHidden ? "입력창 펼치기" : "입력창 접기";
       }
     } else if (act === "toggle-study") {
-      if (st.openJobId) {
-        const curJob = st.jobs.find((x) => x.id === st.openJobId);
+      const studyJobId = t.dataset.job || st.openJobId;
+      if (studyJobId) {
+        const curJob = st.jobs.find((x) => x.id === studyJobId);
         if (curJob && curJob.demo) {
           showToast("시연 작업에서는 3분 공부방을 열 수 없습니다.");
         } else {
-          stToggleInlineStudy(st.openJobId);
+          stToggleInlineStudy(studyJobId);
         }
       }
     } else if (act === "study-rederive") {
-      if (st.openJobId) {
+      const studyJobId = t.dataset.job || st.openJobId;
+      if (studyJobId) {
         stSendInlineStudyQuestion(
-          st.openJobId,
+          studyJobId,
           "[역질문 훈련] 설명부터 하지 말고 이 작업의 핵심 설계 문제 1개를 전문 용어 없이 내 줘. 내가 직접 풀면서 배워볼게!"
         );
       }
     } else if (act === "close-study") {
-      if (st.openJobId) {
+      const studyJobId = t.dataset.job || st.openJobId;
+      if (studyJobId) {
         stEnsureStudyState();
-        st.studyOpen.delete(st.openJobId);
-        stRenderStudyDrawer(st.openJobId);
-        const studyBtn = st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span');
+        st.studyOpen.delete(studyJobId);
+        stRenderStudyDrawer(studyJobId);
+        const studyBtn =
+          document.querySelector(`button[data-st="toggle-study"][data-job="${CSS.escape(studyJobId)}"] span`) ||
+          (st.dom.modal && st.dom.modal.querySelector('button[data-st="toggle-study"] span'));
         if (studyBtn) {
-          const hasSaved = (st.studyCache.get(st.openJobId) || []).length > 0;
+          const hasSaved = (st.studyCache.get(studyJobId) || []).length > 0;
           studyBtn.textContent = hasSaved ? "원리 3분 공부 열기" : ST_STUDY_CHIP_LABEL;
         }
       }
@@ -11271,13 +12245,19 @@
     e.preventDefault();
     if (st.sending) return;
     const fd = new FormData(form);
-    const text = String(fd.get("text") || "").trim();
-    const projectId = String(fd.get("project_id") || "");
+    const isChatDock = form.dataset.chatDock === "1";
+    const rawText = String(fd.get("text") || "").trim();
+    const isPlanMode = isChatDock && st.chatMode === "plan";
+    const text =
+      isPlanMode && rawText && !rawText.includes("기획·상담·체크리스트 전용")
+        ? `[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고 쉬운 한국어로 점검·계획만 보고해 주세요]\n${rawText}`
+        : rawText;
+    const projectId = String(fd.get("project_id") || (isChatDock ? form.dataset.project || "__auto__" : ""));
     const assignTo = String(fd.get("assign_to") || "");
     const directChk = form.querySelector("#stChiefDirectCheck");
     const isDirectChat = Boolean(directChk && directChk.checked);
     const files = st.files.slice();
-    if (!text && !files.length) {
+    if (!rawText && !files.length) {
       showToast("의견을 적거나 사진·파일을 붙여 주세요.", true);
       return;
     }
@@ -11285,13 +12265,17 @@
       showToast("프로젝트가 없습니다. [프로젝트] 칸에서 프로젝트를 먼저 등록해 주세요.", true);
       return;
     }
-    const title = (text.split("\n")[0] || `첨부 파일 ${files.length}개 전달`).slice(0, 80);
-    const fromJob = st.jobs.find((x) => x.id === st.openJobId);
+    const title = (rawText.split("\n")[0] || `첨부 파일 ${files.length}개 전달`).slice(0, 80);
+    const fromJobId = isChatDock ? (form.dataset.fromJob || "") : st.openJobId;
+    const fromJob = st.jobs.find((x) => x.id === fromJobId);
+    const activeThreadId = isChatDock
+      ? (form.dataset.thread || (fromJob && (fromJob.threadId || fromJob.id)) || "")
+      : ((fromJob && (fromJob.threadId || fromJob.id)) || "");
     const sentKey = stDraftKey();
     const openEmpBeforeSend = st.openEmpId;
     const btn = form.querySelector('button[type="submit"]');
     const btnText = btn ? btn.textContent : "";
-    const isAutoClassify = !isDirectChat && projectId === "__auto__";
+    const isAutoClassify = !isDirectChat && (projectId === "__auto__" || isChatDock);
     const clarifyBox = form.querySelector("#stAutoClarify");
     if (clarifyBox) {
       clarifyBox.hidden = true;
@@ -11420,8 +12404,14 @@
         stSaveAcked(fromJob.id, true);
       }
       st.sending = false;
-      const leftApproval = fromWasApproval ? stAdvanceOrCloseApproval(fromJob.id) : (stCloseModal(), 0);
-      if (!leftApproval) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = btnText || "보내기";
+      }
+      const leftApproval = isChatDock
+        ? 0
+        : (fromWasApproval ? stAdvanceOrCloseApproval(fromJob.id) : (stCloseModal(), 0));
+      if (!isChatDock && !leftApproval) {
         st.tab = "given";
         st.tabTouched = true;
       }
@@ -11500,15 +12490,17 @@
           window.crypto && typeof window.crypto.randomUUID === "function"
             ? `ed-${window.crypto.randomUUID()}`
             : `ed-${pendingId}`;
+        const pendingThreadId = activeThreadId || pendingId;
         st.pendingSends.unshift({
           id: pendingId,
           dispatchKey,
+          threadId: pendingThreadId,
           pending: true,
           demo: false,
           projectId: isAutoClassify ? "__auto__" : projectId,
           projectName: pendingProj ? pendingProj.name : "엘빈 자동 분류",
           title,
-          description: text,
+          description: rawText,
           employeeId: ST_CHIEF,
           runId: "",
           runState: "",
@@ -11520,21 +12512,29 @@
           progress: 5,
           step: 0,
           autoStage: "submitting",
-          stageLabel: "엘빈 자동 분류 중",
+          stageLabel: isPlanMode ? "엘빈이 기획·점검 준비 중" : "엘빈이 내용 분류 중",
         });
         stRecordSentOrigin(pendingId, {
-          rawPrompt: text,
+          rawPrompt: rawText,
           fromJobId: fromJob ? fromJob.id : "",
+          threadId: pendingThreadId,
           fromWasApproval,
           fromEmpId: openEmpBeforeSend || ST_CHIEF,
           projectId: isAutoClassify ? "__auto__" : projectId,
         });
+        if (isChatDock) {
+          st.chatNewMode = false;
+          st.activeThreadId = pendingThreadId;
+        }
         stRefresh();
         stRenderPanel(true);
+        stRenderChatDock(true);
         showToast(
-          leftApproval > 0
-            ? `엘빈에게 넘겼습니다 · 다음 확인 대기 건 (남은 ${leftApproval}건)`
-            : "엘빈에게 넘겼습니다. '맡긴 일'에서 진행 상황을 바로 보실 수 있고, 다음 지시도 바로 보내셔도 됩니다."
+          isChatDock
+            ? "엘빈에게 전달했습니다. 이 대화방에서 진행 상황을 바로 보여 드립니다."
+            : leftApproval > 0
+              ? `엘빈에게 넘겼습니다 · 다음 확인 대기 건 (남은 ${leftApproval}건)`
+              : "엘빈에게 넘겼습니다. 대화방에서 진행 상황을 바로 보실 수 있습니다."
         );
         const attBlock = saved.length
           ? [`[첨부 ${saved.length}개]`]
@@ -11545,7 +12545,8 @@
           const blocks = [];
           const cleanLatest = String(latestText || "").trim();
           if (cleanLatest) blocks.push(`[대표님 답변·추가 지시]\n${cleanLatest}`);
-          const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(job)}」]\n[이전 작업 ID: ${job.id}]`];
+          const tidLine = activeThreadId ? `\n[스레드 ID: ${activeThreadId}]` : "";
+          const ctx = [`[이전 대화 맥락 · 「${stPlainTitle(job)}」]\n[이전 작업 ID: ${job.id}]${tidLine}`];
           const prevCore = stExtractCoreRequest(job.description);
           if (prevCore) ctx.push(`- 직전 요청 핵심: ${prevCore.slice(0, 500)}`);
           const prevNote = String(
@@ -11574,6 +12575,7 @@
           autopilot: true,
           idempotency_key: dispatchKey,
           async_dispatch: true,
+          thread_id: activeThreadId || null,
         });
         void (async () => {
           try {
@@ -11664,6 +12666,10 @@
             if (firstCreatedId && st.openJobId === pendingId) {
               st.openJobId = firstCreatedId;
             }
+            if (firstCreatedId && st.activeThreadId === pendingId) {
+              const realJob = st.jobs.find((x) => x.id === firstCreatedId);
+              st.activeThreadId = (realJob && realJob.threadId) || firstCreatedId;
+            }
           } catch (bgErr) {
             if (!(st.cancelledPendingIds && st.cancelledPendingIds.has(pendingId))) {
               showToast(`자동 분류 실패: ${bgErr.message}`, true);
@@ -11748,6 +12754,7 @@
         origin: "pwa",
         assign_to: assignTo || null,
         request_hash: reqKey,
+        thread_id: activeThreadId || null,
       });
       void (async () => {
         try {

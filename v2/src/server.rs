@@ -432,6 +432,9 @@ struct TaskCreateBody {
     /// Optional task kind (`standard`, `master`, `child`).
     #[serde(default)]
     task_kind: Option<String>,
+    /// Optional conversation thread id so follow-up turns stay inside the same fixed room.
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 fn default_pwa_origin() -> String {
@@ -1548,7 +1551,12 @@ fn dispatch_api(
                 } else {
                     "standard"
                 });
-            let task = ledger.create_task_with_hierarchy(
+            let thread_id = parsed
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let task = ledger.create_task_with_hierarchy_and_thread(
                 TaskInput {
                     project_id: (*project_id).to_string(),
                     goal_version_id: parsed.goal_version_id.filter(|s| !s.trim().is_empty()),
@@ -1560,6 +1568,7 @@ fn dispatch_api(
                 },
                 parent_id,
                 kind,
+                thread_id,
             )?;
             if parent_id.is_some() {
                 let _ = ledger.set_task_acked(&task.id, true);
@@ -1870,6 +1879,8 @@ fn dispatch_api(
                 idempotency_key: Option<String>,
                 #[serde(default)]
                 async_dispatch: bool,
+                #[serde(default)]
+                thread_id: Option<String>,
             }
             fn default_true_flag() -> bool {
                 true
@@ -1958,6 +1969,12 @@ fn dispatch_api(
                         let bg_assign = parsed.assign_to.clone();
                         let bg_att = parsed.attachments_block.clone();
                         let bg_autopilot = parsed.autopilot;
+                        let bg_thread_id = parsed
+                            .thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let short_name: String = bg_id.chars().take(12).collect();
                         let spawn_res = std::thread::Builder::new()
                             .name(format!("elvin-dispatch-{short_name}"))
@@ -1981,6 +1998,13 @@ fn dispatch_api(
                                     ) {
                                         Ok(res) => {
                                             if res.status != "cancelled" {
+                                                if let Some(ref tid) = bg_thread_id {
+                                                    apply_dispatch_thread_id(
+                                                        &mut bg_ledger,
+                                                        tid,
+                                                        &res,
+                                                    );
+                                                }
                                                 let _ =
                                                     bg_ledger.complete_elvin_dispatch(&bg_id, &res);
                                             }
@@ -2015,6 +2039,12 @@ fn dispatch_api(
                         ));
                     }
 
+                    let clean_thread_id = parsed
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     match ledger.run_elvin_auto_dispatch_with_key(
                         &parsed.text,
                         clean_origin,
@@ -2026,10 +2056,16 @@ fn dispatch_api(
                         Some(&dispatch_id),
                     ) {
                         Ok(result) => {
+                            if let Some(ref tid) = clean_thread_id {
+                                apply_dispatch_thread_id(ledger, tid, &result);
+                            }
                             let _ = ledger.complete_elvin_dispatch(&dispatch_id, &result);
                             let mut out = json!(result);
                             out["dispatch_id"] = json!(dispatch_id);
                             out["deduplicated"] = json!(false);
+                            if let Some(ref tid) = clean_thread_id {
+                                out["thread_id"] = json!(tid);
+                            }
                             Ok(HttpResponse::json(200, &out))
                         }
                         Err(err) => {
@@ -2994,6 +3030,23 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> CoreResul
     stream.write_all(&resp.body)?;
     stream.flush()?;
     Ok(())
+}
+
+fn apply_dispatch_thread_id(
+    ledger: &mut Ledger,
+    thread_id: &str,
+    res: &crate::channels::ElvinAutoDispatchResult,
+) {
+    let clean = thread_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Some(ref mid) = res.master_task_id {
+        let _ = ledger.set_task_thread_id(mid, clean);
+    }
+    for item in &res.tasks {
+        let _ = ledger.set_task_thread_id(&item.id, clean);
+    }
 }
 
 fn elvin_dispatch_record_to_json(rec: &ElvinDispatchRecord, deduplicated: bool) -> Value {
@@ -5706,5 +5759,100 @@ mod tests {
         assert_eq!(routines_resp.status, 200);
         let routines_json: Value = serde_json::from_slice(&routines_resp.body).unwrap();
         assert_eq!(routines_json["today"]["items"][0]["title"], "매일 밤 요약");
+    }
+
+    #[test]
+    fn thread_id_persists_and_backfills_existing_followups_and_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ledger.sqlite3");
+        let token = "tok-thread";
+        let (root_id, child_id, followup_id);
+        {
+            let mut ledger = Ledger::open(&db_path).unwrap();
+            let proj_id = seed_auto_dispatch_fixture(&mut ledger);
+            let root = ledger
+                .create_master_task(TaskInput {
+                    project_id: proj_id.clone(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "네이버키트 합병 충돌 점검".to_string(),
+                    description: "충돌 점검해줘".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                })
+                .unwrap();
+            root_id = root.id.clone();
+            assert_eq!(root.thread_id.as_deref(), Some(root_id.as_str()));
+
+            let child = ledger
+                .create_task_with_hierarchy(
+                    TaskInput {
+                        project_id: proj_id.clone(),
+                        goal_version_id: None,
+                        origin: "pwa".to_string(),
+                        request_hash: None,
+                        title: "하위 작업".to_string(),
+                        description: "분담 작업".to_string(),
+                        policy_state: "auto_allowed".to_string(),
+                    },
+                    Some(&root_id),
+                    "child",
+                )
+                .unwrap();
+            child_id = child.id.clone();
+            assert_eq!(child.thread_id.as_deref(), Some(root_id.as_str()));
+
+            // POST with explicit thread_id keeps follow-up inside the same room
+            let body = serde_json::to_vec(&json!({
+                "title": "방금 제안해 준 추천 방향 그대로 진행해 줘.",
+                "description": "[대표님 답변·추가 지시]\n진행해 줘",
+                "autopilot": false,
+                "thread_id": root_id
+            }))
+            .unwrap();
+            let resp = route_request(
+                &mut ledger,
+                &make_req(
+                    "POST",
+                    &format!("/api/v1/projects/{proj_id}/tasks"),
+                    Some(token),
+                    &body,
+                ),
+                token,
+            );
+            assert_eq!(resp.status, 200);
+            let created: Value = serde_json::from_slice(&resp.body).unwrap();
+            followup_id = created["id"].as_str().unwrap().to_string();
+            assert_eq!(created["thread_id"].as_str(), Some(root_id.as_str()));
+
+            // Simulate legacy rows with NULL thread_id + [이전 작업 ID: ...] reference and re-open DB
+            let legacy = ledger
+                .create_task(TaskInput {
+                    project_id: proj_id,
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "후속 확인".to_string(),
+                    description: format!("[이전 작업 ID: {root_id}]\n추가 확인해줘"),
+                    policy_state: "auto_allowed".to_string(),
+                })
+                .unwrap();
+            assert_eq!(legacy.thread_id.as_deref(), Some(root_id.as_str()));
+            ledger
+                .conn()
+                .execute(
+                    "UPDATE tasks SET thread_id = NULL WHERE id IN (?, ?, ?)",
+                    rusqlite::params![root_id, child_id, legacy.id],
+                )
+                .unwrap();
+        }
+        // Re-opening runs automatic backfill
+        let reopened = Ledger::open(&db_path).unwrap();
+        let r = reopened.get_task(&root_id).unwrap().unwrap();
+        let c = reopened.get_task(&child_id).unwrap().unwrap();
+        let f = reopened.get_task(&followup_id).unwrap().unwrap();
+        assert_eq!(r.thread_id.as_deref(), Some(root_id.as_str()));
+        assert_eq!(c.thread_id.as_deref(), Some(root_id.as_str()));
+        assert_eq!(f.thread_id.as_deref(), Some(root_id.as_str()));
     }
 }
