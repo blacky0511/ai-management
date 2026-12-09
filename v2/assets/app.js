@@ -5745,8 +5745,11 @@
   }
 
   function stCompactAge(ts) {
-    const ms = stParseMs(ts);
-    if (!ms) return "";
+    const n = Number(ts);
+    const ms = Number.isFinite(n) && n > 0
+      ? (n > 1e14 ? n / 1000 : n > 1e11 ? n : n * 1000)
+      : Date.parse(String(ts || ""));
+    if (!ms || Number.isNaN(ms)) return "";
     const diff = Math.max(0, Date.now() - ms);
     const min = Math.floor(diff / 60000);
     if (min < 1) return "방금";
