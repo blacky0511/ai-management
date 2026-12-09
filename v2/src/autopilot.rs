@@ -2201,86 +2201,219 @@ pub fn moa_timeout_seconds_from_env() -> u64 {
         .unwrap_or(300)
 }
 
-/// Strips auto-attached `[이전 대화 맥락 ...]` suffix so classifiers evaluate only the CEO's
-/// latest instruction instead of getting fooled by long carried-over history.
-fn extract_latest_request_text(description: &str) -> &str {
-    const CONTEXT_MARKERS: &[&str] = &[
-        "\n[이전 대화 맥락",
-        "[이전 대화 맥락",
-        "\n[실시간 프로젝트 파일 점검 결과",
-    ];
-    let mut end = description.len();
-    for marker in CONTEXT_MARKERS {
-        if let Some(pos) = description.find(marker) {
-            end = end.min(pos);
-        }
-    }
-    description[..end].trim()
+/// Unicode character threshold on the CEO's own raw text for Stage 5 of `classify_council_skip`.
+pub const CEO_RAW_COUNCIL_CHAR_THRESHOLD: usize = 180;
+
+/// Decision returned by the unified 5-stage council / MoA skip classifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CouncilSkipDecision {
+    pub skip: bool,
+    pub stage: &'static str,
+    pub reason: String,
 }
 
-/// Returns `true` when a coding task benefits from non-blocking parallel MoA advisory
-/// (debugging, feature modifications, feature additions, architecture/design), and `false` for
-/// trivial 1-line tweaks, video analysis, or research tasks so they start immediately.
-pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
-    let latest = extract_latest_request_text(description);
-    let combined = format!("{title}\n{latest}").to_ascii_lowercase();
+impl std::fmt::Display for CouncilSkipDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (skip, stage, reason) = (self.skip, self.stage, &self.reason);
+        write!(f, "skip={skip} stage={stage} ({reason})")
+    }
+}
 
-    const STRONG_DEV_KEYWORDS: &[&str] = &[
-        "디버깅",
-        "디버그",
-        "버그",
-        "오류",
-        "에러",
-        "실패",
-        "크래시",
-        "장애",
-        "원인",
-        "기능 추가",
-        "기능 수정",
-        "기능 구현",
-        "신규 기능",
-        "기능",
-        "구현",
-        "연동",
-        "연결",
-        "아키텍처",
-        "아키텍쳐",
-        "설계",
-        "구조 변경",
-        "구조 개편",
-        "리팩터",
-        "리팩토",
-        "마이그레이션",
-        "스키마",
-        "보안",
-        "인증",
-        "결제",
-        "정산",
-        "패킷",
-        "워커",
-        "스케줄러",
-        "파이프라인",
-        "최적화",
-        "성능",
-        "검증",
-        "테스트",
-        "api",
-        "rust",
-        "러스트",
-        "bug",
-        "fix",
-        "debug",
-        "error",
-        "feature",
-        "implement",
-        "refactor",
-        "architecture",
-        "migration",
-        "integration",
+/// Extracts only the CEO's raw text for the current turn from `description`, stripping Elvin's
+/// expanded work-order preamble, prior conversation context, live project inspection notes,
+/// project guide excerpts, and attachment blocks.
+fn extract_ceo_raw_text(description: &str) -> &str {
+    const CONTEXT_CUTS: &[&str] = &["[이전 대화 맥락", "[실시간 프로젝트 파일 점검 결과"];
+    let mut active_end = description.len();
+    for marker in CONTEXT_CUTS {
+        if let Some(pos) = description.find(marker) {
+            active_end = active_end.min(pos);
+        }
+    }
+    let active = &description[..active_end];
+
+    const RAW_MARKERS: &[&str] = &["[대표님 답변·추가 지시]", "[대표님 원문]"];
+    let raw_slice = RAW_MARKERS
+        .iter()
+        .filter_map(|marker| active.rfind(marker).map(|pos| pos + marker.len()))
+        .max()
+        .map_or(active, |start| &active[start..]);
+
+    const TRAILING_CUT_MARKERS: &[&str] = &[
+        "[이전 대화 맥락",
+        "[실시간 프로젝트 파일 점검 결과",
+        "[첨부 ",
+        "[프로젝트 안내서",
     ];
-    let has_strong_dev = STRONG_DEV_KEYWORDS.iter().any(|kw| combined.contains(kw));
+    let mut tail_end = raw_slice.len();
+    for marker in TRAILING_CUT_MARKERS {
+        if let Some(pos) = raw_slice.find(marker) {
+            tail_end = tail_end.min(pos);
+        }
+    }
+    raw_slice[..tail_end].trim()
+}
 
-    // 1. Exclude video analysis and research tasks unless explicitly combined with code dev work.
+/// Matches a short lowercase ASCII token only when neither adjacent byte is ASCII alphanumeric or
+/// `_`, preventing false positives such as `"feedback"`, `"adblock"`, or `"pushback"` while still
+/// matching Korean-adjacent forms like `"DB에 저장"` or `"push해 줘"`.
+fn contains_ascii_token(text_lower: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let bytes = text_lower.as_bytes();
+    let is_ascii_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(rel) = text_lower[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + token.len();
+        let before_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn find_keyword(text_lower: &str, keywords: &[&'static str]) -> Option<&'static str> {
+    keywords.iter().copied().find(|kw| text_lower.contains(kw))
+}
+
+struct HighRiskGroup {
+    name: &'static str,
+    substrings: &'static [&'static str],
+    ascii_tokens: &'static [&'static str],
+}
+
+fn find_high_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)> {
+    const HIGH_RISK_GROUPS: &[HighRiskGroup] = &[
+        HighRiskGroup {
+            name: "payments",
+            substrings: &[
+                "결제", "정산", "과금", "환불", "payment", "billing", "refund",
+            ],
+            ascii_tokens: &[],
+        },
+        HighRiskGroup {
+            name: "security",
+            substrings: &[
+                "보안",
+                "인증",
+                "권한",
+                "토큰",
+                "비밀번호",
+                "security",
+                "password",
+            ],
+            ascii_tokens: &[],
+        },
+        HighRiskGroup {
+            name: "database",
+            substrings: &[
+                "스키마",
+                "마이그레이션",
+                "데이터 삭제",
+                "테이블 삭제",
+                "sqlite",
+                "postgres",
+                "migration",
+            ],
+            ascii_tokens: &["db"],
+        },
+        HighRiskGroup {
+            name: "deployment",
+            substrings: &["배포", "운영 교체", "main 병합", "production"],
+            ascii_tokens: &["push"],
+        },
+        HighRiskGroup {
+            name: "architecture",
+            substrings: &[
+                "아키텍처",
+                "아키텍쳐",
+                "전면 개편",
+                "구조 개편",
+                "전체 구조",
+                "리디자인",
+                "전면 디자인",
+                "오케스트레이션",
+                "architecture",
+                "redesign",
+            ],
+            ascii_tokens: &[],
+        },
+    ];
+
+    for group in HIGH_RISK_GROUPS {
+        if let Some(kw) = find_keyword(text_lower, group.substrings) {
+            return Some((group.name, kw));
+        }
+        for tok in group.ascii_tokens {
+            if contains_ascii_token(text_lower, tok) {
+                return Some((group.name, tok));
+            }
+        }
+    }
+    None
+}
+
+/// Unified 5-stage classifier deciding whether a task skips multi-model council / MoA advisory:
+/// 1. Manual override tags (`[회의]` takes precedence over `[바로]`).
+/// 2. Video analysis / research tasks (guarded by Stage 4 high-risk check, no char limit).
+/// 3. Simple copy / UI tweaks (guarded by Stage 4 high-risk check and `< 180` CEO raw chars).
+/// 4. Five high-risk categories (payments, security, database, deployment, architecture).
+/// 5. CEO raw text character threshold (`>= 180` runs council/MoA, `< 180` skips).
+///
+/// Always inspects `title` and `extract_ceo_raw_text(description)` separately so Elvin-expanded
+/// work orders and carried-over context never skew classification.
+pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecision {
+    let clean_title = title.trim();
+    let ceo_raw = extract_ceo_raw_text(description);
+    let title_lower = clean_title.to_ascii_lowercase();
+    let raw_lower = ceo_raw.to_ascii_lowercase();
+    let raw_char_count = ceo_raw.chars().count();
+
+    // Stage 1: Manual override tags (`[회의]` wins over `[바로]` for safety).
+    if clean_title.contains("[회의]") {
+        return CouncilSkipDecision {
+            skip: false,
+            stage: "manual_council",
+            reason: "manual [회의] tag in title".to_string(),
+        };
+    }
+    if ceo_raw.contains("[회의]") {
+        return CouncilSkipDecision {
+            skip: false,
+            stage: "manual_council",
+            reason: "manual [회의] tag in ceo_raw".to_string(),
+        };
+    }
+    if clean_title.contains("[바로]") {
+        return CouncilSkipDecision {
+            skip: true,
+            stage: "manual_direct",
+            reason: "manual [바로] tag in title".to_string(),
+        };
+    }
+    if ceo_raw.contains("[바로]") {
+        return CouncilSkipDecision {
+            skip: true,
+            stage: "manual_direct",
+            reason: "manual [바로] tag in ceo_raw".to_string(),
+        };
+    }
+
+    // Pre-compute Stage 4 high-risk hit so Stages 2 and 3 never auto-skip high-risk work.
+    let high_risk_hit = if let Some((group, kw)) = find_high_risk_match(&title_lower) {
+        Some(("title", group, kw))
+    } else if let Some((group, kw)) = find_high_risk_match(&raw_lower) {
+        Some(("ceo_raw", group, kw))
+    } else {
+        None
+    };
+
+    // Stage 2: Video analysis and research tasks (no char limit, blocked by high-risk).
     const VIDEO_OR_RESEARCH_KEYWORDS: &[&str] = &[
         "영상 분석",
         "동영상 분석",
@@ -2301,16 +2434,25 @@ pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
         "last30days",
         "research",
     ];
-    if VIDEO_OR_RESEARCH_KEYWORDS
-        .iter()
-        .any(|kw| combined.contains(kw))
-        && !has_strong_dev
-    {
-        return false;
+    if high_risk_hit.is_none() {
+        if let Some(kw) = find_keyword(&title_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
+            return CouncilSkipDecision {
+                skip: true,
+                stage: "video_or_research",
+                reason: format!("video/research keyword `{kw}` in title"),
+            };
+        }
+        if let Some(kw) = find_keyword(&raw_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
+            return CouncilSkipDecision {
+                skip: true,
+                stage: "video_or_research",
+                reason: format!("video/research keyword `{kw}` in ceo_raw"),
+            };
+        }
     }
 
-    // 2. Exclude trivial tweaks (typos, copy/label/color/spacing/comment changes) without dev scope.
-    const TRIVIAL_KEYWORDS: &[&str] = &[
+    // Stage 3: Simple copy / UI tweaks (blocked by high-risk and `>= 180` CEO raw chars).
+    const SIMPLE_COPY_OR_UI_KEYWORDS: &[&str] = &[
         "오타",
         "문구",
         "글자",
@@ -2330,19 +2472,53 @@ pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
         "copy tweak",
         "label",
     ];
-    if TRIVIAL_KEYWORDS.iter().any(|kw| combined.contains(kw))
-        && !has_strong_dev
-        && latest.chars().count() < 160
-    {
-        return false;
+    if high_risk_hit.is_none() && raw_char_count < CEO_RAW_COUNCIL_CHAR_THRESHOLD {
+        if let Some(kw) = find_keyword(&title_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
+            return CouncilSkipDecision {
+                skip: true,
+                stage: "simple_copy_or_ui",
+                reason: format!("simple copy/ui keyword `{kw}` in title"),
+            };
+        }
+        if let Some(kw) = find_keyword(&raw_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
+            return CouncilSkipDecision {
+                skip: true,
+                stage: "simple_copy_or_ui",
+                reason: format!("simple copy/ui keyword `{kw}` in ceo_raw"),
+            };
+        }
     }
 
-    if has_strong_dev {
-        return true;
+    // Stage 4: Five high-risk categories (title checked before ceo_raw).
+    if let Some((source, group, kw)) = high_risk_hit {
+        return CouncilSkipDecision {
+            skip: false,
+            stage: "high_risk",
+            reason: format!("high-risk `{group}` keyword `{kw}` in {source}"),
+        };
     }
 
-    // General non-trivial coding edits default to MoA; very short ambiguous tweaks go straight.
-    latest.chars().count() >= 45
+    // Stage 5: CEO raw text Unicode character length threshold.
+    let threshold = CEO_RAW_COUNCIL_CHAR_THRESHOLD;
+    if raw_char_count >= threshold {
+        return CouncilSkipDecision {
+            skip: false,
+            stage: "long_ceo_raw",
+            reason: format!("ceo_raw length {raw_char_count} >= {threshold} chars"),
+        };
+    }
+
+    CouncilSkipDecision {
+        skip: true,
+        stage: "short_default",
+        reason: format!("ceo_raw length {raw_char_count} < {threshold} chars"),
+    }
+}
+
+/// Returns `true` when a task should run non-blocking parallel MoA advisory, delegating to the
+/// unified 5-stage `classify_council_skip` classifier.
+pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
+    !classify_council_skip(title, description).skip
 }
 
 /// Enables direct autonomous execution (worktree isolation + CEO merge approval only):
@@ -2382,45 +2558,10 @@ pub fn elvin_solo_briefing_enabled_from_env() -> bool {
     }
 }
 
-/// Returns `true` when a task is small/clear enough for Elvin (Neon) to approve solo and dispatch
-/// immediately without waiting on a 3-way council. High-risk, architectural, destructive, or long
-/// ambiguous tasks return `false` so Levi and Hange are consulted first.
+/// Returns `true` when a task can skip the 3-way council and fast-track through Elvin solo,
+/// delegating to the unified 5-stage `classify_council_skip` classifier.
 pub fn should_fast_track_elvin_solo(title: &str, description: &str) -> bool {
-    if description.chars().count() >= 500 {
-        return false;
-    }
-    let lower = format!("{title}\n{description}").to_ascii_lowercase();
-    const CONSULT_TRIGGERS: &[&str] = &[
-        "결제",
-        "정산",
-        "과금",
-        "보안",
-        "권한",
-        "인증",
-        "마이그레이션",
-        "스키마",
-        "db ",
-        "sqlite",
-        "postgres",
-        "삭제",
-        "배포",
-        "운영 교체",
-        "아키텍처",
-        "전면 개편",
-        "전체 구조",
-        "리디자인",
-        "전면 디자인",
-        "새 서비스",
-        "멀티에이전트",
-        "오케스트레이션",
-        "원탁회의",
-        "합의",
-        "security",
-        "migration",
-        "architecture",
-        "redesign",
-    ];
-    !CONSULT_TRIGGERS.iter().any(|kw| lower.contains(kw))
+    classify_council_skip(title, description).skip
 }
 
 /// Runs one job to its end and records every stage. Returns the last event type written.
@@ -9030,5 +9171,236 @@ mod tests {
             .expect("get new")
             .expect("new task");
         assert!(new_task.description.contains("pytest.ini 원복"));
+    }
+
+    #[test]
+    fn council_skip_stage1_manual_tags_override_all_and_council_wins_ties() {
+        // `[회의]` forces council even for tiny simple copy tweaks.
+        let t_council = "[회의] 버튼 오타 수정";
+        let r_council = "글자만 바꿔 줘";
+        let d_title = classify_council_skip(t_council, r_council);
+        assert!(!d_title.skip);
+        assert_eq!(d_title.stage, "manual_council");
+        assert!(d_title.reason.contains("title"));
+        assert!(!should_fast_track_elvin_solo(t_council, r_council));
+        assert!(should_run_moa_advisory(t_council, r_council));
+
+        let t_plain = "버튼 오타 수정";
+        let r_tagged = "[회의] 글자만 바꿔 줘";
+        let d_raw = classify_council_skip(t_plain, r_tagged);
+        assert!(!d_raw.skip);
+        assert_eq!(d_raw.stage, "manual_council");
+        assert!(d_raw.reason.contains("ceo_raw"));
+
+        // `[바로]` bypasses both Stage 4 high-risk keywords and Stage 5 180+ char threshold.
+        let pad = "상세 요구사항 ".repeat(40);
+        let long_risky = format!("결제 보안 DB 배포 아키텍처 {pad}");
+        let t_direct = "[바로] 결제 정산 개편";
+        let d_direct_title = classify_council_skip(t_direct, &long_risky);
+        assert!(d_direct_title.skip);
+        assert_eq!(d_direct_title.stage, "manual_direct");
+        assert!(d_direct_title.reason.contains("title"));
+        assert!(should_fast_track_elvin_solo(t_direct, &long_risky));
+        assert!(!should_run_moa_advisory(t_direct, &long_risky));
+
+        let r_direct = format!("[바로] {long_risky}");
+        let d_direct_raw = classify_council_skip("결제 정산 개편", &r_direct);
+        assert!(d_direct_raw.skip);
+        assert_eq!(d_direct_raw.stage, "manual_direct");
+        assert!(d_direct_raw.reason.contains("ceo_raw"));
+
+        // When both `[바로]` and `[회의]` appear (same field or split), `[회의]` always wins.
+        let t_both = "[바로] [회의] 문구 수정";
+        let d_both_same = classify_council_skip(t_both, "간단히 수정");
+        assert!(!d_both_same.skip);
+        assert_eq!(d_both_same.stage, "manual_council");
+
+        let t_split = "[바로] 문구 수정";
+        let r_split = "[회의] 검토 후 진행";
+        let d_both_split = classify_council_skip(t_split, r_split);
+        assert!(!d_both_split.skip);
+        assert_eq!(d_both_split.stage, "manual_council");
+
+        // Manual tags buried in Elvin's preamble or prior context are ignored.
+        let preamble_tag = "\
+            [바로] 엘빈이 부풀린 지시서\n\n\
+            [대표님 원문]\n\
+            결제 정산 오류 확인해 줘\n\n\
+            [이전 대화 맥락]\n\
+            - 직전 요청: [바로] 빠르게 처리";
+        let d_ignored = classify_council_skip("정산 확인", preamble_tag);
+        assert!(!d_ignored.skip);
+        assert_eq!(d_ignored.stage, "high_risk");
+    }
+
+    #[test]
+    fn council_skip_stage2_and_stage3_respect_high_risk_guard_and_length_rules() {
+        // Stage 2: video/research skips even when CEO raw text exceeds 180 chars.
+        let extra = "추가 참고 항목을 길게 적어 둡니다. ".repeat(15);
+        let long_research = format!("최신 유튜브 분석과 시장 조사를 정리해 줘. {extra}");
+        assert!(long_research.chars().count() >= CEO_RAW_COUNCIL_CHAR_THRESHOLD);
+        let d_video = classify_council_skip("콘텐츠 리서치", &long_research);
+        assert!(d_video.skip);
+        assert_eq!(d_video.stage, "video_or_research");
+
+        let r_skill = "last30days 기준으로 research 요약해 줘";
+        let d_skill = classify_council_skip("경쟁 현황", r_skill);
+        assert!(d_skill.skip);
+        assert_eq!(d_skill.stage, "video_or_research");
+
+        // Stage 2 guarded by Stage 4: high-risk keyword blocks auto-skip.
+        let t_risky_res = "보안 아키텍처 자료 조사";
+        let r_risky_res = "경쟁사 보안 구조를 리서치해 줘";
+        let d_risky_research = classify_council_skip(t_risky_res, r_risky_res);
+        assert!(!d_risky_research.skip);
+        assert_eq!(d_risky_research.stage, "high_risk");
+
+        // Stage 3: simple copy/UI tweaks skip when `< 180` chars and not high-risk.
+        let t_simple = "모달 여백 조정";
+        let r_simple = "버튼 색상과 간격만 간단히 다듬어 줘";
+        let d_simple = classify_council_skip(t_simple, r_simple);
+        assert!(d_simple.skip);
+        assert_eq!(d_simple.stage, "simple_copy_or_ui");
+
+        let r_typo = "Small copy tweak for label typo";
+        let d_typo_en = classify_council_skip("Header fix", r_typo);
+        assert!(d_typo_en.skip);
+        assert_eq!(d_typo_en.stage, "simple_copy_or_ui");
+
+        // Stage 3 guarded by Stage 4 (safety rule): `"결제 버튼 문구 수정"` must NOT auto-skip.
+        let t_pay_copy = "결제 버튼 문구 수정";
+        let r_pay_copy = "환불 안내 글자만 바꿔 줘";
+        let d_pay_copy = classify_council_skip(t_pay_copy, r_pay_copy);
+        assert!(!d_pay_copy.skip);
+        assert_eq!(d_pay_copy.stage, "high_risk");
+        assert!(d_pay_copy.reason.contains("payments"));
+        assert!(d_pay_copy.reason.contains("title"));
+
+        // Stage 3 guarded by `< 180` char limit: long request mentioning "문구" falls to Stage 5.
+        let filler = "가".repeat(175);
+        let long_copy = format!("문구와 여백도 손보고 {filler}");
+        assert!(long_copy.chars().count() >= CEO_RAW_COUNCIL_CHAR_THRESHOLD);
+        let d_long_copy = classify_council_skip("화면 손질", &long_copy);
+        assert!(!d_long_copy.skip);
+        assert_eq!(d_long_copy.stage, "long_ceo_raw");
+    }
+
+    #[test]
+    fn council_skip_stage4_covers_five_high_risk_groups_and_ascii_word_boundaries() {
+        let cases = [
+            ("결제 내역 화면", "정산 금액 표시", "payments", "title"),
+            ("요청 처리", "refund 분기 보강", "payments", "ceo_raw"),
+            ("로그인 인증 점검", "만료 시간 확인", "security", "title"),
+            ("설정 정리", "password 검증 강화", "security", "ceo_raw"),
+            ("SQLite 스키마 정리", "컬럼 타입 변경", "database", "title"),
+            ("저장 로직", "데이터 삭제 배치 추가", "database", "ceo_raw"),
+            ("운영 교체 준비", "절차 확인", "deployment", "title"),
+            (
+                "릴리스 정리",
+                "main 병합 및 production",
+                "deployment",
+                "ceo_raw",
+            ),
+            ("전체 구조 개편", "모듈 재배치", "architecture", "title"),
+            (
+                "화면 개편",
+                "대시보드 redesign 진행",
+                "architecture",
+                "ceo_raw",
+            ),
+        ];
+        for (title, desc, expected_group, expected_source) in cases {
+            let decision = classify_council_skip(title, desc);
+            assert!(!decision.skip, "expected high-risk: {decision}");
+            assert_eq!(decision.stage, "high_risk");
+            assert!(decision.reason.contains(expected_group));
+            assert!(decision.reason.contains(expected_source));
+        }
+
+        // ASCII boundary matching for `db` and `push`: true positives.
+        for (title, desc, expected_group) in [
+            ("DB 정리", "테이블 확인", "database"),
+            ("저장 수정", "DB에 저장 로직 보강", "database"),
+            ("브랜치 처리", "git push 실행해 줘", "deployment"),
+            ("원격 반영", "push해 줘", "deployment"),
+        ] {
+            let decision = classify_council_skip(title, desc);
+            assert!(!decision.skip, "miss: {title} / {desc}");
+            assert_eq!(decision.stage, "high_risk");
+            assert!(decision.reason.contains(expected_group));
+        }
+
+        // ASCII boundary matching for `db` and `push`: false positives must NOT trigger high-risk.
+        for (title, desc) in [
+            ("feedback 정리", "사용자 feedback 목록 정렬"),
+            ("adblock 필터", "adblock 예외 항목 추가"),
+            ("pushback 메시지", "pushback 안내 정리"),
+            ("설정 키 표시", "my_db_name 및 db2 표시 보정"),
+        ] {
+            let decision = classify_council_skip(title, desc);
+            assert!(decision.skip, "false positive: {decision}");
+            assert_eq!(decision.stage, "short_default");
+        }
+    }
+
+    #[test]
+    fn council_skip_stage5_unicode_180_boundary_and_ceo_raw_extraction() {
+        // Exact Unicode char boundary (3-byte Korean chars prove `.chars().count()`, not `.len()`).
+        let d_empty = classify_council_skip("빈 요청", "");
+        assert!(d_empty.skip);
+        assert_eq!(d_empty.stage, "short_default");
+
+        let exact_179 = "가".repeat(179);
+        assert!(exact_179.len() > CEO_RAW_COUNCIL_CHAR_THRESHOLD);
+        let d_179 = classify_council_skip("일반 작업", &exact_179);
+        assert!(d_179.skip);
+        assert_eq!(d_179.stage, "short_default");
+
+        let exact_180 = "가".repeat(180);
+        let d_180 = classify_council_skip("일반 작업", &exact_180);
+        assert!(!d_180.skip);
+        assert_eq!(d_180.stage, "long_ceo_raw");
+
+        // Elvin-expanded preamble (370+ chars with high-risk words) + stacked CEO raw markers +
+        // quoted prior `[대표님 답변·추가 지시]` inside `[이전 대화 맥락]` must extract ONLY the
+        // current turn's CEO raw text.
+        let inflated = format!(
+            "엘빈이 자동 확장한 긴 작업 지시서: 결제 보안 DB 배포 아키텍처 {}\n\n\
+             [대표님 원문]\n\
+             [대표님 답변·추가 지시]\n\
+             목록 정렬 기준만 최신순으로 바꿔 줘\n\n\
+             [첨부 1]\n\
+             스크린샷 설명 결제 보안 {}\n\n\
+             [프로젝트 안내서]\n\
+             DB 마이그레이션 주의\n\n\
+             [이전 대화 맥락 · 직전 대화]\n\
+             - 직전 요청 핵심: [대표님 답변·추가 지시]\n\
+             결제 스키마 전면 개편해 줘 {}",
+            "상세 ".repeat(120),
+            "첨부 ".repeat(80),
+            "과거 ".repeat(100),
+        );
+        let extracted = extract_ceo_raw_text(&inflated);
+        assert_eq!(extracted, "목록 정렬 기준만 최신순으로 바꿔 줘");
+        let t_sort = "목록 정렬 변경";
+        let d_inflated = classify_council_skip(t_sort, &inflated);
+        assert!(d_inflated.skip);
+        assert_eq!(d_inflated.stage, "short_default");
+        assert!(should_fast_track_elvin_solo(t_sort, &inflated));
+        assert!(!should_run_moa_advisory(t_sort, &inflated));
+
+        // `[실시간 프로젝트 파일 점검 결과` cuts off before `rfind` runs.
+        let with_live_probe = "\
+            [대표님 원문]\n\
+            아이콘 간격만 조정해 줘\n\n\
+            [실시간 프로젝트 파일 점검 결과]\n\
+            [대표님 답변·추가 지시]\n\
+            보안 인증 토큰 전면 개편";
+        let extracted_probe = extract_ceo_raw_text(with_live_probe);
+        assert_eq!(extracted_probe, "아이콘 간격만 조정해 줘");
+        let d_probe = classify_council_skip("아이콘 조정", with_live_probe);
+        assert!(d_probe.skip);
+        assert_eq!(d_probe.stage, "simple_copy_or_ui");
+        assert!(d_probe.to_string().contains("simple_copy_or_ui"));
     }
 }
