@@ -3052,7 +3052,14 @@ button, input, select, textarea, dialog { font-family: inherit; }
 @media (max-width: 1080px) {
   .mobile-menu-btn {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
     flex: none;
+  }
+  .mobile-menu-btn svg {
+    display: block;
+    margin: 0 auto;
   }
   .topbar {
     flex-wrap: nowrap;
@@ -8361,37 +8368,42 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   overflow-y: auto;
 }
 
-/* 이번 세션 공부 포인트 3가지 미리 제안 */
-.st-cb-study-bar {
-  margin-top: 0.48rem;
-  padding: 0.44rem 0.52rem;
+/* 이번 세션 공부 포인트 3가지 접이식 (평소 1줄로 접혀 깔끔하게 유지) */
+.st-cb-study-fold {
+  margin-top: 0.42rem;
+  padding: 0.34rem 0.5rem;
   border-radius: 8px;
+  border-top: 0;
   background: rgba(29, 59, 44, 0.055);
   border: 1px solid rgba(29, 59, 44, 0.14);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
 }
-.st-cb-study-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 0.72rem;
+.st-cb-study-fold > summary {
+  width: 100%;
+  font-size: 0.74rem;
   font-weight: 700;
   color: var(--scout-green);
 }
-.st-cb-study-head small {
+.st-cb-study-fold > summary small {
   font-weight: 500;
   color: var(--ink-muted);
+}
+.st-cb-study-body {
+  margin-top: 0.4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.st-cb-study-foot {
+  display: flex;
+  justify-content: flex-end;
 }
 .st-cb-rederive-link {
   border: 1px solid rgba(194, 150, 66, 0.48);
   background: rgba(194, 150, 66, 0.14);
   color: #6f4c09;
   border-radius: 5px;
-  padding: 2px 6px;
-  font: 700 0.69rem/1.1 var(--font-ui);
+  padding: 2px 7px;
+  font: 700 0.7rem/1.1 var(--font-ui);
   cursor: pointer;
 }
 .st-cb-rederive-link:hover {
@@ -8732,6 +8744,13 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
     gap: 6px;
     padding: 6px;
   }
+  .st-wrap.st-layout-a .st-mobile-bar {
+    display: block !important;
+    flex: 0 0 auto;
+  }
+  .st-wrap.st-layout-a .st-cd-controls button[data-st="chat-expand"] {
+    display: none;
+  }
   .st-mp-tabs {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -8821,8 +8840,9 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-bar { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.22); }
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-head { color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.22); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold > summary { color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold > summary small { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip { background: #16211c; border-color: rgba(224, 186, 108, 0.3); color: #f3ead8; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip em { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-user-more > summary { color: rgba(248, 240, 220, 0.75); }

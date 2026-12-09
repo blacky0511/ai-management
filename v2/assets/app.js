@@ -1268,45 +1268,35 @@
   };
   const mobileMenuBtn = document.getElementById("mobileMenuBtn");
   if (mobileMenuBtn) {
-    const foldCoverMq = window.matchMedia ? window.matchMedia("(max-width: 600px)") : null;
-    const isFoldCover = () => Boolean(foldCoverMq && foldCoverMq.matches);
-    const syncMobileMenu = (collapsed, persist = true) => {
+    const mobileDrawerMq = window.matchMedia ? window.matchMedia("(max-width: 1080px)") : null;
+    const isMobileDrawer = () => Boolean(mobileDrawerMq && mobileDrawerMq.matches);
+    const syncMobileMenu = (collapsed) => {
       document.body.classList.toggle("mobile-nav-collapsed", collapsed);
       mobileMenuBtn.setAttribute("aria-expanded", String(!collapsed));
-      if (persist && !isFoldCover()) {
-        try {
-          localStorage.setItem("v2_mobile_nav_collapsed", collapsed ? "1" : "0");
-        } catch (_) {}
-      }
       requestAnimationFrame(syncMobileNavMetrics);
     };
-    let initCollapsed = isFoldCover();
-    if (!initCollapsed) {
-      try {
-        initCollapsed = localStorage.getItem("v2_mobile_nav_collapsed") === "1";
-      } catch (_) {}
-    }
-    syncMobileMenu(initCollapsed, false);
+    // 햄버거 메뉴가 보이는 화면(<=1080px, 폴드 펼침 포함)은 항상 닫힌 상태로 시작하고 햄버거를 누를 때만 연다.
+    syncMobileMenu(true);
     mobileMenuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       syncMobileMenu(!document.body.classList.contains("mobile-nav-collapsed"));
     });
-    // 폴드 접힘/좁은 화면(<=600px): 메뉴 항목을 고르거나 바깥을 누르면 서랍 자동 닫힘
+    // 메뉴 항목을 고르거나 바깥을 누르면 서랍 자동 닫힘
     els.tabs.forEach((tab) => {
       tab.addEventListener("click", () => {
-        if (isFoldCover()) syncMobileMenu(true, false);
+        if (isMobileDrawer()) syncMobileMenu(true);
       });
     });
     document.addEventListener("click", (e) => {
-      if (!isFoldCover() || document.body.classList.contains("mobile-nav-collapsed")) return;
+      if (!isMobileDrawer() || document.body.classList.contains("mobile-nav-collapsed")) return;
       const nav = document.querySelector(".nav-tabs");
       if (nav && !nav.contains(e.target) && !mobileMenuBtn.contains(e.target)) {
-        syncMobileMenu(true, false);
+        syncMobileMenu(true);
       }
     });
-    if (foldCoverMq && foldCoverMq.addEventListener) {
-      foldCoverMq.addEventListener("change", (ev) => {
-        if (ev.matches) syncMobileMenu(true, false);
+    if (mobileDrawerMq && mobileDrawerMq.addEventListener) {
+      mobileDrawerMq.addEventListener("change", (ev) => {
+        if (ev.matches) syncMobileMenu(true);
       });
     }
   }
@@ -5985,15 +5975,12 @@
       const projTxt = r.projectNames.length
         ? (r.projectNames.length > 2 ? `${r.projectNames[0]} 외 ${r.projectNames.length - 1}` : r.projectNames.join(" · "))
         : (r.latest.projectName || "총괄");
-      const statusMini =
+      const progressTag =
         r.bucket === "working"
-          ? `진행 중 ${Math.floor(r.latest.progress || 0)}%`
+          ? ` · 진행 중 ${Math.floor(r.latest.progress || 0)}%`
           : r.bucket === "given"
-            ? "접수·준비 중"
-            : r.bucket === "approval"
-              ? stStateText(r.latest)
-              : "완료";
-      const turnTag = r.turnCount > 1 ? ` · 대화 ${r.turnCount}` : "";
+            ? " · 준비 중"
+            : "";
       const age = stCompactAge(r.updatedAt);
       return `<li><button type="button" class="st-thread-nav-item${isSel ? " is-active" : ""} ${dotCls}" data-st="open-thread" data-thread="${esc(r.id)}" title="${esc(r.title)}">
         <span class="st-tn-top">
@@ -6001,7 +5988,7 @@
           <b class="st-tn-title">${esc(r.title)}</b>
           <time class="st-tn-age">${esc(age)}</time>
         </span>
-        <span class="st-tn-sub">${esc(projTxt)}${esc(turnTag)} · ${esc(statusMini)}</span>
+        <span class="st-tn-sub">${esc(projTxt)}${esc(progressTag)}</span>
       </button></li>`;
     };
 
@@ -6013,9 +6000,6 @@
     }[filter];
 
     const threadsBodyHtml = `
-      <div class="st-rail-actions">
-        <button type="button" class="st-new-thread-btn${st.chatNewMode ? " is-active" : ""}" data-st="new-thread">＋ 엘빈과 새 대화</button>
-      </div>
       <div class="st-th-filters" role="tablist" aria-label="작업 상태">
         ${filterBtn("given", "맡긴 일", cnt.given, false)}
         ${filterBtn("working", "진행 중", cnt.working, false)}
@@ -6486,10 +6470,12 @@
       );
     }
 
-    // 이번 세션에서 공부할 3가지 미리 제안 (클릭 시 빠른 모델로 즉시 1:1 답변!)
+    // 이번 세션에서 공부할 3가지 미리 제안 (접이식: 평소엔 1줄로 접혀 있어 대화창이 깔끔함)
     let studyStripHtml = "";
     if (!turn.demo && !turn.pending) {
       const topics = stExtractStudyTopics(turn, cachedRun, cachedMaster);
+      const studyFoldKey = `study:${turn.id}`;
+      const isStudyFoldOpen = Boolean(st.chatExpandedFolds && st.chatExpandedFolds.has(studyFoldKey));
       const topicBtns = topics
         .map(
           (tp, idx) =>
@@ -6497,13 +6483,15 @@
         )
         .join("");
       studyStripHtml = `
-        <div class="st-cb-study-bar">
-          <div class="st-cb-study-head">
-            <span>이번 작업 공부 포인트 3가지 <small>(클릭 시 고속 답변)</small></span>
-            <button type="button" class="st-cb-rederive-link" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련</button>
+        <details class="st-chat-fold st-cb-study-fold" data-fold-key="${esc(studyFoldKey)}"${isStudyFoldOpen ? " open" : ""}>
+          <summary><span>이번 작업 공부 포인트 3가지 <small>(클릭 시 고속 답변)</small></span></summary>
+          <div class="st-cb-study-body">
+            <div class="st-cb-topic-list">${topicBtns}</div>
+            <div class="st-cb-study-foot">
+              <button type="button" class="st-cb-rederive-link" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련 시작</button>
+            </div>
           </div>
-          <div class="st-cb-topic-list">${topicBtns}</div>
-        </div>`;
+        </details>`;
     }
 
     const senderProj =
@@ -11748,14 +11736,23 @@
       stRenderChatDock(true);
       stLayout();
     } else if (act === "chat-hide") {
-      st.chatHidden = true;
-      st.chatExpanded = false;
-      try {
-        localStorage.setItem("v2_chat_hidden", "1");
-        localStorage.setItem("v2_chat_expanded", "0");
-      } catch (_) {}
-      stRenderChatDock(true);
-      stLayout();
+      if (window.matchMedia && window.matchMedia("(max-width: 920px)").matches) {
+        st.mobilePane = "rail";
+        st.railTab = "threads";
+        stRenderHud();
+        stRenderPanel(true);
+        stRenderChatDock(true);
+        stLayout();
+      } else {
+        st.chatHidden = true;
+        st.chatExpanded = false;
+        try {
+          localStorage.setItem("v2_chat_hidden", "1");
+          localStorage.setItem("v2_chat_expanded", "0");
+        } catch (_) {}
+        stRenderChatDock(true);
+        stLayout();
+      }
     } else if (act === "chat-reopen") {
       st.chatHidden = false;
       try {
