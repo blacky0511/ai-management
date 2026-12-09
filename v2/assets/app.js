@@ -9356,17 +9356,41 @@
     const info = st.localExecState && st.localExecState.get(cmdKey);
     if (!info) return "";
     if (info.running) {
-      return `<div class="st-local-out-head is-running"><span>서버 PC에서 직접 실행 중입니다...</span></div>`;
+      const secs = ((Number(info.durationMs) || 0) / 1000).toFixed(0);
+      const liveLog = info.output
+        ? `<pre class="st-local-out-pre">${esc(info.output)}</pre>`
+        : "";
+      return (
+        `<div class="st-local-out-head is-running">` +
+          `<span>서버 PC에서 직접 실행 중... (${esc(secs)}초 경과)</span>` +
+          `<span class="st-local-out-acts">` +
+            (info.jobId
+              ? `<button type="button" class="btn btn-secondary btn-xs" data-st="kill-local-cmd" data-cmd-key="${esc(cmdKey)}">중지</button>`
+              : "") +
+          `</span>` +
+        `</div>` +
+        liveLog
+      );
     }
     if (info.error) {
-      return `<div class="st-local-out-head is-err"><span>실행 불가</span></div><pre class="st-local-out-pre is-err">${esc(info.error)}</pre>`;
+      return (
+        `<div class="st-local-out-head is-err">` +
+          `<span>실행 불가</span>` +
+          `<span class="st-local-out-acts">` +
+            `<button type="button" class="btn btn-brass btn-xs" data-st="send-local-out" data-cmd-key="${esc(cmdKey)}">오류 엘빈에게 보내기</button>` +
+          `</span>` +
+        `</div>` +
+        `<pre class="st-local-out-pre is-err">${esc(info.error)}</pre>`
+      );
     }
     const secs = ((Number(info.durationMs) || 0) / 1000).toFixed(1);
-    const statusText = info.timedOut
-      ? `시간 초과 (exit ${info.exitCode} · ${secs}초)`
-      : info.ok
-        ? `실행 완료 (exit 0 · ${secs}초)`
-        : `오류 종료 (exit ${info.exitCode} · ${secs}초)`;
+    const statusText = info.cancelled
+      ? `중지됨 (${secs}초)`
+      : info.timedOut
+        ? `시간 초과 (exit ${info.exitCode} · ${secs}초)`
+        : info.ok
+          ? `실행 완료 (exit 0 · ${secs}초)`
+          : `오류 종료 (exit ${info.exitCode} · ${secs}초)`;
     return (
       `<div class="st-local-out-head ${info.ok ? "is-ok" : "is-err"}">` +
         `<span>${esc(statusText)}</span>` +
@@ -9381,13 +9405,28 @@
 
   function stPatchLocalExecDom(cmdKey) {
     const outEl = document.getElementById(`stLocalExecOut-${cmdKey}`);
-    if (outEl) outEl.innerHTML = stRenderLocalExecOutputHtml(cmdKey);
+    if (outEl) {
+      outEl.innerHTML = stRenderLocalExecOutputHtml(cmdKey);
+      const pre = outEl.querySelector(".st-local-out-pre");
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    }
     const info = st.localExecState && st.localExecState.get(cmdKey);
     const isRunning = Boolean(info && info.running);
     document.querySelectorAll(`[data-st="run-local-cmd"][data-cmd-key="${cmdKey}"]`).forEach((btn) => {
       btn.disabled = isRunning;
       btn.textContent = isRunning ? "실행 중..." : "바로 실행";
     });
+  }
+
+  async function stKillLocalExecCmd(cmdKey) {
+    const info = st.localExecState && st.localExecState.get(cmdKey);
+    if (!info || !info.jobId) return;
+    try {
+      await api(`/api/v1/local/exec/kill?id=${encodeURIComponent(info.jobId)}`, { method: "POST" });
+      stToast("실행 중지 요청을 보냈습니다.", "ok");
+    } catch (err) {
+      stToast((err && err.message) || "중지 요청 실패", "err");
+    }
   }
 
   async function stRunLocalExecCmd(cmdKey) {
@@ -9398,27 +9437,79 @@
     if (prev && prev.running) return;
     const form = document.getElementById("stReorderForm");
     const projId = form && form.dataset.project && form.dataset.project !== "__auto__" ? form.dataset.project : "";
-    st.localExecState.set(cmdKey, { running: true });
+    st.localExecState.set(cmdKey, { running: true, jobId: "", durationMs: 0, output: "" });
     stPatchLocalExecDom(cmdKey);
     try {
-      const data = await api("/api/v1/local/exec", {
+      const startData = await api("/api/v1/local/exec", {
         method: "POST",
         body: JSON.stringify({
           command,
           project_id: projId || undefined,
-          timeout_sec: 120,
+          timeout_sec: 300,
+          async: true,
         }),
       });
-      st.localExecState.set(cmdKey, {
-        running: false,
-        ok: Boolean(data && data.ok),
-        exitCode: data && typeof data.exit_code === "number" ? data.exit_code : 1,
-        timedOut: Boolean(data && data.timed_out),
-        durationMs: Number((data && data.duration_ms) || 0),
-        output: String((data && data.output) || "(출력 없음)"),
-        error: "",
-      });
-      stToast(data && data.ok ? "명령 실행이 끝났습니다." : "명령이 오류로 종료되었습니다. 결과를 확인해 주세요.", data && data.ok ? "ok" : "err");
+      const jobId = startData && startData.job_id ? String(startData.job_id) : "";
+      if (!jobId) {
+        st.localExecState.set(cmdKey, {
+          running: false,
+          ok: Boolean(startData && startData.ok),
+          exitCode: startData && typeof startData.exit_code === "number" ? startData.exit_code : 1,
+          timedOut: Boolean(startData && startData.timed_out),
+          durationMs: Number((startData && startData.duration_ms) || 0),
+          output: String((startData && startData.output) || "(출력 없음)"),
+          error: "",
+        });
+        stPatchLocalExecDom(cmdKey);
+        return;
+      }
+      st.localExecState.set(cmdKey, { running: true, jobId, durationMs: 0, output: "" });
+      stPatchLocalExecDom(cmdKey);
+
+      // Cloudflare 100초 타임아웃에 절대 걸리지 않도록 1.2초 간격으로 짧은 상태 조회만 수행
+      let consecutiveErrs = 0;
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        try {
+          const poll = await api(`/api/v1/local/exec/status?id=${encodeURIComponent(jobId)}`);
+          consecutiveErrs = 0;
+          if (poll && poll.status === "running") {
+            st.localExecState.set(cmdKey, {
+              running: true,
+              jobId,
+              durationMs: Number(poll.duration_ms || 0),
+              output: String(poll.output || ""),
+            });
+            stPatchLocalExecDom(cmdKey);
+            continue;
+          }
+          st.localExecState.set(cmdKey, {
+            running: false,
+            jobId,
+            ok: Boolean(poll && poll.ok),
+            exitCode: poll && typeof poll.exit_code === "number" ? poll.exit_code : 1,
+            timedOut: Boolean(poll && poll.timed_out),
+            cancelled: Boolean(poll && poll.cancelled),
+            durationMs: Number((poll && poll.duration_ms) || 0),
+            output: String((poll && poll.output) || "(출력 없음)"),
+            error: "",
+          });
+          stToast(
+            poll && poll.cancelled
+              ? "실행을 중지했습니다."
+              : poll && poll.ok
+                ? "명령 실행이 끝났습니다."
+                : "명령이 오류로 종료되었습니다. 결과를 확인해 주세요.",
+            poll && poll.ok ? "ok" : "err"
+          );
+          break;
+        } catch (pollErr) {
+          consecutiveErrs += 1;
+          if (consecutiveErrs >= 5) {
+            throw pollErr;
+          }
+        }
+      }
     } catch (err) {
       const msg = (err && err.message) ? String(err.message) : "실행 요청 실패";
       st.localExecState.set(cmdKey, {
@@ -12573,6 +12664,9 @@
     } else if (act === "run-local-cmd") {
       const cmdKey = String(t.dataset.cmdKey || "");
       void stRunLocalExecCmd(cmdKey);
+    } else if (act === "kill-local-cmd") {
+      const cmdKey = String(t.dataset.cmdKey || "");
+      void stKillLocalExecCmd(cmdKey);
     } else if (act === "copy-local-out") {
       const cmdKey = String(t.dataset.cmdKey || "");
       const info = st.localExecState && st.localExecState.get(cmdKey);

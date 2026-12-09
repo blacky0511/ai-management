@@ -940,8 +940,8 @@ pub fn route_request_with_config(
         if path.starts_with("/api/v1/aside/") {
             return handle_aside_remote_route(req, path, query);
         }
-        if req.method == "POST" && path == "/api/v1/local/exec" {
-            return handle_local_exec_route(req, &config.db_path);
+        if path.starts_with("/api/v1/local/exec") {
+            return handle_local_exec_dispatch(req, path, query, &config.db_path);
         }
         return match dispatch_api(
             ledger,
@@ -3474,6 +3474,130 @@ struct LocalExecBody {
     project_id: Option<String>,
     #[serde(default)]
     timeout_sec: Option<u64>,
+    /// When true, starts asynchronously and returns `job_id` immediately so long builds/runs
+    /// never hit Cloudflare Tunnel's 100s HTTP timeout.
+    #[serde(default)]
+    r#async: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LocalExecJobState {
+    job_id: String,
+    cwd: String,
+    status: String, // "running" | "done"
+    ok: bool,
+    exit_code: i32,
+    timed_out: bool,
+    cancelled: bool,
+    started_at: std::time::Instant,
+    duration_ms: u64,
+    output: String,
+    pid: Option<u32>,
+}
+
+fn local_exec_jobs() -> &'static std::sync::Mutex<HashMap<String, LocalExecJobState>> {
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, LocalExecJobState>>> =
+        std::sync::OnceLock::new();
+    JOBS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn append_job_output(job_id: &str, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = local_exec_jobs().lock() {
+        if let Some(job) = map.get_mut(job_id) {
+            job.output.push_str(chunk);
+            if job.output.len() > LOCAL_EXEC_MAX_OUTPUT_CHARS * 2 {
+                let keep_from = job
+                    .output
+                    .char_indices()
+                    .rev()
+                    .nth(LOCAL_EXEC_MAX_OUTPUT_CHARS)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                job.output = format!("... [앞부분 생략]\n{}", &job.output[keep_from..]);
+            }
+        }
+    }
+}
+
+fn handle_local_exec_dispatch(
+    req: &HttpRequest,
+    path: &str,
+    query: &str,
+    db_path: &std::path::Path,
+) -> HttpResponse {
+    match (req.method.as_str(), path) {
+        ("POST", "/api/v1/local/exec") => handle_local_exec_route(req, db_path),
+        ("GET", "/api/v1/local/exec/status") => {
+            let job_id = query_param(query, "id").unwrap_or_default();
+            if job_id.is_empty() {
+                return HttpResponse::error(400, "missing id");
+            }
+            let Ok(map) = local_exec_jobs().lock() else {
+                return HttpResponse::error(500, "job table lock failed");
+            };
+            let Some(job) = map.get(&job_id) else {
+                return HttpResponse::error(404, "실행 작업을 찾을 수 없습니다.");
+            };
+            let duration_ms = if job.status == "running" {
+                job.started_at.elapsed().as_millis() as u64
+            } else {
+                job.duration_ms
+            };
+            let safe_out = clip_local_exec_text(&job.output, LOCAL_EXEC_MAX_OUTPUT_CHARS);
+            HttpResponse::json(
+                200,
+                &json!({
+                    "job_id": job.job_id,
+                    "status": job.status,
+                    "ok": job.ok,
+                    "exit_code": job.exit_code,
+                    "timed_out": job.timed_out,
+                    "cancelled": job.cancelled,
+                    "duration_ms": duration_ms,
+                    "cwd": job.cwd,
+                    "output": if safe_out.is_empty() && job.status != "running" { "(출력 없음)".to_string() } else { safe_out },
+                }),
+            )
+        }
+        ("POST", "/api/v1/local/exec/kill") => {
+            let job_id = query_param(query, "id").unwrap_or_default();
+            if job_id.is_empty() {
+                return HttpResponse::error(400, "missing id");
+            }
+            let pid_to_kill = {
+                let Ok(mut map) = local_exec_jobs().lock() else {
+                    return HttpResponse::error(500, "job table lock failed");
+                };
+                let Some(job) = map.get_mut(&job_id) else {
+                    return HttpResponse::error(404, "실행 작업을 찾을 수 없습니다.");
+                };
+                job.cancelled = true;
+                job.pid
+            };
+            if let Some(pid) = pid_to_kill {
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .status();
+                }
+            }
+            HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }))
+        }
+        _ => HttpResponse::error(404, format!("unknown local exec route: {path}")),
+    }
 }
 
 const LOCAL_EXEC_MAX_COMMAND_CHARS: usize = 32_000;
@@ -3530,14 +3654,14 @@ fn handle_local_exec_direct(
     db_path: &std::path::Path,
     authorized: bool,
 ) -> Option<HttpResponse> {
-    let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    if req.method != "POST" || path != "/api/v1/local/exec" {
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    if !path.starts_with("/api/v1/local/exec") {
         return None;
     }
     if !authorized {
         return Some(HttpResponse::error(401, "missing or invalid bearer token"));
     }
-    Some(handle_local_exec_route(req, db_path))
+    Some(handle_local_exec_dispatch(req, path, query, db_path))
 }
 
 fn resolve_local_exec_cwd(
@@ -3599,8 +3723,59 @@ fn handle_local_exec_route(req: &HttpRequest, db_path: &std::path::Path) -> Http
     }
 
     let cwd = resolve_local_exec_cwd(parsed.cwd.as_deref(), parsed.project_id.as_deref(), db_path);
-    let timeout_secs = parsed.timeout_sec.unwrap_or(90).clamp(5, 300);
+    let timeout_secs = parsed.timeout_sec.unwrap_or(300).clamp(5, 600);
     let started = std::time::Instant::now();
+
+    if parsed.r#async {
+        let job_id = format!("lexec_{}", uuid::Uuid::new_v4().simple());
+        let cwd_str = cwd.display().to_string();
+        let cmd_owned = command.to_string();
+        if let Ok(mut map) = local_exec_jobs().lock() {
+            // Keep memory bounded: prune completed jobs if over 40 entries
+            if map.len() > 40 {
+                let done_keys: Vec<String> = map
+                    .iter()
+                    .filter(|(_, v)| v.status != "running")
+                    .map(|(k, _)| k.clone())
+                    .take(20)
+                    .collect();
+                for k in done_keys {
+                    map.remove(&k);
+                }
+            }
+            map.insert(
+                job_id.clone(),
+                LocalExecJobState {
+                    job_id: job_id.clone(),
+                    cwd: cwd_str.clone(),
+                    status: "running".to_string(),
+                    ok: false,
+                    exit_code: -1,
+                    timed_out: false,
+                    cancelled: false,
+                    started_at: started,
+                    duration_ms: 0,
+                    output: String::new(),
+                    pid: None,
+                },
+            );
+        }
+        let job_id_bg = job_id.clone();
+        let cwd_bg = cwd.clone();
+        std::thread::spawn(move || {
+            run_local_exec_job_bg(&job_id_bg, &cmd_owned, &cwd_bg, timeout_secs);
+        });
+        return HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "async": true,
+                "job_id": job_id,
+                "status": "running",
+                "cwd": cwd_str,
+            }),
+        );
+    }
 
     let (mut child, _guard) = if cfg!(windows) {
         let tmp_path = std::env::temp_dir().join(format!(
@@ -3712,6 +3887,173 @@ fn handle_local_exec_route(req: &HttpRequest, db_path: &std::path::Path) -> Http
             "output": output,
         }),
     )
+}
+
+fn run_local_exec_job_bg(job_id: &str, command: &str, cwd: &std::path::Path, timeout_secs: u64) {
+    let started = std::time::Instant::now();
+    let finish = |ok: bool, exit_code: i32, timed_out: bool, err_note: Option<String>| {
+        if let Ok(mut map) = local_exec_jobs().lock() {
+            if let Some(job) = map.get_mut(job_id) {
+                if let Some(note) = err_note {
+                    if !job.output.is_empty() {
+                        job.output.push('\n');
+                    }
+                    job.output.push_str(&note);
+                }
+                job.status = "done".to_string();
+                job.ok = ok && !job.cancelled;
+                job.exit_code = exit_code;
+                job.timed_out = timed_out;
+                job.duration_ms = started.elapsed().as_millis() as u64;
+                job.pid = None;
+            }
+        }
+    };
+
+    let (mut child, _guard) = if cfg!(windows) {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "v2_local_exec_{}.ps1",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let script_text = format!(
+            "\u{FEFF}[Console]::InputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             $OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             $ErrorActionPreference = 'Continue'\r\n\
+             {}\r\n",
+            command
+        );
+        if let Err(err) = std::fs::write(&tmp_path, script_text.as_bytes()) {
+            finish(
+                false,
+                1,
+                false,
+                Some(format!("임시 스크립트 생성 실패: {err}")),
+            );
+            return;
+        }
+        let guard = TempScriptGuard(tmp_path.clone());
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&tmp_path)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(ch) => (ch, Some(guard)),
+            Err(err) => {
+                finish(
+                    false,
+                    1,
+                    false,
+                    Some(format!("PowerShell 실행 실패: {err}")),
+                );
+                return;
+            }
+        }
+    } else {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(ch) => (ch, None),
+            Err(err) => {
+                finish(false, 1, false, Some(format!("Shell 실행 실패: {err}")));
+                return;
+            }
+        }
+    };
+
+    let child_pid = child.id();
+    if let Ok(mut map) = local_exec_jobs().lock() {
+        if let Some(job) = map.get_mut(job_id) {
+            job.pid = Some(child_pid);
+        }
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let jid_out = job_id.to_string();
+    let stdout_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        if let Some(mut r) = stdout_pipe {
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]);
+                append_job_output(&jid_out, &text);
+            }
+        }
+    });
+    let jid_err = job_id.to_string();
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        if let Some(mut r) = stderr_pipe {
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]);
+                append_job_output(&jid_err, &text);
+            }
+        }
+    });
+
+    let deadline = started + std::time::Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/PID", &child_pid.to_string(), "/T", "/F"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(_) => break 1,
+        }
+    };
+
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    let timeout_note = if timed_out {
+        Some(format!(
+            "[시간 초과: {timeout_secs}초가 지나 작업을 안전하게 종료했습니다]"
+        ))
+    } else {
+        None
+    };
+    finish(
+        !timed_out && exit_code == 0,
+        exit_code,
+        timed_out,
+        timeout_note,
+    );
 }
 
 const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
@@ -8637,6 +8979,51 @@ mod tests {
                 .contains("로컬실행OK-123"),
             "unexpected output: {}",
             body["output"]
+        );
+
+        // 5. Async job mode returns job_id immediately (<1s, Cloudflare 100s timeout proof) and streams to done
+        let async_cmd = if cfg!(windows) {
+            r#"{"command":"Write-Output '비동기스트림OK-456'","async":true,"timeout_sec":15}"#
+        } else {
+            r#"{"command":"echo '비동기스트림OK-456'","async":true,"timeout_sec":15}"#
+        };
+        let async_req = make_req(
+            "POST",
+            "/api/v1/local/exec",
+            Some(token),
+            async_cmd.as_bytes(),
+        );
+        let async_resp = route_request(&mut ledger, &async_req, token);
+        assert_eq!(async_resp.status, 200);
+        let start_body: serde_json::Value = serde_json::from_slice(&async_resp.body).expect("json");
+        let job_id = start_body["job_id"].as_str().expect("job_id").to_string();
+        assert_eq!(start_body["status"], "running");
+
+        let mut final_body = serde_json::Value::Null;
+        for _ in 0..80 {
+            let poll_req = make_req(
+                "GET",
+                &format!("/api/v1/local/exec/status?id={job_id}"),
+                Some(token),
+                &[],
+            );
+            let poll_resp = route_request(&mut ledger, &poll_req, token);
+            assert_eq!(poll_resp.status, 200);
+            let pb: serde_json::Value = serde_json::from_slice(&poll_resp.body).expect("poll json");
+            if pb["status"] != "running" {
+                final_body = pb;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(final_body["status"], "done");
+        assert_eq!(final_body["ok"], true);
+        assert!(
+            final_body["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("비동기스트림OK-456"),
+            "unexpected async output: {final_body}"
         );
     }
 }
