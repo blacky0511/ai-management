@@ -8368,34 +8368,87 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   overflow-y: auto;
 }
 
-/* 이번 세션 공부 포인트 3가지 접이식 (평소 1줄로 접혀 깔끔하게 유지) */
-.st-cb-study-fold {
-  margin-top: 0.42rem;
-  padding: 0.34rem 0.5rem;
-  border-radius: 8px;
-  border-top: 0;
-  background: rgba(29, 59, 44, 0.055);
-  border: 1px solid rgba(29, 59, 44, 0.14);
+/* 상세 보고서 vs 공부 3가지 — 1줄 가로 2탭 명확 분리 (기본 닫힘) */
+.st-cb-panel-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 0.52rem;
+  padding-top: 0.48rem;
+  border-top: 1px solid rgba(90, 62, 40, 0.12);
 }
-.st-cb-study-fold > summary {
-  width: 100%;
-  font-size: 0.74rem;
-  font-weight: 700;
+.st-cb-ptab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0.38rem 0.5rem;
+  border-radius: 7px;
+  border: 1px solid rgba(90, 62, 40, 0.2);
+  background: #f8f3e7;
+  color: var(--ink-muted);
+  font: 700 0.75rem/1.1 var(--font-ui);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.st-cb-ptab i {
+  font-style: normal;
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+.st-cb-ptab.is-detail:hover {
+  background: #efe6d1;
+  color: var(--ink);
+}
+.st-cb-ptab.is-detail.is-on {
+  background: #ece1c7;
+  border-color: var(--leather);
+  color: var(--ink);
+}
+.st-cb-ptab.is-study {
+  border-color: rgba(29, 59, 44, 0.28);
+  background: rgba(29, 59, 44, 0.06);
   color: var(--scout-green);
 }
-.st-cb-study-fold > summary small {
-  font-weight: 500;
-  color: var(--ink-muted);
+.st-cb-ptab.is-study:hover {
+  background: rgba(29, 59, 44, 0.12);
 }
-.st-cb-study-body {
-  margin-top: 0.4rem;
+.st-cb-ptab.is-study.is-on {
+  background: var(--scout-green);
+  border-color: var(--scout-green);
+  color: var(--parchment);
+}
+.st-cb-panel-body {
+  margin-top: 0.45rem;
+  padding: 0.55rem 0.6rem;
+  border-radius: 8px;
+  font-size: 0.82rem;
+}
+.st-cb-panel-body.is-detail {
+  background: #fbf8f0;
+  border: 1px solid rgba(90, 62, 40, 0.18);
+}
+.st-cb-panel-body.is-study {
+  background: rgba(29, 59, 44, 0.055);
+  border: 1px solid rgba(29, 59, 44, 0.22);
+}
+.st-cb-study-panel {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.st-cb-study-foot {
+.st-cb-study-head {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: var(--scout-green);
+}
+.st-cb-study-head small {
+  font-weight: 500;
+  color: var(--ink-muted);
 }
 .st-cb-rederive-link {
   border: 1px solid rgba(194, 150, 66, 0.48);
@@ -8840,9 +8893,14 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.22); }
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold > summary { color: #e6c67d; }
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-fold > summary small { color: #a9b6ae; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-ptab.is-detail { background: #18231e; border-color: rgba(194, 150, 66, 0.26); color: #c7d1ca; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-ptab.is-detail.is-on { background: #26352e; border-color: var(--brass); color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-ptab.is-study { background: rgba(224, 186, 108, 0.1); border-color: rgba(224, 186, 108, 0.35); color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-ptab.is-study.is-on { background: var(--brass); border-color: var(--brass); color: #17201c; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-panel-body.is-detail { background: #151f1a; border-color: rgba(194, 150, 66, 0.22); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-panel-body.is-study { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.26); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-head { color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-head small { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip { background: #16211c; border-color: rgba(224, 186, 108, 0.3); color: #f3ead8; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip em { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-user-more > summary { color: rgba(248, 240, 220, 0.75); }

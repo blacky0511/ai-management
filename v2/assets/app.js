@@ -2798,6 +2798,7 @@
     chatExpanded: localStorage.getItem("v2_chat_expanded") === "1",
     chatHidden: localStorage.getItem("v2_chat_hidden") === "1",
     chatExpandedFolds: new Set(),
+    chatPanelByTurn: new Map(),
     chatSig: "",
     mobilePane: "chat",
     openJobId: "",
@@ -6470,29 +6471,52 @@
       );
     }
 
-    // 이번 세션에서 공부할 3가지 미리 제안 (접이식: 평소엔 1줄로 접혀 있어 대화창이 깔끔함)
-    let studyStripHtml = "";
-    if (!turn.demo && !turn.pending) {
+    // 상세 보고서 vs 공부 3가지 — 세로로 겹치지 않고 1줄 가로 2탭으로 명확히 구분 (기본 닫힘)
+    const activePanel = (st.chatPanelByTurn && st.chatPanelByTurn.get(turn.id)) || "";
+    const detailTabLabel = turn.isMaster
+      ? `상세 보고서 (${Number((cachedMaster && cachedMaster.total_count) ?? (turn.childJobs && turn.childJobs.length) ?? 0)}건)`
+      : turn.consultCompleted && !turn.runId
+        ? "전체 보고서"
+        : "상세 · 바뀐 파일";
+    const showStudyTab = !turn.demo && !turn.pending;
+    let studyPanelBodyHtml = "";
+    if (showStudyTab && activePanel === "study") {
       const topics = stExtractStudyTopics(turn, cachedRun, cachedMaster);
-      const studyFoldKey = `study:${turn.id}`;
-      const isStudyFoldOpen = Boolean(st.chatExpandedFolds && st.chatExpandedFolds.has(studyFoldKey));
       const topicBtns = topics
         .map(
           (tp, idx) =>
             `<button type="button" class="st-cb-topic-chip" data-st="study-topic" data-job="${esc(turn.id)}" data-topic="${esc(tp.label)}" data-hint="${esc(tp.hint)}" title="클릭하면 빠른 AI가 30초 만에 설명해 줍니다"><b>${idx + 1}</b><span>${esc(tp.label)}</span>${tp.hint ? `<em>${esc(tp.hint)}</em>` : ""}</button>`
         )
         .join("");
-      studyStripHtml = `
-        <details class="st-chat-fold st-cb-study-fold" data-fold-key="${esc(studyFoldKey)}"${isStudyFoldOpen ? " open" : ""}>
-          <summary><span>이번 작업 공부 포인트 3가지 <small>(클릭 시 고속 답변)</small></span></summary>
-          <div class="st-cb-study-body">
-            <div class="st-cb-topic-list">${topicBtns}</div>
-            <div class="st-cb-study-foot">
-              <button type="button" class="st-cb-rederive-link" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련 시작</button>
-            </div>
+      studyPanelBodyHtml = `
+        <div class="st-cb-study-panel">
+          <div class="st-cb-study-head">
+            <span>이번 작업 공부 포인트 3가지 <small>(클릭 시 고속 답변)</small></span>
+            <button type="button" class="st-cb-rederive-link" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련</button>
           </div>
-        </details>`;
+          <div class="st-cb-topic-list">${topicBtns}</div>
+        </div>`;
     }
+
+    const panelTabsHtml = `
+      <div class="st-cb-panel-tabs" role="tablist" aria-label="보고서 및 공부 전환">
+        <button type="button" role="tab" class="st-cb-ptab is-detail${activePanel === "detail" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="detail" aria-selected="${activePanel === "detail"}">${esc(detailTabLabel)} <i>${activePanel === "detail" ? "▴" : "▾"}</i></button>
+        ${
+          showStudyTab
+            ? `<button type="button" role="tab" class="st-cb-ptab is-study${activePanel === "study" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="study" aria-selected="${activePanel === "study"}">공부 3가지 <i>${activePanel === "study" ? "▴" : "▾"}</i></button>`
+            : ""
+        }
+      </div>
+      ${
+        activePanel === "detail"
+          ? `<div class="st-cb-panel-body is-detail" id="stChatFoldBody-${esc(turn.id)}">${detailBodyHtml}</div>`
+          : ""
+      }
+      ${
+        activePanel === "study"
+          ? `<div class="st-cb-panel-body is-study">${studyPanelBodyHtml}</div>`
+          : ""
+      }`;
 
     const senderProj =
       !turn.isMaster && turn.projectName && turn.projectName !== "엘빈 자동 분류"
@@ -6514,11 +6538,7 @@
             ${statusChip}
           </div>
           <div class="st-cb-body">${summaryHtml}</div>
-          <details class="st-chat-fold" data-fold-key="${esc(foldKey)}" data-fold-job="${esc(turn.id)}"${isFoldOpen ? " open" : ""}>
-            <summary>${esc(detailLabel)}</summary>
-            <div class="st-chat-fold-body" id="stChatFoldBody-${esc(turn.id)}">${detailBodyHtml}</div>
-          </details>
-          ${studyStripHtml}
+          ${panelTabsHtml}
           ${actBtns.length ? `<div class="st-cb-acts">${actBtns.join("")}</div>` : ""}
           <div id="stStudyDrawer-${esc(turn.id)}" class="st-study-drawer" hidden></div>
         </div>
@@ -6608,6 +6628,7 @@
         ];
       }) : [],
       st.chatExpandedFolds ? Array.from(st.chatExpandedFolds) : [],
+      st.chatPanelByTurn ? Array.from(st.chatPanelByTurn.entries()) : [],
     ]);
 
     const needScaffold = !dock.querySelector("#stChatMessages");
@@ -11846,6 +11867,31 @@
         } else {
           stToggleInlineStudy(studyJobId);
         }
+      }
+    } else if (act === "chat-turn-panel") {
+      const jid = t.dataset.job || "";
+      const panel = t.dataset.panel || "";
+      if (jid && (panel === "detail" || panel === "study")) {
+        if (!st.chatPanelByTurn) st.chatPanelByTurn = new Map();
+        const cur = st.chatPanelByTurn.get(jid) || "";
+        const next = cur === panel ? "" : panel;
+        if (next) st.chatPanelByTurn.set(jid, next);
+        else st.chatPanelByTurn.delete(jid);
+        if (next === "detail") {
+          const job = st.jobs.find((x) => x.id === jid);
+          if (job && job.isMaster && (!st.masterViewCache || !st.masterViewCache.has(job.id))) {
+            void stLoadMasterModal(job);
+          } else if (job && job.runId && (!st.threadRunCache || !st.threadRunCache.has(job.runId))) {
+            void api(`/api/v1/runs/${stEnc(job.runId)}`).then((d) => {
+              if (d) {
+                if (!st.threadRunCache) st.threadRunCache = new Map();
+                st.threadRunCache.set(job.runId, d);
+                stRenderChatDock(true);
+              }
+            }).catch(() => {});
+          }
+        }
+        stRenderChatDock(true);
       }
     } else if (act === "study-topic") {
       const studyJobId = t.dataset.job || st.openJobId;
