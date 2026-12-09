@@ -7739,32 +7739,82 @@ dialog.st-modal {
 
 /* ============================================================================
    A안 3단 지휘소 레이아웃: 왼쪽 [대화방 | 자동화] · 가운데 병단 마을 · 오른쪽 엘빈 1:1 채팅창
+   (기존 body.stage-mode 전체 화면 규칙보다 높은 명시도로 3단 분할을 강제 적용)
    ============================================================================ */
+body.stage-mode .st-wrap.st-layout-a,
 .st-wrap.st-layout-a {
+  position: fixed;
+  inset: var(--topbar-h, 60px) 0 0 0;
+  z-index: 1;
   display: grid;
-  grid-template-columns: 276px minmax(0, 1fr) 432px;
-  gap: 0.65rem;
+  grid-template-columns: 288px minmax(0, 1fr) 440px;
+  gap: 10px;
+  padding: 10px;
   align-items: stretch;
-  height: calc(100vh - var(--topbar-h, 60px) - 24px);
-  min-height: 560px;
+  background: #101915;
+  height: auto;
+  min-height: 0;
 }
 
-.st-wrap.st-layout-a .st-stage {
-  aspect-ratio: auto;
+body.stage-mode .st-wrap.st-layout-a .st-panel.st-left-rail,
+.st-wrap.st-layout-a .st-panel.st-left-rail {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
   height: 100%;
-  min-height: 460px;
+  z-index: 10;
+  filter: none;
+  display: block;
 }
 
-.st-wrap.st-layout-a.is-chat-expanded {
-  grid-template-columns: 276px minmax(0, 1fr);
+body.stage-mode .st-wrap.st-layout-a .st-stage,
+.st-wrap.st-layout-a .st-stage {
+  position: relative;
+  inset: auto;
+  aspect-ratio: auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 2px solid var(--brass);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
 }
+
+body.stage-mode .st-wrap.st-layout-a .st-chat-dock,
+.st-wrap.st-layout-a .st-chat-dock {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  z-index: 10;
+}
+
+body.stage-mode .st-wrap.st-layout-a.is-chat-expanded,
+.st-wrap.st-layout-a.is-chat-expanded {
+  grid-template-columns: 288px minmax(0, 1fr);
+}
+body.stage-mode .st-wrap.st-layout-a.is-chat-expanded .st-stage,
 .st-wrap.st-layout-a.is-chat-expanded .st-stage {
   display: none;
 }
 
+body.stage-mode .st-wrap.st-layout-a.is-chat-hidden,
 .st-wrap.st-layout-a.is-chat-hidden {
-  grid-template-columns: 276px minmax(0, 1fr);
+  grid-template-columns: 288px minmax(0, 1fr);
 }
+body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock {
   display: none;
 }
@@ -7795,6 +7845,8 @@ dialog.st-modal {
   height: 100%;
 }
 .st-left-rail .st-rail-in {
+  position: relative;
+  inset: auto;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -7881,25 +7933,37 @@ dialog.st-modal {
 }
 
 .st-th-filters {
-  display: flex;
-  gap: 4px;
-  padding: 0.25rem 0.6rem 0.45rem;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 0.25rem 0.45rem 0.45rem;
   border-bottom: 1px solid rgba(90, 62, 40, 0.14);
 }
 .st-th-filter {
-  flex: 1 1 0;
-  padding: 0.32rem 0.25rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0.34rem 0.15rem;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-muted);
-  font: 600 0.74rem/1 var(--font-ui);
+  font: 600 0.71rem/1.1 var(--font-ui);
   cursor: pointer;
   white-space: nowrap;
 }
 .st-th-filter b {
+  font-size: 0.72rem;
   font-weight: 700;
-  color: var(--crimson);
+  color: var(--ink);
+}
+.st-th-filter b.is-hot {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--crimson);
+  color: #fff;
 }
 .st-th-filter.is-on {
   background: rgba(194, 150, 66, 0.22);
@@ -8528,13 +8592,16 @@ dialog.st-modal {
 }
 
 /* ---------- 반응형 (노트북 / 태블릿 / 모바일) ---------- */
-@media (max-width: 1180px) {
+@media (max-width: 1220px) {
+  body.stage-mode .st-wrap.st-layout-a,
   .st-wrap.st-layout-a {
-    grid-template-columns: 240px minmax(0, 1fr) 365px;
+    grid-template-columns: 248px minmax(0, 1fr) 375px;
   }
+  body.stage-mode .st-wrap.st-layout-a.is-chat-expanded,
+  body.stage-mode .st-wrap.st-layout-a.is-chat-hidden,
   .st-wrap.st-layout-a.is-chat-expanded,
   .st-wrap.st-layout-a.is-chat-hidden {
-    grid-template-columns: 240px minmax(0, 1fr);
+    grid-template-columns: 248px minmax(0, 1fr);
   }
 }
 
@@ -8543,12 +8610,16 @@ dialog.st-modal {
 }
 
 @media (max-width: 920px) {
+  body.stage-mode .st-wrap.st-layout-a,
   .st-wrap.st-layout-a {
+    position: fixed;
+    inset: var(--topbar-h, 60px) 0 0 0;
     display: flex;
     flex-direction: column;
-    height: calc(100dvh - var(--topbar-h, 60px) - 10px);
+    height: auto;
     min-height: 0;
-    gap: 0.4rem;
+    gap: 6px;
+    padding: 6px;
   }
   .st-mp-tabs {
     display: grid;
@@ -8576,6 +8647,9 @@ dialog.st-modal {
     margin-left: 3px;
     color: var(--crimson);
   }
+  body.stage-mode .st-wrap.st-layout-a .st-panel.st-left-rail,
+  body.stage-mode .st-wrap.st-layout-a .st-stage,
+  body.stage-mode .st-wrap.st-layout-a .st-chat-dock,
   .st-wrap.st-layout-a .st-left-rail,
   .st-wrap.st-layout-a .st-stage,
   .st-wrap.st-layout-a .st-chat-dock {
@@ -8584,13 +8658,16 @@ dialog.st-modal {
     min-height: 0;
     height: auto;
   }
+  body.stage-mode .st-wrap.st-layout-a[data-mobile-pane="rail"] .st-panel.st-left-rail,
   .st-wrap.st-layout-a[data-mobile-pane="rail"] .st-left-rail {
     display: block;
   }
+  body.stage-mode .st-wrap.st-layout-a[data-mobile-pane="stage"] .st-stage,
   .st-wrap.st-layout-a[data-mobile-pane="stage"] .st-stage {
     display: block;
     min-height: 360px;
   }
+  body.stage-mode .st-wrap.st-layout-a[data-mobile-pane="chat"] .st-chat-dock,
   .st-wrap.st-layout-a[data-mobile-pane="chat"] .st-chat-dock {
     display: flex;
   }

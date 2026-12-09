@@ -3706,9 +3706,7 @@
 
   function stSyncBellBadge() {
     if (!els.bellCount) return;
-    const approvalCount = st.mounted
-      ? stCounts().approval
-      : (st.realJobs || []).filter((j) => !stIsChildJob(j) && stBucket(j) === "approval").length;
+    const approvalCount = stCounts().approval;
     const autoAlertCount = stAutomationAlertItems().length;
     const totalCount = approvalCount + autoAlertCount;
     els.bellCount.textContent = totalCount > 99 ? "99+" : String(totalCount);
@@ -5437,14 +5435,16 @@
 
   function stCounts() {
     const c = { waiting: 0, working: 0, done: 0, given: 0, approval: 0, active: 0, closed: 0 };
+    const rooms = stBuildThreads();
+    rooms.forEach((r) => {
+      if (r.bucket === "approval") c.approval += 1;
+      else if (r.bucket === "working") c.active += 1;
+      else if (r.bucket === "given") c.given += 1;
+      else c.closed += 1;
+    });
     st.jobs.forEach((j) => {
       if (stIsChildJob(j)) return;
       c[j.status] += 1;
-      const b = stBucket(j);
-      if (b === "approval") c.approval += 1;
-      else if (b === "working") c.active += 1;
-      else if (b === "given") c.given += 1;
-      else c.closed += 1;
     });
     c.out = new Set(st.jobs.filter((j) => stIsBattleJob(j) && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
     return c;
@@ -5912,28 +5912,28 @@
     const autoDone = autoBoard ? Number(autoBoard.done_count || 0) : 0;
     const autoTotal = autoBoard ? Number(autoBoard.total || 0) : 0;
 
-    // 초기 진입 시 열린 방이 없고 새 대화 모드가 아니면 가장 시급한 방 1개를 자동 선택
-    if (!st.chatNewMode) {
-      const stillExists = st.activeThreadId && rooms.some((r) => r.id === st.activeThreadId);
-      if (!stillExists && rooms.length) {
-        st.activeThreadId = rooms[0].id;
-      }
-    }
-
     const cnt = {
-      all: rooms.length,
+      given: rooms.filter((r) => r.bucket === "given").length,
+      working: rooms.filter((r) => r.bucket === "working").length,
       approval: rooms.filter((r) => r.bucket === "approval").length,
-      working: rooms.filter((r) => r.bucket === "working" || r.bucket === "given").length,
       done: rooms.filter((r) => r.bucket === "done").length,
     };
-    const filter = ["all", "approval", "working", "done"].includes(st.threadFilter) ? st.threadFilter : "all";
-    const filtered = rooms.filter((r) => {
-      if (filter === "approval") return r.bucket === "approval";
-      if (filter === "working") return r.bucket === "working" || r.bucket === "given";
-      if (filter === "done") return r.bucket === "done";
-      return true;
-    });
+    if (!st.tabTouched) {
+      st.threadFilter = cnt.approval ? "approval" : cnt.working ? "working" : cnt.given ? "given" : "done";
+      st.tab = st.threadFilter;
+    }
+    const filter = ["given", "working", "approval", "done"].includes(st.threadFilter) ? st.threadFilter : "approval";
+    const filtered = rooms.filter((r) => r.bucket === filter);
     const visibleRooms = filter === "done" ? filtered.slice(0, ST_DONE_LIMIT) : filtered.slice(0, 60);
+
+    // 초기 진입 시 열린 방이 없고 새 대화 모드가 아니면 현재 탭의 첫 방(없으면 전체 첫 방) 자동 선택
+    if (!st.chatNewMode) {
+      const stillExists = st.activeThreadId && rooms.some((r) => r.id === st.activeThreadId);
+      if (!stillExists) {
+        const pick = visibleRooms[0] || rooms[0] || null;
+        if (pick) st.activeThreadId = pick.id;
+      }
+    }
 
     const sig = JSON.stringify([
       st.railTab,
@@ -5956,8 +5956,8 @@
     const railTabBtn = (id, label, badgeHtml) =>
       `<button type="button" class="st-rail-tab" role="tab" data-st="rail-tab" data-rtab="${id}" aria-selected="${st.railTab === id}"><span>${label}</span>${badgeHtml}</button>`;
 
-    const filterBtn = (id, label, n) =>
-      `<button type="button" class="st-th-filter${filter === id ? " is-on" : ""}" data-st="thread-filter" data-tf="${id}">${label}${n ? ` <b>${n}</b>` : ""}</button>`;
+    const filterBtn = (id, label, n, hot) =>
+      `<button type="button" class="st-th-filter${filter === id ? " is-on" : ""}" data-st="thread-filter" data-tf="${id}"><span>${label}</span><b class="${hot && n ? "is-hot" : ""}">${n}</b></button>`;
 
     const threadRowHtml = (r) => {
       const isSel = !st.chatNewMode && st.activeThreadId === r.id;
@@ -5990,15 +5990,22 @@
       </button></li>`;
     };
 
+    const emptyMsg = {
+      given: "맡겨 두고 아직 시작하지 않은 대화가 없습니다.",
+      working: "지금 진행 중인 대화가 없습니다.",
+      approval: "지금 확인할 대화가 없습니다.",
+      done: "확인을 끝낸 대화가 아직 없습니다.",
+    }[filter];
+
     const threadsBodyHtml = `
       <div class="st-rail-actions">
         <button type="button" class="st-new-thread-btn${st.chatNewMode ? " is-active" : ""}" data-st="new-thread">＋ 엘빈과 새 대화</button>
       </div>
-      <div class="st-th-filters" role="tablist" aria-label="대화방 분류">
-        ${filterBtn("all", "전체", 0)}
-        ${filterBtn("approval", "확인", cnt.approval)}
-        ${filterBtn("working", "진행", cnt.working)}
-        ${filterBtn("done", "완료", 0)}
+      <div class="st-th-filters" role="tablist" aria-label="작업 상태">
+        ${filterBtn("given", "맡긴 일", cnt.given, false)}
+        ${filterBtn("working", "진행 중", cnt.working, false)}
+        ${filterBtn("approval", "확인 대기", cnt.approval, true)}
+        ${filterBtn("done", "완료", cnt.done, false)}
       </div>
       ${
         autoAlerts.length && filter !== "done"
@@ -6009,7 +6016,7 @@
         ${
           visibleRooms.length
             ? visibleRooms.map(threadRowHtml).join("")
-            : `<li class="st-empty-row">${filter === "approval" ? "지금 확인할 대화가 없습니다." : filter === "working" ? "진행 중인 대화가 없습니다." : "아직 대화가 없습니다. 위 버튼으로 엘빈에게 일을 시켜 보세요."}</li>`
+            : `<li class="st-empty-row">${emptyMsg}</li>`
         }
       </ul>`;
 
@@ -10956,10 +10963,11 @@
     const vw = st.dom.stage.clientWidth;
     const vh = st.dom.stage.clientHeight;
     const full = !!(ST_FULL_MQ && ST_FULL_MQ.matches);
-    st.root.classList.toggle("panel-hidden", full && st.panelHidden);
-    st.dom.panelTab.hidden = !(full && st.panelHidden);
-    const open = full && !st.panelHidden;
-    const pw = open ? st.dom.panel.offsetWidth + 24 : 0; // 상태창 폭 + 양쪽 여백
+    const isLayoutA = Boolean(st.root && st.root.classList.contains("st-layout-a"));
+    st.root.classList.toggle("panel-hidden", !isLayoutA && full && st.panelHidden);
+    st.dom.panelTab.hidden = isLayoutA || !(full && st.panelHidden);
+    const open = !isLayoutA && full && !st.panelHidden;
+    const pw = open ? st.dom.panel.offsetWidth + 24 : 0; // A안에서는 패널이 별도 그리드 칸이므로 0
     let ww = vw;
     let wh = (vw * 9) / 16;
     let left = 0;
@@ -11494,7 +11502,7 @@
       st.tab = dt;
       st.tabTouched = true;
       st.railTab = "threads";
-      st.threadFilter = dt === "approval" ? "approval" : (dt === "working" || dt === "given") ? "working" : dt === "done" ? "done" : "all";
+      st.threadFilter = ["given", "working", "approval", "done"].includes(dt) ? dt : "approval";
       st.mobilePane = "rail";
       stRenderHud();
       stRenderPanel(true);
@@ -11585,8 +11593,10 @@
       } catch (_) {}
       stRenderPanel(true);
     } else if (act === "thread-filter") {
-      const tf = t.dataset.tf || "all";
-      st.threadFilter = ["all", "approval", "working", "done"].includes(tf) ? tf : "all";
+      const tf = t.dataset.tf || "approval";
+      st.threadFilter = ["given", "working", "approval", "done"].includes(tf) ? tf : "approval";
+      st.tab = st.threadFilter;
+      st.tabTouched = true;
       stRenderPanel(true);
     } else if (act === "open-thread") {
       if (t.dataset.thread) stOpenThread(t.dataset.thread);
