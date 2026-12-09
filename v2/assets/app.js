@@ -9335,6 +9335,126 @@
   }
 
   // 채팅 본문에서 파일 줄번호·코드 기호 괄호 뭉치를 문장 밖 접이식 근거함으로 분리해,
+  // ──────────────────────────────────────────────────────────────
+  // 1-Click Local Command Runner (V2 Server Execution Plane)
+  // ──────────────────────────────────────────────────────────────
+  function stRegisterLocalExecCmd(rawCmd) {
+    if (!st.localExecCmds) st.localExecCmds = new Map();
+    if (!st.localExecState) st.localExecState = new Map();
+    const s = String(rawCmd || "");
+    let h = 2166136261;
+    for (let idx = 0; idx < s.length; idx += 1) {
+      h ^= s.charCodeAt(idx);
+      h = Math.imul(h, 16777619);
+    }
+    const key = "cmd_" + (h >>> 0).toString(36) + "_" + s.length;
+    st.localExecCmds.set(key, s);
+    return key;
+  }
+
+  function stRenderLocalExecOutputHtml(cmdKey) {
+    const info = st.localExecState && st.localExecState.get(cmdKey);
+    if (!info) return "";
+    if (info.running) {
+      return `<div class="st-local-out-head is-running"><span>서버 PC에서 직접 실행 중입니다...</span></div>`;
+    }
+    if (info.error) {
+      return `<div class="st-local-out-head is-err"><span>실행 불가</span></div><pre class="st-local-out-pre is-err">${esc(info.error)}</pre>`;
+    }
+    const secs = ((Number(info.durationMs) || 0) / 1000).toFixed(1);
+    const statusText = info.timedOut
+      ? `시간 초과 (exit ${info.exitCode} · ${secs}초)`
+      : info.ok
+        ? `실행 완료 (exit 0 · ${secs}초)`
+        : `오류 종료 (exit ${info.exitCode} · ${secs}초)`;
+    return (
+      `<div class="st-local-out-head ${info.ok ? "is-ok" : "is-err"}">` +
+        `<span>${esc(statusText)}</span>` +
+        `<span class="st-local-out-acts">` +
+          `<button type="button" class="btn btn-secondary btn-xs" data-st="copy-local-out" data-cmd-key="${esc(cmdKey)}">결과 복사</button>` +
+          `<button type="button" class="btn btn-brass btn-xs" data-st="send-local-out" data-cmd-key="${esc(cmdKey)}">결과 엘빈에게 보내기</button>` +
+        `</span>` +
+      `</div>` +
+      `<pre class="st-local-out-pre">${esc(info.output || "(출력 없음)")}</pre>`
+    );
+  }
+
+  function stPatchLocalExecDom(cmdKey) {
+    const outEl = document.getElementById(`stLocalExecOut-${cmdKey}`);
+    if (outEl) outEl.innerHTML = stRenderLocalExecOutputHtml(cmdKey);
+    const info = st.localExecState && st.localExecState.get(cmdKey);
+    const isRunning = Boolean(info && info.running);
+    document.querySelectorAll(`[data-st="run-local-cmd"][data-cmd-key="${cmdKey}"]`).forEach((btn) => {
+      btn.disabled = isRunning;
+      btn.textContent = isRunning ? "실행 중..." : "바로 실행";
+    });
+  }
+
+  async function stRunLocalExecCmd(cmdKey) {
+    const command = st.localExecCmds && st.localExecCmds.get(cmdKey);
+    if (!command) return;
+    if (!st.localExecState) st.localExecState = new Map();
+    const prev = st.localExecState.get(cmdKey);
+    if (prev && prev.running) return;
+    const form = document.getElementById("stReorderForm");
+    const projId = form && form.dataset.project && form.dataset.project !== "__auto__" ? form.dataset.project : "";
+    st.localExecState.set(cmdKey, { running: true });
+    stPatchLocalExecDom(cmdKey);
+    try {
+      const data = await api("/api/v1/local/exec", {
+        method: "POST",
+        body: JSON.stringify({
+          command,
+          project_id: projId || undefined,
+          timeout_sec: 120,
+        }),
+      });
+      st.localExecState.set(cmdKey, {
+        running: false,
+        ok: Boolean(data && data.ok),
+        exitCode: data && typeof data.exit_code === "number" ? data.exit_code : 1,
+        timedOut: Boolean(data && data.timed_out),
+        durationMs: Number((data && data.duration_ms) || 0),
+        output: String((data && data.output) || "(출력 없음)"),
+        error: "",
+      });
+      stToast(data && data.ok ? "명령 실행이 끝났습니다." : "명령이 오류로 종료되었습니다. 결과를 확인해 주세요.", data && data.ok ? "ok" : "err");
+    } catch (err) {
+      const msg = (err && err.message) ? String(err.message) : "실행 요청 실패";
+      st.localExecState.set(cmdKey, {
+        running: false,
+        ok: false,
+        exitCode: 1,
+        output: "",
+        error: msg,
+      });
+      stToast(msg, "err");
+    }
+    stPatchLocalExecDom(cmdKey);
+  }
+
+  function stSendLocalExecOutputToElvin(cmdKey) {
+    const info = st.localExecState && st.localExecState.get(cmdKey);
+    if (!info || info.running) return;
+    const box = document.getElementById("stReorderText");
+    const form = document.getElementById("stReorderForm");
+    if (!box || !form) {
+      stToast("채팅 입력창을 찾지 못했습니다.", "err");
+      return;
+    }
+    const rawOut = String(info.output || info.error || "(출력 없음)").trim();
+    const clipped = rawOut.length > 3200 ? `${rawOut.slice(0, 3200)}\n... (생략)` : rawOut;
+    const statusLabel = info.ok ? `성공 (exit 0)` : `종료 (exit ${info.exitCode})`;
+    box.value = `방금 지휘소 1클릭 로컬 실행 결과입니다 (${statusLabel}). 이 결과를 바탕으로 바로 분석·다음 조치 알려 줘.\n\n\`\`\`text\n${clipped}\n\`\`\``;
+    box.focus();
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+    } else {
+      form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+    stToast("실행 결과를 엘빈에게 보냈습니다.", "ok");
+  }
+
   // 비개발자 대표님이 기존 대화도 쉬운 한국어 문장 흐름 그대로 읽을 수 있게 정리한다.
   function stRenderPlainChatBodyHtml(rawMd) {
     const src = String(rawMd || "");
@@ -9462,6 +9582,7 @@
       }
       // 1) Fenced code block ```
       if (trim.startsWith("```")) {
+        const fenceLang = trim.slice(3).trim().split(/\s+/)[0].toLowerCase();
         const codeLines = [];
         i += 1;
         while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -9469,7 +9590,41 @@
           i += 1;
         }
         if (i < lines.length) i += 1;
-        out.push(`<pre class="st-md-code"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        const codeText = codeLines.join("\n");
+        const isShellLang = /^(powershell|ps1|pwsh|cmd|bat|sh|bash|shell)$/.test(fenceLang);
+        const looksRunnablePs =
+          !fenceLang &&
+          /^(?:Push-Location|Set-Location|cd\s+|&\s+["']?[A-Za-z]:\\|\.[\\/]|cargo\s+|python(?:\.exe)?\s+|node(?:\.exe)?\s+|\$env:)/im.test(
+            codeText.trim()
+          );
+        if ((isShellLang || looksRunnablePs) && codeText.trim()) {
+          const cmdKey = stRegisterLocalExecCmd(codeText);
+          const hasRedacted = codeText.includes("[REDACTED]");
+          const label = /^(cmd|bat)$/.test(fenceLang)
+            ? "CMD 명령"
+            : /^(sh|bash|shell)$/.test(fenceLang)
+              ? "Shell 명령"
+              : "PowerShell 명령";
+          const stInfo = st.localExecState && st.localExecState.get(cmdKey);
+          const isRunning = Boolean(stInfo && stInfo.running);
+          const runBtnText = isRunning ? "실행 중..." : "바로 실행";
+          const outHtml = stRenderLocalExecOutputHtml(cmdKey);
+          out.push(
+            `<div class="st-local-cmd-block" data-cmd-key="${esc(cmdKey)}">` +
+              `<div class="st-local-cmd-bar">` +
+                `<span class="st-local-cmd-lang">${esc(label)}${hasRedacted ? `<em class="st-local-cmd-warn"> · 가림([REDACTED]) 포함</em>` : ""}</span>` +
+                `<span class="st-local-cmd-acts">` +
+                  `<button type="button" class="btn btn-secondary btn-xs" data-st="copy-local-cmd" data-cmd-key="${esc(cmdKey)}">복사</button>` +
+                  `<button type="button" class="btn btn-brass btn-xs" data-st="run-local-cmd" data-cmd-key="${esc(cmdKey)}"${isRunning ? " disabled" : ""} title="AI 모델을 거치지 않고 대표님 PC의 V2 서버가 이 명령을 직접 실행합니다">${esc(runBtnText)}</button>` +
+                `</span>` +
+              `</div>` +
+              `<pre class="st-md-code st-local-cmd-pre"><code>${esc(codeText)}</code></pre>` +
+              `<div class="st-local-exec-out" id="stLocalExecOut-${esc(cmdKey)}">${outHtml}</div>` +
+            `</div>`
+          );
+        } else {
+          out.push(`<pre class="st-md-code"><code>${esc(codeText)}</code></pre>`);
+        }
         continue;
       }
       // 2) Horizontal rule ---
@@ -12402,6 +12557,34 @@
       const targetUrl = String(t.dataset.url || "").trim();
       const hint = String(t.dataset.hint || "").trim();
       void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, hint });
+    } else if (act === "copy-local-cmd") {
+      const cmdKey = String(t.dataset.cmdKey || "");
+      const cmdText = st.localExecCmds && st.localExecCmds.get(cmdKey);
+      if (cmdText) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmdText).then(
+            () => stToast("명령을 복사했습니다.", "ok"),
+            () => stToast("클립보드 복사에 실패했습니다.", "err")
+          );
+        } else {
+          stToast("클립보드 복사가 지원되지 않는 브라우저입니다.", "err");
+        }
+      }
+    } else if (act === "run-local-cmd") {
+      const cmdKey = String(t.dataset.cmdKey || "");
+      void stRunLocalExecCmd(cmdKey);
+    } else if (act === "copy-local-out") {
+      const cmdKey = String(t.dataset.cmdKey || "");
+      const info = st.localExecState && st.localExecState.get(cmdKey);
+      if (info && info.output && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(info.output).then(
+          () => stToast("실행 결과를 복사했습니다.", "ok"),
+          () => stToast("결과 복사에 실패했습니다.", "err")
+        );
+      }
+    } else if (act === "send-local-out") {
+      const cmdKey = String(t.dataset.cmdKey || "");
+      stSendLocalExecOutputToElvin(cmdKey);
     } else if (act === "chat-scroll-top") {
       const msgEl = document.getElementById("stChatMessages");
       if (msgEl) msgEl.scrollTo({ top: 0, behavior: "smooth" });

@@ -712,6 +712,10 @@ fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult
     if handle_aside_direct_connection(&mut stream, &req, authorized)? {
         return Ok(());
     }
+    if let Some(resp) = handle_local_exec_direct(&req, &config.db_path, authorized) {
+        write_http_response(&mut stream, &resp)?;
+        return Ok(());
+    }
     let mut ledger = Ledger::open(&config.db_path)?;
     let resp = route_request_with_config(&mut ledger, &req, config, allow_loopback_bypass);
     write_http_response(&mut stream, &resp)?;
@@ -935,6 +939,9 @@ pub fn route_request_with_config(
         }
         if path.starts_with("/api/v1/aside/") {
             return handle_aside_remote_route(req, path, query);
+        }
+        if req.method == "POST" && path == "/api/v1/local/exec" {
+            return handle_local_exec_route(req, &config.db_path);
         }
         return match dispatch_api(
             ledger,
@@ -3455,6 +3462,256 @@ fn handle_aside_remote_route(req: &HttpRequest, path: &str, query: &str) -> Http
         }
         _ => HttpResponse::error(404, format!("unknown aside route: {path}")),
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LocalExecBody {
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    timeout_sec: Option<u64>,
+}
+
+const LOCAL_EXEC_MAX_COMMAND_CHARS: usize = 32_000;
+const LOCAL_EXEC_MAX_OUTPUT_CHARS: usize = 24_000;
+
+fn is_catastrophic_local_command(command: &str) -> Option<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    let checks: [(&str, &str); 6] = [
+        (
+            "format-volume",
+            "디스크 포맷 명령(Format-Volume)은 안전상 차단됩니다.",
+        ),
+        (
+            "clear-disk",
+            "디스크 초기화 명령(Clear-Disk)은 안전상 차단됩니다.",
+        ),
+        (
+            "rm -rf /",
+            "루트 전체 삭제 명령(rm -rf /)은 안전상 차단됩니다.",
+        ),
+        (
+            "git push --force",
+            "원격 강제 푸시(git push --force)는 1클릭 실행에서 차단됩니다.",
+        ),
+        (
+            "git push -f",
+            "원격 강제 푸시(git push -f)는 1클릭 실행에서 차단됩니다.",
+        ),
+        (
+            "drop database",
+            "데이터베이스 삭제 명령(DROP DATABASE)은 안전상 차단됩니다.",
+        ),
+    ];
+    for (needle, reason) in checks {
+        if lower.contains(needle) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn clip_local_exec_text(raw: &str, max_chars: usize) -> String {
+    let redacted = crate::providers::redact_secrets_in_text(raw).unwrap_or_else(|| raw.to_string());
+    let trimmed = redacted.trim_end();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let clipped: String = trimmed.chars().take(max_chars).collect();
+    format!("{clipped}\n... [출력이 길어 뒷부분을 줄였습니다]")
+}
+
+fn handle_local_exec_direct(
+    req: &HttpRequest,
+    db_path: &std::path::Path,
+    authorized: bool,
+) -> Option<HttpResponse> {
+    let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    if req.method != "POST" || path != "/api/v1/local/exec" {
+        return None;
+    }
+    if !authorized {
+        return Some(HttpResponse::error(401, "missing or invalid bearer token"));
+    }
+    Some(handle_local_exec_route(req, db_path))
+}
+
+fn resolve_local_exec_cwd(
+    cwd_override: Option<&str>,
+    project_id: Option<&str>,
+    db_path: &std::path::Path,
+) -> std::path::PathBuf {
+    if let Some(raw) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(ledger) = Ledger::open(db_path) {
+            if let Ok(Some(proj)) = ledger.get_project(pid) {
+                let p = std::path::PathBuf::from(proj.repository_root);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+    }
+    if let Some(parent) = db_path.parent().and_then(|p| p.parent()) {
+        if parent.is_dir() {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+struct TempScriptGuard(std::path::PathBuf);
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn handle_local_exec_route(req: &HttpRequest, db_path: &std::path::Path) -> HttpResponse {
+    let parsed: LocalExecBody = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => return HttpResponse::error(400, format!("잘못된 요청 형식입니다: {err}")),
+    };
+    let command = parsed.command.trim();
+    if command.is_empty() {
+        return HttpResponse::error(400, "실행할 명령이 비어 있습니다.");
+    }
+    if command.chars().count() > LOCAL_EXEC_MAX_COMMAND_CHARS {
+        return HttpResponse::error(400, "명령 길이가 허용 한도(32,000자)를 초과했습니다.");
+    }
+    if command.contains("[REDACTED]") {
+        return HttpResponse::error(
+            400,
+            "명령 안에 가림 처리([REDACTED])된 항목이 있어 그대로 실행할 수 없습니다. 엘빈에게 '.env 파일을 직접 읽어 실행하는 1클릭 명령으로 다시 작성해 줘'라고 요청해 주세요.",
+        );
+    }
+    if let Some(reason) = is_catastrophic_local_command(command) {
+        return HttpResponse::error(403, reason);
+    }
+
+    let cwd = resolve_local_exec_cwd(parsed.cwd.as_deref(), parsed.project_id.as_deref(), db_path);
+    let timeout_secs = parsed.timeout_sec.unwrap_or(90).clamp(5, 300);
+    let started = std::time::Instant::now();
+
+    let (mut child, _guard) = if cfg!(windows) {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "v2_local_exec_{}.ps1",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let script_text = format!(
+            "\u{FEFF}[Console]::InputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             $OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
+             $ErrorActionPreference = 'Continue'\r\n\
+             {}\r\n",
+            command
+        );
+        if let Err(err) = std::fs::write(&tmp_path, script_text.as_bytes()) {
+            return HttpResponse::error(500, format!("임시 실행 스크립트 생성 실패: {err}"));
+        }
+        let guard = TempScriptGuard(tmp_path.clone());
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&tmp_path)
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(ch) => (ch, Some(guard)),
+            Err(err) => return HttpResponse::error(500, format!("PowerShell 실행 실패: {err}")),
+        }
+    } else {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command])
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(ch) => (ch, None),
+            Err(err) => return HttpResponse::error(500, format!("Shell 실행 실패: {err}")),
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_handle = std::thread::spawn(move || -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = started + std::time::Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let exit_code: i32 = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => break 1,
+        }
+    };
+
+    let raw_stdout = stdout_handle.join().unwrap_or_default();
+    let raw_stderr = stderr_handle.join().unwrap_or_default();
+    let stdout = clip_local_exec_text(&raw_stdout, LOCAL_EXEC_MAX_OUTPUT_CHARS);
+    let stderr = clip_local_exec_text(&raw_stderr, LOCAL_EXEC_MAX_OUTPUT_CHARS);
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
+        (false, true) => stdout.clone(),
+        (true, false) => stderr.clone(),
+        (true, true) => "(출력 없음)".to_string(),
+    };
+    let output = clip_local_exec_text(&combined, LOCAL_EXEC_MAX_OUTPUT_CHARS);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": !timed_out && exit_code == 0,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "duration_ms": duration_ms,
+            "cwd": cwd.display().to_string(),
+            "stdout": stdout,
+            "stderr": stderr,
+            "output": output,
+        }),
+    )
 }
 
 const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
@@ -8321,5 +8578,65 @@ mod tests {
         assert_eq!(qy, 54);
         assert!(qw >= 1700 && qx + qw <= 2560 - 700);
         assert_eq!(qh, 1326);
+    }
+
+    #[test]
+    fn local_exec_route_enforces_auth_validation_redacted_guard_and_runs_safe_command() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "tok-local-exec-test";
+
+        // 1. Unauthorized external call is rejected (401)
+        let mut unauth_req = make_req(
+            "POST",
+            "/api/v1/local/exec",
+            None,
+            br#"{"command":"Write-Output 'hi'"}"#,
+        );
+        unauth_req
+            .headers
+            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
+        let unauth_resp = route_request(&mut ledger, &unauth_req, token);
+        assert_eq!(unauth_resp.status, 401);
+
+        // 2. Redacted placeholder is rejected with clear Korean guidance (400)
+        let red_req = make_req(
+            "POST",
+            "/api/v1/local/exec",
+            Some(token),
+            br#"{"command":"$env:DATABASE_URL='postgres://u:[REDACTED]@127.0.0.1/db'"}"#,
+        );
+        let red_resp = route_request(&mut ledger, &red_req, token);
+        assert_eq!(red_resp.status, 400);
+
+        // 3. Catastrophic command is blocked (403)
+        let bad_req = make_req(
+            "POST",
+            "/api/v1/local/exec",
+            Some(token),
+            br#"{"command":"git push --force origin main"}"#,
+        );
+        let bad_resp = route_request(&mut ledger, &bad_req, token);
+        assert_eq!(bad_resp.status, 403);
+
+        // 4. Safe local command executes cleanly and returns UTF-8 output
+        let ok_cmd = if cfg!(windows) {
+            r#"{"command":"Write-Output '로컬실행OK-123'","timeout_sec":15}"#
+        } else {
+            r#"{"command":"echo '로컬실행OK-123'","timeout_sec":15}"#
+        };
+        let ok_req = make_req("POST", "/api/v1/local/exec", Some(token), ok_cmd.as_bytes());
+        let ok_resp = route_request(&mut ledger, &ok_req, token);
+        assert_eq!(ok_resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["exit_code"], 0);
+        assert!(
+            body["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("로컬실행OK-123"),
+            "unexpected output: {}",
+            body["output"]
+        );
     }
 }

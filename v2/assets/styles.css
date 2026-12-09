@@ -9419,3 +9419,89 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   from { transform: scale(0.5); opacity: 1; }
   to { transform: scale(1.9); opacity: 0; }
 }
+
+/* 1-Click Local Command Runner in Chat */
+.st-local-cmd-block {
+  margin: 0.55rem 0;
+  border: 1px solid rgba(139, 109, 54, 0.28);
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(24, 34, 28, 0.04);
+}
+.st-local-cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.38rem 0.6rem;
+  background: rgba(29, 43, 35, 0.08);
+  border-bottom: 1px solid rgba(139, 109, 54, 0.2);
+  flex-wrap: wrap;
+}
+.st-local-cmd-lang {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #2f4236;
+}
+.st-local-cmd-warn {
+  font-style: normal;
+  font-weight: 600;
+  color: #a84232;
+}
+.st-local-cmd-acts,
+.st-local-out-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+.st-local-cmd-pre {
+  margin: 0 !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  max-height: 220px;
+  overflow: auto;
+}
+.st-local-exec-out:empty {
+  display: none;
+}
+.st-local-out-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.36rem 0.6rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  border-top: 1px solid rgba(139, 109, 54, 0.22);
+  flex-wrap: wrap;
+}
+.st-local-out-head.is-running {
+  background: rgba(196, 152, 62, 0.14);
+  color: #7c5915;
+}
+.st-local-out-head.is-ok {
+  background: rgba(46, 125, 79, 0.12);
+  color: #1f5c3a;
+}
+.st-local-out-head.is-err {
+  background: rgba(186, 62, 48, 0.12);
+  color: #8f2d22;
+}
+.st-local-out-pre {
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  background: #17201b;
+  color: #e6eee8;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.st-local-out-pre.is-err {
+  background: #2b1816;
+  color: #f7d5d0;
+}
+
