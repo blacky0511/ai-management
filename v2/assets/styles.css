@@ -925,13 +925,22 @@ main.stage-mode {
   background-repeat: no-repeat;
   image-rendering: auto;
 }
-.st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd, .st-council-av.hd {
+.st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd, .st-council-av.hd, .st-face-av.hd, .st-cd-av.hd, .st-cb-av.hd {
   display: inline-block;
   flex: none;
   background-image: url("/sprites/cast.webp?v=salute-1");
   background-repeat: no-repeat;
   image-rendering: auto;
   vertical-align: middle;
+}
+.st-face-av {
+  display: inline-block;
+  flex: none;
+  border-radius: 50%;
+  overflow: hidden;
+  background-color: #21362a;
+  border: 1.5px solid rgba(224, 186, 108, 0.7);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
 }
 .actor.walking .actor-sprite { transform-origin: 50% 100%; animation: st-bob 1s linear infinite; }
 .actor.flagged .actor-sprite { animation: st-cheer 2.2s ease-in-out infinite; }
@@ -8149,9 +8158,9 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   min-width: 0;
 }
 .st-cd-av {
-  border-radius: 7px;
-  background: rgba(243, 234, 216, 0.14);
-  border: 1px solid rgba(224, 186, 108, 0.45);
+  border-radius: 50%;
+  background-color: #21362a;
+  border: 1.5px solid rgba(224, 186, 108, 0.75);
 }
 .st-cd-who-txt {
   display: flex;
@@ -8331,7 +8340,101 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   margin-bottom: 0.4rem;
 }
 .st-cb-av {
+  border-radius: 50%;
+}
+.st-cb-user-more {
+  margin-top: 4px;
+}
+.st-cb-user-more > summary {
+  cursor: pointer;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: rgba(30, 36, 33, 0.65);
+  user-select: none;
+}
+.st-cb-user-full {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(90, 62, 40, 0.25);
+  font-size: 0.78rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* 이번 세션 공부 포인트 3가지 미리 제안 */
+.st-cb-study-bar {
+  margin-top: 0.48rem;
+  padding: 0.44rem 0.52rem;
+  border-radius: 8px;
+  background: rgba(29, 59, 44, 0.055);
+  border: 1px solid rgba(29, 59, 44, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.st-cb-study-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--scout-green);
+}
+.st-cb-study-head small {
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+.st-cb-rederive-link {
+  border: 1px solid rgba(194, 150, 66, 0.48);
+  background: rgba(194, 150, 66, 0.14);
+  color: #6f4c09;
   border-radius: 5px;
+  padding: 2px 6px;
+  font: 700 0.69rem/1.1 var(--font-ui);
+  cursor: pointer;
+}
+.st-cb-rederive-link:hover {
+  background: rgba(194, 150, 66, 0.28);
+}
+.st-cb-topic-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.st-cb-topic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0.24rem 0.46rem;
+  border-radius: 999px;
+  border: 1px solid rgba(29, 59, 44, 0.22);
+  background: #ffffff;
+  color: var(--ink);
+  font: 600 0.71rem/1.15 var(--font-ui);
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.st-cb-topic-chip:hover {
+  border-color: var(--brass);
+  background: #fbf4e2;
+}
+.st-cb-topic-chip b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--scout-green);
+  color: #fff;
+  font-size: 0.64rem;
+}
+.st-cb-topic-chip em {
+  font-style: normal;
+  color: var(--ink-muted);
+  font-weight: 500;
 }
 .st-cb-sender b {
   font-size: 0.82rem;
@@ -8500,41 +8603,49 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 
 /* 하단 입력창 (동물의 숲 스타일) */
 .st-cd-composer {
+  flex: 0 0 auto;
   border-top: 1.5px solid rgba(90, 62, 40, 0.22);
   background: #f3ead8;
-  padding: 0.5rem 0.65rem 0.6rem;
+  padding: 0.45rem 0.6rem 0.55rem;
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.36rem;
 }
 .st-cd-chips {
   display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  gap: 5px;
-  padding-bottom: 2px;
+  flex-wrap: wrap;
+  gap: 4px;
+  overflow: visible;
+  padding-bottom: 0;
 }
 .st-cd-chips .st-quick-chip {
-  flex: 0 0 auto;
-  font-size: 0.73rem;
-  padding: 0.26rem 0.5rem;
+  flex: 0 1 auto;
+  font-size: 0.71rem;
+  padding: 0.22rem 0.46rem;
+  line-height: 1.2;
+}
+.st-cd-chips .st-quick-chip.is-tab-active {
+  border-color: var(--brass);
+  background: #f8ecc9;
+  color: var(--ink);
+  box-shadow: 0 0 0 1.5px rgba(194, 150, 66, 0.45);
 }
 .st-cd-form {
   display: flex;
   flex-direction: column;
-  gap: 0.42rem;
+  gap: 0.36rem;
 }
 .st-cd-input {
   width: 100%;
-  min-height: 54px;
-  max-height: 130px;
+  min-height: 46px;
+  max-height: 112px;
   resize: none;
-  padding: 0.55rem 0.65rem;
+  padding: 0.46rem 0.6rem;
   border-radius: 8px;
   border: 1.5px solid rgba(30, 36, 33, 0.32);
   background: #ffffff;
   color: var(--ink);
-  font: 400 0.86rem/1.45 var(--font-ui);
+  font: 400 0.85rem/1.42 var(--font-ui);
 }
 .st-cd-input:focus {
   outline: none;
@@ -8710,6 +8821,11 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-seg { background: #111815; border-color: rgba(194, 150, 66, 0.3); color: #efe7d5; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn { color: #a9b6ae; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-mode-btn.is-on { background: var(--brass); color: #1a1f1c; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-bar { background: rgba(224, 186, 108, 0.08); border-color: rgba(224, 186, 108, 0.22); }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-study-head { color: #e6c67d; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip { background: #16211c; border-color: rgba(224, 186, 108, 0.3); color: #f3ead8; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-topic-chip em { color: #a9b6ae; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-user-more > summary { color: rgba(248, 240, 220, 0.75); }
 
 @media (prefers-color-scheme: dark) {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-left-rail .st-rail-in { background: #17201c; }

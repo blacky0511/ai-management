@@ -3125,14 +3125,16 @@ fn run_inline_task_study(
     let is_followup = trimmed_q.is_some();
     let is_rederive = trimmed_q
         .is_some_and(|q| q.contains("역질문") || q.to_ascii_lowercase().contains("rederive"));
-    let study_effort = if is_followup { "low" } else { "medium" };
+    let study_effort = "low";
 
     let elvin_emp = ledger
         .get_employee("elvin")?
         .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
+    let fast_model_id =
+        resolve_fast_study_model(&elvin_emp.default_provider, &elvin_emp.default_model_id);
     let adapter = resolve_provider_with_effort(
         &elvin_emp.default_provider,
-        &elvin_emp.default_model_id,
+        &fast_model_id,
         Some(study_effort),
     )
     .map_err(CoreError::InvalidState)?;
@@ -3253,9 +3255,10 @@ fn run_inline_task_study(
         .filter(|v| *v >= 30)
         .unwrap_or(180);
 
-    let req = ModelRequest {
+    let mut used_model_id = fast_model_id.clone();
+    let mut req = ModelRequest {
         provider_id: elvin_emp.default_provider.clone(),
-        model_id: elvin_emp.default_model_id.clone(),
+        model_id: fast_model_id.clone(),
         system_prompt: system_prompt.to_string(),
         user_prompt: ctx_parts.join("\n\n"),
         frozen_packet_hash: crate::core::hash_text(&format!(
@@ -3274,7 +3277,19 @@ fn run_inline_task_study(
         }),
     };
 
-    let resp = adapter.complete(&req);
+    let mut resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded && fast_model_id != elvin_emp.default_model_id
+    {
+        if let Ok(fallback_adapter) = resolve_provider_with_effort(
+            &elvin_emp.default_provider,
+            &elvin_emp.default_model_id,
+            Some("low"),
+        ) {
+            used_model_id = elvin_emp.default_model_id.clone();
+            req.model_id = used_model_id.clone();
+            resp = fallback_adapter.complete(&req);
+        }
+    }
     if resp.status != ModelResponseStatus::Succeeded {
         let err_msg = resp
             .error_message
@@ -3298,9 +3313,26 @@ fn run_inline_task_study(
     Ok(json!({
         "task_id": task_id,
         "cached": false,
+        "model_used": used_model_id,
         "reply_md": safe_reply,
         "messages": updated,
     }))
+}
+
+fn resolve_fast_study_model(provider_id: &str, default_model_id: &str) -> String {
+    if let Ok(explicit) = std::env::var("V2_ELVIN_STUDY_MODEL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    match provider_id.trim() {
+        "gemini-cli" => "gemini-4-hydrogen".to_string(),
+        "claude-cli" => "claude-haiku-4-5".to_string(),
+        "openai-codex" => "gpt-6-luna".to_string(),
+        "inferhub" => "deepseek-v4.1-flash".to_string(),
+        _ => default_model_id.to_string(),
+    }
 }
 
 fn default_learning_journal_path() -> Option<std::path::PathBuf> {

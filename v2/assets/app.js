@@ -3096,6 +3096,21 @@
     return `<span class="${cls} hd" style="width:${w}px;height:${h}px;background-size:${(ST_CELL.w * ST_POSES.length * k).toFixed(1)}px ${(ST_CELL.h * ST_CAST.length * k).toFixed(1)}px;background-position:${offX.toFixed(1)}px ${(-h * row).toFixed(1)}px"></span>`;
   }
 
+  // 채팅창·말풍선용 얼굴 클로즈업 아바타 (전신 스프라이트의 머리/얼굴 영역만 동그랗게 크롭)
+  function stFaceAvatar(empId, size, cls) {
+    const s = Number(size) || 28;
+    const row = ST_CAST.indexOf(String(empId || "").toLowerCase());
+    if (row < 0) {
+      return `<img class="st-face-av ${cls}" src="${esc(stSprite(empId))}" alt="" style="width:${s}px;height:${s}px">`;
+    }
+    const fullH = s * 2.55;
+    const k = fullH / ST_CELL.h;
+    const cellW = ST_CELL.w * k;
+    const offX = -((cellW - s) / 2);
+    const offY = -(fullH * row + fullH * 0.055);
+    return `<span class="st-face-av ${cls} hd" role="img" aria-label="${esc(stName(empId))}" style="width:${s}px;height:${s}px;background-size:${(ST_CELL.w * ST_POSES.length * k).toFixed(1)}px ${(ST_CELL.h * ST_CAST.length * k).toFixed(1)}px;background-position:${offX.toFixed(1)}px ${offY.toFixed(1)}px"></span>`;
+  }
+
   function stShortName(emp) {
     return String((emp && (emp.display_name || emp.id)) || "대원").split(/[\s(]/)[0];
   }
@@ -6149,8 +6164,111 @@
     }
   }
 
+  const ST_STUDY_CONCEPT_CATALOG = [
+    { re: /git\s*stash|임시\s*보관/i, label: "git stash", hint: "임시 보관함" },
+    { re: /merge\s*conflict|합병\s*충돌|충돌|rebase|리베이스/i, label: "Merge Conflict", hint: "코드 합병 충돌" },
+    { re: /cache|캐시|sw\.js|service\s*worker/i, label: "Cache Invalidation", hint: "캐시 갱신" },
+    { re: /worktree|워크트리|격리/i, label: "Git Worktree", hint: "독립 작업 공간" },
+    { re: /webhook|웹훅|telegram|텔레그램|알림/i, label: "Webhook · Polling", hint: "실시간 알림 통신" },
+    { re: /idempotency|멱등|중복\s*(?:실행|생성|요청)/i, label: "Idempotency", hint: "중복 실행 방지" },
+    { re: /mutex|lock|락|동시성|병렬/i, label: "Mutex · Concurrency", hint: "동시 작업 잠금" },
+    { re: /tls|http2|ja3|지문|패킷|packet|proxy|프록시/i, label: "TLS/HTTP2 Fingerprint", hint: "브라우저 지문 위장" },
+    { re: /oauth|cookie|쿠키|세션|session|로그인|인증|토큰/i, label: "Session & Auth", hint: "로그인 세션 유지" },
+    { re: /scheduler|스케줄러|cron|루틴|자동화|daemon/i, label: "Scheduler · Cron", hint: "예약 자동 실행" },
+    { re: /sqlite|database|db|마이그레이션|백필|backfill|테이블/i, label: "DB Migration", hint: "장부 구조 변경" },
+    { re: /ssot|단일\s*진실|불일치|동기화/i, label: "SSOT", hint: "단일 기준 통일" },
+    { re: /moa|원탁|오케스트레이션|라우팅|분배|에이전트/i, label: "Orchestration", hint: "AI 업무 분배 설계" },
+    { re: /guard|차단기|circuit|kill\s*switch|안전\s*장치|weakening/i, label: "Guardrail · Circuit Breaker", hint: "안전 차단 장치" },
+    { re: /cargo\s*test|pytest|테스트|검증|회귀|clippy/i, label: "Verification Gate", hint: "자동 검증 관문" },
+    { re: /api|엔드포인트|endpoint|http|404|500/i, label: "REST API", hint: "화면-서버 통신 창구" },
+    { re: /css|레이아웃|모달|ui|반응형|다크모드/i, label: "UI Layout & State", hint: "화면 구조·상태 설계" },
+    { re: /blast\s*radius|폭발\s*반경|영향\s*범위/i, label: "Blast Radius", hint: "수정 영향 범위" },
+    { re: /rust|python|이식|포팅|리팩터/i, label: "System Porting", hint: "언어·구조 이식" },
+  ];
+
+  function stExtractStudyTopics(turn, cachedRun, cachedMaster) {
+    const out = [];
+    const seen = new Set();
+    const pushTopic = (label, hint) => {
+      const cleanLabel = String(label || "").replace(/[`*_~]/g, "").trim();
+      const cleanHint = String(hint || "").replace(/[`*_~]/g, "").trim();
+      if (!cleanLabel || cleanLabel.length < 2) return;
+      const key = cleanLabel.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        label: stClipSummary(cleanLabel, 24),
+        hint: stClipSummary(cleanHint, 18),
+      });
+    };
+
+    const corpusParts = [
+      turn.title || "",
+      turn.consultReport || "",
+      (cachedMaster && cachedMaster.report_ko) || "",
+      (cachedRun && cachedRun.receipt && `${cachedRun.receipt.line1_what || ""} ${cachedRun.receipt.line2_verified || ""}`) || "",
+      (cachedRun && cachedRun.failure_reason) || "",
+    ];
+    const corpus = corpusParts.join("\n");
+
+    // 1) 보고서 '오늘의 1분 원리'에서 명시된 핵심 개념 최우선 추출
+    const mConcept = corpus.match(/오늘의 핵심 개념[^:\n]*:\s*\*?\*?`?([^`=\n(]{2,42})`?\s*(?:=|\()([^)\n]{2,36})/);
+    if (mConcept) {
+      pushTopic(mConcept[1], mConcept[2]);
+    }
+
+    // 2) 실제 작업 맥락에 등장한 실전 CTO 개념 매칭
+    for (const item of ST_STUDY_CONCEPT_CATALOG) {
+      if (out.length >= 3) break;
+      if (item.re.test(corpus)) {
+        pushTopic(item.label, item.hint);
+      }
+    }
+
+    // 3) 3개 미만이면 이번 작업 유형에 맞는 실전 기본 개념으로 보완
+    const fallbacks = turn.isMaster
+      ? [
+          ["Orchestration", "병렬 업무 분배"],
+          ["Blast Radius", "수정 영향 범위"],
+          ["Verification Gate", "자동 검증 관문"],
+        ]
+      : turn.consultCompleted
+        ? [
+            ["5-Layer Stack", "5층 시스템 지도"],
+            ["Trade-off", "선택지 장단점 판단"],
+            ["SSOT", "단일 기준 설계"],
+          ]
+        : [
+            ["5-Layer Stack", "5층 시스템 지도"],
+            ["Verification Gate", "자동 검증 관문"],
+            ["Blast Radius", "수정 영향 범위"],
+          ];
+    for (const [lbl, hnt] of fallbacks) {
+      if (out.length >= 3) break;
+      pushTopic(lbl, hnt);
+    }
+    return out.slice(0, 3);
+  }
+
+  function stCleanUserBubblePrompt(turn) {
+    let raw = stExtractCorePromptClean(turn.description, stPlainTitle(turn)) || stPlainTitle(turn);
+    // 옛날 데이터에 마크다운 표·file:/// 링크 덩어리가 딸려온 경우 깔끔하게 정리
+    raw = raw
+      .replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/g, "$1")
+      .replace(/file:\/\/\/\S+/g, "")
+      .replace(/^\|[^\n]*\|\s*$/gm, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (!raw || raw.length < 2) {
+      raw = stPlainTitle(turn) || "요청 전달";
+    }
+    return raw;
+  }
+
   function stRenderChatTurnHtml(turn, isLatestTurn) {
-    const userPrompt = stExtractCorePromptClean(turn.description, stPlainTitle(turn)) || stPlainTitle(turn);
+    const userPrompt = stCleanUserBubblePrompt(turn);
+    const isLongPrompt = userPrompt.length > 220 || userPrompt.split("\n").length > 5;
+    const shortPrompt = isLongPrompt ? stClipSummary(userPrompt.replace(/\s+/g, " "), 190) : userPrompt;
     const timeTxt = stCompactAge(turn.createdAt);
     const isWorking = turn.status === "working" || stIsPreDeploy(turn) || turn.pending;
     const cachedMaster = turn.isMaster && st.masterViewCache ? st.masterViewCache.get(turn.id) : null;
@@ -6163,7 +6281,12 @@
     const userBubbleHtml = `
       <div class="st-cb-row is-ceo">
         <div class="st-cb-bubble is-ceo">
-          <div class="st-cb-text">${esc(userPrompt)}</div>
+          ${
+            isLongPrompt
+              ? `<div class="st-cb-text">${esc(shortPrompt)}</div>
+                 <details class="st-cb-user-more"><summary>원문 전체 보기</summary><div class="st-cb-text st-cb-user-full">${esc(userPrompt)}</div></details>`
+              : `<div class="st-cb-text">${esc(userPrompt)}</div>`
+          }
           ${timeTxt ? `<span class="st-cb-time">${esc(timeTxt)}</span>` : ""}
         </div>
       </div>`;
@@ -6229,7 +6352,7 @@
         <div class="st-cb-row is-elvin">
           <div class="st-cb-bubble is-elvin is-working">
             <div class="st-cb-sender">
-              ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+              ${stFaceAvatar(ST_CHIEF, 24, "st-cb-av")}
               <b>${esc(stName(ST_CHIEF))}</b>
               <span class="st-cb-role">총괄</span>
               <span class="st-cb-live-pill">진행 중 ${pct}%</span>
@@ -6285,11 +6408,10 @@
                 ? { badge: "합병 대기", cls: "need" }
                 : { badge: "완료", cls: "done" };
           const oneLine =
-            (c.receipt_lines && c.receipt_lines[0] && String(c.receipt_lines[0]).replace(/^①\s*무엇을 바꿨나:\s*/, "")) ||
             (c.failure_reason && String(c.failure_reason).split("\n")[0]) ||
             c.title ||
             "";
-          return `<li><b>${esc(nm)}${pn ? ` (${esc(pn)})` : ""}</b> <span class="st-cb-mini-badge is-${stMeta.cls}">${esc(stMeta.badge)}</span> ${esc(stClipSummary(stCleanSummaryInline(oneLine), 68))}</li>`;
+          return `<li><b>${esc(nm)}${pn ? ` (${esc(pn)})` : ""}</b> <span class="st-cb-mini-badge is-${stMeta.cls}">${esc(stMeta.badge)}</span> ${esc(stClipSummary(stCleanSummaryInline(oneLine), 56))}</li>`;
         })
         .join("");
       summaryHtml = `<p class="st-cb-lead">${esc(leadLine)}</p>${childBullets ? `<ul class="st-cb-bullets">${childBullets}</ul>` : ""}`;
@@ -6334,11 +6456,17 @@
     } else {
       const rcpt = cachedRun && cachedRun.receipt ? cachedRun.receipt : null;
       if (rcpt && (rcpt.line1_what || rcpt.line2_verified)) {
-        const pts = [];
-        if (rcpt.line1_what) pts.push(`<li><b>바뀐 것</b> ${esc(String(rcpt.line1_what).replace(/^①\s*무엇을 바꿨나:\s*/, ""))}</li>`);
-        if (rcpt.line2_verified) pts.push(`<li><b>검증</b> ${esc(String(rcpt.line2_verified).replace(/^②\s*어떻게 확인했나:\s*/, ""))}</li>`);
-        if (rcpt.line3_open) pts.push(`<li><b>남은 것</b> ${esc(String(rcpt.line3_open).replace(/^③\s*남은 것:\s*/, ""))}</li>`);
-        summaryHtml = `<ul class="st-cb-bullets">${pts.join("")}</ul>`;
+        const w1 = String(rcpt.line1_what || "").replace(/^①\s*무엇을 바꿨나:\s*/, "");
+        const w2 = String(rcpt.line2_verified || "").replace(/^②\s*어떻게 확인했나:\s*/, "");
+        const fileCntMatch = w1.match(/바뀐 파일 (\d+)개/);
+        const friendlyLine1 = fileCntMatch
+          ? `요청하신 수정 작업을 마쳤어요 (관련 파일 ${fileCntMatch[1]}개 반영).`
+          : stClipSummary(stCleanSummaryInline(w1), 110);
+        const isWaitMerge = turn.runState === "ready_for_human_merge";
+        const friendlyLine2 = w2
+          ? `${stClipSummary(stCleanSummaryInline(w2), 90)}${isWaitMerge ? " · 지금 바로 합병하실 수 있어요." : ""}`
+          : (isWaitMerge ? "자동 검증을 마치고 합병 대기 중이에요." : "작업과 확인을 마쳤어요.");
+        summaryHtml = `<p class="st-cb-lead">${esc(friendlyLine1)}</p><p class="st-cb-sub">${esc(friendlyLine2)}</p>`;
       } else {
         summaryHtml = `<p class="st-cb-lead">${esc(stLeadText(turn, null))}</p>`;
       }
@@ -6351,22 +6479,31 @@
       const singleActs = stAutoActions(turn);
       if (singleActs) actBtns.push(singleActs);
     }
-    // CTO 공부 버튼 (원탁회의 없는 초고속 1:1 직통)
-    if (!turn.demo && !turn.pending) {
-      const hasStudy = Boolean(st.studyCache && (st.studyCache.get(turn.id) || []).length > 0);
-      const isStudyOpen = Boolean(st.studyOpen && st.studyOpen.has(turn.id));
-      actBtns.push(
-        `<button type="button" class="st-cb-study-btn" data-st="toggle-study" data-job="${esc(turn.id)}"><span>${isStudyOpen ? "원리 공부 접기" : hasStudy ? "원리 3분 공부 열기" : "원리 3분 공부"}</span></button>`
-      );
-      actBtns.push(
-        `<button type="button" class="st-cb-study-btn is-rederive" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련</button>`
-      );
-    }
-    // 최신 확인 대기 턴에는 확인 완료 버튼
+    // 확인 대기 시 마지막 턴에는 확인 완료 버튼
     if (isLatestTurn && !acked && stBucket(turn) === "approval") {
       actBtns.push(
         `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
       );
+    }
+
+    // 이번 세션에서 공부할 3가지 미리 제안 (클릭 시 빠른 모델로 즉시 1:1 답변!)
+    let studyStripHtml = "";
+    if (!turn.demo && !turn.pending) {
+      const topics = stExtractStudyTopics(turn, cachedRun, cachedMaster);
+      const topicBtns = topics
+        .map(
+          (tp, idx) =>
+            `<button type="button" class="st-cb-topic-chip" data-st="study-topic" data-job="${esc(turn.id)}" data-topic="${esc(tp.label)}" data-hint="${esc(tp.hint)}" title="클릭하면 빠른 AI가 30초 만에 설명해 줍니다"><b>${idx + 1}</b><span>${esc(tp.label)}</span>${tp.hint ? `<em>${esc(tp.hint)}</em>` : ""}</button>`
+        )
+        .join("");
+      studyStripHtml = `
+        <div class="st-cb-study-bar">
+          <div class="st-cb-study-head">
+            <span>이번 작업 공부 포인트 3가지 <small>(클릭 시 고속 답변)</small></span>
+            <button type="button" class="st-cb-rederive-link" data-st="study-rederive" data-job="${esc(turn.id)}">역질문 훈련</button>
+          </div>
+          <div class="st-cb-topic-list">${topicBtns}</div>
+        </div>`;
     }
 
     const senderProj =
@@ -6383,7 +6520,7 @@
       <div class="st-cb-row is-elvin">
         <div class="st-cb-bubble is-elvin">
           <div class="st-cb-sender">
-            ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+            ${stFaceAvatar(ST_CHIEF, 24, "st-cb-av")}
             <b>${esc(stName(ST_CHIEF))}</b>
             <span class="st-cb-role">${esc(senderProj)}</span>
             ${statusChip}
@@ -6393,6 +6530,7 @@
             <summary>${esc(detailLabel)}</summary>
             <div class="st-chat-fold-body" id="stChatFoldBody-${esc(turn.id)}">${detailBodyHtml}</div>
           </details>
+          ${studyStripHtml}
           ${actBtns.length ? `<div class="st-cb-acts">${actBtns.join("")}</div>` : ""}
           <div id="stStudyDrawer-${esc(turn.id)}" class="st-study-drawer" hidden></div>
         </div>
@@ -6504,7 +6642,7 @@
     if (headEl) {
       headEl.innerHTML = `
         <div class="st-cd-who">
-          ${stAvatar(ST_CHIEF, 34, 26, "st-cd-av")}
+          ${stFaceAvatar(ST_CHIEF, 34, "st-cd-av")}
           <div class="st-cd-who-txt">
             <strong>${esc(stName(ST_CHIEF))} <small>총괄 · 업무 분배</small></strong>
             <span class="st-cd-status ${headStatus.cls}"><i></i>${esc(headStatus.label)}</span>
@@ -6550,7 +6688,7 @@
           <div class="st-cb-row is-elvin">
             <div class="st-cb-bubble is-elvin">
               <div class="st-cb-sender">
-                ${stAvatar(ST_CHIEF, 26, 20, "st-cb-av")}
+                ${stFaceAvatar(ST_CHIEF, 24, "st-cb-av")}
                 <b>${esc(stName(ST_CHIEF))}</b>
                 <span class="st-cb-role">총괄</span>
               </div>
@@ -11712,6 +11850,14 @@
           stToggleInlineStudy(studyJobId);
         }
       }
+    } else if (act === "study-topic") {
+      const studyJobId = t.dataset.job || st.openJobId;
+      const topic = t.dataset.topic || "";
+      const hint = t.dataset.hint || "";
+      if (studyJobId && topic) {
+        const prompt = `[빠른 30초 설명] '${topic}'${hint ? ` (${hint})` : ""} 개념이 이번 작업에서 왜 중요했고 어떻게 동작하는지 ① 쉬운 비유 1~2줄 ② 5층 지도 위치 ③ 다음에 AI에게 시키는 주문 문장 1줄로 아주 짧고 쉽게 설명해 줘.`;
+        stSendInlineStudyQuestion(studyJobId, prompt);
+      }
     } else if (act === "study-rederive") {
       const studyJobId = t.dataset.job || st.openJobId;
       if (studyJobId) {
@@ -11736,7 +11882,8 @@
       }
     } else if (act === "quick-opinion") {
       stExpandComposerIfCollapsed();
-      const box = document.getElementById("stReorderText");
+      const scope = (t.closest && t.closest("#stChatDock, #stModal")) || st.dom.chatDock || st.dom.modal || document;
+      const box = (scope && scope.querySelector("#stReorderText")) || document.getElementById("stReorderText");
       if (box) {
         const fill = t.dataset.fill || "";
         box.value = fill;
@@ -11746,11 +11893,9 @@
           ui.drafts[key] = fill;
           uiSave();
         }
-        if (st.dom.modal) {
-          st.dom.modal.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]').forEach((btn) => {
-            btn.classList.toggle("is-tab-active", btn === t);
-          });
-        }
+        scope.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]').forEach((btn) => {
+          btn.classList.toggle("is-tab-active", btn === t);
+        });
         t.classList.add("is-picked");
         setTimeout(() => t.classList.remove("is-picked"), 450);
         if (!box.classList.contains("st-dock-input")) {
@@ -12213,8 +12358,9 @@
     if (e.target.id !== "stReorderText") return;
     if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (e.isComposing || e.keyCode === 229) return;
-      const chips = st.dom.modal
-        ? Array.from(st.dom.modal.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]'))
+      const scope = (e.target.closest && e.target.closest("#stChatDock, #stModal")) || st.dom.chatDock || st.dom.modal;
+      const chips = scope
+        ? Array.from(scope.querySelectorAll('button.st-quick-chip[data-st="quick-opinion"]'))
         : [];
       if (!chips.length) return;
       e.preventDefault();
