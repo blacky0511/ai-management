@@ -1660,16 +1660,21 @@
     }
     function checkTransitions(jobs) {
       const list = (jobs || []).filter((j) => !(j && j.parentTaskId));
+      const bucketOf = (j) => (typeof stBucket === "function" ? stBucket(j) : j && j.status);
       if (!initialized) {
-        list.forEach((j) => prevStatus.set(j.id, j.status));
+        list.forEach((j) => prevStatus.set(j.id, bucketOf(j)));
         initialized = true;
         return;
       }
       const newlyWaiting = [];
       list.forEach((j) => {
+        const cur = bucketOf(j);
         const prev = prevStatus.get(j.id);
-        prevStatus.set(j.id, j.status);
-        if (j.status === "approval" && prev !== "approval" && !alertedIds.has(j.id)) {
+        prevStatus.set(j.id, cur);
+        if (cur === "working" || cur === "given") {
+          alertedIds.delete(j.id);
+        }
+        if (cur === "approval" && prev !== "approval" && !alertedIds.has(j.id)) {
           alertedIds.add(j.id);
           newlyWaiting.push(j);
         }
@@ -1677,7 +1682,7 @@
       if (!newlyWaiting.length) return;
       ringBell();
       if (soundEnabled()) playChime();
-      const hasStuck = newlyWaiting.some((j) => j.stuck);
+      const hasStuck = newlyWaiting.some((j) => (typeof stIsRealStuck === "function" ? stIsRealStuck(j) : Boolean(j.stuck)));
       if (typeof stFireFlare === "function") stFireFlare(hasStuck ? "black" : "red");
       const first = newlyWaiting[0];
       const who = first.employeeId ? stName(first.employeeId) : "대원";
@@ -1685,7 +1690,7 @@
         ? `[확인 대기] ${first.projectName || "조사병단"}`
         : `[확인 대기 ${newlyWaiting.length}건 도착]`;
       const body = newlyWaiting.length === 1
-        ? `${who} 작업 완료: ${stPlainTitle(first)} — 대표님 확인을 기다립니다.`
+        ? `${who} 보고 도착: ${stPlainTitle(first)} — 대표님 확인을 기다립니다.`
         : `${who} 외 ${newlyWaiting.length}건이 확인 대기로 넘어왔습니다.`;
       showToast(`${title} · ${body}`);
       if (pushEnabled()) {
@@ -1731,6 +1736,22 @@
   if (notifyBtn) {
     v2Notify.syncTopbarBtn();
     notifyBtn.addEventListener("click", async () => {
+      const needsPerm =
+        v2Notify.pushEnabled() &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "default";
+      if (needsPerm) {
+        v2Notify.playChime();
+        const perm = await v2Notify.requestPermission();
+        v2Notify.syncTopbarBtn();
+        showToast(
+          perm === "granted"
+            ? "브라우저 알림 권한을 허용했습니다! (PC·앱 푸시 준비 완료)"
+            : "브라우저 주소창 자물쇠에서 알림을 '허용'으로 바꿔 주세요.",
+          perm !== "granted"
+        );
+        return;
+      }
       const next = !(v2Notify.pushEnabled() || v2Notify.soundEnabled());
       v2Notify.setPush(next);
       v2Notify.setSound(next);
