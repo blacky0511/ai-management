@@ -392,7 +392,7 @@
             .map((item) => {
               const m = todayStatusMeta(item.status, item.delayed_minutes);
               const isAlert = item.status === "failed" || item.status === "delayed";
-              const running = state.runningIds.has(item.routine_id);
+              const running = state.runningId === item.routine_id;
               const metaText = `${item.employee_name || item.employee_id} · ${item.project_name || "지휘소 전체"}`;
               const summaryHtml = item.last_report_summary
                 ? `<div class="routines-today-summary">${esc(item.last_report_summary)}</div>`
@@ -694,7 +694,7 @@
     });
   }
 
-  async function loadAndRenderRoutines(forceReload) {
+  async function loadAndRenderRoutines(forceReload, opts = {}) {
     if (!isRoutinesTabActive()) return;
     if (state.data && !forceReload) {
       paintRoutinesView();
@@ -702,20 +702,40 @@
     }
     if (state.loading) return;
     state.loading = true;
-    paintRoutinesView();
+    if (!opts.silent || !state.data) {
+      paintRoutinesView();
+    }
+    let fetchErr = null;
     try {
       state.data = await apiFetch("/api/v1/routines");
     } catch (err) {
-      const host = document.getElementById("viewHost");
-      if (host && isRoutinesTabActive()) {
-        host.innerHTML = `<div class="routines-page"><div class="routines-header"><div class="routines-header-copy"><h2>불러오기 오류</h2><p>${esc(err.message)}</p></div></div></div>`;
-      }
+      fetchErr = err;
     } finally {
       state.loading = false;
-      if (state.data && isRoutinesTabActive()) {
+    }
+    if (fetchErr) {
+      if (!opts.silent) {
+        const host = document.getElementById("viewHost");
+        if (host && isRoutinesTabActive()) {
+          host.innerHTML = `<div class="routines-page"><div class="routines-header"><div class="routines-header-copy"><h2>불러오기 오류</h2><p>${esc(fetchErr.message)}</p></div></div></div>`;
+        }
+      }
+      return;
+    }
+    if (state.data && isRoutinesTabActive()) {
+      try {
         paintRoutinesView();
+      } catch (renderErr) {
+        const host = document.getElementById("viewHost");
+        if (host) {
+          host.innerHTML = `<div class="routines-page"><div class="routines-header"><div class="routines-header-copy"><h2>화면 표시 오류</h2><p>${esc(renderErr && renderErr.message ? renderErr.message : String(renderErr))}</p></div></div></div>`;
+        }
       }
     }
+  }
+
+  function hasOpenRoutineDialog() {
+    return Boolean(document.querySelector("#routineModal[open], #elvinRuleModal[open]"));
   }
 
   function wireRoutinesTab() {
@@ -735,6 +755,12 @@
     if (isRoutinesTabActive()) {
       loadAndRenderRoutines(true);
     }
+    // 루틴 탭이 열려 있는 동안 10초마다 최신 자동화·규칙 상태를 실시간 동기화 (모달 편집 중엔 방해하지 않음)
+    setInterval(() => {
+      if (isRoutinesTabActive() && !document.hidden && !hasOpenRoutineDialog() && !state.runningId) {
+        void loadAndRenderRoutines(true, { silent: true });
+      }
+    }, 10000);
   }
 
   if (document.readyState === "loading") {
