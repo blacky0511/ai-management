@@ -2694,7 +2694,7 @@ impl Ledger {
         let mut statement = self.conn().prepare(
             "SELECT o.id FROM telegram_outbox o
              INNER JOIN telegram_messages m ON m.id = o.inbound_message_id
-             WHERE o.status = 'pending_approval' AND m.command_name IN ('run_receipt', 'master_report')
+             WHERE o.status = 'pending_approval' AND m.command_name IN ('run_receipt', 'master_report', 'routine_alert')
              ORDER BY o.created_at ASC, o.id ASC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
@@ -3021,114 +3021,6 @@ impl Ledger {
                     "succeeded_count": succeeded_count,
                     "failed_count": failed_count,
                     "total_count": total_count,
-                    "policy_state": "approval_pending"
-                }),
-            )?;
-            tx.commit()?;
-            if let Some(rec) = self.get_telegram_outbox(&outbox_id)? {
-                created.push(rec);
-            }
-        }
-        Ok(created)
-    }
-
-    /// Enqueues a Telegram report (and syncs to shared Elvin chat) when a scheduled or manual
-    /// read-only analysis routine finishes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_routine_report_notifications(
-        &mut self,
-        routine: &crate::routines::RoutineRecord,
-        employee_name: &str,
-        project_label: &str,
-        routine_run_id: &str,
-        status: &str,
-        report_text: &str,
-        chat_ids: &[String],
-    ) -> CoreResult<Vec<TelegramOutboxRecord>> {
-        let status_label = if status == "succeeded" {
-            "정기 보고"
-        } else {
-            "정기 보고 실패"
-        };
-        let header = format!(
-            "[{status_label}] {} ({employee_name} · {project_label})",
-            routine.title
-        );
-        let full_body = format!(
-            "{header}\n\n{report_text}\n\n(상단 '루틴' 탭에서 이 루틴을 수정하거나 켤/끌 수 있습니다)"
-        );
-        let safe_body = redact_multiline_reply(&full_body, 3800);
-        let body_hash = hash_text(&safe_body);
-        let origin_message_id = format!("routine-run:{routine_run_id}");
-
-        let mut created = Vec::new();
-        for raw_chat in chat_ids {
-            let chat_id = raw_chat.trim();
-            if chat_id.is_empty() {
-                continue;
-            }
-            let request_hash = hash_text(&format!("telegram-routine|{chat_id}|{routine_run_id}"));
-            if self
-                .find_telegram_message(chat_id, &origin_message_id, &request_hash)?
-                .is_some()
-            {
-                continue;
-            }
-            let msg_id = new_id();
-            let outbox_id = new_id();
-            let timestamp = now();
-            let summary =
-                redact_diagnostic_text(&header).unwrap_or_else(|| "routine_report".into());
-            let tx = self.immediate_transaction()?;
-            tx.execute(
-                "INSERT INTO telegram_messages (id, chat_id, origin_message_id, reply_target_message_id, actor, project_id, command_name, raw_text_hash, redacted_summary, request_hash, linked_task_id, status, created_at) VALUES (?, ?, ?, NULL, 'v2-core', ?, 'routine_report', ?, ?, ?, NULL, 'processed', ?)",
-                params![
-                    msg_id,
-                    chat_id,
-                    origin_message_id,
-                    routine.project_id,
-                    body_hash,
-                    summary,
-                    request_hash,
-                    timestamp
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO telegram_outbox (id, inbound_message_id, chat_id, reply_to_message_id, project_id, body_text, body_hash, policy_state, status, approved_by, receipt_id, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
-                params![
-                    outbox_id,
-                    msg_id,
-                    chat_id,
-                    routine.project_id,
-                    safe_body,
-                    body_hash,
-                    timestamp,
-                    timestamp
-                ],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO elvin_chat_messages (id, source, role, body_text, project_id, linked_task_id, created_at)
-                 VALUES (?1, 'telegram', 'elvin', ?2, ?3, NULL, ?4)",
-                params![
-                    format!("tg-routine:{outbox_id}"),
-                    safe_body,
-                    routine.project_id,
-                    timestamp
-                ],
-            )?;
-            append_event(
-                &tx,
-                "telegram_outbox",
-                &outbox_id,
-                None,
-                None,
-                "telegram_routine_report_enqueued",
-                "v2-core",
-                json!({
-                    "chat_id": chat_id,
-                    "routine_id": routine.id,
-                    "routine_run_id": routine_run_id,
-                    "outbox_id": outbox_id,
                     "policy_state": "approval_pending"
                 }),
             )?;
