@@ -9,7 +9,7 @@ use crate::autopilot;
 use crate::channels::{
     collect_direct_chat_file_context_pub, redact_multiline_reply_pub, TelegramBotConfig,
 };
-use crate::core::{hash_text, Ledger};
+use crate::core::{append_event, hash_text, new_id, now, Ledger};
 use crate::errors::{CoreError, CoreResult};
 use crate::providers::{
     redact_diagnostic_text, resolve_provider_with_effort, strip_leaked_tool_markup, ExecutionMode,
@@ -18,6 +18,7 @@ use crate::providers::{
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,8 @@ use uuid::Uuid;
 const KST_OFFSET_SECS: i64 = 9 * 3600;
 const SCHEDULER_POLL_SECS: u64 = 20;
 const ROUTINE_TIMEOUT_SECS: u64 = 120;
+pub const ROUTINE_DELAY_GRACE_SECS: i64 = 300;
+const ROUTINE_RUN_GRACE_SECS: i64 = 60;
 
 static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -91,6 +94,41 @@ pub struct RoutineRunRecord {
     pub model_id: String,
     pub started_at: String,
     pub finished_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayAutomationItem {
+    pub order: usize,
+    pub routine_id: String,
+    pub title: String,
+    pub employee_id: String,
+    pub employee_name: String,
+    pub project_id: Option<String>,
+    pub project_name: String,
+    pub schedule_time: String,
+    pub schedule_days: String,
+    pub notify_telegram: bool,
+    pub status: String,
+    pub delayed_minutes: Option<i64>,
+    pub last_run_id: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_report_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayAutomationBoard {
+    pub date_kst: String,
+    pub weekday: String,
+    pub kst_now: String,
+    pub total: usize,
+    pub done_count: usize,
+    pub running_count: usize,
+    pub pending_count: usize,
+    pub delayed_count: usize,
+    pub failed_count: usize,
+    pub alert_count: usize,
+    pub items: Vec<TodayAutomationItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -316,6 +354,15 @@ pub fn kst_now_parts() -> KstTimeParts {
     kst_parts_from_unix_secs(secs)
 }
 
+pub fn scheduled_on(days: &str, weekday: &str) -> bool {
+    match days.trim() {
+        "daily" | "" => true,
+        "weekdays" => matches!(weekday, "mon" | "tue" | "wed" | "thu" | "fri"),
+        "weekends" => matches!(weekday, "sat" | "sun"),
+        other => other.split(',').any(|d| d.trim() == weekday),
+    }
+}
+
 pub fn routine_matches_slot(routine: &RoutineRecord, now: &KstTimeParts) -> bool {
     if !routine.enabled {
         return false;
@@ -326,11 +373,40 @@ pub fn routine_matches_slot(routine: &RoutineRecord, now: &KstTimeParts) -> bool
     if routine.last_run_slot.as_deref() == Some(now.slot_key.as_str()) {
         return false;
     }
-    match routine.schedule_days.trim() {
-        "daily" | "" => true,
-        "weekdays" => matches!(now.weekday, "mon" | "tue" | "wed" | "thu" | "fri"),
-        "weekends" => matches!(now.weekday, "sat" | "sun"),
-        other => other.split(',').any(|d| d.trim() == now.weekday),
+    scheduled_on(&routine.schedule_days, now.weekday)
+}
+
+fn kst_secs_of_day_from_unix_secs(unix_secs: i64) -> i64 {
+    (unix_secs + KST_OFFSET_SECS).rem_euclid(86_400)
+}
+
+fn schedule_time_secs(hhmm: &str) -> Option<i64> {
+    let (h_str, m_str) = hhmm.trim().split_once(':')?;
+    let hour: i64 = h_str.trim().parse().ok()?;
+    let minute: i64 = m_str.trim().parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    Some(hour * 3600 + minute * 60)
+}
+
+fn parse_micros_to_unix_secs(raw: &str) -> Option<i64> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .map(|us| us.div_euclid(1_000_000))
+}
+
+fn summarize_routine_report(report_text: &str) -> Option<String> {
+    let first_line = report_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let clipped: String = first_line.chars().take(140).collect();
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
     }
 }
 
@@ -871,19 +947,12 @@ impl Ledger {
             params![finished_at, status, safe_report, routine.id],
         )?;
 
-        if routine.notify_telegram && !cfg!(test) {
-            let tg_cfg = TelegramBotConfig::from_env();
-            if !tg_cfg.allowed_chat_ids.is_empty() {
-                let _ = self.enqueue_routine_report_notifications(
-                    &routine,
-                    &employee.display_name,
-                    &project_label,
-                    &run_id,
-                    status,
-                    &safe_report,
-                    &tg_cfg.allowed_chat_ids,
-                );
-            }
+        if status == "failed" && !cfg!(test) {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let _ = self.sweep_routine_alerts_from_env(now_secs);
         }
 
         Ok(RoutineRunRecord {
@@ -1120,6 +1189,362 @@ impl Ledger {
 
         sections.join("\n\n")
     }
+
+    /// Computes today's KST automation checklist board as a pure read-only view.
+    pub fn today_automations(&self, now_unix_secs: i64) -> CoreResult<TodayAutomationBoard> {
+        let now_kst = kst_parts_from_unix_secs(now_unix_secs);
+        let now_secs_of_day = kst_secs_of_day_from_unix_secs(now_unix_secs);
+
+        let mut stmt = self.conn().prepare(
+            "SELECT id, title, employee_id, project_id, prompt, schedule_time, schedule_days,
+                    notify_telegram, enabled, last_run_slot, last_run_at, last_status, last_report,
+                    created_by, created_at, updated_at
+             FROM routines
+             WHERE enabled = 1
+             ORDER BY schedule_time ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_routine)?;
+        let routines: Vec<RoutineRecord> = rows
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|r| scheduled_on(&r.schedule_days, now_kst.weekday))
+            .collect();
+
+        let employee_names: HashMap<String, String> = self
+            .list_employees()?
+            .into_iter()
+            .map(|e| (e.id, e.display_name))
+            .collect();
+        let project_names: HashMap<String, String> = self
+            .list_projects()?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+
+        let mut today_runs_by_routine: HashMap<String, (String, String, String, String)> =
+            HashMap::new();
+        {
+            let mut run_stmt = self.conn().prepare(
+                "SELECT id, routine_id, status, report_text, started_at, finished_at
+                 FROM routine_runs
+                 ORDER BY finished_at DESC, id DESC",
+            )?;
+            let run_rows = run_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in run_rows {
+                let (run_id, routine_id, status, report_text, started_at, finished_at) = row?;
+                if today_runs_by_routine.contains_key(&routine_id) {
+                    continue;
+                }
+                let Some(started_secs) = parse_micros_to_unix_secs(&started_at) else {
+                    continue;
+                };
+                if kst_parts_from_unix_secs(started_secs).date_str == now_kst.date_str {
+                    today_runs_by_routine
+                        .insert(routine_id, (run_id, status, report_text, finished_at));
+                }
+            }
+        }
+
+        let mut items = Vec::with_capacity(routines.len());
+        let mut total = 0usize;
+        let mut done_count = 0usize;
+        let mut running_count = 0usize;
+        let mut pending_count = 0usize;
+        let mut delayed_count = 0usize;
+        let mut failed_count = 0usize;
+
+        for (idx, routine) in routines.into_iter().enumerate() {
+            let scheduled_secs = schedule_time_secs(&routine.schedule_time).unwrap_or(0);
+            let expected_slot = format!("{} {}", now_kst.date_str, routine.schedule_time);
+            let mut delayed_minutes = None;
+            let mut last_run_id = None;
+            let mut last_run_at = routine.last_run_at.clone();
+            let mut last_status = routine.last_status.clone();
+            let mut last_report_summary = None;
+
+            let status = if let Some((run_id, run_status, report_text, finished_at)) =
+                today_runs_by_routine.get(&routine.id)
+            {
+                last_run_id = Some(run_id.clone());
+                last_run_at = Some(finished_at.clone());
+                last_status = Some(run_status.clone());
+                last_report_summary = summarize_routine_report(report_text);
+                if run_status == "succeeded" {
+                    "done"
+                } else {
+                    "failed"
+                }
+            } else if routine.last_run_slot.as_deref() == Some(expected_slot.as_str()) {
+                let stale_threshold =
+                    scheduled_secs + (ROUTINE_TIMEOUT_SECS as i64) + ROUTINE_RUN_GRACE_SECS;
+                if now_secs_of_day >= stale_threshold {
+                    delayed_minutes = Some(((now_secs_of_day - scheduled_secs) / 60).max(1));
+                    "delayed"
+                } else {
+                    "running"
+                }
+            } else {
+                let created_after_slot_today = parse_micros_to_unix_secs(&routine.created_at)
+                    .map(|created_secs| {
+                        kst_parts_from_unix_secs(created_secs).date_str == now_kst.date_str
+                            && kst_secs_of_day_from_unix_secs(created_secs)
+                                > scheduled_secs + ROUTINE_DELAY_GRACE_SECS
+                    })
+                    .unwrap_or(false);
+                if created_after_slot_today {
+                    "not_scheduled_today"
+                } else if now_secs_of_day >= scheduled_secs + ROUTINE_DELAY_GRACE_SECS {
+                    delayed_minutes = Some(((now_secs_of_day - scheduled_secs) / 60).max(1));
+                    "delayed"
+                } else {
+                    "pending"
+                }
+            };
+
+            if status != "not_scheduled_today" {
+                total += 1;
+            }
+            match status {
+                "done" => done_count += 1,
+                "running" => running_count += 1,
+                "pending" => pending_count += 1,
+                "delayed" => delayed_count += 1,
+                "failed" => failed_count += 1,
+                _ => {}
+            }
+
+            let employee_name = employee_names
+                .get(&routine.employee_id)
+                .cloned()
+                .unwrap_or_else(|| routine.employee_id.clone());
+            let project_name = routine
+                .project_id
+                .as_deref()
+                .and_then(|pid| project_names.get(pid).cloned())
+                .unwrap_or_else(|| "지휘소 전체".to_string());
+
+            items.push(TodayAutomationItem {
+                order: idx + 1,
+                routine_id: routine.id,
+                title: routine.title,
+                employee_id: routine.employee_id,
+                employee_name,
+                project_id: routine.project_id,
+                project_name,
+                schedule_time: routine.schedule_time,
+                schedule_days: routine.schedule_days,
+                notify_telegram: routine.notify_telegram,
+                status: status.to_string(),
+                delayed_minutes,
+                last_run_id,
+                last_run_at,
+                last_status,
+                last_report_summary,
+            });
+        }
+
+        Ok(TodayAutomationBoard {
+            date_kst: now_kst.date_str,
+            weekday: now_kst.weekday.to_string(),
+            kst_now: now_kst.slot_key,
+            total,
+            done_count,
+            running_count,
+            pending_count,
+            delayed_count,
+            failed_count,
+            alert_count: failed_count + delayed_count,
+            items,
+        })
+    }
+
+    pub fn today_automations_now(&self) -> CoreResult<TodayAutomationBoard> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.today_automations(now_secs)
+    }
+
+    /// Deduplicates and emits failure/delay alerts for today's automations inside one transaction
+    /// per `(routine_id, slot_date, kind)`. Successful or pending routines remain silent.
+    pub fn sweep_routine_alerts_with_chats(
+        &mut self,
+        now_unix_secs: i64,
+        chat_ids: &[String],
+    ) -> CoreResult<usize> {
+        let board = self.today_automations(now_unix_secs)?;
+        let mut triggered = 0usize;
+
+        for item in &board.items {
+            if item.status != "failed" && item.status != "delayed" {
+                continue;
+            }
+            let kind = item.status.as_str();
+            let alert_id = new_id();
+            let ts = now();
+            let tx = self.immediate_transaction()?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO routine_alerts (id, routine_id, slot_date, kind, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![alert_id, item.routine_id, board.date_kst, kind, ts],
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                continue;
+            }
+            triggered += 1;
+
+            append_event(
+                &tx,
+                "routine",
+                &item.routine_id,
+                None,
+                None,
+                "routine_alert_triggered",
+                "v2-core",
+                json!({
+                    "alert_id": alert_id,
+                    "routine_id": item.routine_id,
+                    "title": item.title,
+                    "slot_date": board.date_kst,
+                    "schedule_time": item.schedule_time,
+                    "kind": kind,
+                    "delayed_minutes": item.delayed_minutes,
+                    "last_run_id": item.last_run_id,
+                }),
+            )?;
+
+            if item.notify_telegram && !chat_ids.is_empty() {
+                let (header, detail) = if kind == "failed" {
+                    let h = format!(
+                        "[자동화 실패] {} {} ({} · {})",
+                        item.schedule_time, item.title, item.employee_name, item.project_name
+                    );
+                    let d = item.last_report_summary.clone().unwrap_or_else(|| {
+                        "실행 중 오류가 발생했습니다. 지휘소 '루틴' 탭에서 상세 보고와 재실행을 확인해 주세요."
+                            .to_string()
+                    });
+                    (h, d)
+                } else {
+                    let h = format!(
+                        "[자동화 지연] {} {} ({} · {})",
+                        item.schedule_time, item.title, item.employee_name, item.project_name
+                    );
+                    let mins = item.delayed_minutes.unwrap_or(5);
+                    let d = format!(
+                        "예정 시각({})보다 {}분 이상 지연되어 아직 완료되지 않았습니다. 지휘소 '루틴' 탭에서 상태를 확인하거나 바로 실행할 수 있습니다.",
+                        item.schedule_time, mins
+                    );
+                    (h, d)
+                };
+                let full_body = format!(
+                    "{header}\n\n{detail}\n\n(상단 '루틴' 탭에서 상태를 확인하거나 다시 실행할 수 있습니다)"
+                );
+                let safe_body = redact_multiline_reply_pub(&full_body, 3800);
+                let body_hash = hash_text(&safe_body);
+                let summary =
+                    redact_diagnostic_text(&header).unwrap_or_else(|| "routine_alert".into());
+                let origin_message_id = format!(
+                    "routine-alert:{}:{}:{kind}",
+                    item.routine_id, board.date_kst
+                );
+
+                for raw_chat in chat_ids {
+                    let chat_id = raw_chat.trim();
+                    if chat_id.is_empty() {
+                        continue;
+                    }
+                    let msg_id = new_id();
+                    let outbox_id = new_id();
+                    let request_hash = hash_text(&format!(
+                        "telegram-routine-alert|{chat_id}|{}|{}|{kind}",
+                        item.routine_id, board.date_kst
+                    ));
+                    tx.execute(
+                        "INSERT INTO telegram_messages (
+                            id, chat_id, origin_message_id, reply_target_message_id, actor,
+                            project_id, command_name, raw_text_hash, redacted_summary,
+                            request_hash, linked_task_id, status, created_at
+                         ) VALUES (?, ?, ?, NULL, 'v2-core', ?, 'routine_alert', ?, ?, ?, NULL, 'processed', ?)",
+                        params![
+                            msg_id,
+                            chat_id,
+                            origin_message_id,
+                            item.project_id,
+                            body_hash,
+                            summary,
+                            request_hash,
+                            ts,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO telegram_outbox (
+                            id, inbound_message_id, chat_id, reply_to_message_id, project_id,
+                            body_text, body_hash, policy_state, status, approved_by, receipt_id,
+                            created_at, updated_at
+                         ) VALUES (?, ?, ?, '', ?, ?, ?, 'approval_pending', 'pending_approval', NULL, NULL, ?, ?)",
+                        params![
+                            outbox_id,
+                            msg_id,
+                            chat_id,
+                            item.project_id,
+                            safe_body,
+                            body_hash,
+                            ts,
+                            ts,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO elvin_chat_messages (
+                            id, source, role, body_text, project_id, linked_task_id, created_at
+                         ) VALUES (?1, 'telegram', 'elvin', ?2, ?3, NULL, ?4)",
+                        params![
+                            format!("tg-routine-alert:{outbox_id}"),
+                            safe_body,
+                            item.project_id,
+                            ts,
+                        ],
+                    )?;
+                    append_event(
+                        &tx,
+                        "telegram_outbox",
+                        &outbox_id,
+                        None,
+                        None,
+                        "telegram_routine_alert_enqueued",
+                        "v2-core",
+                        json!({
+                            "chat_id": chat_id,
+                            "alert_id": alert_id,
+                            "routine_id": item.routine_id,
+                            "slot_date": board.date_kst,
+                            "kind": kind,
+                            "outbox_id": outbox_id,
+                            "policy_state": "approval_pending",
+                        }),
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        Ok(triggered)
+    }
+
+    pub fn sweep_routine_alerts_from_env(&mut self, now_unix_secs: i64) -> CoreResult<usize> {
+        let tg_cfg = TelegramBotConfig::from_env();
+        self.sweep_routine_alerts_with_chats(now_unix_secs, &tg_cfg.allowed_chat_ids)
+    }
 }
 
 pub fn scheduler_enabled_from_env() -> bool {
@@ -1177,6 +1602,11 @@ pub fn run_due_routines_once(db_path: &PathBuf) {
                 });
         }
     }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let _ = ledger.sweep_routine_alerts_from_env(now_secs);
 }
 
 #[cfg(test)]
@@ -1296,5 +1726,217 @@ mod tests {
 
         assert!(ledger.delete_routine(&created.id).expect("delete"));
         assert!(ledger.list_routines().expect("list").is_empty());
+    }
+
+    fn seed_routine(
+        ledger: &mut Ledger,
+        title: &str,
+        time: &str,
+        days: &str,
+        notify_telegram: bool,
+        enabled: bool,
+    ) -> RoutineRecord {
+        let yesterday_us = (-86_400_i64 * 1_000_000).to_string();
+        let rec = ledger
+            .create_routine(RoutineCreateInput {
+                title: title.into(),
+                employee_id: "connie".into(),
+                project_id: Some("proj-1".into()),
+                prompt: "점검".into(),
+                schedule_time: time.into(),
+                schedule_days: days.into(),
+                notify_telegram,
+                enabled,
+                created_by: "ceo".into(),
+            })
+            .expect("create routine");
+        ledger
+            .conn()
+            .execute(
+                "UPDATE routines SET created_at = ?1 WHERE id = ?2",
+                params![yesterday_us, rec.id],
+            )
+            .expect("backdate");
+        rec
+    }
+
+    #[test]
+    fn today_automations_computes_all_six_statuses_and_counts() {
+        let mut ledger = setup_ledger();
+        // 1970-01-01 10:00 KST (Thursday) -> unix_secs = 3600.
+        let now_secs: i64 = 3600;
+        let today_0805_us = (-3300_i64 * 1_000_000).to_string();
+        let today_0835_us = (-1500_i64 * 1_000_000).to_string();
+        let today_0950_us = (3000_i64 * 1_000_000).to_string();
+
+        let r_done = seed_routine(&mut ledger, "완료 루틴", "08:00", "daily", true, true);
+        let r_failed = seed_routine(&mut ledger, "실패 루틴", "08:30", "daily", true, true);
+        let r_stale = seed_routine(&mut ledger, "중단 지연", "09:00", "weekdays", true, true);
+        let r_delayed = seed_routine(&mut ledger, "미실행 지연", "09:30", "daily", true, true);
+        let r_late_new = seed_routine(&mut ledger, "방금 등록", "09:40", "daily", true, true);
+        ledger
+            .conn()
+            .execute(
+                "UPDATE routines SET created_at = ?1 WHERE id = ?2",
+                params![today_0950_us, r_late_new.id],
+            )
+            .expect("set late created_at");
+        let r_running = seed_routine(&mut ledger, "실행 중", "09:59", "daily", true, true);
+        let r_pending = seed_routine(&mut ledger, "대기 루틴", "11:00", "daily", true, true);
+        let _r_weekend = seed_routine(&mut ledger, "주말 전용", "12:00", "weekends", true, true);
+        let _r_disabled = seed_routine(&mut ledger, "비활성", "12:30", "daily", true, false);
+
+        // Today succeeded run for r_done
+        ledger
+            .conn()
+            .execute(
+                "INSERT INTO routine_runs (
+                    id, routine_id, employee_id, project_id, trigger_kind, status,
+                    report_text, provider_id, model_id, started_at, finished_at
+                 ) VALUES ('run-done', ?1, 'connie', 'proj-1', 'schedule', 'succeeded',
+                           '정상 완료 보고\n세부 내용', 'fixture', 'fixture-model', ?2, ?2)",
+                params![r_done.id, today_0805_us],
+            )
+            .expect("insert done run");
+
+        // Today failed run for r_failed
+        ledger
+            .conn()
+            .execute(
+                "INSERT INTO routine_runs (
+                    id, routine_id, employee_id, project_id, trigger_kind, status,
+                    report_text, provider_id, model_id, started_at, finished_at
+                 ) VALUES ('run-fail', ?1, 'connie', 'proj-1', 'schedule', 'failed',
+                           'AI 응답 타임아웃 발생', 'fixture', 'fixture-model', ?2, ?2)",
+                params![r_failed.id, today_0835_us],
+            )
+            .expect("insert failed run");
+
+        // Stale claimed slot (> 180s elapsed) -> delayed
+        ledger
+            .claim_routine_slot(&r_stale.id, "1970-01-01 09:00")
+            .expect("claim stale");
+
+        // Freshly claimed slot (< 180s elapsed) -> running
+        ledger
+            .claim_routine_slot(&r_running.id, "1970-01-01 09:59")
+            .expect("claim running");
+
+        let board = ledger.today_automations(now_secs).expect("board");
+        assert_eq!(board.date_kst, "1970-01-01");
+        assert_eq!(board.weekday, "thu");
+        assert_eq!(board.items.len(), 7);
+        assert_eq!(board.total, 6);
+        assert_eq!(board.done_count, 1);
+        assert_eq!(board.failed_count, 1);
+        assert_eq!(board.delayed_count, 2);
+        assert_eq!(board.running_count, 1);
+        assert_eq!(board.pending_count, 1);
+        assert_eq!(board.alert_count, 3);
+
+        let statuses: Vec<(&str, usize, &str)> = board
+            .items
+            .iter()
+            .map(|i| (i.routine_id.as_str(), i.order, i.status.as_str()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (r_done.id.as_str(), 1, "done"),
+                (r_failed.id.as_str(), 2, "failed"),
+                (r_stale.id.as_str(), 3, "delayed"),
+                (r_delayed.id.as_str(), 4, "delayed"),
+                (r_late_new.id.as_str(), 5, "not_scheduled_today"),
+                (r_running.id.as_str(), 6, "running"),
+                (r_pending.id.as_str(), 7, "pending"),
+            ]
+        );
+        assert_eq!(
+            board.items[0].last_report_summary.as_deref(),
+            Some("정상 완료 보고")
+        );
+        assert!(board.items[2].delayed_minutes.is_some());
+        assert!(board.items[3].delayed_minutes.is_some());
+    }
+
+    #[test]
+    fn sweep_routine_alerts_notifies_only_failed_and_delayed_and_deduplicates() {
+        let mut ledger = setup_ledger();
+        let now_secs: i64 = 3600; // 1970-01-01 10:00 KST
+        let today_0805_us = (-3300_i64 * 1_000_000).to_string();
+        let today_0835_us = (-1500_i64 * 1_000_000).to_string();
+
+        let r_done = seed_routine(&mut ledger, "정상 완료", "08:00", "daily", true, true);
+        let r_failed = seed_routine(&mut ledger, "실패 건", "08:30", "daily", true, true);
+        let _r_delayed_tg = seed_routine(&mut ledger, "지연 알림", "09:00", "daily", true, true);
+        let _r_delayed_off = seed_routine(&mut ledger, "지연 무음", "09:10", "daily", false, true);
+        let _r_pending = seed_routine(&mut ledger, "대기 건", "11:00", "daily", true, true);
+
+        ledger
+            .conn()
+            .execute(
+                "INSERT INTO routine_runs (
+                    id, routine_id, employee_id, project_id, trigger_kind, status,
+                    report_text, provider_id, model_id, started_at, finished_at
+                 ) VALUES ('r-ok', ?1, 'connie', 'proj-1', 'schedule', 'succeeded',
+                           '완료', 'fixture', 'fixture-model', ?2, ?2)",
+                params![r_done.id, today_0805_us],
+            )
+            .expect("done run");
+        ledger
+            .conn()
+            .execute(
+                "INSERT INTO routine_runs (
+                    id, routine_id, employee_id, project_id, trigger_kind, status,
+                    report_text, provider_id, model_id, started_at, finished_at
+                 ) VALUES ('r-err', ?1, 'connie', 'proj-1', 'schedule', 'failed',
+                           '오류 발생', 'fixture', 'fixture-model', ?2, ?2)",
+                params![r_failed.id, today_0835_us],
+            )
+            .expect("fail run");
+
+        let chats = vec!["777001".to_string()];
+        let first = ledger
+            .sweep_routine_alerts_with_chats(now_secs, &chats)
+            .expect("first sweep");
+        assert_eq!(first, 3);
+
+        // Repeat sweep on the same day must be strictly deduplicated.
+        let second = ledger
+            .sweep_routine_alerts_with_chats(now_secs + 60, &chats)
+            .expect("second sweep");
+        assert_eq!(second, 0);
+
+        let outbox_count: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM telegram_outbox", [], |r| r.get(0))
+            .expect("outbox count");
+        assert_eq!(outbox_count, 2);
+
+        let alert_cmd_count: i64 = ledger
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM telegram_messages WHERE command_name = 'routine_alert'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("msg count");
+        assert_eq!(alert_cmd_count, 2);
+
+        let event_count: i64 = ledger
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'routine_alert_triggered'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("event count");
+        assert_eq!(event_count, 3);
+
+        let chat_sync_count: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM elvin_chat_messages", [], |r| r.get(0))
+            .expect("chat count");
+        assert_eq!(chat_sync_count, 2);
     }
 }

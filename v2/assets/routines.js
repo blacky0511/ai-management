@@ -310,7 +310,7 @@
             <div class="routine-field full">
               <label class="routine-toggle">
                 <input id="rtNotifyTg" name="notify_telegram" type="checkbox" checked>
-                <span>완료되면 대표님 텔레그램으로도 자동 보고하기</span>
+                <span>실패하거나 예정 시각보다 지연될 때 대표님 텔레그램으로 알림 보내기</span>
               </label>
             </div>
           </div>
@@ -358,6 +358,83 @@
     dlg.showModal();
   }
 
+  function todayStatusMeta(status, delayedMinutes) {
+    switch (status) {
+      case "done":
+        return { cls: "is-done", label: "✓ 완료" };
+      case "running":
+        return { cls: "is-running", label: "● 진행 중" };
+      case "delayed":
+        return {
+          cls: "is-delayed",
+          label: delayedMinutes ? `⚠ 지연 (${delayedMinutes}분)` : "⚠ 지연",
+        };
+      case "failed":
+        return { cls: "is-failed", label: "✕ 실패" };
+      case "not_scheduled_today":
+        return { cls: "is-tomorrow", label: "내일부터" };
+      default:
+        return { cls: "is-pending", label: "⏳ 대기" };
+    }
+  }
+
+  function renderTodayAutomationSection(board) {
+    const data = board && typeof board === "object" ? board : null;
+    const items = data && Array.isArray(data.items) ? data.items : [];
+    const done = data ? Number(data.done_count || 0) : 0;
+    const total = data ? Number(data.total || 0) : 0;
+    const alertCount = data ? Number(data.alert_count || 0) : 0;
+    const dateLabel = data && data.date_kst ? `${data.date_kst} KST` : "오늘 KST";
+
+    const bodyHtml = items.length
+      ? `<ol class="routines-today-list">
+          ${items
+            .map((item) => {
+              const m = todayStatusMeta(item.status, item.delayed_minutes);
+              const isAlert = item.status === "failed" || item.status === "delayed";
+              const running = state.runningIds.has(item.routine_id);
+              const metaText = `${item.employee_name || item.employee_id} · ${item.project_name || "지휘소 전체"}`;
+              const summaryHtml = item.last_report_summary
+                ? `<div class="routines-today-summary">${esc(item.last_report_summary)}</div>`
+                : "";
+              const actionHtml = isAlert
+                ? `<button type="button" class="routines-btn routines-btn-sm" data-act="run" data-id="${esc(item.routine_id)}" ${running ? "disabled" : ""}>${running ? "실행 중..." : item.status === "failed" ? "다시 실행" : "지금 실행"}</button>`
+                : "";
+              return `<li class="routines-today-row ${m.cls}">
+                <span class="routines-today-num">${Number(item.order || 0)}.</span>
+                <span class="routines-today-time">${esc(item.schedule_time)}</span>
+                <div class="routines-today-main">
+                  <div class="routines-today-title">${esc(item.title)}</div>
+                  <div class="routines-today-meta">${esc(metaText)}</div>
+                  ${summaryHtml}
+                </div>
+                <div class="routines-today-right">
+                  <span class="routines-today-badge ${m.cls}">${esc(m.label)}</span>
+                  ${actionHtml}
+                </div>
+              </li>`;
+            })
+            .join("")}
+        </ol>`
+      : `<p class="routines-today-empty">오늘 예정된 자동화 일정이 없습니다. 아래에서 새 루틴을 등록하면 시간대별 체크판에 표시됩니다.</p>`;
+
+    return `
+      <section class="routines-today-board ${alertCount ? "has-alert" : ""}" aria-label="오늘의 자동화 체크판">
+        <div class="routines-today-head">
+          <div class="routines-today-head-left">
+            <h3>오늘의 자동화 체크판</h3>
+            <span class="routines-today-date">${esc(dateLabel)}</span>
+          </div>
+          <div class="routines-today-stats">
+            ${alertCount ? `<span class="routines-today-alert-pill">실패·지연 ${alertCount}건</span>` : ""}
+            <span class="routines-today-progress">오늘 <strong>${done}</strong> / ${total} 완료</span>
+          </div>
+        </div>
+        ${bodyHtml}
+      </section>
+    `;
+  }
+
   function paintRoutinesView() {
     const host = document.getElementById("viewHost");
     if (!host || !isRoutinesTabActive()) return;
@@ -368,6 +445,7 @@
     const routines = (state.data && state.data.routines) || [];
     const runs = (state.data && state.data.runs) || [];
     const elvinRules = (state.data && state.data.elvin_rules) || [];
+    const todayBoard = (state.data && state.data.today) || null;
     const kstNow = (state.data && state.data.kst_now) || "";
     const activeCount = routines.filter((r) => r.enabled).length;
 
@@ -375,7 +453,7 @@
       ? `<div class="routines-grid">${routines.map(renderRoutineCard).join("")}</div>`
       : `<div class="routines-empty">
           <h3>등록된 루틴이 아직 없습니다</h3>
-          <p>오른쪽 위 <strong>[+ 새 루틴 만들기]</strong>로 직접 등록하거나,<br>엘빈에게 <strong>"매일 오전 9시에 지휘소 현황 분석해서 텔레그램으로 보고해 줘"</strong>라고 말로 시키면 여기에 자동으로 추가됩니다.</p>
+          <p>오른쪽 위 <strong>[+ 새 루틴 만들기]</strong>로 직접 등록하거나,<br>엘빈에게 <strong>"매일 오전 9시에 지휘소 현황 분석해서 보고하게 루틴 만들어 줘"</strong>라고 말로 시키면 여기에 자동으로 추가됩니다.</p>
           <button type="button" class="routines-btn routines-btn-primary" id="rtEmptyCreateBtn">+ 첫 루틴 만들기</button>
         </div>`;
 
@@ -384,12 +462,14 @@
         <section class="routines-header">
           <div class="routines-header-copy">
             <h2>정기 분석·보고 루틴 (${activeCount}/${routines.length} 켜짐)</h2>
-            <p>코드 수정 없이 담당 직원이 정해진 시간에 프로젝트와 지휘소 현황을 분석해 텔레그램과 이 화면에 보고합니다.</p>
+            <p>정해진 시간에 자동화를 실행해 '오늘의 자동화' 체크판에 조용히 완료 표시를 남기고, 실패·지연 시에만 알림과 텔레그램으로 알립니다.</p>
           </div>
           <div class="routines-header-actions">
             <button type="button" class="routines-btn routines-btn-primary" id="rtCreateBtn">+ 새 루틴 만들기</button>
           </div>
         </section>
+
+        ${renderTodayAutomationSection(todayBoard)}
 
         <div class="routines-tip-bar">
           <span><strong>말로 등록 팁:</strong> 엘빈 직통방·텔레그램에서 "매일 오전 9시에 코니한테 국비실 점검해서 보고하게 루틴 만들어 줘" 또는 "리워드는 셀마연, 블로그는 셀프배포한테 맡겨. 기억해 둬"라고 말하면 자동으로 여기에 저장됩니다.</span>

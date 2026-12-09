@@ -1545,6 +1545,17 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS idx_routine_runs_recent
                 ON routine_runs(finished_at DESC);
 
+            CREATE TABLE IF NOT EXISTS routine_alerts (
+                id TEXT PRIMARY KEY,
+                routine_id TEXT NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+                slot_date TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('failed', 'delayed')),
+                created_at TEXT NOT NULL,
+                UNIQUE(routine_id, slot_date, kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_routine_alerts_date
+                ON routine_alerts(slot_date, created_at DESC);
+
             -- Permanent CEO dispatch & workflow rules remembered by Elvin.
             CREATE TABLE IF NOT EXISTS elvin_dispatch_rules (
                 id TEXT PRIMARY KEY,

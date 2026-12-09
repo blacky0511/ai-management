@@ -550,4 +550,398 @@ dialog.routine-modal h3 {
   .routine-form-grid {
     grid-template-columns: 1fr;
   }
+  .routines-today-row {
+    flex-wrap: wrap;
+  }
+  .routines-today-right {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+/* ===== 루틴 탭 상단 '오늘의 자동화 체크판' ===== */
+.routines-today-board {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(194, 150, 66, 0.35);
+  background: #13251c;
+  color: #f3ead8;
+  word-break: keep-all;
+}
+
+.routines-today-board.has-alert {
+  border-color: rgba(235, 118, 105, 0.62);
+}
+
+.routines-today-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.routines-today-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.routines-today-head h3 {
+  margin: 0;
+  font-size: 1rem;
+  color: #f6e2b3;
+}
+
+.routines-today-date {
+  font-size: 0.78rem;
+  color: #b7c2ba;
+  font-variant-numeric: tabular-nums;
+}
+
+.routines-today-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.routines-today-progress {
+  font-size: 0.84rem;
+  color: #e4d8bf;
+  font-variant-numeric: tabular-nums;
+}
+
+.routines-today-progress strong {
+  color: #8ce5af;
+}
+
+.routines-today-alert-pill {
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(206, 66, 54, 0.28);
+  border: 1px solid rgba(235, 118, 105, 0.62);
+  color: #ffd3ce;
+}
+
+.routines-today-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.routines-today-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(194, 150, 66, 0.2);
+  background: rgba(15, 28, 22, 0.65);
+}
+
+.routines-today-row.is-delayed {
+  border-color: rgba(224, 168, 70, 0.48);
+  background: rgba(194, 150, 66, 0.14);
+}
+
+.routines-today-row.is-failed {
+  border-color: rgba(235, 118, 105, 0.56);
+  background: rgba(181, 47, 36, 0.18);
+}
+
+.routines-today-row.is-tomorrow {
+  opacity: 0.74;
+}
+
+.routines-today-num {
+  flex: none;
+  min-width: 20px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #c29642;
+  font-variant-numeric: tabular-nums;
+}
+
+.routines-today-time {
+  flex: none;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #f3dfb0;
+  font-variant-numeric: tabular-nums;
+}
+
+.routines-today-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.routines-today-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: #f3ead8;
+  line-height: 1.4;
+}
+
+.routines-today-meta {
+  font-size: 0.76rem;
+  color: #b7c2ba;
+  margin-top: 2px;
+}
+
+.routines-today-summary {
+  font-size: 0.77rem;
+  color: #ddd3bf;
+  margin-top: 3px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routines-today-right {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.routines-today-badge {
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.routines-today-badge.is-done {
+  background: rgba(61, 179, 113, 0.22);
+  color: #8ce5af;
+}
+
+.routines-today-badge.is-running {
+  background: rgba(194, 150, 66, 0.24);
+  color: #f6d58e;
+}
+
+.routines-today-badge.is-pending {
+  background: rgba(243, 234, 216, 0.12);
+  color: #d6cebc;
+}
+
+.routines-today-badge.is-delayed {
+  background: rgba(217, 140, 38, 0.28);
+  color: #ffd88c;
+}
+
+.routines-today-badge.is-failed {
+  background: rgba(206, 66, 54, 0.34);
+  color: #ffd2cd;
+}
+
+.routines-today-badge.is-tomorrow {
+  background: rgba(243, 234, 216, 0.08);
+  color: #b7c2ba;
+}
+
+.routines-today-empty {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #c5bdb0;
+}
+
+/* 라이트모드 대비 보정 (시스템 라이트 + 수동 라이트 선택 모두 대응) */
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-board,
+html[data-theme="light"] .routines-today-board {
+  background: #f5efe2;
+  border-color: #cfc0a2;
+  color: #1c241f;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-head h3,
+html[data-theme="light"] .routines-today-head h3 {
+  color: #1d3b2c;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-date,
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-meta,
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-empty,
+html[data-theme="light"] .routines-today-date,
+html[data-theme="light"] .routines-today-meta,
+html[data-theme="light"] .routines-today-empty {
+  color: #546159;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-progress,
+html[data-theme="light"] .routines-today-progress {
+  color: #2c3a32;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-progress strong,
+html[data-theme="light"] .routines-today-progress strong {
+  color: #1b6b42;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-alert-pill,
+html[data-theme="light"] .routines-today-alert-pill {
+  background: rgba(181, 47, 36, 0.12);
+  border-color: rgba(181, 47, 36, 0.42);
+  color: #8f1f17;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-row,
+html[data-theme="light"] .routines-today-row {
+  background: #fbf7ef;
+  border-color: #d9ccb2;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-row.is-delayed,
+html[data-theme="light"] .routines-today-row.is-delayed {
+  background: #fbf2dd;
+  border-color: #d6a94e;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-row.is-failed,
+html[data-theme="light"] .routines-today-row.is-failed {
+  background: #fcebe9;
+  border-color: #d98279;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-num,
+html[data-theme="light"] .routines-today-num {
+  color: #805f1e;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-time,
+html[data-theme="light"] .routines-today-time {
+  color: #1d3b2c;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-title,
+html[data-theme="light"] .routines-today-title {
+  color: #1c241f;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-summary,
+html[data-theme="light"] .routines-today-summary {
+  color: #414e47;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-done,
+html[data-theme="light"] .routines-today-badge.is-done {
+  background: rgba(29, 122, 74, 0.14);
+  color: #155c37;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-running,
+html[data-theme="light"] .routines-today-badge.is-running {
+  background: rgba(194, 150, 66, 0.2);
+  color: #6b4b0e;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-pending,
+html[data-theme="light"] .routines-today-badge.is-pending {
+  background: #e9e0ce;
+  color: #445049;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-delayed,
+html[data-theme="light"] .routines-today-badge.is-delayed {
+  background: rgba(196, 128, 18, 0.18);
+  color: #7a4b06;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-failed,
+html[data-theme="light"] .routines-today-badge.is-failed {
+  background: rgba(181, 47, 36, 0.14);
+  color: #8f1f17;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routines-today-badge.is-tomorrow,
+html[data-theme="light"] .routines-today-badge.is-tomorrow {
+  background: #ece4d5;
+  color: #5b6760;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-board {
+    background: #f5efe2;
+    border-color: #cfc0a2;
+    color: #1c241f;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-head h3 {
+    color: #1d3b2c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-date,
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-meta,
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-empty {
+    color: #546159;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-progress {
+    color: #2c3a32;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-progress strong {
+    color: #1b6b42;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-alert-pill {
+    background: rgba(181, 47, 36, 0.12);
+    border-color: rgba(181, 47, 36, 0.42);
+    color: #8f1f17;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-row {
+    background: #fbf7ef;
+    border-color: #d9ccb2;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-row.is-delayed {
+    background: #fbf2dd;
+    border-color: #d6a94e;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-row.is-failed {
+    background: #fcebe9;
+    border-color: #d98279;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-num {
+    color: #805f1e;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-time {
+    color: #1d3b2c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-title {
+    color: #1c241f;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-summary {
+    color: #414e47;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-done {
+    background: rgba(29, 122, 74, 0.14);
+    color: #155c37;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-running {
+    background: rgba(194, 150, 66, 0.2);
+    color: #6b4b0e;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-pending {
+    background: #e9e0ce;
+    color: #445049;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-delayed {
+    background: rgba(196, 128, 18, 0.18);
+    color: #7a4b06;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-failed {
+    background: rgba(181, 47, 36, 0.14);
+    color: #8f1f17;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .routines-today-badge.is-tomorrow {
+    background: #ece4d5;
+    color: #5b6760;
+  }
 }

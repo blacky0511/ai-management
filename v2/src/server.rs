@@ -1406,6 +1406,7 @@ fn dispatch_api(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            let today_automations = ledger.today_automations_now()?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -1427,7 +1428,8 @@ fn dispatch_api(
                     "acked_task_ids": acked_task_ids,
                     "tasks_by_project": tasks_by_project,
                     "runs_by_project": runs_by_project,
-                    "active_run_details": active_run_details
+                    "active_run_details": active_run_details,
+                    "today_automations": today_automations
                 }),
             ))
         }
@@ -2125,13 +2127,18 @@ fn dispatch_api(
             let overview = ledger.build_guide_overview()?;
             Ok(HttpResponse::json(200, &json!(overview)))
         }
+        ("GET", ["api", "v1", "routines", "today"]) => {
+            let today = ledger.today_automations_now()?;
+            Ok(HttpResponse::json(200, &json!(today)))
+        }
         ("GET", ["api", "v1", "routines"]) => {
             let routines = ledger.list_routines()?;
             let runs = ledger.list_recent_routine_runs(30)?;
             let elvin_rules = ledger.list_elvin_dispatch_rules()?;
             let employees = ledger.list_employees()?;
             let projects = ledger.list_projects()?;
-            let kst_now = crate::routines::kst_now_parts().slot_key;
+            let today = ledger.today_automations_now()?;
+            let kst_now = today.kst_now.clone();
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -2140,6 +2147,7 @@ fn dispatch_api(
                     "elvin_rules": elvin_rules,
                     "employees": employees,
                     "projects": projects,
+                    "today": today,
                     "kst_now": kst_now,
                 }),
             ))
@@ -5628,5 +5636,75 @@ mod tests {
         assert!(content.contains("`Idempotency Key`"));
         assert!(content.contains("중복 결제를 막아 줘."));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_automations_endpoints_expose_board_across_stage_routines_and_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path().join("ledger.sqlite3")).unwrap();
+        let token = "tok-today-auto";
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "connie".to_string(),
+                display_name: "코니 스프링거".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-model".to_string(),
+                default_reasoning_effort: "standard".to_string(),
+                capabilities: vec!["analysis".to_string()],
+                availability: "available".to_string(),
+            })
+            .unwrap();
+        ledger
+            .create_routine(crate::routines::RoutineCreateInput {
+                title: "매일 밤 요약".to_string(),
+                employee_id: "connie".to_string(),
+                project_id: None,
+                prompt: "오늘 현황 요약".to_string(),
+                schedule_time: "23:55".to_string(),
+                schedule_days: "daily".to_string(),
+                notify_telegram: true,
+                enabled: true,
+                created_by: "ceo".to_string(),
+            })
+            .unwrap();
+
+        let unauth = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/routines/today", None, &[]),
+            token,
+        );
+        assert_eq!(unauth.status, 401);
+
+        let today_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/routines/today", Some(token), &[]),
+            token,
+        );
+        assert_eq!(today_resp.status, 200);
+        let today_json: Value = serde_json::from_slice(&today_resp.body).unwrap();
+        assert_eq!(today_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(today_json["items"][0]["order"], 1);
+        assert_eq!(today_json["items"][0]["title"], "매일 밤 요약");
+
+        let stage_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/stage", Some(token), &[]),
+            token,
+        );
+        assert_eq!(stage_resp.status, 200);
+        let stage_json: Value = serde_json::from_slice(&stage_resp.body).unwrap();
+        assert_eq!(
+            stage_json["today_automations"]["items"][0]["title"],
+            "매일 밤 요약"
+        );
+
+        let routines_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/routines", Some(token), &[]),
+            token,
+        );
+        assert_eq!(routines_resp.status, 200);
+        let routines_json: Value = serde_json::from_slice(&routines_resp.body).unwrap();
+        assert_eq!(routines_json["today"]["items"][0]["title"], "매일 밤 요약");
     }
 }

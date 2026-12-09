@@ -287,17 +287,77 @@
     return data;
   }
 
+  function openRoutinesTab() {
+    const tab = document.querySelector('.nav-tab[data-view="routines"]');
+    if (tab) {
+      tab.click();
+    } else {
+      switchView("routines");
+    }
+  }
+
+  function stAutomationMeta(status, delayedMinutes) {
+    switch (status) {
+      case "done":
+        return { cls: "is-done", mark: "✓", stat: "✓", label: "완료" };
+      case "running":
+        return { cls: "is-running", mark: "●", stat: "● 진행", label: "진행 중" };
+      case "delayed":
+        return {
+          cls: "is-delayed",
+          mark: "⚠",
+          stat: delayedMinutes ? `⚠ ${delayedMinutes}분` : "⚠ 지연",
+          label: delayedMinutes ? `지연 (${delayedMinutes}분)` : "지연",
+        };
+      case "failed":
+        return { cls: "is-failed", mark: "✕", stat: "✕ 실패", label: "실패" };
+      case "not_scheduled_today":
+        return { cls: "is-tomorrow", mark: "·", stat: "내일부터", label: "내일부터" };
+      default:
+        return { cls: "is-pending", mark: "⏳", stat: "⏳ 대기", label: "대기" };
+    }
+  }
+
+  function stAutomationAlertItems() {
+    const board = typeof st === "object" && st ? st.todayAutomations : null;
+    if (!board || !Array.isArray(board.items)) return [];
+    return board.items.filter((i) => i && (i.status === "failed" || i.status === "delayed"));
+  }
+
   function renderAlerts(blockedRuns) {
     state.lastBlockedRuns = Array.isArray(blockedRuns) ? blockedRuns : [];
     const active = state.lastBlockedRuns.filter((r) => !(st && st.acked && r && r.task_id && st.acked.has(r.task_id)));
-    if (active.length === 0) {
-      els.alertHost.innerHTML = "";
-      return;
+    const autoAlerts = stAutomationAlertItems();
+    const banners = [];
+    if (active.length > 0) {
+      banners.push(`<div class="alert-banner" role="alert">
+        <strong>차단 경보 (${active.length}건)</strong> —
+        ${active.map((r) => `${esc(r.id.slice(0, 8))} (${esc(r.employee_id)} · ${esc(r.policy_state)})`).join(", ")}
+      </div>`);
     }
-    els.alertHost.innerHTML = `<div class="alert-banner" role="alert">
-      <strong>차단 경보 (${active.length}건)</strong> —
-      ${active.map((r) => `${esc(r.id.slice(0, 8))} (${esc(r.employee_id)} · ${esc(r.policy_state)})`).join(", ")}
-    </div>`;
+    if (autoAlerts.length > 0) {
+      const summary = autoAlerts
+        .slice(0, 3)
+        .map((item) => {
+          const kind = item.status === "failed" ? "실패" : item.delayed_minutes ? `${item.delayed_minutes}분 지연` : "지연";
+          return `${esc(item.schedule_time)} ${esc(item.title)} (${kind})`;
+        })
+        .join(", ");
+      const extra = autoAlerts.length > 3 ? ` 외 ${autoAlerts.length - 3}건` : "";
+      banners.push(`<div class="alert-banner alert-banner-auto" role="alert">
+        <span><strong>자동화 경보 (${autoAlerts.length}건)</strong> — ${summary}${extra}</span>
+        <button type="button" class="alert-banner-btn" data-alert-act="open-routines">루틴 확인</button>
+      </div>`);
+    }
+    els.alertHost.innerHTML = banners.join("");
+  }
+
+  if (els.alertHost) {
+    els.alertHost.addEventListener("click", (e) => {
+      if (e.target.closest('[data-alert-act="open-routines"]')) {
+        openRoutinesTab();
+      }
+    });
   }
 
   function switchView(nextView) {
@@ -1377,6 +1437,10 @@
     let initialized = false;
     const prevStatus = new Map();
     const alertedIds = new Set();
+    let autoInitialized = false;
+    let autoDate = "";
+    const prevAutoStatus = new Map();
+    const alertedAutoKeys = new Set();
 
     function readBool(key, defVal) {
       try {
@@ -1697,6 +1761,61 @@
         showOsNotification(title, body, first.id);
       }
     }
+    function checkAutomations(board) {
+      if (!board || !Array.isArray(board.items)) return;
+      const dateKst = String(board.date_kst || "");
+      if (dateKst && autoDate && autoDate !== dateKst) {
+        prevAutoStatus.clear();
+        alertedAutoKeys.clear();
+        autoInitialized = false;
+      }
+      if (dateKst) autoDate = dateKst;
+      if (!autoInitialized) {
+        board.items.forEach((item) => {
+          if (!item || !item.routine_id) return;
+          prevAutoStatus.set(item.routine_id, item.status);
+          if (item.status === "failed" || item.status === "delayed") {
+            alertedAutoKeys.add(`${dateKst}|${item.routine_id}|${item.status}`);
+          }
+        });
+        autoInitialized = true;
+        return;
+      }
+      const newlyAlerted = [];
+      board.items.forEach((item) => {
+        if (!item || !item.routine_id) return;
+        const cur = String(item.status || "pending");
+        const prev = prevAutoStatus.get(item.routine_id);
+        prevAutoStatus.set(item.routine_id, cur);
+        if (cur === "done" || cur === "running" || cur === "pending" || cur === "not_scheduled_today") {
+          return;
+        }
+        if (cur === "failed" || cur === "delayed") {
+          const key = `${dateKst}|${item.routine_id}|${cur}`;
+          if (prev !== cur && !alertedAutoKeys.has(key)) {
+            alertedAutoKeys.add(key);
+            newlyAlerted.push(item);
+          }
+        }
+      });
+      if (!newlyAlerted.length) return;
+      ringBell();
+      if (soundEnabled()) playChime();
+      const first = newlyAlerted[0];
+      const kindKo = first.status === "failed" ? "실패" : "지연";
+      const title = newlyAlerted.length === 1
+        ? `[자동화 ${kindKo}] ${first.schedule_time} ${first.title}`
+        : `[자동화 경보 ${newlyAlerted.length}건]`;
+      const body = newlyAlerted.length === 1
+        ? first.status === "failed"
+          ? (first.last_report_summary || "실행 중 오류가 발생했습니다. 루틴 탭에서 확인해 주세요.")
+          : `예정 시각(${first.schedule_time})보다 ${first.delayed_minutes || 5}분 이상 지연되었습니다.`
+        : `${first.schedule_time} ${first.title} 외 ${newlyAlerted.length - 1}건이 지연·실패 상태입니다.`;
+      showToast(`${title} · ${body}`, true);
+      if (pushEnabled()) {
+        showOsNotification(title, body, "");
+      }
+    }
     async function test() {
       ensureAudio();
       if (soundEnabled()) playChime();
@@ -1727,6 +1846,7 @@
       playOdmSlash,
       requestPermission,
       checkTransitions,
+      checkAutomations,
       syncTopbarBtn,
       test,
     };
@@ -3429,6 +3549,7 @@
     let ackedResp;
     let per;
     let activeRunDetails = null;
+    let todayAutomations = null;
     try {
       const snap = await api("/api/v1/stage");
       if (!snap || !snap.dashboard) throw new Error("invalid stage snapshot");
@@ -3442,14 +3563,16 @@
       const runsMap = snap.runs_by_project || {};
       per = projects.map((p) => [tasksMap[p.id] || [], runsMap[p.id] || []]);
       activeRunDetails = snap.active_run_details && typeof snap.active_run_details === "object" ? snap.active_run_details : {};
+      todayAutomations = snap.today_automations && typeof snap.today_automations === "object" ? snap.today_automations : null;
     } catch (_) {
       dash = await api("/api/v1/dashboard");
       projects = dash.projects || [];
-      [employees, assignments, autopilot, ackedResp, per] = await Promise.all([
+      [employees, assignments, autopilot, ackedResp, todayAutomations, per] = await Promise.all([
         api("/api/v1/employees"),
         api("/api/v1/assignments").catch(() => []),
         api("/api/v1/autopilot").catch(() => null),
         api("/api/v1/ui/acked-tasks").catch(() => null),
+        api("/api/v1/routines/today").catch(() => null),
         Promise.all(
           projects.map((p) =>
             Promise.all([
@@ -3461,6 +3584,9 @@
       ]);
     }
     state.dashboard = dash;
+    if (todayAutomations) {
+      st.todayAutomations = todayAutomations;
+    }
     if (ackedResp && Array.isArray(ackedResp.task_ids)) {
       let serverIds = ackedResp.task_ids;
       if (!st.ackedSyncedOnce) {
@@ -3563,6 +3689,19 @@
     st.owner = owner;
     st.realJobs = jobs;
     v2Notify.checkTransitions(jobs);
+    v2Notify.checkAutomations(st.todayAutomations);
+    stSyncBellBadge();
+  }
+
+  function stSyncBellBadge() {
+    if (!els.bellCount) return;
+    const approvalCount = st.mounted
+      ? stCounts().approval
+      : (st.realJobs || []).filter((j) => !stIsChildJob(j) && stBucket(j) === "approval").length;
+    const autoAlertCount = stAutomationAlertItems().length;
+    const totalCount = approvalCount + autoAlertCount;
+    els.bellCount.textContent = totalCount > 99 ? "99+" : String(totalCount);
+    els.bellCount.hidden = !totalCount;
   }
 
   // ---------- 캐릭터 ----------
@@ -5314,22 +5453,59 @@
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>
       </span>`;
+    const autoAlerts = stAutomationAlertItems();
+    const totalBadge = c.approval + autoAlerts.length;
     st.dom.hud.innerHTML = `
       <span class="st-pill st-pill-static">AI 직원 <b>${c.out}</b> / ${total} 출격</span>
       <button type="button" class="st-pill" data-st="tab" data-tab="given">맡긴 일 <b>${c.given}</b></button>
       <button type="button" class="st-pill" data-st="tab" data-tab="working">진행 중 <b>${c.active}</b></button>
-      <button type="button" class="st-pill ${c.approval ? "is-hot" : ""}" data-st="tab" data-tab="approval">확인 대기 <b>${c.approval}</b></button>
+      <button type="button" class="st-pill ${totalBadge ? "is-hot" : ""}" data-st="tab" data-tab="approval">확인 대기 <b>${totalBadge}</b></button>
       <button type="button" class="st-pill" data-st="tab" data-tab="done">완료 <b>${c.closed}</b></button>
       <button type="button" class="st-pill st-pill-order" data-st="order" title="일은 엘빈에게 시키면 알맞은 대원에게 나눠 줍니다 (단축키: Ctrl+K)">＋ ${esc(stName(ST_CHIEF))}에게 일 시키기 <kbd class="st-kbd-hint">Ctrl+K</kbd></button>
       ${st.demo ? `<button type="button" class="st-pill st-pill-demo" data-st="demo">시연: 일 시키기</button>` : ""}`;
-    st.dom.panelTab.innerHTML = `‹ 상태창${c.approval ? `<i class="st-dot">확인 대기 ${c.approval}</i>` : ""}`;
-    if (els.bellCount) {
-      els.bellCount.textContent = c.approval > 99 ? "99+" : String(c.approval);
-      els.bellCount.hidden = !c.approval;
-    }
+    st.dom.panelTab.innerHTML = `‹ 상태창${totalBadge ? `<i class="st-dot">확인 대기 ${totalBadge}</i>` : ""}`;
+    stSyncBellBadge();
     if (st.dom.mobileBar) {
       const stageOpen = Boolean(st.root && !st.root.classList.contains("is-mobile-stage-collapsed"));
+      const board = st.todayAutomations;
+      const autoDone = board ? Number(board.done_count || 0) : 0;
+      const autoTotal = board ? Number(board.total || 0) : 0;
+      const autoAlertCount = board ? Number(board.alert_count || 0) : autoAlerts.length;
+      const autoItems = board && Array.isArray(board.items) ? board.items : [];
+      const autoOpen = Boolean(st.mobileAutoOpen);
+      const autoListHtml = autoOpen
+        ? `<div class="st-mobile-auto-body">
+            ${
+              autoItems.length
+                ? `<ol class="st-mobile-auto-list">${autoItems
+                    .map((item) => {
+                      const m = stAutomationMeta(item.status, item.delayed_minutes);
+                      return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines">
+                        <span class="st-auto-num">${Number(item.order || 0)}.</span>
+                        <span class="st-auto-time">${esc(item.schedule_time)}</span>
+                        <span class="st-auto-title">${esc(item.title)}</span>
+                        <span class="st-auto-stat">${esc(m.stat)}</span>
+                      </button></li>`;
+                    })
+                    .join("")}</ol>`
+                : `<p class="st-mobile-auto-empty">오늘 예정된 자동화가 없습니다.</p>`
+            }
+            <div class="st-mobile-auto-foot">
+              <span>${board && board.date_kst ? `${esc(board.date_kst)} KST` : "오늘 KST"}</span>
+              <button type="button" class="st-auto-link" data-st="open-routines">루틴 탭에서 관리</button>
+            </div>
+          </div>`
+        : "";
       st.dom.mobileBar.innerHTML = `
+        <div class="st-mobile-auto ${autoAlertCount ? "has-alert" : ""}">
+          <button type="button" class="st-mobile-auto-btn" data-st="mobile-auto-toggle" aria-expanded="${autoOpen}">
+            <span class="st-mobile-auto-title"><i class="st-mobile-dot ${autoAlertCount ? "is-alert" : autoDone === autoTotal && autoTotal > 0 ? "is-done" : "is-live"}"></i>오늘의 자동화</span>
+            <span class="st-mobile-auto-meta">
+              ${autoAlertCount ? `<b class="st-mobile-auto-alert">경보 ${autoAlertCount}</b> · ` : ""}오늘 <b>${autoDone}</b>/${autoTotal} 완료 · ${autoOpen ? "접기 ▴" : "펼치기 ▾"}
+            </span>
+          </button>
+          ${autoListHtml}
+        </div>
         <button type="button" class="st-mobile-stage-btn" data-st="mobile-stage-toggle" aria-expanded="${stageOpen}">
           <span class="st-mobile-stage-title"><i class="st-mobile-dot ${c.out ? "is-live" : ""}"></i>병단 마을 · 전장 지도 보기</span>
           <span class="st-mobile-stage-meta">출격 <b>${c.out}</b>/${total} · ${stageOpen ? "접기 ▴" : "펼치기 ▾"}</span>
@@ -5342,67 +5518,68 @@
   function stRenderRosterDock(force) {
     const dock = st.dom && st.dom.rosterDock;
     if (!dock) return;
-    if (st.rosterCollapsed === undefined) {
+    if (st.automationDockCollapsed === undefined) {
       try {
-        st.rosterCollapsed = localStorage.getItem("v2_roster_dock_collapsed") === "1";
+        st.automationDockCollapsed = localStorage.getItem("v2_automation_dock_collapsed") === "1";
       } catch (_) {
-        st.rosterCollapsed = false;
+        st.automationDockCollapsed = false;
       }
     }
-    const leadOrder = { elvin: 0, levi: 1, hange: 2 };
-    const leadRole = { elvin: "총괄", levi: "원탁", hange: "원탁" };
-    const workingIds = new Set(st.jobs.filter((j) => stIsBattleJob(j) && j.employeeId).map((j) => j.employeeId));
-    const approvalIds = new Set(st.jobs.filter((j) => !stIsChildJob(j) && stBucket(j) === "approval" && j.employeeId).map((j) => j.employeeId));
-    const workingJobByEmp = new Map();
-    st.jobs.forEach((j) => {
-      if (stIsBattleJob(j) && j.employeeId && !workingJobByEmp.has(j.employeeId)) {
-        workingJobByEmp.set(j.employeeId, j);
-      }
-    });
-    const emps = (st.cast || []).slice().sort((a, b) => {
-      const la = a.id in leadOrder ? leadOrder[a.id] : 99;
-      const lb = b.id in leadOrder ? leadOrder[b.id] : 99;
-      if (la !== lb) return la - lb;
-      const sa = workingIds.has(a.id) ? 0 : approvalIds.has(a.id) ? 1 : 2;
-      const sb = workingIds.has(b.id) ? 0 : approvalIds.has(b.id) ? 1 : 2;
-      if (sa !== sb) return sa - sb;
-      const pa = stEmpProjects(a.id, workingJobByEmp.get(a.id) || null).primary ? 0 : 1;
-      const pb = stEmpProjects(b.id, workingJobByEmp.get(b.id) || null).primary ? 0 : 1;
-      if (pa !== pb) return pa - pb;
-      return stShortName(a).localeCompare(stShortName(b), "ko");
-    });
-    const outCount = emps.filter((e) => workingIds.has(e.id)).length;
-    const rows = emps.map((e) => {
-      const isWork = workingIds.has(e.id);
-      const isApprove = !isWork && approvalIds.has(e.id);
-      const cls = isWork ? "is-work" : isApprove ? "is-approve" : "is-idle";
-      const label = isWork ? "업무 중" : isApprove ? "승인 필요" : "대기 중";
-      const role = leadRole[e.id] ? `<span class="st-rd-role">${leadRole[e.id]}</span>` : "";
-      const proj = stEmpProjects(e.id, workingJobByEmp.get(e.id) || null);
-      const projHtml = proj.primary
-        ? `<span class="st-rd-proj">${esc(proj.primary)}${proj.extraCount ? ` +${proj.extraCount}` : ""}</span>`
-        : "";
-      const projTip = proj.fullText ? ` (${proj.fullText})` : "";
-      return `<li><button type="button" class="st-rd-row ${cls}" data-st="open-emp" data-emp="${esc(e.id)}" title="${esc(stShortName(e))}${esc(projTip)} 정보·일 시키기 열기">
-        ${stAvatar(e.id, 24, 18, "st-row-av st-rd-av")}
-        <span class="st-rd-name"><span class="st-rd-emp">${esc(stShortName(e))}</span>${role}${projHtml}</span>
-        <span class="st-rd-stat"><i class="st-rd-dot" aria-hidden="true"></i>${label}</span>
-      </button></li>`;
-    });
-    const sig = `${st.rosterCollapsed ? 1 : 0}|${outCount}|${emps.length}|${emps.map((e) => {
-      const p = stEmpProjects(e.id, workingJobByEmp.get(e.id) || null);
-      return `${e.id}:${workingIds.has(e.id) ? 1 : approvalIds.has(e.id) ? 2 : 0}:${p.primary}:${p.extraCount}`;
-    }).join(",")}`;
+    const collapsed = Boolean(st.automationDockCollapsed);
+    const board = st.todayAutomations;
+    const items = board && Array.isArray(board.items) ? board.items : [];
+    const doneCount = board ? Number(board.done_count || 0) : 0;
+    const totalCount = board ? Number(board.total || 0) : 0;
+    const alertCount = board ? Number(board.alert_count || 0) : 0;
+    const dateKst = board && board.date_kst ? String(board.date_kst) : "";
+
+    const sig = `${collapsed ? 1 : 0}|${board ? 1 : 0}|${dateKst}|${doneCount}|${totalCount}|${alertCount}|${items
+      .map((i) => `${i.order}:${i.routine_id}:${i.schedule_time}:${i.title}:${i.status}:${i.delayed_minutes || 0}`)
+      .join(",")}`;
     if (!force && sig === st.rosterDockSig) return;
     st.rosterDockSig = sig;
-    dock.classList.toggle("is-collapsed", Boolean(st.rosterCollapsed));
+    dock.classList.toggle("is-collapsed", collapsed);
+    dock.classList.toggle("has-alert", alertCount > 0);
+
+    const rowsHtml = items.map((item) => {
+      const m = stAutomationMeta(item.status, item.delayed_minutes);
+      const tipParts = [
+        `${item.order}. ${item.schedule_time} ${item.title}`,
+        `상태: ${m.label}`,
+        item.employee_name ? `담당: ${item.employee_name}` : "",
+        item.project_name ? `대상: ${item.project_name}` : "",
+        item.last_report_summary ? `요약: ${item.last_report_summary}` : "",
+      ].filter(Boolean);
+      return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines" title="${esc(tipParts.join(" · "))}">
+        <span class="st-auto-num">${Number(item.order || 0)}.</span>
+        <span class="st-auto-time">${esc(item.schedule_time)}</span>
+        <span class="st-auto-title">${esc(item.title)}</span>
+        <span class="st-auto-stat" aria-label="${esc(m.label)}">${esc(m.stat)}</span>
+      </button></li>`;
+    });
+
+    const bodyHtml = !board
+      ? `<p class="st-auto-empty">오늘 자동화 현황을 불러오는 중입니다…</p>`
+      : items.length
+        ? `<ol class="st-rd-list st-auto-list">${rowsHtml.join("")}</ol>`
+        : `<div class="st-auto-empty"><p>오늘 예정된 자동화가 없습니다.</p><button type="button" class="st-auto-link" data-st="open-routines">루틴 등록하기</button></div>`;
+
     dock.innerHTML = `
-      <div class="st-rd-head">
-        <span class="st-rd-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7.3" cy="6.6" r="2.9" fill="currentColor"/><path d="M1.8 16.6c0-3.1 2.4-5 5.5-5s5.5 1.9 5.5 5z" fill="currentColor"/><circle cx="14.4" cy="7.4" r="2.2" fill="currentColor"/><path d="M13.9 11.5c2.6-.1 4.6 1.6 4.6 4.3h-4z" fill="currentColor"/></svg>AI 직원</span>
-        <span class="st-rd-count">출격 <b>${outCount}</b>/${emps.length}</span>
-        <button type="button" class="st-rd-toggle" data-st="roster-toggle" aria-expanded="${String(!st.rosterCollapsed)}" title="${st.rosterCollapsed ? "AI 직원 목록 펼치기" : "AI 직원 목록 접기"}">${st.rosterCollapsed ? "▾" : "▴"}</button>
+      <div class="st-rd-head st-auto-head">
+        <span class="st-rd-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 5.8v4.5l3.1 1.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>오늘의 자동화</span>
+        <span class="st-auto-head-meta">
+          ${alertCount ? `<span class="st-auto-alert-pill" title="실패·지연 항목 확인 필요">경보 ${alertCount}</span>` : ""}
+          <span class="st-rd-count">오늘 <b>${doneCount}</b>/${totalCount} 완료</span>
+        </span>
+        <button type="button" class="st-rd-toggle" data-st="automation-toggle" aria-expanded="${String(!collapsed)}" title="${collapsed ? "오늘의 자동화 펼치기" : "오늘의 자동화 접기"}">${collapsed ? "▾" : "▴"}</button>
       </div>
-      <ul class="st-rd-list" ${st.rosterCollapsed ? "hidden" : ""}>${rows.join("")}</ul>`;
+      <div class="st-auto-body" ${collapsed ? "hidden" : ""}>
+        ${bodyHtml}
+        <div class="st-auto-foot">
+          <span class="st-auto-date">${dateKst ? `${esc(dateKst)} KST` : "KST 기준"}</span>
+          <button type="button" class="st-auto-link" data-st="open-routines">루틴 관리</button>
+        </div>
+      </div>`;
   }
 
   function stEffectiveTod(hour) {
@@ -5634,7 +5811,13 @@
     if (!["given", "working", "approval", "done"].includes(st.tab)) st.tab = "approval";
     const all = stRowsFor(st.tab);
     const rows = st.tab === "done" ? all.slice(0, ST_DONE_LIMIT) : all;
-    const sig = JSON.stringify([st.tab, c, rows.map((j) => [j.id, j.status, j.stuck, st.acked.has(j.id), j.title, j.employeeId, j.runState])]);
+    const autoAlerts = stAutomationAlertItems();
+    const sig = JSON.stringify([
+      st.tab,
+      c,
+      rows.map((j) => [j.id, j.status, j.stuck, st.acked.has(j.id), j.title, j.employeeId, j.runState]),
+      autoAlerts.map((a) => [a.routine_id, a.status, a.delayed_minutes]),
+    ]);
     if (!force && sig === st.listSig) {
       stPatchProgress();
       return;
@@ -5654,16 +5837,38 @@
       working: "원탁 회의를 마친 대원들이 벽외에서 실제 작업을 수행 중입니다.",
       done: all.length > ST_DONE_LIMIT ? `종료된 작전 ${all.length}건 중 최근 ${ST_DONE_LIMIT}건만 보여 줍니다.` : "대표님이 확인을 끝낸 작전입니다.",
     }[st.tab];
+    const autoAlertHtml = st.tab === "approval" && autoAlerts.length
+      ? `<div class="st-panel-auto-alert" role="region" aria-label="자동화 실패·지연 알림">
+          <div class="st-panel-auto-head">
+            <strong>자동화 경보 ${autoAlerts.length}건</strong>
+            <button type="button" class="st-auto-link" data-st="open-routines">루틴 탭 열기</button>
+          </div>
+          <ul class="st-panel-auto-list">
+            ${autoAlerts
+              .map((item) => {
+                const m = stAutomationMeta(item.status, item.delayed_minutes);
+                return `<li><button type="button" class="st-auto-row ${m.cls}" data-st="open-routines">
+                  <span class="st-auto-num">${Number(item.order || 0)}.</span>
+                  <span class="st-auto-time">${esc(item.schedule_time)}</span>
+                  <span class="st-auto-title">${esc(item.title)}</span>
+                  <span class="st-auto-stat">${esc(m.stat)}</span>
+                </button></li>`;
+              })
+              .join("")}
+          </ul>
+        </div>`
+      : "";
     st.dom.panel.innerHTML = `
       <div class="st-panel-in">
         <header class="st-panel-head"><h2>작전 상태창</h2><span>전체 ${st.jobs.filter((j) => !stIsChildJob(j)).length}건</span><button type="button" class="st-panel-close" data-st="panel-toggle" title="상태창을 접고 마을을 넓게 봅니다">접기 ›</button></header>
         <div class="st-tabs" role="tablist" aria-label="작업 상태">
           ${tabBtn("given", "맡긴 일", c.given)}
           ${tabBtn("working", "진행 중", c.active)}
-          ${tabBtn("approval", "확인 대기", c.approval, true)}
+          ${tabBtn("approval", "확인 대기", c.approval + autoAlerts.length, true)}
           ${tabBtn("done", "완료", c.closed)}
         </div>
         <p class="st-panel-guide">${esc(guide)}</p>
+        ${autoAlertHtml}
         <ul class="st-rows">
           ${rows.length ? rows.map(stRowHtml).join("") : `<li class="st-empty-row">${empty}</li>`}
         </ul>
@@ -10046,7 +10251,7 @@
             <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
           </div>
           <div class="st-switch" id="stSwitch" aria-label="화면 전환 및 표시 설정"></div>
-          <aside class="st-roster-dock" id="stRosterDock" aria-label="AI 직원 현황"></aside>
+          <aside class="st-roster-dock st-auto-dock" id="stRosterDock" aria-label="오늘의 자동화"></aside>
           <div class="st-hud" id="stHud"></div>
           <button type="button" class="st-panel-tab" id="stPanelTab" data-st="panel-toggle" hidden></button>
         </div>
@@ -10352,6 +10557,11 @@
         localStorage.setItem("v2_stage_panel_hidden", st.panelHidden ? "1" : "0");
       } catch (_) {}
       stLayout();
+    } else if (act === "mobile-auto-toggle") {
+      st.mobileAutoOpen = !st.mobileAutoOpen;
+      stRenderHud();
+    } else if (act === "open-routines") {
+      openRoutinesTab();
     } else if (act === "mobile-stage-toggle") {
       if (st.root) {
         st.root.classList.toggle("is-mobile-stage-collapsed");
@@ -10466,10 +10676,10 @@
       }
     } else if (act === "open-emp") {
       if (t.dataset.emp) stOpenEmp(t.dataset.emp);
-    } else if (act === "roster-toggle") {
-      st.rosterCollapsed = !st.rosterCollapsed;
+    } else if (act === "automation-toggle" || act === "roster-toggle") {
+      st.automationDockCollapsed = !st.automationDockCollapsed;
       try {
-        localStorage.setItem("v2_roster_dock_collapsed", st.rosterCollapsed ? "1" : "0");
+        localStorage.setItem("v2_automation_dock_collapsed", st.automationDockCollapsed ? "1" : "0");
       } catch (_) {}
       stRenderRosterDock(true);
     } else if (act === "order") {
