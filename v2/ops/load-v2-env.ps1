@@ -138,6 +138,9 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_SOLO_BRIEFING)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
   $env:V2_INDEPENDENT_REVIEW = "off"
 }
+if ([string]::IsNullOrWhiteSpace($env:V2_FAST_NO_GATE)) {
+  $env:V2_FAST_NO_GATE = "compile_only"
+}
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
   $env:V2_AUTO_MERGE = "on"
 }

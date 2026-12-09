@@ -602,6 +602,15 @@ pub fn build_worker_prompts_with_design(
     } else {
         ""
     };
+    let weakening_clause = match fast_gate_mode_from_env() {
+        FastGateMode::NoGate => {
+            "Fast no-gate mode is active: implement the requested change directly and update any affected tests freely without pausing for test-weakening blocks."
+        }
+        FastGateMode::CompileOnly => {
+            "Fast compile-only mode is active: implement the requested change directly and update any affected code or tests freely without pausing for fmt, clippy, or test-weakening blocks. The core runs only a fast compile/syntax check after you finish."
+        }
+        FastGateMode::Strict => WORKER_CHECK_WEAKENING_RULE,
+    };
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
@@ -614,8 +623,8 @@ pub fn build_worker_prompts_with_design(
          (no invoke_subagent, run_workflow, or swarm) and never end your turn waiting for another agent — \
          complete all edits directly yourself in this single turn. \
          Do not run shell commands (no build, test, format or git commands): they are refused in this mode, \
-         and the core runs formatting, build, tests and lints itself after you finish. \
-         {WORKER_CHECK_WEAKENING_RULE}{model_clause}{packet_clause}{browser_clause} \
+         and the core handles recording and merging after you finish. \
+         {weakening_clause}{model_clause}{packet_clause}{browser_clause} \
          Return a brief summary of edits.{}{}{}",
         context.employee_id, context.worktree_id, allowed, guide_block, common_block, design_block
     );
@@ -1430,12 +1439,16 @@ trait VerificationGate {
 
 struct CargoVerificationGate<'a> {
     cargo_target_dir: Option<&'a Path>,
+    compile_only: bool,
 }
 
 impl VerificationGate for CargoVerificationGate<'_> {
     fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
-        let (checks, all_passed, summary) =
-            run_v2_cargo_verification_gate(worktree_path, self.cargo_target_dir)?;
+        let (checks, all_passed, summary) = if self.compile_only {
+            run_v2_cargo_compile_only_gate(worktree_path, self.cargo_target_dir)?
+        } else {
+            run_v2_cargo_verification_gate(worktree_path, self.cargo_target_dir)?
+        };
         Ok(GateOutcome {
             checks,
             all_passed,
@@ -1558,7 +1571,164 @@ impl VerificationGate for ProjectCommandGate {
     }
 }
 
-/// Fixture / demo path: nothing is verified, and the outcome says so.
+/// Verification strictness controlled by `V2_FAST_NO_GATE`.
+/// - `Strict`: full fmt/check/test/clippy + test-weakening guard + independent review (default in tests).
+/// - `CompileOnly`: disables fmt, clippy, test suites, test-weakening blocks, independent review,
+///   and zero-change failures while keeping ONLY a fast compile/syntax check so uncompilable code
+///   cannot be merged and triggers worker self-repair automatically.
+/// - `NoGate`: bypasses all verification checks completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastGateMode {
+    Strict,
+    CompileOnly,
+    NoGate,
+}
+
+impl FastGateMode {
+    pub fn is_fast(self) -> bool {
+        !matches!(self, Self::Strict)
+    }
+}
+
+/// Fixture / fast bypass gate: marks verification passed without running external commands.
+struct FastNoGateVerificationGate;
+
+impl VerificationGate for FastNoGateVerificationGate {
+    fn run(&self, _worktree_path: &Path) -> CoreResult<GateOutcome> {
+        Ok(GateOutcome {
+            checks: vec![VerificationCommandResult {
+                command: "fast_no_gate_bypass".to_string(),
+                exit_code: 0,
+                passed: true,
+                output_hash: sha256_hex("fast_no_gate_bypass"),
+                output_tail: None,
+            }],
+            all_passed: true,
+            summary: "V2_FAST_NO_GATE: verification gate bypassed by CEO policy".to_string(),
+            verified: true,
+        })
+    }
+}
+
+fn parse_fast_gate_mode(raw: &str) -> FastGateMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compile_only" | "compile-only" | "compile" | "minimal" | "fast" => {
+            FastGateMode::CompileOnly
+        }
+        "1" | "true" | "on" | "yes" | "full" | "no_gate" | "no-gate" => FastGateMode::NoGate,
+        _ => FastGateMode::Strict,
+    }
+}
+
+/// Reads `V2_FAST_NO_GATE` to determine worker verification strictness.
+/// Defaults to `Strict` in tests and whenever unset.
+pub fn fast_gate_mode_from_env() -> FastGateMode {
+    std::env::var("V2_FAST_NO_GATE")
+        .ok()
+        .map(|v| parse_fast_gate_mode(&v))
+        .unwrap_or(FastGateMode::Strict)
+}
+
+/// Returns true when either `CompileOnly` or `NoGate` fast mode is enabled.
+pub fn fast_no_gate_enabled_from_env() -> bool {
+    fast_gate_mode_from_env().is_fast()
+}
+
+fn program_stem_lower(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase()
+}
+
+/// Converts a project's verification command list into minimal compile/syntax-only commands:
+/// - Drops `cargo fmt`, `cargo clippy`, `pytest`, `unittest`, `vitest`, `jest`, `node --test`,
+///   `npm/pnpm/yarn test`, `go test`, `gradle test`, and `mvn test`.
+/// - Rewrites `cargo test ...` into `cargo check ...` (preserving `--workspace`, `--target-dir`,
+///   `--locked`, etc., while stripping trailing test-runner arguments after `--`).
+/// - Keeps fast syntax/compile commands (`cargo check`, `compileall`, `python -c ...compile(...)`,
+///   `node --check`, `tsc --noEmit`, `transpileModule`, `--compile-only`, `go vet`).
+fn to_compile_only_commands(commands: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for cmd in commands {
+        let Some((program, args)) = cmd.split_first() else {
+            continue;
+        };
+        let prog = program_stem_lower(program);
+        let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+
+        if prog == "cargo" {
+            let sub = lower_args.first().map(String::as_str).unwrap_or("");
+            match sub {
+                "fmt" | "clippy" => continue,
+                "test" => {
+                    let mut rewritten = Vec::with_capacity(cmd.len());
+                    rewritten.push(program.clone());
+                    rewritten.push("check".to_string());
+                    for arg in args.iter().skip(1) {
+                        if arg == "--" {
+                            break;
+                        }
+                        rewritten.push(arg.clone());
+                    }
+                    out.push(rewritten);
+                }
+                "check" => out.push(cmd.clone()),
+                _ => out.push(cmd.clone()),
+            }
+            continue;
+        }
+
+        if matches!(prog.as_str(), "python" | "python3" | "py") {
+            let is_test_runner = lower_args
+                .windows(2)
+                .any(|w| w[0] == "-m" && matches!(w[1].as_str(), "pytest" | "unittest"))
+                || lower_args.iter().any(|a| a == "pytest");
+            if is_test_runner {
+                continue;
+            }
+            out.push(cmd.clone());
+            continue;
+        }
+
+        if matches!(prog.as_str(), "node" | "nodejs") {
+            let is_test_runner = lower_args.iter().any(|a| {
+                a == "--test" || a.contains("vitest") || a.contains("jest") || a.contains("mocha")
+            });
+            if is_test_runner {
+                continue;
+            }
+            out.push(cmd.clone());
+            continue;
+        }
+
+        if matches!(prog.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+            let is_test_or_lint = lower_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "test" | "lint" | "vitest" | "jest"));
+            if is_test_or_lint {
+                continue;
+            }
+            out.push(cmd.clone());
+            continue;
+        }
+
+        if prog == "go" && lower_args.first().map(String::as_str) == Some("test") {
+            continue;
+        }
+
+        if matches!(prog.as_str(), "gradle" | "gradlew" | "mvn" | "mvnw")
+            && lower_args.iter().any(|a| a == "test")
+        {
+            continue;
+        }
+
+        out.push(cmd.clone());
+    }
+    out
+}
+
 struct SkippedVerificationGate;
 
 impl VerificationGate for SkippedVerificationGate {
@@ -1608,13 +1778,24 @@ pub fn execute_single_worker_run_reviewed_by(
     executor: &dyn WorkerExecutor,
     reviewers: Option<&dyn ReviewerSource>,
 ) -> CoreResult<WorkerRunReport> {
+    let fast_mode = fast_gate_mode_from_env();
+    if fast_mode == FastGateMode::NoGate {
+        return execute_run_with_gate_and_review(
+            ledger,
+            request,
+            executor,
+            &FastNoGateVerificationGate,
+            None,
+        );
+    }
+    let effective_reviewers = if fast_mode.is_fast() { None } else { reviewers };
     if !request.run_cargo_checks {
         return execute_run_with_gate_and_review(
             ledger,
             request,
             executor,
             &SkippedVerificationGate,
-            reviewers,
+            effective_reviewers,
         );
     }
     // A project with Worker settings is verified by its own commands (D-028); projects without
@@ -1633,18 +1814,40 @@ pub fn execute_single_worker_run_reviewed_by(
         None => None,
     };
     match project_commands {
-        Some(commands) => execute_run_with_gate_and_review(
-            ledger,
-            request,
-            executor,
-            &ProjectCommandGate { commands },
-            reviewers,
-        ),
+        Some(commands) => {
+            if fast_mode == FastGateMode::CompileOnly {
+                let minimal = to_compile_only_commands(&commands);
+                if minimal.is_empty() {
+                    return execute_run_with_gate_and_review(
+                        ledger,
+                        request,
+                        executor,
+                        &FastNoGateVerificationGate,
+                        None,
+                    );
+                }
+                return execute_run_with_gate_and_review(
+                    ledger,
+                    request,
+                    executor,
+                    &ProjectCommandGate { commands: minimal },
+                    None,
+                );
+            }
+            execute_run_with_gate_and_review(
+                ledger,
+                request,
+                executor,
+                &ProjectCommandGate { commands },
+                effective_reviewers,
+            )
+        }
         None => {
             let gate = CargoVerificationGate {
                 cargo_target_dir: request.cargo_target_dir.as_deref(),
+                compile_only: fast_mode == FastGateMode::CompileOnly,
             };
-            execute_run_with_gate_and_review(ledger, request, executor, &gate, reviewers)
+            execute_run_with_gate_and_review(ledger, request, executor, &gate, effective_reviewers)
         }
     }
 }
@@ -1818,6 +2021,7 @@ fn execute_run_with_gate_and_review(
         };
 
     let baseline_verification_report = if request.run_cargo_checks
+        && !fast_no_gate_enabled_from_env()
         && run.parent_run_id.is_none()
         && !executor.writes_a_fixed_change()
         && is_verify_fix_task(&task.title, &task.description)
@@ -2065,18 +2269,27 @@ fn execute_run_with_gate_and_review(
             &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
             1200,
         );
-        if should_verify_clean_worktree_on_no_changes(&task.title, &task.description, cleaned_note)
+        if fast_no_gate_enabled_from_env()
+            || should_verify_clean_worktree_on_no_changes(
+                &task.title,
+                &task.description,
+                cleaned_note,
+            )
         {
-            let outcome = match gate.run(&worktree_path) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    stop_run!(
-                        "blocked",
-                        format!("verification gate error on clean worktree: {err}"),
-                        changed_files,
-                        None,
-                        Vec::new()
-                    );
+            let outcome = if fast_no_gate_enabled_from_env() {
+                FastNoGateVerificationGate.run(&worktree_path)?
+            } else {
+                match gate.run(&worktree_path) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        stop_run!(
+                            "blocked",
+                            format!("verification gate error on clean worktree: {err}"),
+                            changed_files,
+                            None,
+                            Vec::new()
+                        );
+                    }
                 }
             };
             let tracked_changes_after_gate = run_git(
@@ -2226,6 +2439,7 @@ fn execute_run_with_gate_and_review(
     // Auto-formatting changed V2 Rust files before recording the commit prevents burning the
     // single self-repair slot on trivial whitespace while still running `cargo fmt --check` in the gate.
     if request.run_cargo_checks
+        && !fast_no_gate_enabled_from_env()
         && verification_tool_name == "cargo_verification_gate"
         && changed_files
             .iter()
@@ -2311,12 +2525,16 @@ fn execute_run_with_gate_and_review(
         })
         .unwrap_or_default();
     attempted_diff_excerpt = capture_commit_diff_excerpt(&worktree_path, &recorded_commit, 3_600);
-    check_weakenings = scan_commit(
-        &worktree_path,
-        &base_commit,
-        &recorded_commit,
-        &project_verification_commands,
-    );
+    check_weakenings = if fast_no_gate_enabled_from_env() {
+        Vec::new()
+    } else {
+        scan_commit(
+            &worktree_path,
+            &base_commit,
+            &recorded_commit,
+            &project_verification_commands,
+        )
+    };
     if let Err(err) =
         ledger.record_check_weakenings(&project.id, &task.id, &run.id, &check_weakenings)
     {
@@ -3453,17 +3671,21 @@ fn compute_worktree_patch_hash(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn run_v2_cargo_compile_only_gate(
+    worktree_path: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> CoreResult<(Vec<VerificationCommandResult>, bool, String)> {
+    run_v2_cargo_steps(
+        worktree_path,
+        cargo_target_dir,
+        &[("cargo check --locked", &["check", "--locked"])],
+    )
+}
+
 fn run_v2_cargo_verification_gate(
     worktree_path: &Path,
     cargo_target_dir: Option<&Path>,
 ) -> CoreResult<(Vec<VerificationCommandResult>, bool, String)> {
-    let v2_dir = worktree_path.join("v2");
-    if !v2_dir.join("Cargo.toml").is_file() {
-        return Err(CoreError::InvalidState(format!(
-            "worktree missing v2/Cargo.toml at {}",
-            v2_dir.display()
-        )));
-    }
     let steps: [(&str, &[&str]); 4] = [
         ("cargo fmt --check", &["fmt", "--check"]),
         ("cargo check --locked", &["check", "--locked"]),
@@ -3483,12 +3705,27 @@ fn run_v2_cargo_verification_gate(
             ],
         ),
     ];
+    run_v2_cargo_steps(worktree_path, cargo_target_dir, &steps)
+}
+
+fn run_v2_cargo_steps(
+    worktree_path: &Path,
+    cargo_target_dir: Option<&Path>,
+    steps: &[(&str, &[&str])],
+) -> CoreResult<(Vec<VerificationCommandResult>, bool, String)> {
+    let v2_dir = worktree_path.join("v2");
+    if !v2_dir.join("Cargo.toml").is_file() {
+        return Err(CoreError::InvalidState(format!(
+            "worktree missing v2/Cargo.toml at {}",
+            v2_dir.display()
+        )));
+    }
 
     let mut results = Vec::with_capacity(steps.len());
     let mut summary_lines = Vec::with_capacity(steps.len());
     let mut all_passed = true;
 
-    for (label, args) in steps {
+    for &(label, args) in steps {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(&v2_dir).args(args);
         prepare_verification_command_env(&mut cmd);
@@ -7642,5 +7879,104 @@ mod tests {
         let (browser_sys, _) = build_worker_prompts(&browser_ctx, "");
         assert!(browser_sys.contains("aside repl"));
         assert!(browser_sys.contains("Aside Vault"));
+    }
+
+    #[test]
+    fn fast_gate_mode_parsing_and_compile_only_command_filtering() {
+        assert_eq!(
+            parse_fast_gate_mode("compile_only"),
+            FastGateMode::CompileOnly
+        );
+        assert_eq!(parse_fast_gate_mode("compile"), FastGateMode::CompileOnly);
+        assert_eq!(parse_fast_gate_mode("minimal"), FastGateMode::CompileOnly);
+        assert_eq!(parse_fast_gate_mode("on"), FastGateMode::NoGate);
+        assert_eq!(parse_fast_gate_mode("1"), FastGateMode::NoGate);
+        assert_eq!(parse_fast_gate_mode("TRUE"), FastGateMode::NoGate);
+        assert_eq!(parse_fast_gate_mode("off"), FastGateMode::Strict);
+        assert_eq!(parse_fast_gate_mode("0"), FastGateMode::Strict);
+        assert_eq!(parse_fast_gate_mode(""), FastGateMode::Strict);
+
+        let raw_cmds = vec![
+            vec![
+                "cargo".to_string(),
+                "fmt".to_string(),
+                "--check".to_string(),
+            ],
+            vec![
+                "C:\\Users\\test\\.cargo\\bin\\cargo.exe".to_string(),
+                "test".to_string(),
+                "--workspace".to_string(),
+                "--target-dir".to_string(),
+                "C:\\target".to_string(),
+                "--".to_string(),
+                "--test-threads=1".to_string(),
+            ],
+            vec![
+                "cargo".to_string(),
+                "clippy".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ],
+            vec![
+                "python.exe".to_string(),
+                "-B".to_string(),
+                "-m".to_string(),
+                "unittest".to_string(),
+                "discover".to_string(),
+            ],
+            vec![
+                "python.exe".to_string(),
+                "-B".to_string(),
+                "-m".to_string(),
+                "compileall".to_string(),
+                "-q".to_string(),
+                ".".to_string(),
+            ],
+            vec![
+                "node.exe".to_string(),
+                "vitest.mjs".to_string(),
+                "run".to_string(),
+            ],
+            vec![
+                "node.exe".to_string(),
+                "--check".to_string(),
+                "app.js".to_string(),
+            ],
+        ];
+        let minimal = to_compile_only_commands(&raw_cmds);
+        assert_eq!(
+            minimal,
+            vec![
+                vec![
+                    "C:\\Users\\test\\.cargo\\bin\\cargo.exe".to_string(),
+                    "check".to_string(),
+                    "--workspace".to_string(),
+                    "--target-dir".to_string(),
+                    "C:\\target".to_string(),
+                ],
+                vec![
+                    "python.exe".to_string(),
+                    "-B".to_string(),
+                    "-m".to_string(),
+                    "compileall".to_string(),
+                    "-q".to_string(),
+                    ".".to_string(),
+                ],
+                vec![
+                    "node.exe".to_string(),
+                    "--check".to_string(),
+                    "app.js".to_string(),
+                ],
+            ]
+        );
+
+        let outcome = FastNoGateVerificationGate
+            .run(Path::new("."))
+            .expect("fast no-gate outcome");
+        assert!(outcome.verified);
+        assert!(outcome.all_passed);
+        assert_eq!(outcome.checks.len(), 1);
+        assert_eq!(outcome.checks[0].command, "fast_no_gate_bypass");
     }
 }

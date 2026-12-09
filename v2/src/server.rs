@@ -662,6 +662,19 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
             "LOCAL_AUTO_AUTH=enabled (127.0.0.1/::1 auto-authenticated; external requests require Bearer token)"
         );
     }
+    match crate::worker::fast_gate_mode_from_env() {
+        crate::worker::FastGateMode::CompileOnly => {
+            println!(
+                "FAST_GATE=compile_only (fmt, clippy, test suites, test-weakening blocks, and zero-change failures OFF; fast compile/syntax check ON)"
+            );
+        }
+        crate::worker::FastGateMode::NoGate => {
+            println!(
+                "FAST_GATE=no_gate (verification commands, test-weakening blocks, and zero-change failures bypassed)"
+            );
+        }
+        crate::worker::FastGateMode::Strict => {}
+    }
     if autopilot::enabled_from_env() {
         autopilot::start(config.db_path.clone())?;
         println!("AUTOPILOT=on (tasks go to the council and the assigned employee by themselves)");
