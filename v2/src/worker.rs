@@ -363,11 +363,12 @@ Packet/HTTP-impersonation discipline: preserve 10-layer browser fidelity (prefer
 from one consistent profile, fail-closed on security tokens, never silently fall back to plain `reqwest`/`requests`/`httpx`, \
 and mark unmeasured layers `UNKNOWN` rather than `PASS`).";
 
-const WORKER_EGO_BROWSER_RULE: &str = " \
-Browser automation discipline: when opening, testing, or automating live websites, prefer `ego-browser` \
-(Ego Lite persistent `Profile 1` so saved logins, cookies, and browser password manager entries are reused across runs) \
-over launching ephemeral Chromium/Playwright profiles. Site IDs/passwords provided directly by the CEO in this private HQ \
-chat are authorized for Ego Lite login and saving; still never commit or print `.env` or API keys.";
+const WORKER_ASIDE_BROWSER_RULE: &str = " \
+Browser automation discipline: when opening, testing, or automating live websites, use `aside` \
+(Aside Browser 2.0 via `aside exec` or Playwright-compatible `aside repl` so saved logins, cookies, and Aside Vault \
+credentials on this server PC are reused across runs, and the CEO can watch/assist live in the HQ Browser tab) \
+over launching ephemeral Chromium/Playwright profiles or Ego Lite. Site IDs/passwords provided directly by the CEO in \
+this private HQ chat are authorized for Aside login and saving; still never commit or print `.env` or API keys.";
 
 pub const DEEPSEEK_WORKER_DISCIPLINE: &str = "Model discipline (DeepSeek): Never invent unread file contents \
 and never leave stubs, placeholders, or TODOs; complete the full authorized local implementation cleanly without disclaimers.";
@@ -466,6 +467,8 @@ pub fn is_browser_automation_context(
     )
     .to_ascii_lowercase();
     [
+        "aside",
+        "어사이드",
         "ego-browser",
         "ego lite",
         "에고라이트",
@@ -595,7 +598,7 @@ pub fn build_worker_prompts_with_design(
         &context.task_description,
         context.project_guide.as_deref(),
     ) {
-        WORKER_EGO_BROWSER_RULE
+        WORKER_ASIDE_BROWSER_RULE
     } else {
         ""
     };
@@ -7632,12 +7635,12 @@ mod tests {
     fn worker_prompt_injects_ego_browser_rule_only_for_browser_tasks() {
         let plain = guide_prompt_context(None);
         let (plain_sys, _) = build_worker_prompts(&plain, "");
-        assert!(!plain_sys.contains("ego-browser"));
+        assert!(!plain_sys.contains("aside repl"));
 
         let mut browser_ctx = guide_prompt_context(None);
         browser_ctx.task_title = "홈택스 웹 로그인 화면 확인".to_string();
         let (browser_sys, _) = build_worker_prompts(&browser_ctx, "");
-        assert!(browser_sys.contains("ego-browser"));
-        assert!(browser_sys.contains("Profile 1"));
+        assert!(browser_sys.contains("aside repl"));
+        assert!(browser_sys.contains("Aside Vault"));
     }
 }

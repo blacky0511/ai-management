@@ -38,7 +38,7 @@ Model Probe는 provider request를 수행할 수 있지만 실제 업무 배정,
 
 ## 5. 금지
 
-- API 키, OAuth token, 인증 토큰, 쿠키, 비밀번호, JWT를 코드·문서·로그·Git에 기록 (단, 1인 전용 로컬 지휘소 채팅창에 대표님이 직접 입력하는 사이트 로그인 아이디·비밀번호는 에고라이트 반복 로그인·저장 용도로 허용)
+- API 키, OAuth token, 인증 토큰, 쿠키, 비밀번호, JWT를 코드·문서·로그·Git에 기록 (단, 1인 전용 로컬 지휘소 채팅창에 대표님이 직접 입력하는 사이트 로그인 아이디·비밀번호는 어사이드 브라우저 반복 로그인·저장 용도로 허용)
 - raw HTTP header와 raw Authorization header 저장
 - raw chain-of-thought와 모델 응답 원문 장기 저장
 - 승인 없는 외부 발송, 삭제, DB 이전, 결제, 배포, push, main 병합

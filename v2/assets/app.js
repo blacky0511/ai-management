@@ -5478,12 +5478,14 @@
     const showProj = stReadShowProjects();
     const autoMergeOn = st.autoMerge !== false;
     stApplyShowProjects();
+    const egoOpen = Boolean(typeof stEgoViewer !== "undefined" && stEgoViewer.open);
     st.dom.sw.innerHTML = `
       <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 프로젝트명 표시 켜기/끄기">프로젝트명 <b>${showProj ? "ON" : "OFF"}</b></button>
       <span class="st-switch-tabs" role="tablist" aria-label="무대 전환">
-        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${st.scene === "village"}">마을 <b>${total - c.out}</b></button>
-        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${st.scene === "battle"}">전장 <b>${c.out}</b></button>
+        <button type="button" class="st-pill" role="tab" data-st="ego-stage-toggle" aria-selected="${egoOpen}" title="브라우저 화면으로 전환 (다시 누르면 마을로 복귀)">브라우저</button>
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${!egoOpen && st.scene === "village"}">마을 <b>${total - c.out}</b></button>
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${!egoOpen && st.scene === "battle"}">전장 <b>${c.out}</b></button>
       </span>`;
     const autoAlerts = stAutomationAlertItems();
     const totalBadge = c.approval + autoAlerts.length;
@@ -6356,6 +6358,73 @@
     return { leads, highlights };
   }
 
+  function stStripLeadingIntroSection(md) {
+    const clean = String(md || "")
+      .replace(/\[\[V2_NEXT_CHOICES:[\s\S]*?\]\]/g, "")
+      .replace(/\[\[V2_CHOICES_START\]\][\s\S]*?(?:\[\[V2_CHOICES_END\]\]|$)/g, "")
+      .replace(/\r\n/g, "\n")
+      .trim();
+    if (!clean) return "";
+    const lines = clean.split("\n");
+    let i = 0;
+    let sawLeadText = false;
+    let inCode = false;
+    while (i < lines.length) {
+      const ln = lines[i].trim();
+      if (ln.startsWith("```")) {
+        inCode = !inCode;
+        break;
+      }
+      if (!ln) {
+        i += 1;
+        continue;
+      }
+      if (/^[-*_]{3,}$/.test(ln)) {
+        if (sawLeadText) {
+          i += 1;
+          break;
+        }
+        i += 1;
+        continue;
+      }
+      const hm = ln.match(/^#{1,4}\s+(.+)$/);
+      if (hm) {
+        const headingText = stCleanSummaryInline(hm[1]);
+        if (!sawLeadText && /쉬운 비유|쉬운 요약|핵심 요약|결론/.test(headingText)) {
+          i += 1;
+          continue;
+        }
+        if (sawLeadText) break;
+        break;
+      }
+      if (ln.startsWith("|")) break;
+      sawLeadText = true;
+      i += 1;
+    }
+    while (i < lines.length && !lines[i].trim()) i += 1;
+    return lines.slice(i).join("\n").trim();
+  }
+
+  function stRenderChatSummaryHtml(md, fallbackLead) {
+    const sum = stChatSummaryFromMarkdown(md);
+    const leadLines = sum.leads.length ? sum.leads : fallbackLead ? [fallbackLead] : [];
+    const hlHtml = sum.highlights.length
+      ? `<ul class="st-cb-bullets st-cb-highlights">${sum.highlights
+          .map((h) => {
+            const cls = h.warn ? ' class="is-warn"' : "";
+            const tagHtml = `<b class="st-cb-hl-tag${h.warn ? " is-warn" : ""}">${esc(h.tag)}</b>`;
+            if (Array.isArray(h.reasons) && h.reasons.length) {
+              const reasonItems = h.reasons.map((r) => `<li>${esc(r)}</li>`).join("");
+              const whyLabel = h.warn ? "비추천 이유" : h.tag === "추천" ? "추천 이유" : "자세히";
+              return `<li${cls}><details class="st-cb-hl-fold"><summary>${tagHtml}<span class="st-cb-hl-txt">${esc(h.text)}</span><span class="st-cb-hl-why">${whyLabel}</span></summary><ul class="st-cb-hl-reasons">${reasonItems}</ul></details></li>`;
+            }
+            return `<li${cls}>${tagHtml}${esc(h.text)}</li>`;
+          })
+          .join("")}</ul>`
+      : "";
+    return leadLines.map((l) => `<p class="st-cb-lead">${esc(l)}</p>`).join("") + hlHtml;
+  }
+
   function stChatFriendlyTextFromMarkdown(md) {
     return stChatSummaryFromMarkdown(md).leads.join("\n");
   }
@@ -6640,6 +6709,7 @@
     let detailBodyHtml = "";
     const actBtns = [];
 
+    let consultRestMd = "";
     if (turn.isMaster) {
       const view = cachedMaster;
       const children = (view && Array.isArray(view.children) ? view.children : turn.childJobs || []);
@@ -6671,10 +6741,17 @@
             (c.failure_reason && String(c.failure_reason).split("\n")[0]) ||
             c.title ||
             "";
-          return `<li><b>${esc(nm)}${pn ? ` (${esc(pn)})` : ""}</b> <span class="st-cb-mini-badge is-${stMeta.cls}">${esc(stMeta.badge)}</span> ${esc(stClipSummary(stCleanSummaryInline(oneLine), 56))}</li>`;
+          return `<li><b>${esc(nm)}${pn ? ` (${esc(pn)})` : ""}</b> <span class="st-cb-mini-badge is-${stMeta.cls}">${esc(stMeta.badge)}</span> ${esc(stCleanSummaryInline(oneLine))}</li>`;
         })
         .join("");
-      summaryHtml = `<p class="st-cb-lead">${esc(leadLine)}</p>${childBullets ? `<ul class="st-cb-bullets">${childBullets}</ul>` : ""}`;
+      const masterReportMd = (view && view.report_ko) || turn.consultReport || "";
+      if (masterReportMd && masterReportMd.trim()) {
+        const parsedMaster = stParseConsultReportAndChoices(masterReportMd);
+        const masterSumHtml = stRenderChatSummaryHtml(parsedMaster.markdown, leadLine);
+        summaryHtml = `${masterSumHtml}${childBullets ? `<ul class="st-cb-bullets">${childBullets}</ul>` : ""}`;
+      } else {
+        summaryHtml = `<p class="st-cb-lead">${esc(leadLine)}</p>${childBullets ? `<ul class="st-cb-bullets">${childBullets}</ul>` : ""}`;
+      }
       detailLabel = `상세 보고서 · 직원별 내역 보기 (${totN}건)`;
       detailBodyHtml = view
         ? `<div class="st-master-host" id="stMasterHost-${esc(turn.id)}">${stRenderMasterViewHtml(turn, view)}</div>`
@@ -6701,31 +6778,17 @@
       }
     } else if (turn.consultCompleted && !turn.runId) {
       const parsed = stParseConsultReportAndChoices(turn.consultReport || "");
-      const sum = stChatSummaryFromMarkdown(parsed.markdown);
-      const leadLines = sum.leads.length
-        ? sum.leads
-        : ["보고서 정리를 마쳤어요. 아래 토글을 열면 전체 표와 세부 내용을 보실 수 있어요."];
-      const hlHtml = sum.highlights.length
-        ? `<ul class="st-cb-bullets st-cb-highlights">${sum.highlights
-            .map((h) => {
-              const cls = h.warn ? ' class="is-warn"' : "";
-              const tagHtml = `<b class="st-cb-hl-tag${h.warn ? " is-warn" : ""}">${esc(h.tag)}</b>`;
-              if (Array.isArray(h.reasons) && h.reasons.length) {
-                const reasonItems = h.reasons.map((r) => `<li>${esc(r)}</li>`).join("");
-                const whyLabel = h.warn ? "비추천 이유" : h.tag === "추천" ? "추천 이유" : "자세히";
-                return `<li${cls}><details class="st-cb-hl-fold"><summary>${tagHtml}<span class="st-cb-hl-txt">${esc(h.text)}</span><span class="st-cb-hl-why">${whyLabel}</span></summary><ul class="st-cb-hl-reasons">${reasonItems}</ul></details></li>`;
-              }
-              return `<li${cls}>${tagHtml}${esc(h.text)}</li>`;
-            })
-            .join("")}</ul>`
-        : "";
-      summaryHtml = leadLines.map((l) => `<p class="st-cb-lead">${esc(l)}</p>`).join("") + hlHtml;
+      summaryHtml = stRenderChatSummaryHtml(
+        parsed.markdown,
+        "보고서 정리를 마쳤어요. 아래 토글을 열면 전체 표와 세부 내용을 보실 수 있어요."
+      );
+      consultRestMd = stStripLeadingIntroSection(parsed.markdown);
       detailLabel = "전체 보고서 펼쳐 보기";
-      detailBodyHtml = `<div class="st-md">${stMarkdownHtml(parsed.markdown || "보고 내용이 비어 있습니다.", { withJump: false })}</div>`;
+      detailBodyHtml = `<div class="st-md">${stMarkdownHtml(consultRestMd || parsed.markdown || "보고 내용이 비어 있습니다.", { withJump: false })}</div>`;
     } else if (stIsRealStuck(turn)) {
       const fd = stExtractFailureDetail(turn, cachedRun, {});
       const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다.";
-      const sub = fd.workerSummary ? stClipSummary(stCleanSummaryInline(fd.workerSummary), 130) : "";
+      const sub = fd.workerSummary ? stCleanSummaryInline(fd.workerSummary) : "";
       summaryHtml = `<p class="st-cb-lead is-warn">${esc(head)}</p>${sub && sub !== head ? `<p class="st-cb-sub">${esc(sub)}</p>` : ""}`;
       detailLabel = "오류 원인 · 실행 로그 · 원탁 기록 보기";
       detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
@@ -6737,10 +6800,10 @@
         const fileCntMatch = w1.match(/바뀐 파일 (\d+)개/);
         const friendlyLine1 = fileCntMatch
           ? `요청하신 수정 작업을 마쳤어요 (관련 파일 ${fileCntMatch[1]}개 반영).`
-          : stClipSummary(stCleanSummaryInline(w1), 110);
+          : stCleanSummaryInline(w1);
         const isWaitMerge = turn.runState === "ready_for_human_merge";
         const friendlyLine2 = w2
-          ? `${stClipSummary(stCleanSummaryInline(w2), 90)}${isWaitMerge ? " · 지금 바로 합병하실 수 있어요." : ""}`
+          ? `${stCleanSummaryInline(w2)}${isWaitMerge ? " · 지금 바로 합병하실 수 있어요." : ""}`
           : (isWaitMerge ? "자동 검증을 마치고 합병 대기 중이에요." : "작업과 확인을 마쳤어요.");
         summaryHtml = `<p class="st-cb-lead">${esc(friendlyLine1)}</p><p class="st-cb-sub">${esc(friendlyLine2)}</p>`;
       } else {
@@ -6761,23 +6824,37 @@
         `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
       );
     }
-    // 엘빈이 에고라이트에 화면을 띄워 두었다고 보고한 경우, 지휘소 옆 맨 앞으로 바로 꺼내는 버튼 제공
+    // 엘빈이 어사이드·브라우저 화면을 띄워 두었다고 보고한 경우, 지휘소 중앙 무대 어사이드 화면으로 바로 연결
     if (stCanUseEgoLite()) {
       const egoBlob = `${turn.consultReport || ""}\n${summaryHtml || ""}`;
-      if (/에고라이트|ego-browser|ego\s*lite/i.test(egoBlob)) {
+      if (/어사이드|aside|에고라이트|ego-browser|ego\s*lite/i.test(egoBlob)) {
         const egoUrl = stExtractFirstHttpUrl(turn.consultReport || "");
         actBtns.push(
-          `<button type="button" class="btn btn-secondary btn-xs" data-st="open-ego-focus" data-url="${esc(egoUrl)}" title="에고라이트 창을 지휘소 옆 맨 앞으로 바로 띄웁니다">에고라이트 바로 보기</button>`
+          `<button type="button" class="btn btn-secondary btn-xs" data-st="open-ego-focus" data-url="${esc(egoUrl)}" title="지휘소 중앙 무대에서 서버 PC 어사이드 브라우저를 바로 보고 조작합니다">어사이드 바로 보기</button>`
         );
       }
     }
 
-    // 상세 보고서 vs 공부 3가지 — 세로로 겹치지 않고 1줄 가로 2탭으로 명확히 구분 (기본 닫힘)
-    const activePanel = (st.chatPanelByTurn && st.chatPanelByTurn.get(turn.id)) || "";
+    // 최신 기획·조사 보고서는 본문(1·2·3번 조사 내용 포함)을 채팅창에 자연스럽게 바로 펼쳐 보여 주고,
+    // 이전 턴이나 코드 실행 건은 필요할 때 펼쳐 볼 수 있게 기본 접힘으로 유지한다.
+    const isConsultTurn = Boolean(turn.consultCompleted && !turn.runId);
+    const hasConsultRest = Boolean(isConsultTurn && consultRestMd);
+    const defaultOpenDetail = Boolean(isLatestTurn && hasConsultRest);
+    const storedPanel = (st.chatPanelByTurn && st.chatPanelByTurn.get(turn.id)) || "";
+    const activePanel =
+      storedPanel === "collapsed"
+        ? ""
+        : storedPanel || (defaultOpenDetail ? "detail" : "");
+    const inlineConsultBodyHtml =
+      isConsultTurn && hasConsultRest && activePanel === "detail"
+        ? `<div class="st-cb-full-flow st-md" id="stChatFoldBody-${esc(turn.id)}">${stRenderPlainChatBodyHtml(consultRestMd)}</div>`
+        : "";
     const detailTabLabel = turn.isMaster
       ? `상세 보고서 (${Number((cachedMaster && cachedMaster.total_count) ?? (turn.childJobs && turn.childJobs.length) ?? 0)}건)`
-      : turn.consultCompleted && !turn.runId
-        ? "전체 보고서"
+      : isConsultTurn
+        ? activePanel === "detail"
+          ? "요약만 접기"
+          : "전체 보고서"
         : "상세 · 바뀐 파일";
     const showStudyTab = !turn.demo && !turn.pending;
     let studyPanelBodyHtml = "";
@@ -6799,17 +6876,22 @@
         </div>`;
     }
 
+    const showDetailBtn = !isConsultTurn || hasConsultRest;
     const panelTabsHtml = `
       <div class="st-cb-panel-tabs" role="tablist" aria-label="보고서 및 공부 전환">
-        <button type="button" role="tab" class="st-cb-ptab is-detail${activePanel === "detail" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="detail" aria-selected="${activePanel === "detail"}">${esc(detailTabLabel)} <i>${activePanel === "detail" ? "▴" : "▾"}</i></button>
+        ${
+          showDetailBtn
+            ? `<button type="button" role="tab" class="st-cb-ptab is-detail${activePanel === "detail" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="detail" data-default-open="${defaultOpenDetail ? "1" : "0"}" aria-selected="${activePanel === "detail"}">${esc(detailTabLabel)} <i>${activePanel === "detail" ? "▴" : "▾"}</i></button>`
+            : ""
+        }
         ${
           showStudyTab
-            ? `<button type="button" role="tab" class="st-cb-ptab is-study${activePanel === "study" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="study" aria-selected="${activePanel === "study"}">공부 3가지 <i>${activePanel === "study" ? "▴" : "▾"}</i></button>`
+            ? `<button type="button" role="tab" class="st-cb-ptab is-study${activePanel === "study" ? " is-on" : ""}" data-st="chat-turn-panel" data-job="${esc(turn.id)}" data-panel="study" data-default-open="${defaultOpenDetail ? "1" : "0"}" aria-selected="${activePanel === "study"}">공부 3가지 <i>${activePanel === "study" ? "▴" : "▾"}</i></button>`
             : ""
         }
       </div>
       ${
-        activePanel === "detail"
+        activePanel === "detail" && !inlineConsultBodyHtml
           ? `<div class="st-cb-panel-body is-detail" id="stChatFoldBody-${esc(turn.id)}">${detailBodyHtml}</div>`
           : ""
       }
@@ -6838,7 +6920,7 @@
             <span class="st-cb-role">${esc(senderProj)}</span>
             ${statusChip}
           </div>
-          <div class="st-cb-body">${summaryHtml}</div>
+          <div class="st-cb-body">${summaryHtml}${inlineConsultBodyHtml}</div>
           ${panelTabsHtml}
           ${actBtns.length ? `<div class="st-cb-acts">${actBtns.join("")}</div>` : ""}
           <div id="stStudyDrawer-${esc(turn.id)}" class="st-study-drawer" hidden></div>
@@ -7028,7 +7110,15 @@
         stHydrateAtts(msgEl);
       }
       msgEl.dataset.roomId = room ? room.id : "__new__";
-      if (prevRoomId !== msgEl.dataset.roomId || wasNearBottom) {
+      if (prevRoomId !== msgEl.dataset.roomId) {
+        const latestElvinRows = msgEl.querySelectorAll(".st-cb-row.is-elvin");
+        const lastElvinRow = latestElvinRows.length ? latestElvinRows[latestElvinRows.length - 1] : null;
+        if (lastElvinRow && lastElvinRow.querySelector(".st-cb-full-flow")) {
+          msgEl.scrollTop = Math.max(0, lastElvinRow.offsetTop - 10);
+        } else {
+          msgEl.scrollTop = msgEl.scrollHeight;
+        }
+      } else if (wasNearBottom) {
         msgEl.scrollTop = msgEl.scrollHeight;
       } else {
         msgEl.scrollTop = prevScrollTop;
@@ -7077,7 +7167,7 @@
           <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
           <div class="st-cd-footbar">
             <button type="button" class="st-cd-tool-btn" data-st="attach-pick" title="스크린샷·파일 첨부">📎 첨부</button>
-            ${stCanUseEgoLite() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="에고라이트 브라우저 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 열기)">에고라이트</button>` : ""}
+            ${stCanUseEgoLite() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="서버 PC 어사이드 브라우저 실시간 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 이동)">어사이드</button>` : ""}
             <div class="st-cd-mode-seg" role="group" aria-label="실행 방식 선택">
               <button type="button" class="st-cd-mode-btn${!modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="exec" title="엘빈이 분류해 실제 작업까지 진행합니다">바로 실행</button>
               <button type="button" class="st-cd-mode-btn${modeIsPlan ? " is-on" : ""}" data-st="chat-mode" data-mode="plan" title="파일 수정 없이 점검·기획·보고만 받습니다">기획 먼저</button>
@@ -7666,8 +7756,8 @@
       const taskBtn = !isCeo && m.linked_task_id
         ? `<button type="button" class="st-chat-task-link" data-st="open" data-job="${esc(m.linked_task_id)}">작업 상세 보기</button>`
         : "";
-      const egoBtn = !isCeo && stCanUseEgoLite() && /에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
-        ? `<button type="button" class="st-chat-task-link" data-st="open-ego-focus" data-url="${esc(stExtractFirstHttpUrl(m.body_text || ""))}" title="에고라이트 창을 지휘소 옆 맨 앞으로 띄웁니다">에고라이트 바로 보기</button>`
+      const egoBtn = !isCeo && stCanUseEgoLite() && /어사이드|aside|에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
+        ? `<button type="button" class="st-chat-task-link" data-st="open-ego-focus" data-url="${esc(stExtractFirstHttpUrl(m.body_text || ""))}" title="지휘소 중앙 무대에서 서버 PC 어사이드 브라우저를 바로 보고 조작합니다">어사이드 바로 보기</button>`
         : "";
       return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
         <div class="st-chat-bubble">
@@ -9244,6 +9334,117 @@
     return s;
   }
 
+  // 채팅 본문에서 파일 줄번호·코드 기호 괄호 뭉치를 문장 밖 접이식 근거함으로 분리해,
+  // 비개발자 대표님이 기존 대화도 쉬운 한국어 문장 흐름 그대로 읽을 수 있게 정리한다.
+  function stRenderPlainChatBodyHtml(rawMd) {
+    const src = String(rawMd || "");
+    if (!src.trim()) return "";
+    const lines = src.split("\n");
+    const mainLines = [];
+    const devLines = [];
+    const techRefs = [];
+    const seenRefs = new Set();
+    let inCode = false;
+    let inDevSection = false;
+
+    const pushRef = (rawToken) => {
+      const cleaned = String(rawToken || "")
+        .replace(/`/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!cleaned || cleaned.length > 140) return;
+      if (seenRefs.has(cleaned)) return;
+      seenRefs.add(cleaned);
+      techRefs.push(cleaned);
+    };
+
+    const isTechParenContent = (inner) => {
+      const s = String(inner || "").trim();
+      if (!s || s.length > 240) return false;
+      // §FILEREF_N§ 플레이스홀더나 파일 경로·줄번호·코드 백틱·영어 식별자만 들어 있는 괄호만 추출 (한국어 설명 괄호는 보존)
+      const withoutPlaceholders = s.replace(/§FILEREF_\d+§/g, "").trim();
+      if (/§FILEREF_\d+§/.test(s)) {
+        const rest = withoutPlaceholders.replace(/[,·/&\s]|일부|등|및/g, "");
+        if (!rest || /^[A-Za-z0-9_.:/*`-]+$/.test(rest)) return true;
+      }
+      if (/(?:[A-Za-z0-9_.-]+\.(?:rs|js|ts|tsx|py|ps1|css|html|md|json|toml|sql|exe|sh)):L\d+/i.test(s)) {
+        return true;
+      }
+      if (/^`[^`]+`(?:\s*[,·/]\s*`[^`]+`)*(?:\s*일부)?$/.test(s)) {
+        const stripped = s.replace(/`|일부|[,·/\s]/g, "");
+        return /^[A-Za-z0-9_.:/*-]+$/.test(stripped) && /[A-Za-z_/.:]/.test(stripped);
+      }
+      if (/^[A-Za-z0-9_.:/*,\s-]+$/.test(s) && (/[_/.:]/.test(s) || /^[a-z][a-zA-Z0-9_]{2,}$/.test(s))) {
+        return true;
+      }
+      return false;
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trim = line.trim();
+      if (trim.startsWith("```")) {
+        inCode = !inCode;
+        (inDevSection ? devLines : mainLines).push(line);
+        continue;
+      }
+      if (!inCode && /^#{1,4}\s*(?:참고\s*[:·-]?\s*)?(?:개발자용|기술\s*근거|코드\s*근거|확인\s*위치|근거\s*파일)/i.test(trim)) {
+        inDevSection = true;
+        devLines.push(line);
+        continue;
+      }
+      if (inDevSection && !inCode && /^#{1,3}\s+(?:지금 바로 하실 일|오늘의 1분 원리)/i.test(trim)) {
+        inDevSection = false;
+      }
+      if (inDevSection || inCode) {
+        (inDevSection ? devLines : mainLines).push(line);
+        continue;
+      }
+
+      // 0) [label](file:///...) 마크다운 파일 링크를 먼저 플레이스홀더로 치환 (중첩 괄호 문제 해결)
+      let fileIdx = 0;
+      let cleaned = line.replace(/\[([^\]]+)\]\(file:\/\/\/[^)\s]+\)/gi, (_, label) => {
+        pushRef(label);
+        const tok = `§FILEREF_${fileIdx}§`;
+        fileIdx += 1;
+        return tok;
+      });
+
+      // 1) 괄호로 묶인 파일:줄번호·코드 식별자 덩어리 분리 (조사 받침에 영향 없음)
+      cleaned = cleaned.replace(/\s*\(([^()\n]{1,240})\)/g, (full, inner) => {
+        if (!isTechParenContent(inner)) return full;
+        if (!/§FILEREF_\d+§/.test(inner)) pushRef(inner);
+        return "";
+      });
+
+      // 2) 문장 중간에 단독으로 남은 파일 링크/줄번호 백틱을 자연스러운 한글 표현으로 치환
+      cleaned = cleaned.replace(/§FILEREF_\d+§/g, "해당 코드");
+      cleaned = cleaned.replace(
+        /`([A-Za-z0-9_./-]+\.(?:rs|js|ts|tsx|py|ps1|css|html|md|json|toml|sql):L\d+(?:-L?\d+)?)`/gi,
+        (_, ref) => {
+          pushRef(ref);
+          return "해당 코드";
+        }
+      );
+
+      // 연속 공백만 정리 (들여쓰기·마크다운 기호는 유지)
+      cleaned = cleaned.replace(/([가-힣])\s{2,}/g, "$1 ").replace(/\s+([.,!?])/g, "$1");
+      mainLines.push(cleaned);
+    }
+
+    const bodyHtml = stMarkdownHtml(mainLines.join("\n"), { withJump: false });
+    const devMd = devLines.join("\n").trim();
+    if (!techRefs.length && !devMd) {
+      return bodyHtml;
+    }
+    const refsHtml = techRefs.length
+      ? `<div class="st-tech-ref-list">${techRefs.map((r) => `<code class="st-tech-ref-item">${esc(r)}</code>`).join("")}</div>`
+      : "";
+    const devHtml = devMd ? `<div class="st-tech-dev-md">${stMarkdownHtml(devMd, { withJump: false })}</div>` : "";
+    const countLabel = techRefs.length ? ` (${techRefs.length}건)` : "";
+    return `${bodyHtml}<details class="st-tech-drawer"><summary>개발자용 코드·파일 근거 보기${countLabel}</summary>${refsHtml}${devHtml}</details>`;
+  }
+
   function stMarkdownHtml(raw, opts = {}) {
     const src = stParseConsultReportAndChoices(raw).markdown;
     if (!src) return `<p class="st-hint">보고 내용이 비어 있습니다.</p>`;
@@ -9299,7 +9500,7 @@
         i += 1;
         continue;
       }
-      // 4) Markdown table
+      // 4) Markdown table — 채팅·보고서에서는 좁은 표 대신 자연스러운 문단형 설명으로 풀어 가독성을 높인다.
       if (
         trim.includes("|") &&
         i + 1 < lines.length &&
@@ -9319,11 +9520,49 @@
           bodyRows.push(splitCells(lines[i]));
           i += 1;
         }
-        const th = headers.map((h) => `<th>${stMdInline(h)}</th>`).join("");
-        const tb = bodyRows
-          .map((r) => `<tr>${headers.map((_, ci) => `<td>${stMdInline(r[ci] || "")}</td>`).join("")}</tr>`)
-          .join("");
-        out.push(`<div class="st-md-table-wrap"><table class="st-md-table"><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`);
+        if (opts && opts.proseTables === false) {
+          const th = headers.map((h) => `<th>${stMdInline(h)}</th>`).join("");
+          const tb = bodyRows
+            .map((r) => `<tr>${headers.map((_, ci) => `<td>${stMdInline(r[ci] || "")}</td>`).join("")}</tr>`)
+            .join("");
+          out.push(`<div class="st-md-table-wrap"><table class="st-md-table"><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`);
+        } else {
+          const itemsHtml = bodyRows
+            .map((r) => {
+              const first = (r[0] || "").trim();
+              const rest = [];
+              for (let ci = 1; ci < headers.length; ci += 1) {
+                const val = (r[ci] || "").trim();
+                if (!val) continue;
+                const key = (headers[ci] || "").replace(/^\*+|\*+$/g, "").trim();
+                rest.push({ key, val });
+              }
+              if (!first && !rest.length) return "";
+              if (rest.length === 1) {
+                const item = rest[0];
+                const prefix = first ? `<strong>${stMdInline(first)}</strong>` : "";
+                const keyPart = item.key && !/^(내용|설명|요약|값)$/.test(item.key)
+                  ? `<span class="st-md-prose-key">${stMdInline(item.key)}</span> `
+                  : "";
+                return `<p class="st-md-prose-row">${prefix}${prefix ? " — " : ""}${keyPart}${stMdInline(item.val)}</p>`;
+              }
+              const headHtml = first
+                ? `<p class="st-md-prose-head"><strong>${stMdInline(first)}</strong></p>`
+                : "";
+              const linesHtml = rest
+                .map(({ key, val }) => {
+                  const keyHtml = key ? `<span class="st-md-prose-key">${stMdInline(key)}</span> ` : "";
+                  return `<p class="st-md-prose-line">${keyHtml}${stMdInline(val)}</p>`;
+                })
+                .join("");
+              return `<div class="st-md-prose-item">${headHtml}${linesHtml}</div>`;
+            })
+            .filter(Boolean)
+            .join("");
+          if (itemsHtml) {
+            out.push(`<div class="st-md-prose-table">${itemsHtml}</div>`);
+          }
+        }
         continue;
       }
       // 5) Blockquote >
@@ -9346,14 +9585,16 @@
         out.push(`<ul class="st-md-ul">${items.join("")}</ul>`);
         continue;
       }
-      // 7) Ordered list
+      // 7) Ordered list (preserve starting number so 2./3./4. after sub-bullets never reset to 1.)
       if (/^\d+\.\s+/.test(trim)) {
+        const startNum = Number((trim.match(/^(\d+)\.\s+/) || [])[1] || 1);
+        const startAttr = startNum > 1 ? ` start="${startNum}"` : "";
         const items = [];
         while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
           items.push(`<li>${stMdInline(lines[i].trim().replace(/^\d+\.\s+/, ""))}</li>`);
           i += 1;
         }
-        out.push(`<ol class="st-md-ol">${items.join("")}</ol>`);
+        out.push(`<ol class="st-md-ol"${startAttr}>${items.join("")}</ol>`);
         continue;
       }
       // 8) Paragraph
@@ -11936,7 +12177,15 @@
     if (!t || !st.mounted) return;
     const act = t.dataset.st;
     if (act === "scene") {
+      if (stEgoViewer.open) stEgoHideViewer();
       stSetScene(t.dataset.scene);
+    } else if (act === "ego-stage-toggle") {
+      if (stEgoViewer.open) {
+        stEgoHideViewer();
+        stSetScene("village");
+      } else {
+        void stOpenInEgoLite("", { fallbackToTab: false, focusOnly: true });
+      }
     } else if (act === "auto-merge-toggle") {
       const next = st.autoMerge === false;
       t.disabled = true;
@@ -12144,10 +12393,12 @@
       const box = document.getElementById("stReorderText");
       const rawText = box ? String(box.value || "") : "";
       const targetUrl = stExtractFirstHttpUrl(rawText);
-      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: !targetUrl, dock: true });
+      const hint = stExtractEgoSpaceHint(rawText);
+      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: !targetUrl, hint });
     } else if (act === "open-ego-focus") {
       const targetUrl = String(t.dataset.url || "").trim();
-      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, dock: true });
+      const hint = String(t.dataset.hint || "").trim();
+      void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, hint });
     } else if (act === "chat-scroll-top") {
       const msgEl = document.getElementById("stChatMessages");
       if (msgEl) msgEl.scrollTo({ top: 0, behavior: "smooth" });
@@ -12281,10 +12532,12 @@
     } else if (act === "chat-turn-panel") {
       const jid = t.dataset.job || "";
       const panel = t.dataset.panel || "";
+      const isDefaultOpen = t.dataset.defaultOpen === "1";
       if (jid && (panel === "detail" || panel === "study")) {
         if (!st.chatPanelByTurn) st.chatPanelByTurn = new Map();
-        const cur = st.chatPanelByTurn.get(jid) || "";
-        const next = cur === panel ? "" : panel;
+        const stored = st.chatPanelByTurn.get(jid) || "";
+        const cur = stored === "collapsed" ? "" : (stored || (isDefaultOpen ? "detail" : ""));
+        const next = cur === panel ? (isDefaultOpen ? "collapsed" : "") : panel;
         if (next) st.chatPanelByTurn.set(jid, next);
         else st.chatPanelByTurn.delete(jid);
         if (next === "detail") {
@@ -12827,41 +13080,392 @@
     }
   }
 
-  function stCanUseEgoLite() {
-    if (stIsLocalHost()) return true;
-    try {
-      const ua = String(navigator.userAgent || "");
-      return !/android|iphone|ipad|ipod|mobile/i.test(ua);
-    } catch (_) {
-      return false;
+  function stExtractEgoSpaceHint(text) {
+    const raw = String(text || "");
+    const numMatch = raw.match(/(?:Space\s*#?|작업\s*공간\s*#?)(\d+)|\b(\d+)\s*번\s*(?:작업\s*공간|방|탭)/i);
+    if (numMatch) {
+      return String(numMatch[1] || numMatch[2] || "").trim();
     }
+    const namedMatch = raw.match(/\b(Hometax[^\n()|]{0,32}|X-Proxy[^\n()|]{0,24})/i);
+    if (namedMatch) return namedMatch[1].trim();
+    return "";
+  }
+
+  function stCanUseEgoLite() {
+    return true;
+  }
+
+  // 지휘소 중앙 무대 내장 실시간 어사이드(Aside 2.0) 뷰어 (서버 PC Aside.exe 창을 실시간 캡처·조작)
+  const stEgoViewer = {
+    open: false,
+    fullscreen: false,
+    title: "",
+    url: "",
+    viewportW: 1920,
+    viewportH: 1080,
+    frameInFlight: false,
+    pollTimer: 0,
+    lastBlobUrl: "",
+    wheelTimer: 0,
+    wheelAccY: 0,
+    wheelLastX: 200,
+    wheelLastY: 200,
+    el: null,
+  };
+
+  function stEgoAuthHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.token) h.Authorization = `Bearer ${state.token}`;
+    return h;
+  }
+
+  function stEgoStopPolling() {
+    if (stEgoViewer.pollTimer) {
+      clearTimeout(stEgoViewer.pollTimer);
+      stEgoViewer.pollTimer = 0;
+    }
+  }
+
+  function stEgoSchedulePoll(delayMs = 280) {
+    stEgoStopPolling();
+    if (!stEgoViewer.open) return;
+    stEgoViewer.pollTimer = setTimeout(() => {
+      stEgoViewer.pollTimer = 0;
+      void stEgoFetchFrame();
+    }, delayMs);
+  }
+
+  function stEgoSetStatus(text, isErr = false) {
+    if (!stEgoViewer.el) return;
+    const dot = stEgoViewer.el.querySelector(".st-ego-status-txt");
+    if (dot) {
+      dot.textContent = text;
+      dot.classList.toggle("is-err", Boolean(isErr));
+    }
+  }
+
+  function stEgoSyncControls() {
+    if (!stEgoViewer.el) return;
+    const fsBtn = stEgoViewer.el.querySelector('[data-ego-act="fullscreen"]');
+    if (fsBtn) {
+      fsBtn.textContent = stEgoViewer.fullscreen ? "분할 보기" : "전체 화면";
+    }
+    stEgoViewer.el.classList.toggle("is-full", stEgoViewer.fullscreen);
+    stEgoViewer.el.classList.toggle("is-hidden", !stEgoViewer.open);
+    const stageHost = (st.dom && st.dom.stage) || document.querySelector(".st-stage");
+    if (stageHost) {
+      stageHost.classList.toggle("is-ego-open", Boolean(stEgoViewer.open && !stEgoViewer.fullscreen));
+      if (!stEgoViewer.fullscreen && stEgoViewer.el.parentElement !== stageHost) {
+        stageHost.appendChild(stEgoViewer.el);
+      } else if (stEgoViewer.fullscreen && stEgoViewer.el.parentElement !== document.body) {
+        document.body.appendChild(stEgoViewer.el);
+      }
+    }
+    stEgoViewer.el.style.top = "";
+    stEgoViewer.el.style.right = "";
+    stEgoViewer.el.style.bottom = "";
+    stEgoViewer.el.style.left = "";
+  }
+
+  async function stEgoFetchFrame() {
+    if (!stEgoViewer.open || !stEgoViewer.el) return;
+    if (stEgoViewer.frameInFlight) return;
+    stEgoViewer.frameInFlight = true;
+    try {
+      const res = await fetch(`/api/v1/aside/frame?quality=72&t=${Date.now()}`, {
+        credentials: "same-origin",
+        headers: stEgoAuthHeaders(),
+      });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        stEgoSetStatus(`연결 오류: ${msg}`, true);
+        return;
+      }
+      const vw = Number(res.headers.get("X-Aside-Width") || 0);
+      const vh = Number(res.headers.get("X-Aside-Height") || 0);
+      if (vw >= 64 && vh >= 64) {
+        stEgoViewer.viewportW = vw;
+        stEgoViewer.viewportH = vh;
+      }
+      const rawTitle = res.headers.get("X-Aside-Title") || "";
+      try {
+        if (rawTitle) stEgoViewer.title = decodeURIComponent(rawTitle);
+      } catch (_) {}
+
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      const img = stEgoViewer.el.querySelector("#stEgoFrameImg");
+      if (img) {
+        const prev = stEgoViewer.lastBlobUrl;
+        stEgoViewer.lastBlobUrl = nextUrl;
+        img.onload = () => {
+          if (prev && prev !== nextUrl) URL.revokeObjectURL(prev);
+        };
+        img.src = nextUrl;
+        const ph = stEgoViewer.el.querySelector(".st-ego-empty");
+        if (ph) ph.style.display = "none";
+      } else {
+        URL.revokeObjectURL(nextUrl);
+      }
+      stEgoSetStatus(stEgoViewer.title ? stEgoViewer.title : "어사이드 실시간 연결됨");
+    } catch (err) {
+      stEgoSetStatus(`화면 갱신 지연: ${err.message || err}`, true);
+    } finally {
+      stEgoViewer.frameInFlight = false;
+      if (stEgoViewer.open) stEgoSchedulePoll(280);
+    }
+  }
+
+  async function stEgoSendAction(payload) {
+    if (!stEgoViewer.open) return null;
+    try {
+      const data = await api("/api/v1/aside/action", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (data && data.window) {
+        if (data.window.width) stEgoViewer.viewportW = Number(data.window.width) || stEgoViewer.viewportW;
+        if (data.window.height) stEgoViewer.viewportH = Number(data.window.height) || stEgoViewer.viewportH;
+        if (data.window.title) stEgoViewer.title = String(data.window.title);
+      }
+      stEgoSchedulePoll(65);
+      return data;
+    } catch (err) {
+      stEgoSetStatus(`조작 실패: ${err.message}`, true);
+      showToast(`어사이드 조작 오류: ${err.message}`, true);
+      return null;
+    }
+  }
+
+  function stEgoHideViewer() {
+    stEgoViewer.open = false;
+    stEgoViewer.fullscreen = false;
+    stEgoStopPolling();
+    if (stEgoViewer.wheelTimer) {
+      clearTimeout(stEgoViewer.wheelTimer);
+      stEgoViewer.wheelTimer = 0;
+    }
+    if (stEgoViewer.el) {
+      stEgoSyncControls();
+    }
+    if (st.mounted && st.dom && st.dom.sw) stRenderHud();
+  }
+
+  function stEgoCloseViewer() {
+    stEgoHideViewer();
+    if (stEgoViewer.lastBlobUrl) {
+      URL.revokeObjectURL(stEgoViewer.lastBlobUrl);
+      stEgoViewer.lastBlobUrl = "";
+    }
+    if (stEgoViewer.el) {
+      stEgoViewer.el.remove();
+      stEgoViewer.el = null;
+    }
+  }
+
+  function stEgoMapImgCoords(img, clientX, clientY) {
+    const rect = img.getBoundingClientRect();
+    const natW = img.naturalWidth || stEgoViewer.viewportW || 1920;
+    const natH = img.naturalHeight || stEgoViewer.viewportH || 1080;
+    const boxRatio = rect.width / Math.max(1, rect.height);
+    const imgRatio = natW / Math.max(1, natH);
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offX = 0;
+    let offY = 0;
+    if (imgRatio > boxRatio) {
+      drawH = rect.width / imgRatio;
+      offY = (rect.height - drawH) / 2;
+    } else {
+      drawW = rect.height * imgRatio;
+      offX = (rect.width - drawW) / 2;
+    }
+    const relX = (clientX - rect.left - offX) / Math.max(1, drawW);
+    const relY = (clientY - rect.top - offY) / Math.max(1, drawH);
+    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
+    return {
+      x: Math.round(relX * (stEgoViewer.viewportW || natW)),
+      y: Math.round(relY * (stEgoViewer.viewportH || natH)),
+      px: clientX - rect.left,
+      py: clientY - rect.top,
+    };
+  }
+
+  function stEgoFlashRipple(stage, px, py) {
+    const dot = document.createElement("span");
+    dot.className = "st-ego-ripple";
+    dot.style.left = `${px}px`;
+    dot.style.top = `${py}px`;
+    stage.appendChild(dot);
+    setTimeout(() => dot.remove(), 360);
+  }
+
+  function stEgoEnsureDom() {
+    if (stEgoViewer.el && document.body.contains(stEgoViewer.el)) return stEgoViewer.el;
+    const wrap = document.createElement("section");
+    wrap.id = "stEgoRemotePane";
+    wrap.className = `st-ego-pane${stEgoViewer.fullscreen ? " is-full" : ""}`;
+    wrap.setAttribute("aria-label", "어사이드 실시간 브라우저");
+    wrap.innerHTML = `
+      <form class="st-ego-nav" id="stEgoNavForm">
+        <span class="st-ego-brand">어사이드</span>
+        <span class="st-ego-status-txt">연결 중…</span>
+        <button type="button" class="st-ego-btn" data-ego-key="Alt+ArrowLeft" title="뒤로">←</button>
+        <button type="button" class="st-ego-btn" data-ego-key="Alt+ArrowRight" title="앞으로">→</button>
+        <button type="button" class="st-ego-btn" data-ego-key="F5" title="새로고침">↻</button>
+        <input id="stEgoUrlInput" class="st-ego-url" type="text" placeholder="어사이드 새 탭으로 열 https:// 주소 입력 후 Enter" autocomplete="off" spellcheck="false">
+        <button type="submit" class="st-ego-btn st-ego-btn-accent">열기</button>
+        <button type="button" class="st-ego-btn" data-ego-act="focus" title="서버 PC 어사이드 창 깨우기">깨우기</button>
+        <button type="button" class="st-ego-btn" data-ego-act="fullscreen">전체 화면</button>
+        <button type="button" class="st-ego-btn" data-ego-act="close" title="마을로 돌아가기">✕</button>
+      </form>
+      <div class="st-ego-stage" id="stEgoStage" tabindex="0">
+        <div class="st-ego-empty">서버 PC의 어사이드 화면을 불러오는 중입니다…</div>
+        <img id="stEgoFrameImg" class="st-ego-img" alt="어사이드 실시간 화면" draggable="false">
+      </div>
+      <form class="st-ego-inputbar" id="stEgoTypeForm">
+        <input id="stEgoTypeInput" class="st-ego-type" type="text" placeholder="어사이드 화면에서 입력칸 클릭 후 한글·아이디·비밀번호 입력 + Enter" autocomplete="off">
+        <button type="submit" class="st-ego-btn st-ego-btn-accent">입력 전송</button>
+        <button type="button" class="st-ego-btn" data-ego-key="Enter">Enter</button>
+        <button type="button" class="st-ego-btn" data-ego-key="Tab">Tab</button>
+        <button type="button" class="st-ego-btn" data-ego-key="Backspace">⌫</button>
+        <button type="button" class="st-ego-btn" data-ego-key="Escape">Esc</button>
+      </form>
+    `;
+
+    wrap.addEventListener("click", (e) => {
+      const actBtn = e.target.closest("[data-ego-act]");
+      if (actBtn) {
+        const act = actBtn.dataset.egoAct;
+        if (act === "close") {
+          stEgoHideViewer();
+        } else if (act === "fullscreen") {
+          stEgoViewer.fullscreen = !stEgoViewer.fullscreen;
+          stEgoSyncControls();
+        } else if (act === "focus") {
+          void stEgoSendAction({ type: "launch" });
+        }
+        return;
+      }
+      const keyBtn = e.target.closest("[data-ego-key]");
+      if (keyBtn) {
+        void stEgoSendAction({ type: "key", key: keyBtn.dataset.egoKey });
+      }
+    });
+
+    const navForm = wrap.querySelector("#stEgoNavForm");
+    navForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = wrap.querySelector("#stEgoUrlInput");
+      const val = String(input.value || "").trim();
+      if (!val) return;
+      input.value = "";
+      void stEgoSendAction({ type: "goto", url: val });
+    });
+
+    const typeForm = wrap.querySelector("#stEgoTypeForm");
+    typeForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = wrap.querySelector("#stEgoTypeInput");
+      const text = String(input.value || "");
+      if (!text) return;
+      input.value = "";
+      void stEgoSendAction({ type: "type", text });
+    });
+
+    const stage = wrap.querySelector("#stEgoStage");
+    const img = wrap.querySelector("#stEgoFrameImg");
+    img.addEventListener("click", (e) => {
+      const pos = stEgoMapImgCoords(img, e.clientX, e.clientY);
+      if (!pos) return;
+      stage.focus({ preventScroll: true });
+      stEgoFlashRipple(stage, pos.px, pos.py);
+      void stEgoSendAction({ type: "click", x: pos.x, y: pos.y });
+    });
+    img.addEventListener("dblclick", (e) => {
+      const pos = stEgoMapImgCoords(img, e.clientX, e.clientY);
+      if (!pos) return;
+      stEgoFlashRipple(stage, pos.px, pos.py);
+      void stEgoSendAction({ type: "dblclick", x: pos.x, y: pos.y });
+    });
+    img.addEventListener("contextmenu", (e) => {
+      const pos = stEgoMapImgCoords(img, e.clientX, e.clientY);
+      if (!pos) return;
+      e.preventDefault();
+      stEgoFlashRipple(stage, pos.px, pos.py);
+      void stEgoSendAction({ type: "rclick", x: pos.x, y: pos.y });
+    });
+    stage.addEventListener("wheel", (e) => {
+      const pos = stEgoMapImgCoords(img, e.clientX, e.clientY);
+      if (!pos) return;
+      e.preventDefault();
+      stEgoViewer.wheelAccY += e.deltaY;
+      stEgoViewer.wheelLastX = pos.x;
+      stEgoViewer.wheelLastY = pos.y;
+      if (!stEgoViewer.wheelTimer) {
+        stEgoViewer.wheelTimer = setTimeout(() => {
+          stEgoViewer.wheelTimer = 0;
+          const dy = Math.round(stEgoViewer.wheelAccY);
+          stEgoViewer.wheelAccY = 0;
+          if (dy !== 0) {
+            void stEgoSendAction({
+              type: "wheel",
+              x: stEgoViewer.wheelLastX,
+              y: stEgoViewer.wheelLastY,
+              deltaY: dy,
+            });
+          }
+        }, 90);
+      }
+    }, { passive: false });
+
+    stage.addEventListener("keydown", (e) => {
+      if (document.activeElement !== stage) return;
+      const special = ["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Home", "End", "PageUp", "PageDown", "F5"];
+      if (special.includes(e.key)) {
+        e.preventDefault();
+        void stEgoSendAction({ type: "key", key: e.key });
+      } else if ((e.ctrlKey || e.metaKey) && ["a", "c", "v", "x", "z", "l", "t", "w"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        void stEgoSendAction({ type: "key", key: `ControlOrMeta+${e.key.toLowerCase()}` });
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void stEgoSendAction({ type: "type", text: e.key });
+      }
+    });
+
+    const stageHost = (st.dom && st.dom.stage) || document.querySelector(".st-stage");
+    (stageHost || document.body).appendChild(wrap);
+    stEgoViewer.el = wrap;
+    return wrap;
   }
 
   async function stOpenInEgoLite(url, opts = {}) {
     const fallbackToTab = typeof opts === "boolean" ? opts : opts.fallbackToTab !== false;
-    const focusOnly = typeof opts === "object" && opts ? Boolean(opts.focusOnly) : false;
-    const dock = typeof opts === "object" && opts && opts.dock === false ? false : true;
     const cleanUrl = String(url || "").trim();
+    stEgoViewer.open = true;
+    stEgoEnsureDom();
+    stEgoSyncControls();
+    if (st.mounted && st.dom && st.dom.sw) stRenderHud();
     try {
-      const payload = { dock };
-      if (cleanUrl) payload.url = cleanUrl;
-      if (focusOnly) payload.focus_only = true;
-      const res = await api("/api/v1/browser/open", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      if (res && res.action === "focused_existing") {
-        showToast("열려 있는 에고라이트를 지휘소 옆 앞으로 가져왔습니다.");
+      if (cleanUrl) {
+        await stEgoSendAction({ type: "goto", url: cleanUrl });
       } else {
-        showToast(cleanUrl ? "에고라이트(지휘소 옆)에서 링크를 열었습니다." : "에고라이트를 지휘소 옆에 띄웠습니다.");
+        await stEgoSendAction({ type: "launch" });
       }
+      await stEgoFetchFrame();
       return true;
     } catch (err) {
+      stEgoSetStatus(`연결 실패: ${err.message}`, true);
       if (fallbackToTab && cleanUrl) {
         window.open(cleanUrl, "_blank", "noopener,noreferrer");
-        showToast("에고라이트 실행에 실패해 기본 브라우저로 열었습니다.", true);
+        showToast("서버 PC 어사이드 연결에 실패해 내 PC 새 탭으로 열었습니다.", true);
       } else {
-        showToast(`에고라이트를 열지 못했습니다: ${err.message}`, true);
+        showToast(`어사이드 연결 실패: ${err.message}`, true);
       }
       return false;
     }

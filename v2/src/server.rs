@@ -908,8 +908,17 @@ pub fn route_request_with_config(
         if !allow_loopback_bypass && !is_authorized_with_config(req, config) {
             return HttpResponse::error(401, "missing or invalid bearer token");
         }
+        if req.method == "GET" && path == "/api/v1/browser/status" {
+            return handle_browser_status_route();
+        }
         if req.method == "POST" && path == "/api/v1/browser/open" {
             return handle_browser_open_route(req);
+        }
+        if path.starts_with("/api/v1/ego/") {
+            return handle_ego_remote_route(req, path, query);
+        }
+        if path.starts_with("/api/v1/aside/") {
+            return handle_aside_remote_route(req, path, query);
         }
         return match dispatch_api(
             ledger,
@@ -1130,19 +1139,19 @@ fn compute_ego_dock_rect(
         let hq_w = hr - hl;
         let hq_h = hb - ht;
         if hq_w >= 1060 && hq_h >= 580 {
-            let chat_reserve = ((hq_w * 31) / 100).clamp(360, 460);
+            let chat_reserve = ((hq_w * 28) / 100).clamp(380, 740);
             let x = hl + 12;
             let y = ht + 54;
             let w = (hq_w - chat_reserve - 20).max(620);
             let h = (hq_h - 66).max(520);
             (x, y, w, h)
         } else {
-            let w = ((wa_w * 68) / 100).clamp(720, 1180).min(wa_w - 24);
+            let w = ((wa_w * 68) / 100).clamp(720, 1780).min(wa_w - 24);
             let h = (wa_h - 48).max(520);
             (wa_l + 16, wa_t + 24, w, h)
         }
     } else {
-        let w = ((wa_w * 68) / 100).clamp(720, 1180).min(wa_w - 24);
+        let w = ((wa_w * 68) / 100).clamp(720, 1780).min(wa_w - 24);
         let h = (wa_h - 48).max(520);
         (wa_l + 16, wa_t + 24, w, h)
     };
@@ -1157,8 +1166,10 @@ fn compute_ego_dock_rect(
 #[cfg(target_os = "windows")]
 mod win_ego_dock {
     use super::compute_ego_dock_rect;
+    use serde::Serialize;
 
     type Hwnd = isize;
+    type Hmonitor = isize;
     type Handle = isize;
     type Bool = i32;
 
@@ -1171,15 +1182,61 @@ mod win_ego_dock {
         bottom: i32,
     }
 
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    impl Default for MonitorInfo {
+        fn default() -> Self {
+            Self {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            }
+        }
+    }
+
     const GW_OWNER: u32 = 4;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    const HWND_TOP: Hwnd = 0;
     const HWND_TOPMOST: Hwnd = -1;
     const HWND_NOTOPMOST: Hwnd = -2;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SPI_GETWORKAREA: u32 = 0x0030;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const PM_NOREMOVE: u32 = 0x0000;
+    const DWMWA_CLOAKED: u32 = 14;
+    const VK_MENU: u8 = 0x12;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[link(name = "user32")]
@@ -1190,6 +1247,7 @@ mod win_ego_dock {
         ) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn IsZoomed(hwnd: Hwnd) -> Bool;
         fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
@@ -1209,12 +1267,35 @@ mod win_ego_dock {
         fn GetForegroundWindow() -> Hwnd;
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
+        fn AllowSetForegroundWindow(process_id: u32) -> Bool;
+        fn SwitchToThisWindow(hwnd: Hwnd, alt_tab: Bool);
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            hwnd: Hwnd,
+            msg_filter_min: u32,
+            msg_filter_max: u32,
+            remove_msg: u32,
+        ) -> Bool;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
+        fn GetMonitorInfoW(monitor: Hmonitor, info: *mut MonitorInfo) -> Bool;
         fn SystemParametersInfoW(
             action: u32,
             param: u32,
             pv_param: *mut Rect,
             win_ini: u32,
         ) -> Bool;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            attribute: u32,
+            pv_attribute: *mut u32,
+            cb_attribute: u32,
+        ) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -1250,6 +1331,24 @@ mod win_ego_dock {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
+    fn read_window_cloaked(hwnd: Hwnd) -> u32 {
+        let mut cloaked: u32 = 0;
+        // SAFETY: `cloaked` is a valid u32 buffer with size 4 bytes for DWMWA_CLOAKED.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if hr == 0 {
+            cloaked
+        } else {
+            0
+        }
+    }
+
     fn process_is_ego_exe(pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -1273,50 +1372,104 @@ mod win_ego_dock {
         path.ends_with("\\ego.exe")
     }
 
+    pub type WindowRect = (i32, i32, i32, i32);
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct WindowProbe {
+        pub hwnd: isize,
+        pub pid: u32,
+        pub class_name: String,
+        pub title: String,
+        pub rect: WindowRect,
+        pub visible: bool,
+        pub iconic: bool,
+        pub zoomed: bool,
+        pub cloaked: u32,
+        pub eligible: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct DesktopWindowStatus {
+        pub foreground_hwnd: isize,
+        pub foreground_title: String,
+        pub primary_work_area: WindowRect,
+        pub hq_work_area: Option<WindowRect>,
+        pub hq_window: Option<WindowProbe>,
+        pub ego_windows: Vec<WindowProbe>,
+    }
+
     struct EnumState {
-        ego_hwnd: Option<Hwnd>,
-        ego_title: Option<String>,
-        hq_rect: Option<(i32, i32, i32, i32)>,
+        hq_window: Option<WindowProbe>,
+        ego_windows: Vec<WindowProbe>,
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: Hwnd, l_param: isize) -> Bool {
         let state = &mut *(l_param as *mut EnumState);
-        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 {
+        if GetWindow(hwnd, GW_OWNER) != 0 {
             return 1;
         }
+        let visible = IsWindowVisible(hwnd) != 0;
+        let class_name = read_class_name(hwnd);
         let title = read_window_text(hwnd);
-        if title.is_empty() {
-            return 1;
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let iconic = IsIconic(hwnd) != 0;
+        let zoomed = IsZoomed(hwnd) != 0;
+        let cloaked = read_window_cloaked(hwnd);
+        let mut r = Rect::default();
+        let rect = if GetWindowRect(hwnd, &mut r) != 0 {
+            (r.left, r.top, r.right, r.bottom)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let w = rect.2 - rect.0;
+        let h = rect.3 - rect.1;
+
+        if state.hq_window.is_none()
+            && visible
+            && !iconic
+            && cloaked == 0
+            && (title.contains("조사병단") || title.contains("지휘소"))
+            && w >= 600
+        {
+            state.hq_window = Some(WindowProbe {
+                hwnd,
+                pid,
+                class_name: class_name.clone(),
+                title: title.clone(),
+                rect,
+                visible,
+                iconic,
+                zoomed,
+                cloaked,
+                eligible: true,
+            });
         }
-        if state.hq_rect.is_none() && IsIconic(hwnd) == 0 && title.contains("조사병단") {
-            let mut r = Rect::default();
-            if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) >= 600 {
-                state.hq_rect = Some((r.left, r.top, r.right, r.bottom));
-            }
-        }
-        if state.ego_hwnd.is_none() && read_class_name(hwnd) == "Chrome_WidgetWin_1" {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if process_is_ego_exe(pid) {
-                let iconic = IsIconic(hwnd) != 0;
-                let mut r = Rect::default();
-                let real_size = GetWindowRect(hwnd, &mut r) != 0
-                    && (r.right - r.left) >= 300
-                    && (r.bottom - r.top) >= 220;
-                if iconic || real_size {
-                    state.ego_hwnd = Some(hwnd);
-                    state.ego_title = Some(title);
-                }
-            }
+
+        if class_name == "Chrome_WidgetWin_1" && !title.is_empty() && process_is_ego_exe(pid) {
+            let real_size = w >= 300 && h >= 220;
+            let eligible = visible && cloaked == 0 && (iconic || real_size);
+            state.ego_windows.push(WindowProbe {
+                hwnd,
+                pid,
+                class_name,
+                title,
+                rect,
+                visible,
+                iconic,
+                zoomed,
+                cloaked,
+                eligible,
+            });
         }
         1
     }
 
     fn scan_windows() -> EnumState {
         let mut state = EnumState {
-            ego_hwnd: None,
-            ego_title: None,
-            hq_rect: None,
+            hq_window: None,
+            ego_windows: Vec::new(),
         };
         let ptr = (&mut state as *mut EnumState) as isize;
         // SAFETY: `ptr` points to stack `state` alive for the entire synchronous EnumWindows call.
@@ -1326,7 +1479,7 @@ mod win_ego_dock {
         state
     }
 
-    fn work_area_rect() -> (i32, i32, i32, i32) {
+    fn primary_work_area_rect() -> WindowRect {
         let mut r = Rect::default();
         // SAFETY: `r` is a valid Rect struct for SPI_GETWORKAREA.
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r, 0) };
@@ -1337,36 +1490,110 @@ mod win_ego_dock {
         }
     }
 
+    fn work_area_for_window(hwnd: Option<Hwnd>) -> WindowRect {
+        if let Some(h) = hwnd {
+            // SAFETY: `MonitorFromWindow` and `GetMonitorInfoW` operate on valid stack structs.
+            unsafe {
+                let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                if mon != 0 {
+                    let mut info = MonitorInfo::default();
+                    if GetMonitorInfoW(mon, &mut info) != 0
+                        && info.rc_work.right > info.rc_work.left
+                        && info.rc_work.bottom > info.rc_work.top
+                    {
+                        return (
+                            info.rc_work.left,
+                            info.rc_work.top,
+                            info.rc_work.right,
+                            info.rc_work.bottom,
+                        );
+                    }
+                }
+            }
+        }
+        primary_work_area_rect()
+    }
+
+    pub fn inspect_windows() -> DesktopWindowStatus {
+        let state = scan_windows();
+        // SAFETY: `GetForegroundWindow` is a side-effect-free Win32 query.
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let fg_title = if fg_hwnd != 0 {
+            read_window_text(fg_hwnd)
+        } else {
+            String::new()
+        };
+        let hq_work_area = state
+            .hq_window
+            .as_ref()
+            .map(|w| work_area_for_window(Some(w.hwnd)));
+        DesktopWindowStatus {
+            foreground_hwnd: fg_hwnd,
+            foreground_title: fg_title,
+            primary_work_area: primary_work_area_rect(),
+            hq_work_area,
+            hq_window: state.hq_window,
+            ego_windows: state.ego_windows,
+        }
+    }
+
+    fn pick_best_ego_window(windows: &[WindowProbe]) -> Option<&WindowProbe> {
+        windows.iter().filter(|w| w.eligible).max_by_key(|w| {
+            let not_iconic = if w.iconic { 0i64 } else { 1i64 };
+            let area =
+                ((w.rect.2 - w.rect.0).max(0) as i64) * ((w.rect.3 - w.rect.1).max(0) as i64);
+            (not_iconic, area)
+        })
+    }
+
     fn apply_dock_and_focus(
-        hwnd: Hwnd,
-        hq_rect: Option<(i32, i32, i32, i32)>,
+        target: &WindowProbe,
+        hq_window: Option<&WindowProbe>,
         dock: bool,
-    ) -> Option<(i32, i32, i32, i32)> {
-        // SAFETY: `hwnd` was discovered by EnumWindows as an Ego Lite top-level browser window.
+    ) -> FocusedEgoWindow {
+        let hwnd = target.hwnd;
+        let hq_hwnd = hq_window.map(|w| w.hwnd);
+        let hq_rect = hq_window.map(|w| w.rect);
+        let work_area = work_area_for_window(hq_hwnd);
+
+        // SAFETY: `hwnd` was discovered by EnumWindows as an eligible Ego Lite top-level window.
         unsafe {
+            // Ensure this worker thread owns a Win32 message queue so AttachThreadInput succeeds.
+            let mut msg = Msg::default();
+            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+
             let fg_hwnd = GetForegroundWindow();
             let fg_tid = if fg_hwnd != 0 {
                 GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
             } else {
                 0
             };
-            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            let mut target_pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid);
             let cur_tid = GetCurrentThreadId();
+            if target_pid != 0 {
+                AllowSetForegroundWindow(target_pid);
+            }
             let attached_fg =
                 fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
             let attached_target = target_tid != 0
                 && target_tid != cur_tid
                 && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+            let attached_pair = fg_tid != 0
+                && target_tid != 0
+                && fg_tid != target_tid
+                && AttachThreadInput(fg_tid, target_tid, 1) != 0;
 
-            if IsIconic(hwnd) != 0 {
+            if IsIconic(hwnd) != 0 || (dock && IsZoomed(hwnd) != 0) {
                 ShowWindow(hwnd, SW_RESTORE);
             } else {
                 ShowWindow(hwnd, SW_SHOW);
             }
-            let applied_rect = if dock {
-                let (x, y, w, h) = compute_ego_dock_rect(hq_rect, work_area_rect());
-                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-                SetWindowPos(
+
+            let (applied_rect, set_pos_ok) = if dock {
+                let (x, y, w, h) = compute_ego_dock_rect(hq_rect, work_area);
+                let ok1 = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW) != 0;
+                let ok2 = SetWindowPos(
                     hwnd,
                     HWND_NOTOPMOST,
                     x,
@@ -1374,10 +1601,10 @@ mod win_ego_dock {
                     w,
                     h,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                Some((x, y, w, h))
+                ) != 0;
+                (Some((x, y, w, h)), ok1 && ok2)
             } else {
-                SetWindowPos(
+                let ok1 = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
                     0,
@@ -1385,8 +1612,8 @@ mod win_ego_dock {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                SetWindowPos(
+                ) != 0;
+                let ok2 = SetWindowPos(
                     hwnd,
                     HWND_NOTOPMOST,
                     0,
@@ -1394,41 +1621,82 @@ mod win_ego_dock {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                None
+                ) != 0;
+                (None, ok1 && ok2)
             };
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
 
+            BringWindowToTop(hwnd);
+            let mut set_fg_ok = SetForegroundWindow(hwnd) != 0;
+            SetActiveWindow(hwnd);
+
+            if GetForegroundWindow() != hwnd {
+                // Fallback 1: SwitchToThisWindow simulates Alt-Tab activation and restores/raises.
+                SwitchToThisWindow(hwnd, 1);
+                if let Some((x, y, w, h)) = applied_rect {
+                    SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+                }
+                set_fg_ok = SetForegroundWindow(hwnd) != 0 || set_fg_ok;
+            }
+
+            if GetForegroundWindow() != hwnd {
+                // Fallback 2: brief Alt key tap unlocks Windows foreground lock for background servers.
+                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+                if let Some((x, y, w, h)) = applied_rect {
+                    SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+                }
+                BringWindowToTop(hwnd);
+                set_fg_ok = SetForegroundWindow(hwnd) != 0 || set_fg_ok;
+                SetActiveWindow(hwnd);
+            }
+
+            if attached_pair {
+                AttachThreadInput(fg_tid, target_tid, 0);
+            }
             if attached_target {
                 AttachThreadInput(cur_tid, target_tid, 0);
             }
             if attached_fg {
                 AttachThreadInput(cur_tid, fg_tid, 0);
             }
-            applied_rect
+
+            let fg_after = GetForegroundWindow();
+            let mut actual_r = Rect::default();
+            let actual_rect = if GetWindowRect(hwnd, &mut actual_r) != 0 {
+                Some((actual_r.left, actual_r.top, actual_r.right, actual_r.bottom))
+            } else {
+                None
+            };
+            FocusedEgoWindow {
+                title: target.title.clone(),
+                dock_rect: applied_rect,
+                actual_rect,
+                hq_rect,
+                set_pos_ok,
+                set_fg_ok,
+                foreground_verified: fg_after == hwnd
+                    && read_window_cloaked(hwnd) == 0
+                    && IsIconic(hwnd) == 0,
+            }
         }
     }
-
-    pub type WindowRect = (i32, i32, i32, i32);
 
     pub struct FocusedEgoWindow {
         pub title: String,
         pub dock_rect: Option<WindowRect>,
+        pub actual_rect: Option<WindowRect>,
+        pub hq_rect: Option<WindowRect>,
+        pub set_pos_ok: bool,
+        pub set_fg_ok: bool,
+        pub foreground_verified: bool,
     }
 
     /// Brings an already-visible (or taskbar-minimized) Ego Lite window to the foreground and
     /// optionally docks it right alongside the 지휘소 chat pane.
     pub fn try_focus_existing(dock: bool) -> Option<FocusedEgoWindow> {
         let state = scan_windows();
-        if let Some(hwnd) = state.ego_hwnd {
-            let dock_rect = apply_dock_and_focus(hwnd, state.hq_rect, dock);
-            return Some(FocusedEgoWindow {
-                title: state.ego_title.unwrap_or_default(),
-                dock_rect,
-            });
-        }
-        None
+        let target = pick_best_ego_window(&state.ego_windows)?;
+        Some(apply_dock_and_focus(target, state.hq_window.as_ref(), dock))
     }
 
     /// Polls briefly in the background after spawning `ego.exe` so the newly created/restored
@@ -1438,9 +1706,9 @@ mod win_ego_dock {
             for _ in 0..45 {
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 let state = scan_windows();
-                if let Some(hwnd) = state.ego_hwnd {
+                if let Some(target) = pick_best_ego_window(&state.ego_windows) {
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = apply_dock_and_focus(hwnd, state.hq_rect, dock);
+                    let _ = apply_dock_and_focus(target, state.hq_window.as_ref(), dock);
                     break;
                 }
             }
@@ -1450,11 +1718,39 @@ mod win_ego_dock {
 
 #[cfg(not(target_os = "windows"))]
 mod win_ego_dock {
+    use serde::Serialize;
+
     pub type WindowRect = (i32, i32, i32, i32);
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct DesktopWindowStatus {
+        pub foreground_hwnd: isize,
+        pub foreground_title: String,
+        pub primary_work_area: WindowRect,
+        pub hq_work_area: Option<WindowRect>,
+        pub hq_window: Option<()>,
+        pub ego_windows: Vec<()>,
+    }
 
     pub struct FocusedEgoWindow {
         pub title: String,
         pub dock_rect: Option<WindowRect>,
+        pub actual_rect: Option<WindowRect>,
+        pub hq_rect: Option<WindowRect>,
+        pub set_pos_ok: bool,
+        pub set_fg_ok: bool,
+        pub foreground_verified: bool,
+    }
+
+    pub fn inspect_windows() -> DesktopWindowStatus {
+        DesktopWindowStatus {
+            foreground_hwnd: 0,
+            foreground_title: String::new(),
+            primary_work_area: (0, 0, 0, 0),
+            hq_work_area: None,
+            hq_window: None,
+            ego_windows: Vec::new(),
+        }
     }
 
     pub fn try_focus_existing(_dock: bool) -> Option<FocusedEgoWindow> {
@@ -1547,7 +1843,7 @@ pub fn auto_focus_ego_lite_if_handoff(report_md: &str) {
     if !mentions_ego || !mentions_handoff {
         return;
     }
-    if win_ego_dock::try_focus_existing(true).is_some() {
+    if win_ego_dock::try_focus_existing(true).is_some_and(|f| f.foreground_verified) {
         return;
     }
     if let Some(exe) = find_ego_lite_executable() {
@@ -1560,6 +1856,11 @@ pub fn auto_focus_ego_lite_if_handoff(report_md: &str) {
             win_ego_dock::schedule_dock_and_focus(true);
         }
     }
+}
+
+fn handle_browser_status_route() -> HttpResponse {
+    let status = win_ego_dock::inspect_windows();
+    HttpResponse::json(200, &json!(status))
 }
 
 fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
@@ -1579,21 +1880,33 @@ fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
         Ok(p) => p,
         Err(msg) => return HttpResponse::error(400, msg),
     };
+    let mut focus_fallback_reason: Option<String> = None;
     if parsed.focus_only {
         if let Some(focused) = win_ego_dock::try_focus_existing(parsed.dock) {
-            return HttpResponse::json(
-                200,
-                &json!({
-                    "ok": true,
-                    "browser": "ego-lite",
-                    "profile": profile,
-                    "url": url,
-                    "action": "focused_existing",
-                    "docked": parsed.dock,
-                    "window_title": focused.title,
-                    "dock_rect": focused.dock_rect,
-                }),
-            );
+            if focused.foreground_verified {
+                return HttpResponse::json(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "browser": "ego-lite",
+                        "profile": profile,
+                        "url": url,
+                        "action": "focused_existing",
+                        "docked": parsed.dock,
+                        "window_title": focused.title,
+                        "dock_rect": focused.dock_rect,
+                        "actual_rect": focused.actual_rect,
+                        "hq_rect": focused.hq_rect,
+                        "set_pos_ok": focused.set_pos_ok,
+                        "set_fg_ok": focused.set_fg_ok,
+                        "foreground_verified": focused.foreground_verified,
+                    }),
+                );
+            }
+            focus_fallback_reason = Some(format!(
+                "existing window '{}' did not become foreground (set_pos_ok={}, set_fg_ok={})",
+                focused.title, focused.set_pos_ok, focused.set_fg_ok
+            ));
         }
     }
     let Some(exe) = find_ego_lite_executable() else {
@@ -1604,6 +1917,9 @@ fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
     };
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg(format!("--profile-directory={profile}"));
+    if focus_fallback_reason.is_some() && url.is_none() {
+        cmd.arg("--new-window");
+    }
     if let Some(ref target_url) = url {
         cmd.arg(target_url);
     }
@@ -1623,8 +1939,1337 @@ fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
             "url": url,
             "action": "launched",
             "docked": parsed.dock,
+            "fallback_reason": focus_fallback_reason,
         }),
     )
+}
+
+mod ego_bridge {
+    use super::HttpResponse;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const EGO_BRIDGE_SCRIPT: &str = include_str!("../ops/ego-bridge.mjs");
+    static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct BridgeProcess {
+        child: Option<Child>,
+        port: u16,
+        token: String,
+    }
+
+    fn bridge_state() -> &'static Mutex<BridgeProcess> {
+        static STATE: OnceLock<Mutex<BridgeProcess>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            Mutex::new(BridgeProcess {
+                child: None,
+                port: 0,
+                token: String::new(),
+            })
+        })
+    }
+
+    fn find_ego_browser_cli() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("V2_EGO_BROWSER_CLI") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let base = PathBuf::from(local_app_data)
+                    .join("Citro Labs")
+                    .join("ego lite")
+                    .join("Application");
+
+                // Match the exact version of the currently running ego.exe named pipe first so
+                // staged background updates (e.g. Current=0.6.4.33 while running ego.exe=0.6.4.31)
+                // never break ego_cli bootstrap.
+                if let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(ver) = name.strip_prefix("mojo.CitroLabs.egolite.") {
+                            if !ver.is_empty()
+                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+                            {
+                                let matched = base.join(ver).join("ego-browser.exe");
+                                if matched.is_file() {
+                                    return Some(matched);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for rel in ["Current\\ego-browser.exe", "ego-browser.exe"] {
+                    let candidate = base.join(rel);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn make_bridge_token() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut h = Sha256::new();
+        h.update(format!("v2-ego-bridge:{pid}:{nanos}:{seq}").as_bytes());
+        let digest = h.finalize();
+        digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    struct RawBridgeResponse {
+        status: u16,
+        content_type: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn send_http(
+        port: u16,
+        token: &str,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<RawBridgeResponse, String> {
+        let mut stream = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .map_err(|e| format!("bridge connect failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut req_head = format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ego-Bridge-Token: {token}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if !body.is_empty() {
+            req_head.push_str("Content-Type: application/json; charset=utf-8\r\n");
+        }
+        req_head.push_str("\r\n");
+        stream
+            .write_all(req_head.as_bytes())
+            .and_then(|_| {
+                if !body.is_empty() {
+                    stream.write_all(body)?;
+                }
+                stream.flush()
+            })
+            .map_err(|e| format!("bridge write failed: {e}"))?;
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("bridge read failed: {e}"))?;
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "invalid HTTP response from ego bridge".to_string())?;
+        let head_str = String::from_utf8_lossy(&raw[..split]);
+        let body_bytes = raw[split + 4..].to_vec();
+
+        let mut lines = head_str.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(502);
+
+        let mut content_type = "application/json; charset=utf-8".to_string();
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-type") {
+                    content_type = val.to_string();
+                } else if key.to_ascii_lowercase().starts_with("x-ego-") {
+                    headers.push((key.to_string(), val.to_string()));
+                }
+            }
+        }
+        Ok(RawBridgeResponse {
+            status,
+            content_type,
+            headers,
+            body: body_bytes,
+        })
+    }
+
+    fn is_healthy(port: u16, token: &str) -> bool {
+        if port == 0 || token.is_empty() {
+            return false;
+        }
+        send_http(port, token, "GET", "/health", &[], Duration::from_secs(2))
+            .map(|r| r.status == 200)
+            .unwrap_or(false)
+    }
+
+    fn ensure_running() -> Result<(u16, String), String> {
+        let mut guard = bridge_state()
+            .lock()
+            .map_err(|_| "ego bridge lock poisoned".to_string())?;
+
+        let existing_port = guard.port;
+        let existing_token = guard.token.clone();
+        if let Some(ref mut child) = guard.child {
+            if matches!(child.try_wait(), Ok(None)) && is_healthy(existing_port, &existing_token) {
+                return Ok((existing_port, existing_token));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            guard.child = None;
+        }
+
+        let cli = find_ego_browser_cli().ok_or_else(|| {
+            "에고라이트 CLI(ego-browser.exe)를 찾지 못했습니다. 서버 PC에 에고라이트가 설치돼 있는지 확인해 주세요.".to_string()
+        })?;
+
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("failed to pick bridge port: {e}"))?;
+            listener
+                .local_addr()
+                .map_err(|e| format!("failed to read bridge port: {e}"))?
+                .port()
+        };
+        let token = make_bridge_token();
+
+        let log_path = std::env::temp_dir().join("v2-ego-bridge.log");
+        let log_out = std::fs::File::create(&log_path).ok();
+        let log_err = log_out.as_ref().and_then(|f| f.try_clone().ok());
+
+        let mut cmd = Command::new(&cli);
+        cmd.arg("nodejs")
+            .stdin(Stdio::piped())
+            .stdout(log_out.map(Stdio::from).unwrap_or_else(Stdio::null))
+            .stderr(log_err.map(Stdio::from).unwrap_or_else(Stdio::null));
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("에고라이트 브리지 실행 실패: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = format!(
+                "const BRIDGE_PORT = {port};\nconst BRIDGE_TOKEN = {token:?};\n{EGO_BRIDGE_SCRIPT}"
+            );
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("에고라이트 브리지 스크립트 전달 실패: {e}"))?;
+        }
+
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(150));
+            if let Ok(Some(exit)) = child.try_wait() {
+                let tail = std::fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                return Err(format!(
+                    "에고라이트 브리지가 연결 전 종료되었습니다 (exit={exit}): {tail}"
+                ));
+            }
+            if is_healthy(port, &token) {
+                guard.child = Some(child);
+                guard.port = port;
+                guard.token = token.clone();
+                return Ok((port, token));
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let tail = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(400)
+            .collect::<String>();
+        Err(format!(
+            "에고라이트 브리지 연결 시간이 초과되었습니다: {tail}"
+        ))
+    }
+
+    pub fn proxy(method: &str, bridge_path: &str, body: &[u8]) -> HttpResponse {
+        let (port, token) = match ensure_running() {
+            Ok(v) => v,
+            Err(msg) => return HttpResponse::error(503, msg),
+        };
+        let timeout = if bridge_path.starts_with("/action") || bridge_path.starts_with("/select") {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(18)
+        };
+        match send_http(port, &token, method, bridge_path, body, timeout) {
+            Ok(raw) => {
+                let ct: &'static str = if raw.content_type.starts_with("image/jpeg") {
+                    "image/jpeg"
+                } else if raw.content_type.starts_with("image/png") {
+                    "image/png"
+                } else {
+                    "application/json; charset=utf-8"
+                };
+                let mut extra_headers = vec![("Cache-Control".to_string(), "no-store".to_string())];
+                extra_headers.extend(raw.headers);
+                HttpResponse {
+                    status: raw.status,
+                    content_type: ct,
+                    body: raw.body,
+                    extra_headers,
+                }
+            }
+            Err(err) => HttpResponse::error(502, format!("에고라이트 원격 통신 오류: {err}")),
+        }
+    }
+}
+
+fn handle_ego_remote_route(req: &HttpRequest, path: &str, query: &str) -> HttpResponse {
+    match (req.method.as_str(), path) {
+        ("GET", "/api/v1/ego/spaces") => ego_bridge::proxy("GET", "/spaces", &[]),
+        ("POST", "/api/v1/ego/select") => ego_bridge::proxy("POST", "/select", &req.body),
+        ("GET", "/api/v1/ego/frame") => {
+            let target = if query.is_empty() {
+                "/frame".to_string()
+            } else {
+                format!("/frame?{query}")
+            };
+            ego_bridge::proxy("GET", &target, &[])
+        }
+        ("POST", "/api/v1/ego/action") => ego_bridge::proxy("POST", "/action", &req.body),
+        _ => HttpResponse::error(404, format!("unknown ego route: {path}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_aside_remote {
+    use serde::Serialize;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    type Hwnd = isize;
+    type Hdc = isize;
+    type Hbitmap = isize;
+    type Hgdiobj = isize;
+    type Handle = isize;
+    type Bool = i32;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: Bool,
+        suppress_external_codecs: Bool,
+    }
+
+    #[repr(C)]
+    struct EncoderParameter {
+        guid: Guid,
+        number_of_values: u32,
+        value_type: u32,
+        value: *const u32,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+        _pad: [u64; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Input {
+        r#type: u32,
+        u: InputUnion,
+    }
+
+    const GW_OWNER: u32 = 4;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const PM_NOREMOVE: u32 = 0;
+    const DWMWA_CLOAKED: u32 = 14;
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+    const VK_MENU: u8 = 0x12;
+
+    const CLSID_JPEG: Guid = Guid {
+        data1: 0x557C_F401,
+        data2: 0x1A04,
+        data3: 0x11D3,
+        data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+    };
+    const ENCODER_QUALITY: Guid = Guid {
+        data1: 0x1D5B_E4B5,
+        data2: 0xFA4A,
+        data3: 0x452D,
+        data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+    };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            l_param: isize,
+        ) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool;
+        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        fn GetForegroundWindow() -> Hwnd;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
+        fn AllowSetForegroundWindow(process_id: u32) -> Bool;
+        fn SwitchToThisWindow(hwnd: Hwnd, alt_tab: Bool);
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            hwnd: Hwnd,
+            msg_filter_min: u32,
+            msg_filter_max: u32,
+            remove_msg: u32,
+        ) -> Bool;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+        fn GetWindowDC(hwnd: Hwnd) -> Hdc;
+        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+        fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, flags: u32) -> Bool;
+        fn SetCursorPos(x: i32, y: i32) -> Bool;
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> Bool;
+        fn CreateCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(ho: Hgdiobj) -> Bool;
+        fn BitBlt(
+            hdc: Hdc,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: Hdc,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> Bool;
+    }
+
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdipCreateBitmapFromHBITMAP(hbm: Hbitmap, hpal: isize, bitmap: *mut *mut c_void) -> i32;
+        fn GdipSaveImageToStream(
+            image: *mut c_void,
+            stream: *mut c_void,
+            clsid_encoder: *const Guid,
+            encoder_params: *const EncoderParameters,
+        ) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(
+            hglobal: Handle,
+            delete_on_release: Bool,
+            ppstm: *mut *mut c_void,
+        ) -> i32;
+        fn GetHGlobalFromStream(pstm: *mut c_void, phglobal: *mut Handle) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            attribute: u32,
+            pv_attribute: *mut u32,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn OpenProcess(desired_access: u32, inherit: Bool, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
+        fn GlobalSize(hmem: Handle) -> usize;
+        fn GlobalLock(hmem: Handle) -> *const u8;
+        fn GlobalUnlock(hmem: Handle) -> Bool;
+    }
+
+    fn ensure_gdiplus() -> Result<(), String> {
+        static GP_TOKEN: OnceLock<Result<usize, String>> = OnceLock::new();
+        let res = GP_TOKEN.get_or_init(|| {
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: 0,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token: usize = 0;
+            // SAFETY: valid stack input struct and writable token pointer.
+            let st = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+            if st == 0 {
+                Ok(token)
+            } else {
+                Err(format!("GdiplusStartup failed (status={st})"))
+            }
+        });
+        res.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    fn input_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct AsideWindowInfo {
+        pub hwnd: isize,
+        pub pid: u32,
+        pub title: String,
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+        pub iconic: bool,
+    }
+
+    fn read_window_text(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn read_class_name(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn read_cloaked(hwnd: Hwnd) -> u32 {
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if hr == 0 {
+            cloaked
+        } else {
+            0
+        }
+    }
+
+    fn process_is_aside_exe(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || size == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
+        path.ends_with("\\aside.exe") && !path.contains("\\cli\\")
+    }
+
+    struct ScanState {
+        windows: Vec<AsideWindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_aside_cb(hwnd: Hwnd, l_param: isize) -> Bool {
+        let state = &mut *(l_param as *mut ScanState);
+        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 {
+            return 1;
+        }
+        if read_cloaked(hwnd) != 0 || read_class_name(hwnd) != "Chrome_WidgetWin_1" {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if !process_is_aside_exe(pid) {
+            return 1;
+        }
+        let title = read_window_text(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        let iconic = IsIconic(hwnd) != 0;
+        let mut r = Rect::default();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return 1;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if iconic || (w >= 400 && h >= 300) {
+            state.windows.push(AsideWindowInfo {
+                hwnd,
+                pid,
+                title,
+                left: r.left,
+                top: r.top,
+                width: w.max(0),
+                height: h.max(0),
+                iconic,
+            });
+        }
+        1
+    }
+
+    pub fn find_aside_window() -> Option<AsideWindowInfo> {
+        let mut state = ScanState {
+            windows: Vec::new(),
+        };
+        let ptr = (&mut state as *mut ScanState) as isize;
+        unsafe {
+            EnumWindows(enum_aside_cb, ptr);
+        }
+        state.windows.into_iter().max_by_key(|w| {
+            let not_iconic = if w.iconic { 0i64 } else { 1i64 };
+            let area = (w.width as i64) * (w.height as i64);
+            (not_iconic, area)
+        })
+    }
+
+    pub fn find_aside_executable() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("V2_ASIDE_BIN") {
+            let t = explicit.trim();
+            if !t.is_empty() {
+                let p = PathBuf::from(t);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        for candidate in [
+            r"C:\Program Files\Aside\Application\Aside.exe",
+            r"C:\Program Files (x86)\Aside\Application\Aside.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local)
+                .join("Aside")
+                .join("Application")
+                .join("Aside.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn launch_aside(url: Option<&str>) -> Result<(), String> {
+        let exe = find_aside_executable()
+            .ok_or_else(|| "서버 PC에서 Aside.exe를 찾지 못했습니다.".to_string())?;
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(u) = url {
+            cmd.arg(u);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()
+            .map_err(|e| format!("Aside.exe 실행 실패: {e}"))?;
+        Ok(())
+    }
+
+    fn bring_foreground(hwnd: Hwnd) {
+        unsafe {
+            let mut msg = Msg::default();
+            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if fg_hwnd != 0 {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let mut target_pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid);
+            let cur_tid = GetCurrentThreadId();
+            if target_pid != 0 {
+                AllowSetForegroundWindow(target_pid);
+            }
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, 1);
+                SetForegroundWindow(hwnd);
+            }
+            if GetForegroundWindow() != hwnd {
+                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+
+    pub struct CapturedFrame {
+        pub jpeg: Vec<u8>,
+        pub info: AsideWindowInfo,
+    }
+
+    pub fn capture_aside_jpeg(quality: u32) -> Result<CapturedFrame, String> {
+        ensure_gdiplus()?;
+        let mut info = match find_aside_window() {
+            Some(w) => w,
+            None => {
+                launch_aside(None)?;
+                let mut found = None;
+                for _ in 0..25 {
+                    std::thread::sleep(std::time::Duration::from_millis(160));
+                    if let Some(w) = find_aside_window() {
+                        found = Some(w);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    "Aside 브라우저 창을 찾지 못했습니다. 서버 PC에서 Aside가 실행 중인지 확인해 주세요.".to_string()
+                })?
+            }
+        };
+
+        if info.iconic {
+            bring_foreground(info.hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if let Some(fresh) = find_aside_window() {
+                info = fresh;
+            }
+        }
+
+        let w = info.width;
+        let h = info.height;
+        if w < 64 || h < 64 {
+            return Err("Aside 창 크기가 너무 작거나 최소화 상태입니다.".to_string());
+        }
+
+        let q = quality.clamp(40, 92);
+        // SAFETY: All Win32 GDI/GDI+/COM resources are verified non-null and released before return.
+        unsafe {
+            let hdc_win = GetWindowDC(info.hwnd);
+            if hdc_win == 0 {
+                return Err("GetWindowDC failed for Aside window".to_string());
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_win);
+            if hdc_mem == 0 {
+                ReleaseDC(info.hwnd, hdc_win);
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let hbmp = CreateCompatibleBitmap(hdc_win, w, h);
+            if hbmp == 0 {
+                DeleteDC(hdc_mem);
+                ReleaseDC(info.hwnd, hdc_win);
+                return Err("CreateCompatibleBitmap failed".to_string());
+            }
+            let old_obj = SelectObject(hdc_mem, hbmp);
+            let printed = PrintWindow(info.hwnd, hdc_mem, PW_RENDERFULLCONTENT) != 0;
+            if !printed {
+                let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY);
+            }
+            SelectObject(hdc_mem, old_obj);
+
+            let mut gp_bitmap: *mut c_void = std::ptr::null_mut();
+            let st_bmp = GdipCreateBitmapFromHBITMAP(hbmp, 0, &mut gp_bitmap);
+            DeleteObject(hbmp);
+            DeleteDC(hdc_mem);
+            ReleaseDC(info.hwnd, hdc_win);
+            if st_bmp != 0 || gp_bitmap.is_null() {
+                return Err(format!(
+                    "GdipCreateBitmapFromHBITMAP failed (status={st_bmp})"
+                ));
+            }
+
+            let mut istream: *mut c_void = std::ptr::null_mut();
+            let hr_stream = CreateStreamOnHGlobal(0, 1, &mut istream);
+            if hr_stream != 0 || istream.is_null() {
+                GdipDisposeImage(gp_bitmap);
+                return Err(format!("CreateStreamOnHGlobal failed (hr={hr_stream})"));
+            }
+
+            let params = EncoderParameters {
+                count: 1,
+                parameter: [EncoderParameter {
+                    guid: ENCODER_QUALITY,
+                    number_of_values: 1,
+                    value_type: 4, // EncoderParameterValueTypeLong
+                    value: &q as *const u32,
+                }],
+            };
+            let st_save = GdipSaveImageToStream(gp_bitmap, istream, &CLSID_JPEG, &params);
+            GdipDisposeImage(gp_bitmap);
+
+            let mut result_bytes = Vec::new();
+            let mut save_err: Option<String> = None;
+            if st_save == 0 {
+                let mut hglobal: Handle = 0;
+                if GetHGlobalFromStream(istream, &mut hglobal) == 0 && hglobal != 0 {
+                    let size = GlobalSize(hglobal);
+                    let ptr = GlobalLock(hglobal);
+                    if !ptr.is_null() && size > 0 {
+                        result_bytes.extend_from_slice(std::slice::from_raw_parts(ptr, size));
+                        GlobalUnlock(hglobal);
+                        if let Some(eoi) = result_bytes.windows(2).rposition(|w| w == [0xFF, 0xD9])
+                        {
+                            result_bytes.truncate(eoi + 2);
+                        }
+                    } else {
+                        save_err = Some("GlobalLock returned null for JPEG buffer".to_string());
+                    }
+                } else {
+                    save_err = Some("GetHGlobalFromStream failed".to_string());
+                }
+            } else {
+                save_err = Some(format!("GdipSaveImageToStream failed (status={st_save})"));
+            }
+
+            // Release COM IStream (IUnknown::Release is vtable slot 2).
+            let vtbl = *(istream as *const *const usize);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            release(istream);
+
+            if let Some(err) = save_err {
+                return Err(err);
+            }
+            Ok(CapturedFrame {
+                jpeg: result_bytes,
+                info,
+            })
+        }
+    }
+
+    fn send_inputs(inputs: &[Input]) {
+        if inputs.is_empty() {
+            return;
+        }
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<Input>() as i32,
+            );
+        }
+    }
+
+    fn key_input(vk: u16, flags: u32) -> Input {
+        Input {
+            r#type: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: KeybdInput {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    fn mouse_input(flags: u32, mouse_data: u32) -> Input {
+        Input {
+            r#type: INPUT_MOUSE,
+            u: InputUnion {
+                mi: MouseInput {
+                    dx: 0,
+                    dy: 0,
+                    mouse_data,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    fn vk_for_key_name(name: &str) -> Option<(Option<u16>, u16)> {
+        if let Some(rest) = name
+            .strip_prefix("ControlOrMeta+")
+            .or_else(|| name.strip_prefix("Ctrl+"))
+        {
+            let ch = rest.chars().next()?.to_ascii_uppercase();
+            if ch.is_ascii_alphanumeric() {
+                return Some((Some(0x11), ch as u16)); // VK_CONTROL
+            }
+            return None;
+        }
+        if let Some(rest) = name.strip_prefix("Alt+") {
+            let vk = match rest {
+                "ArrowLeft" => 0x25,
+                "ArrowRight" => 0x27,
+                _ => return None,
+            };
+            return Some((Some(0x12), vk)); // VK_MENU
+        }
+        let vk = match name {
+            "Enter" => 0x0D,
+            "Tab" => 0x09,
+            "Backspace" => 0x08,
+            "Escape" => 0x1B,
+            "Delete" => 0x2E,
+            "Space" | " " => 0x20,
+            "ArrowLeft" => 0x25,
+            "ArrowUp" => 0x26,
+            "ArrowRight" => 0x27,
+            "ArrowDown" => 0x28,
+            "Home" => 0x24,
+            "End" => 0x23,
+            "PageUp" => 0x21,
+            "PageDown" => 0x22,
+            "F5" => 0x74,
+            _ => return None,
+        };
+        Some((None, vk))
+    }
+
+    pub fn perform_action(
+        action_type: &str,
+        x: Option<i32>,
+        y: Option<i32>,
+        delta_y: Option<i32>,
+        text: Option<&str>,
+        key: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<AsideWindowInfo, String> {
+        let _guard = input_lock()
+            .lock()
+            .map_err(|_| "aside input lock poisoned".to_string())?;
+
+        if action_type == "launch" || action_type == "goto" {
+            let target_url = url.map(str::trim).filter(|s| !s.is_empty());
+            if action_type == "goto" {
+                let raw_u = target_url.ok_or_else(|| "이동할 주소가 비어 있습니다.".to_string())?;
+                let normalized = if raw_u.starts_with("http://") || raw_u.starts_with("https://") {
+                    raw_u.to_string()
+                } else {
+                    format!("https://{raw_u}")
+                };
+                if normalized.chars().any(char::is_control) || normalized.len() > 2048 {
+                    return Err("허용되지 않는 웹 주소입니다.".to_string());
+                }
+                launch_aside(Some(&normalized))?;
+                std::thread::sleep(std::time::Duration::from_millis(220));
+                if let Some(w) = find_aside_window() {
+                    bring_foreground(w.hwnd);
+                    return Ok(w);
+                }
+            } else {
+                if find_aside_window().is_none() {
+                    launch_aside(target_url)?;
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+            }
+        }
+
+        let mut info = find_aside_window().ok_or_else(|| {
+            "Aside 창을 찾지 못했습니다. '어사이드 실행'을 눌러 먼저 켜 주세요.".to_string()
+        })?;
+        bring_foreground(info.hwnd);
+        if info.iconic {
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            if let Some(fresh) = find_aside_window() {
+                info = fresh;
+            }
+        }
+
+        match action_type {
+            "focus" | "launch" | "goto" => {}
+            "click" | "dblclick" | "rclick" => {
+                let rx = x.unwrap_or(0).clamp(0, info.width.saturating_sub(1));
+                let ry = y.unwrap_or(0).clamp(0, info.height.saturating_sub(1));
+                let sx = info.left + rx;
+                let sy = info.top + ry;
+                unsafe {
+                    SetCursorPos(sx, sy);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                match action_type {
+                    "click" => send_inputs(&[
+                        mouse_input(MOUSEEVENTF_LEFTDOWN, 0),
+                        mouse_input(MOUSEEVENTF_LEFTUP, 0),
+                    ]),
+                    "dblclick" => send_inputs(&[
+                        mouse_input(MOUSEEVENTF_LEFTDOWN, 0),
+                        mouse_input(MOUSEEVENTF_LEFTUP, 0),
+                        mouse_input(MOUSEEVENTF_LEFTDOWN, 0),
+                        mouse_input(MOUSEEVENTF_LEFTUP, 0),
+                    ]),
+                    "rclick" => send_inputs(&[
+                        mouse_input(MOUSEEVENTF_RIGHTDOWN, 0),
+                        mouse_input(MOUSEEVENTF_RIGHTUP, 0),
+                    ]),
+                    _ => {}
+                }
+            }
+            "wheel" => {
+                let rx = x
+                    .unwrap_or(info.width / 2)
+                    .clamp(0, info.width.saturating_sub(1));
+                let ry = y
+                    .unwrap_or(info.height / 2)
+                    .clamp(0, info.height.saturating_sub(1));
+                unsafe {
+                    SetCursorPos(info.left + rx, info.top + ry);
+                }
+                let dy = delta_y.unwrap_or(0).clamp(-1200, 1200);
+                // Convert browser deltaY (positive = scroll down) into Win32 WHEEL_DELTA units.
+                let notches = ((-dy) * 120 / 100).clamp(-1200, 1200);
+                if notches != 0 {
+                    send_inputs(&[mouse_input(MOUSEEVENTF_WHEEL, notches as u32)]);
+                }
+            }
+            "type" => {
+                let s = text.unwrap_or("");
+                if !s.is_empty() {
+                    let mut batch = Vec::with_capacity(s.len() * 2);
+                    for unit in s.encode_utf16() {
+                        batch.push(Input {
+                            r#type: INPUT_KEYBOARD,
+                            u: InputUnion {
+                                ki: KeybdInput {
+                                    w_vk: 0,
+                                    w_scan: unit,
+                                    dw_flags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        });
+                        batch.push(Input {
+                            r#type: INPUT_KEYBOARD,
+                            u: InputUnion {
+                                ki: KeybdInput {
+                                    w_vk: 0,
+                                    w_scan: unit,
+                                    dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
+                            },
+                        });
+                    }
+                    send_inputs(&batch);
+                }
+            }
+            "key" => {
+                let k = key.unwrap_or("").trim();
+                let (modifier, vk) = vk_for_key_name(k)
+                    .ok_or_else(|| format!("지원하지 않는 키 입력입니다: {k}"))?;
+                let mut seq = Vec::with_capacity(4);
+                if let Some(m) = modifier {
+                    seq.push(key_input(m, 0));
+                }
+                seq.push(key_input(vk, 0));
+                seq.push(key_input(vk, KEYEVENTF_KEYUP));
+                if let Some(m) = modifier {
+                    seq.push(key_input(m, KEYEVENTF_KEYUP));
+                }
+                send_inputs(&seq);
+            }
+            other => return Err(format!("지원하지 않는 어사이드 동작입니다: {other}")),
+        }
+
+        Ok(find_aside_window().unwrap_or(info))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_aside_remote {
+    use serde::Serialize;
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct AsideWindowInfo {
+        pub hwnd: isize,
+        pub pid: u32,
+        pub title: String,
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+        pub iconic: bool,
+    }
+
+    pub struct CapturedFrame {
+        pub jpeg: Vec<u8>,
+        pub info: AsideWindowInfo,
+    }
+
+    pub fn find_aside_window() -> Option<AsideWindowInfo> {
+        None
+    }
+    pub fn capture_aside_jpeg(_quality: u32) -> Result<CapturedFrame, String> {
+        Err("Windows 환경에서만 지원됩니다.".to_string())
+    }
+    pub fn perform_action(
+        _action_type: &str,
+        _x: Option<i32>,
+        _y: Option<i32>,
+        _delta_y: Option<i32>,
+        _text: Option<&str>,
+        _key: Option<&str>,
+        _url: Option<&str>,
+    ) -> Result<AsideWindowInfo, String> {
+        Err("Windows 환경에서만 지원됩니다.".to_string())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AsideActionBody {
+    #[serde(default, rename = "type")]
+    action_type: String,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default, rename = "deltaY")]
+    delta_y: Option<i32>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+fn percent_encode_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn handle_aside_remote_route(req: &HttpRequest, path: &str, query: &str) -> HttpResponse {
+    match (req.method.as_str(), path) {
+        ("GET", "/api/v1/aside/status") => match win_aside_remote::find_aside_window() {
+            Some(info) => {
+                HttpResponse::json(200, &json!({ "ok": true, "running": true, "window": info }))
+            }
+            None => HttpResponse::json(
+                200,
+                &json!({ "ok": true, "running": false, "window": null }),
+            ),
+        },
+        ("GET", "/api/v1/aside/frame") => {
+            let quality = query_param(query, "quality")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(72);
+            match win_aside_remote::capture_aside_jpeg(quality) {
+                Ok(frame) => HttpResponse {
+                    status: 200,
+                    content_type: "image/jpeg",
+                    body: frame.jpeg,
+                    extra_headers: vec![
+                        ("Cache-Control".to_string(), "no-store".to_string()),
+                        ("X-Aside-Hwnd".to_string(), frame.info.hwnd.to_string()),
+                        ("X-Aside-Width".to_string(), frame.info.width.to_string()),
+                        ("X-Aside-Height".to_string(), frame.info.height.to_string()),
+                        (
+                            "X-Aside-Title".to_string(),
+                            percent_encode_header(&frame.info.title),
+                        ),
+                    ],
+                },
+                Err(msg) => HttpResponse::error(503, msg),
+            }
+        }
+        ("POST", "/api/v1/aside/action") => {
+            let parsed: AsideActionBody = if req.body.is_empty() {
+                AsideActionBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return HttpResponse::error(400, format!("잘못된 요청 형식입니다: {err}"));
+                    }
+                }
+            };
+            match win_aside_remote::perform_action(
+                parsed.action_type.trim(),
+                parsed.x,
+                parsed.y,
+                parsed.delta_y,
+                parsed.text.as_deref(),
+                parsed.key.as_deref(),
+                parsed.url.as_deref(),
+            ) {
+                Ok(info) => HttpResponse::json(200, &json!({ "ok": true, "window": info })),
+                Err(msg) => HttpResponse::error(400, msg),
+            }
+        }
+        _ => HttpResponse::error(404, format!("unknown aside route: {path}")),
+    }
 }
 
 const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
@@ -6445,6 +8090,13 @@ mod tests {
         let unauth_resp = route_request(&mut ledger, &unauth_remote_req, token);
         assert_eq!(unauth_resp.status, 401);
 
+        let mut unauth_ego_req = make_req("GET", "/api/v1/ego/spaces", None, &[]);
+        unauth_ego_req
+            .headers
+            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
+        let unauth_ego_resp = route_request(&mut ledger, &unauth_ego_req, token);
+        assert_eq!(unauth_ego_resp.status, 401);
+
         let mut bad_url_req = make_req(
             "POST",
             "/api/v1/browser/open",
@@ -6457,8 +8109,16 @@ mod tests {
         let bad_url_resp = route_request(&mut ledger, &bad_url_req, token);
         assert_eq!(bad_url_resp.status, 400);
 
+        let mut unauth_aside_req = make_req("GET", "/api/v1/aside/status", None, &[]);
+        unauth_aside_req
+            .headers
+            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
+        let unauth_aside_resp = route_request(&mut ledger, &unauth_aside_req, token);
+        assert_eq!(unauth_aside_resp.status, 401);
+
         let app_js = include_str!("../assets/app.js");
-        assert!(app_js.contains("/api/v1/browser/open"));
+        assert!(app_js.contains("/api/v1/aside/frame"));
+        assert!(app_js.contains("/api/v1/aside/action"));
         assert!(app_js.contains("data-st=\"open-ego\""));
         assert!(app_js.contains("data-st=\"open-ego-focus\""));
 
@@ -6469,5 +8129,12 @@ mod tests {
         assert_eq!(dy, 94);
         assert!(dw >= 900 && dx + dw < 1700 - 350);
         assert_eq!(dh, 894);
+
+        // Verify QHD (2560x1392 at 150% DPI) leaves enough width for the right Elvin chat dock.
+        let (qx, qy, qw, qh) = compute_ego_dock_rect(Some((0, 0, 2560, 1392)), (0, 0, 2560, 1392));
+        assert_eq!(qx, 12);
+        assert_eq!(qy, 54);
+        assert!(qw >= 1700 && qx + qw <= 2560 - 700);
+        assert_eq!(qh, 1326);
     }
 }
