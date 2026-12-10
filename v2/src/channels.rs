@@ -3026,7 +3026,7 @@ impl Ledger {
             .unwrap_or(report_ko)
             .trim();
         let body = format!("{header}\n\n{stripped_report}");
-        let safe_body = redact_multiline_reply(&body, 3800);
+        let safe_body = redact_multiline_reply_preserving_tail_images(&body, 3800);
         let body_hash = hash_text(&safe_body);
         let short_fp: String = fingerprint.chars().take(12).collect();
         let origin_message_id = format!("master-report:{master_task_id}:{short_fp}");
@@ -3672,6 +3672,49 @@ fn redact_multiline_reply(raw: &str, max_chars: usize) -> String {
         return "처리 완료".to_string();
     }
     joined.chars().take(max_chars).collect()
+}
+
+fn redact_multiline_reply_preserving_tail_images(raw: &str, max_chars: usize) -> String {
+    let full = redact_multiline_reply(raw, usize::MAX);
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let images = crate::autopilot::extract_report_images(&full, "작업 결과 캡처");
+    if images.is_empty() {
+        return full.chars().take(max_chars).collect();
+    }
+    let all_img_lines: Vec<String> = images
+        .iter()
+        .map(|img| format!("![{}]({})", img.alt, img.url))
+        .collect();
+    let worst_tail = format!("\n\n### 작업 결과 캡처 화면\n{}", all_img_lines.join("\n"));
+    let ellipsis = "\n... (본문 일부 생략)";
+    let reserved = worst_tail.chars().count() + ellipsis.chars().count();
+    let prefix_budget = max_chars.saturating_sub(reserved);
+    let taken: String = full.chars().take(prefix_budget).collect();
+    let prefix = if let Some(nl) = taken.rfind('\n') {
+        if nl >= taken.len() / 2 {
+            taken[..nl].trim_end().to_string()
+        } else {
+            taken.trim_end().to_string()
+        }
+    } else {
+        taken.trim_end().to_string()
+    };
+    let missing_lines: Vec<String> = images
+        .iter()
+        .filter(|img| !prefix.contains(&img.url))
+        .map(|img| format!("![{}]({})", img.alt, img.url))
+        .collect();
+    if missing_lines.is_empty() {
+        return full.chars().take(max_chars).collect();
+    }
+    let final_tail = format!("\n\n### 작업 결과 캡처 화면\n{}", missing_lines.join("\n"));
+    if prefix.is_empty() {
+        final_tail.trim_start().to_string()
+    } else {
+        format!("{prefix}{ellipsis}{final_tail}")
+    }
 }
 
 #[derive(Clone)]
@@ -6707,5 +6750,51 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(rec.status, "failed");
+    }
+
+    #[test]
+    fn master_report_notification_preserves_tail_capture_images_when_over_limit() {
+        let mut ledger = seeded_ledger();
+        let master = ledger
+            .create_master_task(crate::core::TaskInput {
+                project_id: "scout-alpha".into(),
+                goal_version_id: None,
+                origin: "pwa".into(),
+                request_hash: None,
+                title: "홈택스 세금계산서 발행 및 캡처 보고".into(),
+                description: "발행 후 출력 화면 캡처".into(),
+                policy_state: "auto_allowed".into(),
+            })
+            .expect("master");
+        let img_url = "/api/v1/attachments/0123456789abcdef0123456789abcdef/hometax_invoice.png";
+        let long_body = "발행 상세 내역을 길게 정리한 본문입니다.\n".repeat(220);
+        let report_ko = format!(
+            "### 쉬운 비유로 먼저 이해하기\n세금계산서 발행이 완료되었습니다.\n\n{long_body}\n### 작업 결과 캡처 화면\n![홈택스 출력 화면]({img_url})\n\n[[V2_NEXT_CHOICES:[{{\"label\":\"확인 완료\",\"prompt\":\"확인 완료\"}}]]]"
+        );
+        assert!(report_ko.chars().count() > 4200);
+
+        let queued = ledger
+            .enqueue_master_report_notifications(
+                &master.id,
+                &report_ko,
+                2,
+                0,
+                2,
+                "fp-capture-tail-01",
+                &["777001".to_string()],
+            )
+            .expect("enqueue master notif");
+        assert_eq!(queued.len(), 1);
+        let body = &queued[0].body_text;
+        assert!(
+            body.chars().count() <= 3800,
+            "notification body exceeded 3800 chars: {}",
+            body.chars().count()
+        );
+        assert!(
+            body.contains(&format!("![홈택스 출력 화면]({img_url})")),
+            "tail capture image was truncated from notification: {body}"
+        );
+        assert!(!body.contains("[[V2_NEXT_CHOICES:"));
     }
 }
