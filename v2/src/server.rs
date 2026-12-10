@@ -5618,8 +5618,8 @@ fn dispatch_api(
             let raw_worker_summary =
                 crate::autopilot::latest_worker_summary_for_run(ledger, &run.task_id, run_id, None);
             let worker_summary = {
-                let clean = crate::worker::strip_worker_summary_metadata_prefix(&raw_worker_summary)
-                    .trim();
+                let clean =
+                    crate::worker::strip_worker_summary_metadata_prefix(&raw_worker_summary).trim();
                 if clean.is_empty() {
                     None
                 } else {
@@ -9132,7 +9132,12 @@ mod tests {
             .expect("record summary");
         let resp1 = route_request(
             &mut ledger,
-            &make_req("GET", &format!("/api/v1/runs/{}", run1.id), Some(token), &[]),
+            &make_req(
+                "GET",
+                &format!("/api/v1/runs/{}", run1.id),
+                Some(token),
+                &[],
+            ),
             token,
         );
         assert_eq!(resp1.status, 200);
@@ -9178,7 +9183,12 @@ mod tests {
             .expect("complete no changes");
         let resp2 = route_request(
             &mut ledger,
-            &make_req("GET", &format!("/api/v1/runs/{}", run2.id), Some(token), &[]),
+            &make_req(
+                "GET",
+                &format!("/api/v1/runs/{}", run2.id),
+                Some(token),
+                &[],
+            ),
             token,
         );
         assert_eq!(resp2.status, 200);
@@ -9186,7 +9196,10 @@ mod tests {
         let ws2 = body2["worker_summary"]
             .as_str()
             .expect("no-change worker_summary present");
-        assert!(ws2.contains(img2), "no-change worker_summary missing image: {ws2}");
+        assert!(
+            ws2.contains(img2),
+            "no-change worker_summary missing image: {ws2}"
+        );
     }
 
     #[test]

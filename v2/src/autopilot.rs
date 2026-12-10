@@ -2364,6 +2364,7 @@ impl std::fmt::Display for CouncilTierDecision {
 }
 
 /// Decision returned by the unified council / MoA skip classifier (compat wrapper over `CouncilTierDecision`).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CouncilSkipDecision {
     pub skip: bool,
@@ -2371,6 +2372,7 @@ pub struct CouncilSkipDecision {
     pub reason: String,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for CouncilSkipDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (skip, stage, reason) = (self.skip, self.stage, &self.reason);
@@ -2696,6 +2698,7 @@ pub fn classify_council_tier(title: &str, description: &str) -> CouncilTierDecis
 
 /// Unified 5-stage classifier deciding whether a task skips multi-model council / MoA advisory,
 /// delegating to `classify_council_tier` as its single source of truth.
+#[cfg(test)]
 pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecision {
     let decision = classify_council_tier(title, description);
     CouncilSkipDecision {
@@ -2713,6 +2716,7 @@ pub fn should_run_full_council(title: &str, description: &str) -> bool {
 
 /// Returns `true` when a task should run non-blocking parallel MoA advisory (Tier 2 or Tier 3),
 /// delegating to the unified 3-tier `classify_council_tier` classifier.
+#[cfg(test)]
 pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
     classify_council_tier(title, description).tier != CouncilTier::Tier1Direct
 }
@@ -2756,6 +2760,7 @@ pub fn elvin_solo_briefing_enabled_from_env() -> bool {
 
 /// Returns `true` when a task can skip the 3-way council and fast-track through Elvin solo,
 /// delegating to the unified 5-stage `classify_council_skip` classifier.
+#[cfg(test)]
 pub fn should_fast_track_elvin_solo(title: &str, description: &str) -> bool {
     classify_council_skip(title, description).skip
 }
@@ -6286,8 +6291,7 @@ fn normalize_report_image_url(raw: &str, from_image_syntax: bool) -> Option<Stri
         };
     }
 
-    if is_valid_data_image_url(candidate)
-        || is_valid_http_image_url(candidate, !from_image_syntax)
+    if is_valid_data_image_url(candidate) || is_valid_http_image_url(candidate, !from_image_syntax)
     {
         Some(candidate.to_string())
     } else {
@@ -6427,8 +6431,8 @@ pub(crate) fn extract_report_images(text: &str, default_alt: &str) -> Vec<Report
 }
 
 fn markdown_has_embedded_image(body: &str, target_url: &str) -> bool {
-    let normalized_target = normalize_report_image_url(target_url, true)
-        .unwrap_or_else(|| target_url.to_string());
+    let normalized_target =
+        normalize_report_image_url(target_url, true).unwrap_or_else(|| target_url.to_string());
     let mut in_code = false;
     for line in body.lines() {
         let trimmed = line.trim();
@@ -6606,10 +6610,7 @@ pub(crate) fn clip_preserving_report_images(
             .iter()
             .map(|img| format!("![{}]({})", img.alt, img.url))
             .collect();
-        format!(
-            "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
-            lines.join("\n")
-        )
+        format!("\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}", lines.join("\n"))
     };
     let fence_close = "\n```";
     let reserved = worst_case_tail.chars().count()
@@ -6705,10 +6706,7 @@ fn ensure_master_report_tail_images(
             .iter()
             .map(|img| format!("![{}]({})", img.alt, img.url))
             .collect();
-        format!(
-            "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
-            lines.join("\n")
-        )
+        format!("\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}", lines.join("\n"))
     };
     let ellipsis = "\n\n... (보고서 본문이 길어 일부를 줄였습니다)";
     let reserved = worst_case_tail.chars().count()
@@ -11455,11 +11453,8 @@ mod tests {
             "### 쉬운 비유로 먼저 이해하기\n끝났습니다.\n\n![홈택스 출력]({})\n\n{choices}",
             img1.url
         );
-        let ensured = ensure_master_report_tail_images(
-            &llm_partial,
-            &[img1.clone(), img2.clone()],
-            4000,
-        );
+        let ensured =
+            ensure_master_report_tail_images(&llm_partial, &[img1.clone(), img2.clone()], 4000);
         assert_eq!(
             ensured.matches(&img1.url).count(),
             1,
@@ -11541,7 +11536,9 @@ mod tests {
                 &format!("</api/v1/attachments/{id1}/홈택스 출력 화면 1.png>"),
                 true
             ),
-            Some(format!("/api/v1/attachments/{id1}/홈택스%20출력%20화면%201.png"))
+            Some(format!(
+                "/api/v1/attachments/{id1}/홈택스%20출력%20화면%201.png"
+            ))
         );
         assert_eq!(
             normalize_report_image_url(
@@ -11606,8 +11603,11 @@ mod tests {
             "### 쉬운 비유로 먼저 이해하기\n요약 본문입니다.\n\n```text\n{MASTER_CAPTURE_SECTION_HEADER}\n{}\n```\n\n{choices}",
             "로그 라인 내용입니다. ".repeat(90)
         );
-        let clipped =
-            ensure_master_report_tail_images(&open_fence_report, std::slice::from_ref(&tail_img), 480);
+        let clipped = ensure_master_report_tail_images(
+            &open_fence_report,
+            std::slice::from_ref(&tail_img),
+            480,
+        );
         assert!(
             clipped.chars().count() <= 480,
             "clipped length {} exceeded budget 480",
@@ -11687,8 +11687,12 @@ mod tests {
         // Scenario 10: `clip_preserving_report_images` preserves trailing images on long worker reports
         // and keeps plain-text clipping unchanged when no images exist.
         let plain_long = "가".repeat(200);
-        let plain_clipped =
-            clip_preserving_report_images(&plain_long, 50, "캡처", "\n[... truncated by v2-core ...]");
+        let plain_clipped = clip_preserving_report_images(
+            &plain_long,
+            50,
+            "캡처",
+            "\n[... truncated by v2-core ...]",
+        );
         assert_eq!(
             plain_clipped,
             format!("{}\n[... truncated by v2-core ...]", "가".repeat(50))
@@ -11697,8 +11701,12 @@ mod tests {
             "```log\n{}\n```\n\n- 최종_영수증.png : http://127.0.0.1:8787/api/v1/attachments/{id3}/final_rcpt.png (PC 저장 위치: C:\\temp\\final_rcpt.png)",
             "긴 실행 로그 줄입니다.\n".repeat(120)
         );
-        let img_clipped =
-            clip_preserving_report_images(&img_long, 400, "작업 결과 캡처", "\n[... truncated by v2-core ...]");
+        let img_clipped = clip_preserving_report_images(
+            &img_long,
+            400,
+            "작업 결과 캡처",
+            "\n[... truncated by v2-core ...]",
+        );
         assert!(img_clipped.chars().count() <= 400);
         assert!(!has_unclosed_code_fence(&img_clipped));
         assert!(markdown_has_embedded_image(
@@ -11728,7 +11736,9 @@ mod tests {
         );
         assert!(app_js.contains("function stNormalizeAttachmentUrl("));
         assert!(app_js.contains("function stReplaceMdLinksOrImages("));
-        assert!(app_js.contains("if (inDevSection && !inCode && stTryParseStandaloneImageLine(trim))"));
+        assert!(
+            app_js.contains("if (inDevSection && !inCode && stTryParseStandaloneImageLine(trim))")
+        );
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
@@ -11746,7 +11756,10 @@ mod tests {
         assert_eq!(t1_short.tier, CouncilTier::Tier1Direct);
         assert_eq!(t1_short.tier_number, 1);
         assert!(t1_short.skip);
-        assert!(!should_run_full_council("버튼 색상 변경", "파란색으로 바꿔 줘"));
+        assert!(!should_run_full_council(
+            "버튼 색상 변경",
+            "파란색으로 바꿔 줘"
+        ));
 
         // Tier 2: `[자문]` tag or >= 180 chars without high-risk keywords.
         let t2_tag = classify_council_tier("[자문] 대시보드 필터 추가", "간단히 검토해 줘");
@@ -11754,8 +11767,14 @@ mod tests {
         assert_eq!(t2_tag.tier_number, 2);
         assert_eq!(t2_tag.stage, "manual_advisory");
         assert!(!t2_tag.skip);
-        assert!(should_run_moa_advisory("[자문] 대시보드 필터 추가", "간단히 검토해 줘"));
-        assert!(!should_run_full_council("[자문] 대시보드 필터 추가", "간단히 검토해 줘"));
+        assert!(should_run_moa_advisory(
+            "[자문] 대시보드 필터 추가",
+            "간단히 검토해 줘"
+        ));
+        assert!(!should_run_full_council(
+            "[자문] 대시보드 필터 추가",
+            "간단히 검토해 줘"
+        ));
 
         let long_normal = "가".repeat(190);
         let t2_long = classify_council_tier("목록 필터 개선", &long_normal);
@@ -11769,7 +11788,10 @@ mod tests {
         assert_eq!(t3_precedence.tier, CouncilTier::Tier3FullCouncil);
         assert_eq!(t3_precedence.tier_number, 3);
         assert_eq!(t3_precedence.stage, "manual_council");
-        assert!(should_run_full_council("[바로] [자문] [회의] 문구 수정", "글자 수정"));
+        assert!(should_run_full_council(
+            "[바로] [자문] [회의] 문구 수정",
+            "글자 수정"
+        ));
 
         let t3_risk = classify_council_tier("결제 정산 로직 수정", "환불 금액 검증 추가");
         assert_eq!(t3_risk.tier, CouncilTier::Tier3FullCouncil);
@@ -11939,8 +11961,8 @@ mod tests {
     }
 
     #[test]
-    fn multi_attempt_self_repair_runs_past_attempt_one_and_cross_provider_fallback_runs_at_most_once()
-    {
+    fn multi_attempt_self_repair_runs_past_attempt_one_and_cross_provider_fallback_runs_at_most_once(
+    ) {
         struct MultiRetryFallbackSteps {
             inner: FakeSteps,
             succeed_on_repair_attempt: Option<usize>,

@@ -3405,6 +3405,7 @@ impl Ledger {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn create_worker_run(
         &mut self,
         input: WorkerRunInput,
@@ -3427,7 +3428,10 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("task {}", input.task_id)))?;
         let is_repair_child = input.parent_run_id.is_some();
         if is_repair_child {
-            if !matches!(task.state.as_str(), "ready" | "active" | "failed" | "blocked") {
+            if !matches!(
+                task.state.as_str(),
+                "ready" | "active" | "failed" | "blocked"
+            ) {
                 return Err(CoreError::InvalidState(format!(
                     "task {} must be in ready/active/failed/blocked state before starting a self-repair worker run (found {})",
                     task.id, task.state
