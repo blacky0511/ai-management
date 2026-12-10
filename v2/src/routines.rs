@@ -1045,7 +1045,7 @@ impl Ledger {
         let safe_report = redact_multiline_reply_pub(raw_report, 3500);
         let finished_at = now_micros_string();
         let run_id = Uuid::new_v4().to_string();
-        let kind_norm = if trigger_kind == "schedule" {
+        let kind_norm = if matches!(trigger_kind, "schedule" | "scheduled") {
             "schedule"
         } else {
             "manual"
@@ -1571,7 +1571,7 @@ impl Ledger {
             HashMap::new();
         {
             let mut run_stmt = self.conn().prepare(
-                "SELECT id, routine_id, status, report_text, started_at, finished_at
+                "SELECT id, routine_id, trigger_kind, status, report_text, started_at, finished_at
                  FROM routine_runs
                  ORDER BY finished_at DESC, id DESC",
             )?;
@@ -1583,11 +1583,26 @@ impl Ledger {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })?;
             for row in run_rows {
-                let (run_id, routine_id, status, report_text, started_at, finished_at) = row?;
+                let (
+                    run_id,
+                    routine_id,
+                    trigger_kind,
+                    status,
+                    report_text,
+                    started_at,
+                    finished_at,
+                ) = row?;
                 if today_runs_by_routine.contains_key(&routine_id) {
+                    continue;
+                }
+                let is_scheduled_run = matches!(trigger_kind.as_str(), "schedule" | "scheduled");
+                // Manual test failures must never pollute today's scheduled automation board,
+                // enqueue '[자동화 실패]' Telegram alerts, or pre-claim `routine_alerts`.
+                if !is_scheduled_run && status != "succeeded" {
                     continue;
                 }
                 let Some(started_secs) = parse_micros_to_unix_secs(&started_at) else {
@@ -2893,5 +2908,92 @@ mod tests {
             outbox_count, 0,
             "blocked manual runs must never enqueue Telegram failure alerts"
         );
+    }
+
+    #[test]
+    fn manual_run_failure_does_not_pollute_today_board_or_suppress_scheduled_failure_alert() {
+        let mut ledger = setup_ledger();
+        let rt = seed_routine(
+            &mut ledger,
+            "정기 점검 알림 분리 테스트",
+            "23:55",
+            "daily",
+            true,
+            true,
+        );
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let kst_start_of_day = now_secs - kst_secs_of_day_from_unix_secs(now_secs);
+        let sweep_at = kst_start_of_day + 9 * 3600; // 09:00 KST (before 23:55 slot)
+        let started_manual = ((kst_start_of_day + 8 * 3600) * 1_000_000).to_string();
+
+        // 1. A manual test run fails at model call time and is persisted in routine_runs.
+        ledger
+            .persist_routine_run(
+                &rt,
+                "manual",
+                "failed",
+                "수동 시험 호출 실패",
+                "fixture",
+                "fixture-model",
+                &started_manual,
+            )
+            .expect("persist manual failure");
+
+        let board_after_manual = ledger.today_automations(sweep_at).expect("board");
+        let item_after_manual = board_after_manual
+            .items
+            .iter()
+            .find(|i| i.routine_id == rt.id)
+            .expect("item");
+        assert_eq!(
+            item_after_manual.status, "pending",
+            "manual run failure must not overwrite pending scheduled status to failed"
+        );
+
+        let chats = vec!["777001".to_string()];
+        let manual_triggered = ledger
+            .sweep_routine_alerts_with_chats(sweep_at, &chats)
+            .expect("sweep after manual failure");
+        assert_eq!(manual_triggered, 0);
+        let outbox_after_manual: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM telegram_outbox", [], |r| r.get(0))
+            .expect("outbox count");
+        assert_eq!(outbox_after_manual, 0);
+
+        // 2. Later on the same day, the real scheduled run fails -> alert fires normally once.
+        let started_scheduled = ((kst_start_of_day + 9 * 3600 + 60) * 1_000_000).to_string();
+        ledger
+            .persist_routine_run(
+                &rt,
+                "scheduled",
+                "failed",
+                "정기 실행 모델 응답 실패",
+                "fixture",
+                "fixture-model",
+                &started_scheduled,
+            )
+            .expect("persist scheduled failure");
+
+        let board_after_sched = ledger.today_automations(sweep_at + 120).expect("board");
+        let item_after_sched = board_after_sched
+            .items
+            .iter()
+            .find(|i| i.routine_id == rt.id)
+            .expect("item");
+        assert_eq!(item_after_sched.status, "failed");
+
+        let sched_triggered = ledger
+            .sweep_routine_alerts_with_chats(sweep_at + 120, &chats)
+            .expect("sweep after scheduled failure");
+        assert_eq!(sched_triggered, 1);
+        let outbox_after_sched: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM telegram_outbox", [], |r| r.get(0))
+            .expect("outbox count");
+        assert_eq!(outbox_after_sched, 1);
     }
 }

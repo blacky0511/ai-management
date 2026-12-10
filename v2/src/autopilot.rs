@@ -3586,7 +3586,7 @@ fn run_job_with_aside_queue(
                 && work.failure_reason.as_deref().is_some_and(|r| {
                     r.starts_with("worker produced no file changes inside worktree")
                 });
-            if is_no_changes_failure && !has_auto_reroute_tag(&task.description) {
+            if !uses_aside && is_no_changes_failure && !has_auto_reroute_tag(&task.description) {
                 if let Some(rerouted_event) =
                     try_autonomous_cross_project_reroute(ledger, &task, &employee, &work, steps)?
                 {
@@ -3595,8 +3595,10 @@ fn run_job_with_aside_queue(
             }
 
             // 3.5. Automated Worker Self-Repair Loop (capped at `max_repair_attempts`, default 4 in prod).
+            // Never re-run Aside / browser tasks automatically: side-effectful browser actions
+            // (login, posting, form submission) may have already occurred during attempt 1.
             let mut self_repair_attempts = 0usize;
-            if worker_self_repair_enabled_from_env() && max_repair_attempts > 0 {
+            if !uses_aside && worker_self_repair_enabled_from_env() && max_repair_attempts > 0 {
                 for repair_attempt in 1..=max_repair_attempts {
                     if is_task_cancelled(task_id) {
                         return Ok(EVENT_STOPPED);
@@ -12284,10 +12286,24 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210p14"));
-        assert!(index_html.contains("/app.js?v=20261210p16"));
-        assert!(sw_js.contains("/styles.css?v=20261210p14"));
-        assert!(sw_js.contains("/app.js?v=20261210p16"));
+        for prefix in ["/styles.css?v=", "/app.js?v="] {
+            let start = index_html
+                .find(prefix)
+                .unwrap_or_else(|| panic!("index.html missing versioned asset {prefix}"));
+            let rest = &index_html[start..];
+            let end = rest
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated asset attribute for {prefix}"));
+            let url = &rest[..end];
+            assert!(
+                url.len() > prefix.len(),
+                "empty cache version query in index.html for {prefix}"
+            );
+            assert!(
+                sw_js.contains(url),
+                "sw.js SHELL_ASSETS out of sync with index.html asset: {url}"
+            );
+        }
         assert!(app_js.contains("stRunCacheNeedsRefresh"));
         assert!(app_js.contains("stMasterCacheNeedsRefresh"));
         assert!(app_js.contains("stExtractAntigravityHandoffs"));
@@ -13589,6 +13605,147 @@ mod tests {
             *steps.fallback_calls.borrow(),
             0,
             "failed Aside task must never trigger cross-provider fallback re-execution"
+        );
+    }
+
+    #[test]
+    fn aside_browser_task_skips_self_repair_loop_and_cross_project_reroute() {
+        let (_dir, mut ledger, _base_task) = setup();
+        assign(&mut ledger, "jean", None);
+        let aside_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "셀클럽 구인글 Aside 등록".to_string(),
+                description: "어사이드 브라우저로 셀클럽에 로그인해 구인글 작성해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("aside task");
+
+        struct RepairableAsideSteps {
+            work_calls: RefCell<usize>,
+            repair_calls: RefCell<usize>,
+            fallback_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for RepairableAsideSteps {
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                let s = ledger.run_council(task_id, FixtureMode::Agree)?;
+                Ok(CouncilStep {
+                    session_id: Some(s.id),
+                    decision: "proceed".to_string(),
+                    proceed: true,
+                    reason: None,
+                })
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                *self.work_calls.borrow_mut() += 1;
+                Ok(WorkStep {
+                    run_id: "aside-repair-run-1".to_string(),
+                    final_state: "failed".to_string(),
+                    failure_reason: Some("aside post verification failed".to_string()),
+                    preserved_commit: None,
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "verification_failed".to_string(),
+                        summary: "post button check failed".to_string(),
+                        repair_instruction: "retry browser post".to_string(),
+                    }),
+                })
+            }
+            fn repair_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.repair_calls.borrow_mut() += 1;
+                Ok(Some(WorkStep {
+                    run_id: "aside-repair-run-2".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: None,
+                    repair_feedback: None,
+                }))
+            }
+            fn supports_cross_provider_fallback(&self) -> bool {
+                true
+            }
+            fn fallback_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _fallback_provider: &str,
+                _fallback_model: &str,
+                _fallback_effort: &str,
+                _fallback_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.fallback_calls.borrow_mut() += 1;
+                Ok(Some(WorkStep {
+                    run_id: "aside-fallback-run-2".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: None,
+                    repair_feedback: None,
+                }))
+            }
+            fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+                unreachable!("failed aside task must not merge")
+            }
+        }
+
+        let steps = RepairableAsideSteps {
+            work_calls: RefCell::new(0),
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(0),
+        };
+        let aside_task_id = aside_task.id.clone();
+        let ev = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: aside_task.id,
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            4,
+        )
+        .expect("run aside job");
+        assert_eq!(ev, EVENT_FINISHED);
+        assert_eq!(*steps.work_calls.borrow(), 1);
+        assert_eq!(
+            *steps.repair_calls.borrow(),
+            0,
+            "Aside task must never enter automated self-repair loop"
+        );
+        assert_eq!(
+            *steps.fallback_calls.borrow(),
+            0,
+            "Aside task must never trigger cross-provider fallback"
+        );
+        let evs = events(&ledger, &aside_task_id);
+        assert!(
+            !evs.iter().any(|(k, _)| k == EVENT_SELF_REPAIR),
+            "EVENT_SELF_REPAIR must not be recorded for Aside tasks"
         );
     }
 }

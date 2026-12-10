@@ -1993,7 +1993,7 @@ impl Ledger {
         }
         if cleaned.contains("[코드 수정 없이 공부 전용]") {
             for item in &mut planned_items {
-                if item.kind == "work" {
+                if normalize_auto_dispatch_kind(&item.kind) == "work" {
                     item.kind = "consult".to_string();
                 }
             }
@@ -5533,9 +5533,9 @@ fn extract_json_object_slice(raw: &str) -> Option<&str> {
 fn normalize_auto_dispatch_kind(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "consult" | "plan" | "plan_only" | "question" | "checklist" | "advice" | "상담"
-        | "기획" => "consult",
-        "routine" | "루틴" => "routine",
-        "remember" | "memory" | "rule" | "기억" | "규칙" => "remember",
+        | "기획" | "질문" | "조언" | "체크리스트" => "consult",
+        "routine" | "루틴" | "정기" | "자동화" => "routine",
+        "remember" | "memory" | "rule" | "기억" | "규칙" | "메모" => "remember",
         _ => "work",
     }
 }
@@ -7644,5 +7644,32 @@ mod tests {
             resolve_role_employee_id(None, false, Some("div4-ghost"), &active_employees),
             None
         );
+    }
+
+    #[test]
+    fn normalize_auto_dispatch_kind_handles_korean_english_whitespace_and_case_variants() {
+        let cases = [
+            ("상담", "consult"),
+            ("기획", "consult"),
+            ("질문", "consult"),
+            ("조언", "consult"),
+            ("체크리스트", "consult"),
+            (" Consult ", "consult"),
+            ("루틴", "routine"),
+            ("정기", "routine"),
+            ("자동화", "routine"),
+            ("기억", "remember"),
+            ("규칙", "remember"),
+            ("메모", "remember"),
+            ("작업", "work"),
+            ("WORK", "work"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                normalize_auto_dispatch_kind(raw),
+                expected,
+                "unexpected kind normalization for '{raw}'"
+            );
+        }
     }
 }

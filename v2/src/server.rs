@@ -9569,11 +9569,28 @@ mod tests {
             checked_versioned >= 6,
             "expected at least 6 versioned assets synced between index.html and sw.js, got {checked_versioned}"
         );
-        assert!(index_html.contains("/routines.js?v=20261210rt4"));
-        assert!(sw_js.contains("/routines.js?v=20261210rt4"));
-        assert!(index_html.contains("/app.js?v=20261210p16"));
-        assert!(sw_js.contains("/app.js?v=20261210p16"));
-        assert!(index_html.contains("/routines.css?v=20261210auto2"));
-        assert!(sw_js.contains("/routines.css?v=20261210auto2"));
+        for prefix in [
+            "/styles.css?v=",
+            "/app.js?v=",
+            "/routines.js?v=",
+            "/routines.css?v=",
+        ] {
+            let start = index_html
+                .find(prefix)
+                .unwrap_or_else(|| panic!("index.html missing required versioned asset {prefix}"));
+            let rest = &index_html[start..];
+            let end = rest
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated asset attribute for {prefix}"));
+            let url = &rest[..end];
+            assert!(
+                url.len() > prefix.len(),
+                "empty cache version query in index.html for {prefix}"
+            );
+            assert!(
+                sw_js.contains(url),
+                "sw.js SHELL_ASSETS missing exact versioned URL from index.html: {url}"
+            );
+        }
     }
 }
