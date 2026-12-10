@@ -3832,9 +3832,15 @@
     const queued = new Set(ap.queued || []);
     const last = {};
     const tierByTask = {};
+    const queuedEmpByTask = {};
+    const roleReasonByTask = {};
     (ap.recent || []).forEach((r) => {
       last[r.task_id] = r;
       const rd = (r && r.detail) || {};
+      const evEmp = String(rd.employee_id || rd.assign_to || "").trim();
+      if (evEmp) queuedEmpByTask[r.task_id] = evEmp;
+      const evReason = String(rd.role_reason || "").trim();
+      if (evReason) roleReasonByTask[r.task_id] = evReason;
       if (rd.council_tier) {
         tierByTask[r.task_id] = {
           tier: String(rd.council_tier),
@@ -3852,7 +3858,9 @@
         j.councilTierNumber = tierByTask[j.id].number;
         j.councilTierLabel = tierByTask[j.id].label;
       }
-      if (l && d.employee_id && !j.runId) j.employeeId = d.employee_id;
+      if (roleReasonByTask[j.id]) j.roleReason = roleReasonByTask[j.id];
+      const preRunEmp = (l && (d.employee_id || d.assign_to)) || queuedEmpByTask[j.id];
+      if (preRunEmp && !j.runId) j.employeeId = preRunEmp;
       if (l && l.event_type === "autopilot_dispatched" && l.at) j.dispatchedAt = l.at;
       if (r) {
         if (r.employee_id) j.employeeId = r.employee_id;
@@ -7133,10 +7141,17 @@
             const role = ST_ROLE_BY_ID[eid] || "";
             const label = role && eid !== ST_CHIEF ? `${nm}·${role}` : nm;
             const pn = c.project_name || c.projectName || "";
-            return pn ? `${label}(${pn})` : label;
+            const reason = String(c.role_reason || c.roleReason || "").trim();
+            const base = pn ? `${label}(${pn})` : label;
+            return reason ? `${base} — ${reason}` : base;
           })
           .join(", ");
-        dividerChipHtml = `<div class="st-cb-divider"><span>팀원에게 일을 나눠줬어요: ${esc(whoList)}</span></div>`;
+        const tip = childList
+          .map((c) => String(c.role_reason || c.roleReason || "").trim())
+          .filter(Boolean)
+          .join(" / ");
+        const tipAttr = tip ? ` title="${esc(tip)}"` : "";
+        dividerChipHtml = `<div class="st-cb-divider"><span${tipAttr}>팀원에게 일을 나눠줬어요: ${esc(whoList)}</span></div>`;
       }
     } else if (!turn.consultCompleted && turn.employeeId && turn.employeeId !== ST_CHIEF) {
       const eid = String(turn.employeeId || "").toLowerCase();
@@ -7144,7 +7159,10 @@
       const role = ST_ROLE_BY_ID[eid] || "";
       const label = role ? `${nm}·${role}` : nm;
       const pn = turn.projectName && turn.projectName !== "엘빈 자동 분류" ? `(${turn.projectName})` : "";
-      dividerChipHtml = `<div class="st-cb-divider"><span>${esc(label)}${esc(pn)}에게 맡겼어요</span></div>`;
+      const reason = String(turn.roleReason || "").trim();
+      const tipAttr = reason ? ` title="${esc(reason)}"` : "";
+      const reasonTxt = reason ? ` — ${reason}` : "";
+      dividerChipHtml = `<div class="st-cb-divider"><span${tipAttr}>${esc(label)}${esc(pn)}${esc(reasonTxt)}에게 맡겼어요</span></div>`;
     }
 
     // 3) 진행 중일 때만 보이는 실시간 '>' 토글 (대표님 지시: 진행할 때만 표시, 완료 후 기본 접힘!)
@@ -8602,6 +8620,9 @@
     }
     if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
+    }
+    if (j.runId && j.runState !== "merged" && j.runState !== "reverted" && j.runState !== "rejected" && (j.runState === "ready_for_human_merge" || m)) {
+      out.push(`<button type="button" class="btn btn-danger" data-st="merge-reject" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">폐기</button>`);
     }
     if (j.runId && j.runState === "merged") {
       out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
@@ -11612,6 +11633,9 @@
     if (c.status === "ready_to_merge" && c.merge_queue_id && !["conflict", "branch_moved"].includes(c.merge_problem_kind || "")) {
       actions.push(`<button type="button" class="btn btn-brass btn-sm" data-st="master-merge-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-run="${esc(c.run_id || "")}" data-queue="${esc(c.merge_queue_id)}">합병하기</button>`);
     }
+    if (c.merge_queue_id && (c.status === "ready_to_merge" || (c.merge_problem_kind && c.status !== "merged" && c.status !== "reverted" && c.status !== "rejected"))) {
+      actions.push(`<button type="button" class="btn btn-danger btn-sm" data-st="master-reject-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-queue="${esc(c.merge_queue_id)}">폐기</button>`);
+    }
     if (c.status === "merged" && c.merge_queue_id) {
       actions.push(`<button type="button" class="btn btn-danger btn-sm" data-st="master-revert-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-queue="${esc(c.merge_queue_id)}">되돌리기</button>`);
     }
@@ -11967,6 +11991,26 @@
     stRenderPanel(true);
     const mj = st.jobs.find((x) => x.id === masterId);
     if (mj && st.openJobId === masterId) await stLoadMasterModal(mj);
+  }
+
+  async function stMasterRejectOne(masterId, queueId, btn) {
+    if (!window.confirm("이 합병 대기열 항목을 공식 폐기(반려)할까요?\n본선(main)은 건드리지 않고 대기열에서만 안전하게 제외됩니다.")) return;
+    if (btn) btn.disabled = true;
+    try {
+      await api(`/api/v1/merge-queue/${stEnc(queueId)}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "ceo", reason: "대표님 UI 폐기" }),
+      });
+      showToast("합병 대기열 항목을 공식 폐기했습니다.");
+      await stLoad();
+      stRefresh();
+      stRenderPanel(true);
+      const mj = st.jobs.find((x) => x.id === masterId);
+      if (mj && st.openJobId === masterId) await stLoadMasterModal(mj);
+    } catch (err) {
+      showToast(err.message || "폐기하지 못했습니다.", true);
+      if (btn) btn.disabled = false;
+    }
   }
 
   async function stMasterRevertOne(masterId, queueId, btn) {
@@ -14206,6 +14250,8 @@
       }
     } else if (act === "master-merge-one") {
       void stMasterMergeOne(t.dataset.master, t.dataset.child, t.dataset.run, t.dataset.queue, t);
+    } else if (act === "master-reject-one") {
+      void stMasterRejectOne(t.dataset.master, t.dataset.queue, t);
     } else if (act === "master-bulk-merge") {
       void stMasterBulkMerge(t.dataset.master, t);
     } else if (act === "master-revert-one") {
@@ -14216,7 +14262,7 @@
       void stMasterRetry(t.dataset.master, t.dataset.child, null, t);
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "resolve-conflict" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
+    } else if (act === "merge-retry" || act === "merge-reject" || act === "resolve-conflict" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
       stAutoAction(act, t);
     }
   });
@@ -14555,6 +14601,21 @@
         await stSaveAcked(j.id, true);
         const shortSha = mergedRes && mergedRes.merge_commit ? String(mergedRes.merge_commit).slice(0, 7) : "";
         showToast(shortSha ? `프로젝트에 합쳤습니다 (커밋 ${shortSha}).` : "프로젝트에 합쳤습니다.");
+      } else if (act === "merge-reject") {
+        const d = await api(`/api/v1/runs/${stEnc(j.runId)}`);
+        const q = d.merge_queue_item;
+        if (!q) throw new Error("합병 대기열에서 이 작업을 찾지 못했습니다.");
+        if (!window.confirm("이 합병 대기열 항목을 공식 폐기(반려)할까요?\n본선(main)은 건드리지 않고 대기열에서만 안전하게 제외되며 감사 기록이 남습니다.")) {
+          btn.disabled = false;
+          return;
+        }
+        await api(`/api/v1/merge-queue/${stEnc(q.id)}/reject`, {
+          method: "POST",
+          body: JSON.stringify({ actor: "ceo", reason: "대표님 UI 폐기" }),
+        });
+        st.acked.add(j.id);
+        await stSaveAcked(j.id, true);
+        showToast("합병 대기열 항목을 공식 폐기했습니다.");
       } else if (act === "resolve-conflict") {
         const out = await api(`/api/v1/tasks/${stEnc(j.id)}/resolve-conflict`, { method: "POST", body: "{}" });
         st.acked.delete(j.id);

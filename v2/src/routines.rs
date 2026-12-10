@@ -27,8 +27,13 @@ use uuid::Uuid;
 const KST_OFFSET_SECS: i64 = 9 * 3600;
 const SCHEDULER_POLL_SECS: u64 = 20;
 const ROUTINE_TIMEOUT_SECS: u64 = 120;
+const ROUTINE_ASIDE_TIMEOUT_SECS: u64 = 300;
 pub const ROUTINE_DELAY_GRACE_SECS: i64 = 300;
 const ROUTINE_RUN_GRACE_SECS: i64 = 60;
+const ROUTINE_EXEC_MODE_PREFIX: &str = "routine_execution_mode:";
+
+pub const ROUTINE_EXEC_MODE_READ_ONLY: &str = "read_only";
+pub const ROUTINE_EXEC_MODE_ASIDE: &str = "aside";
 
 static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +76,8 @@ pub struct RoutineRecord {
     pub schedule_days: String,
     pub notify_telegram: bool,
     pub enabled: bool,
+    #[serde(default = "default_routine_execution_mode")]
+    pub execution_mode: String,
     pub last_run_slot: Option<String>,
     pub last_run_at: Option<String>,
     pub last_status: Option<String>,
@@ -108,6 +115,8 @@ pub struct TodayAutomationItem {
     pub schedule_time: String,
     pub schedule_days: String,
     pub notify_telegram: bool,
+    #[serde(default = "default_routine_execution_mode")]
+    pub execution_mode: String,
     pub status: String,
     pub delayed_minutes: Option<i64>,
     pub last_run_id: Option<String>,
@@ -145,6 +154,8 @@ pub struct RoutineCreateInput {
     pub notify_telegram: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_routine_execution_mode")]
+    pub execution_mode: String,
     #[serde(default = "default_created_by")]
     pub created_by: String,
 }
@@ -161,6 +172,30 @@ pub struct RoutineUpdateInput {
     pub schedule_days: Option<String>,
     pub notify_telegram: Option<bool>,
     pub enabled: Option<bool>,
+    pub execution_mode: Option<String>,
+}
+
+fn default_routine_execution_mode() -> String {
+    ROUTINE_EXEC_MODE_READ_ONLY.to_string()
+}
+
+pub fn normalize_routine_execution_mode(raw: &str) -> CoreResult<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "read_only" | "readonly" | "read-only" | "report" | "읽기전용" | "읽기 전용" => {
+            Ok(ROUTINE_EXEC_MODE_READ_ONLY.to_string())
+        }
+        "aside" | "aside_browser" | "aside-browser" | "browser" | "어사이드" => {
+            Ok(ROUTINE_EXEC_MODE_ASIDE.to_string())
+        }
+        other => Err(CoreError::InvalidState(format!(
+            "알 수 없는 루틴 실행 모드입니다('{other}'). read_only 또는 aside를 사용해 주세요."
+        ))),
+    }
+}
+
+fn routine_execution_mode_key(routine_id: &str) -> String {
+    format!("{ROUTINE_EXEC_MODE_PREFIX}{routine_id}")
 }
 
 fn default_schedule_days() -> String {
@@ -421,6 +456,7 @@ fn row_to_routine(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
         schedule_days: row.get(6)?,
         notify_telegram: row.get::<_, i64>(7)? != 0,
         enabled: row.get::<_, i64>(8)? != 0,
+        execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.to_string(),
         last_run_slot: row.get(9)?,
         last_run_at: row.get(10)?,
         last_status: row.get(11)?,
@@ -432,6 +468,24 @@ fn row_to_routine(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
 }
 
 impl Ledger {
+    pub fn get_routine_execution_mode(&self, routine_id: &str) -> String {
+        self.get_runtime_setting(&routine_execution_mode_key(routine_id))
+            .ok()
+            .flatten()
+            .and_then(|v| normalize_routine_execution_mode(&v).ok())
+            .unwrap_or_else(default_routine_execution_mode)
+    }
+
+    pub fn set_routine_execution_mode(
+        &mut self,
+        routine_id: &str,
+        mode: &str,
+    ) -> CoreResult<String> {
+        let normalized = normalize_routine_execution_mode(mode)?;
+        self.set_runtime_setting(&routine_execution_mode_key(routine_id), &normalized)?;
+        Ok(normalized)
+    }
+
     pub fn list_routines(&self) -> CoreResult<Vec<RoutineRecord>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, title, employee_id, project_id, prompt, schedule_time, schedule_days,
@@ -441,11 +495,16 @@ impl Ledger {
              ORDER BY enabled DESC, schedule_time ASC, created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_routine)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut list = rows.collect::<Result<Vec<_>, _>>()?;
+        for rec in &mut list {
+            rec.execution_mode = self.get_routine_execution_mode(&rec.id);
+        }
+        Ok(list)
     }
 
     pub fn get_routine(&self, id: &str) -> CoreResult<Option<RoutineRecord>> {
-        self.conn()
+        let mut found = self
+            .conn()
             .query_row(
                 "SELECT id, title, employee_id, project_id, prompt, schedule_time, schedule_days,
                         notify_telegram, enabled, last_run_slot, last_run_at, last_status, last_report,
@@ -455,8 +514,11 @@ impl Ledger {
                 [id],
                 row_to_routine,
             )
-            .optional()
-            .map_err(Into::into)
+            .optional()?;
+        if let Some(ref mut rec) = found {
+            rec.execution_mode = self.get_routine_execution_mode(&rec.id);
+        }
+        Ok(found)
     }
 
     pub fn create_routine(&mut self, input: RoutineCreateInput) -> CoreResult<RoutineRecord> {
@@ -489,6 +551,7 @@ impl Ledger {
         }
         let schedule_time = normalize_schedule_time(&input.schedule_time)?;
         let schedule_days = normalize_schedule_days(&input.schedule_days)?;
+        let execution_mode = normalize_routine_execution_mode(&input.execution_mode)?;
         let created_by = if input.created_by.trim().is_empty() {
             "ceo"
         } else {
@@ -519,6 +582,7 @@ impl Ledger {
                 ts,
             ],
         )?;
+        self.set_routine_execution_mode(&id, &execution_mode)?;
         self.get_routine(&id)?
             .ok_or_else(|| CoreError::NotFound(format!("routine {id}")))
     }
@@ -591,6 +655,10 @@ impl Ledger {
         };
         let notify_telegram = input.notify_telegram.unwrap_or(existing.notify_telegram);
         let enabled = input.enabled.unwrap_or(existing.enabled);
+        let next_execution_mode = match input.execution_mode {
+            Some(v) => Some(normalize_routine_execution_mode(&v)?),
+            None => None,
+        };
         let ts = now_micros_string();
 
         self.conn().execute(
@@ -612,6 +680,9 @@ impl Ledger {
                 id,
             ],
         )?;
+        if let Some(mode) = next_execution_mode {
+            self.set_routine_execution_mode(id, &mode)?;
+        }
         self.get_routine(id)?
             .ok_or_else(|| CoreError::NotFound(format!("routine {id}")))
     }
@@ -835,28 +906,51 @@ impl Ledger {
             .and_then(|pid| self.get_project(pid).ok().flatten().map(|p| p.name))
             .unwrap_or_else(|| "지휘소 전체".to_string());
 
-        let system_prompt = format!(
-            "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
-             지금은 정기 분석·보고 루틴(읽기 전용)을 실행 중입니다.\n\
-             규칙:\n\
-             1. 절대로 파일을 수정하거나, 명령을 실행하거나, 외부에 발송하지 마세요.\n\
-             2. 아래 [실시간 현장 자료]에 있는 사실만 바탕으로, 비개발자인 대표님이 30초 안에 읽고 바로 판단할 수 있게 쉬운 한국어로 보고서를 작성하세요.\n\
-             3. 보고서 형식:\n\
-                - 한 줄 요약\n\
-                - 핵심 발견·현황 (3~5줄)\n\
-                - 주의할 점 / 대표님께 제안 (없으면 '특이사항 없음')\n\
-             4. 없는 사실은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
-            employee.display_name, employee.id
-        );
+        let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
+        let system_prompt = if is_aside_mode {
+            format!(
+                "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
+                 지금은 정기 자동화 루틴(**Aside 브라우저 실행 모드**)을 실행 중입니다.\n\
+                 규칙:\n\
+                 1. Aside 브라우저 CLI(`aside`)를 사용해 요청된 웹 확인·점검·게시 작업을 순서대로 실행하고, 매 단계의 실제 결과(URL·로그인 상태·포인트·작성/게시 여부)를 확인하세요.\n\
+                 2. 로컬 코드 저장소 파일 수정, git 커밋/푸시, 요청 범위 밖의 결제·삭제·외부 발송은 절대 수행하지 마세요.\n\
+                 3. 작업 결과를 비개발자 대표님이 30초 안에 판단할 수 있게 쉬운 한국어로 보고하세요:\n\
+                    - 한 줄 요약 (성공/막힘 여부)\n\
+                    - 실제 실행 내역 및 확인 수치 (3~5줄)\n\
+                    - 남은 확인 사항 / 대표님 조치 필요 여부 (없으면 '특이사항 없음')\n\
+                 4. 확인하지 못한 내용은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
+                employee.display_name, employee.id
+            )
+        } else {
+            format!(
+                "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
+                 지금은 정기 분석·보고 루틴(읽기 전용)을 실행 중입니다.\n\
+                 규칙:\n\
+                 1. 절대로 파일을 수정하거나, 명령을 실행하거나, 외부에 발송하지 마세요.\n\
+                 2. 아래 [실시간 현장 자료]에 있는 사실만 바탕으로, 비개발자인 대표님이 30초 안에 읽고 바로 판단할 수 있게 쉬운 한국어로 보고서를 작성하세요.\n\
+                 3. 보고서 형식:\n\
+                    - 한 줄 요약\n\
+                    - 핵심 발견·현황 (3~5줄)\n\
+                    - 주의할 점 / 대표님께 제안 (없으면 '특이사항 없음')\n\
+                 4. 없는 사실은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
+                employee.display_name, employee.id
+            )
+        };
         let user_prompt = format!(
             "[루틴 정보]\n\
              - 이름: {}\n\
+             - 실행 모드: {}\n\
              - 시각(KST): {} ({})\n\
              - 담당 대원: {}\n\
              - 대상: {}\n\n\
              [대표님 요청]\n{}\n\n\
              [실시간 현장 자료]\n{}",
             routine.title,
+            if is_aside_mode {
+                "Aside 브라우저 실행 (순차 대기줄 보호)"
+            } else {
+                "읽기 전용 분석·보고"
+            },
             now_kst.slot_key,
             schedule_days_label_ko(&routine.schedule_days),
             employee.display_name,
@@ -864,6 +958,34 @@ impl Ledger {
             routine.prompt,
             context_block
         );
+
+        let aside_guard = if is_aside_mode {
+            autopilot::global_aside_queue().acquire(
+                &format!("routine:{}", routine.id),
+                Some(&employee.id),
+                "routine_aside",
+                |_| {},
+            )
+        } else {
+            None
+        };
+
+        let mut req_meta = json!({
+            "actor": employee.id,
+            "channel": "routine",
+            "routine_id": routine.id,
+            "execution_mode": routine.execution_mode,
+            "trigger_kind": trigger_kind,
+            "reasoning_effort": effort,
+        });
+        if is_aside_mode {
+            if let Some(obj) = req_meta.as_object_mut() {
+                obj.insert(
+                    crate::providers::cli_agents::ALLOW_EXTERNAL_TOOLS_METADATA_KEY.to_string(),
+                    json!(true),
+                );
+            }
+        }
 
         let (status, raw_report) =
             match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort)) {
@@ -877,15 +999,13 @@ impl Ledger {
                             "routine|{}|{}|{}",
                             routine.id, trigger_kind, started_at
                         )),
-                        timeout_seconds: ROUTINE_TIMEOUT_SECS,
+                        timeout_seconds: if is_aside_mode {
+                            ROUTINE_ASIDE_TIMEOUT_SECS
+                        } else {
+                            ROUTINE_TIMEOUT_SECS
+                        },
                         execution_mode: ExecutionMode::CouncilReview,
-                        metadata: json!({
-                            "actor": employee.id,
-                            "channel": "routine",
-                            "routine_id": routine.id,
-                            "trigger_kind": trigger_kind,
-                            "reasoning_effort": effort,
-                        }),
+                        metadata: req_meta,
                     };
                     let resp = adapter.complete(&req);
                     if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty()
@@ -911,6 +1031,7 @@ impl Ledger {
                 ),
                 ),
             };
+        drop(aside_guard);
 
         let safe_report = redact_multiline_reply_pub(&raw_report, 3500);
         let finished_at = now_micros_string();
@@ -1204,11 +1325,14 @@ impl Ledger {
              ORDER BY schedule_time ASC, created_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([], row_to_routine)?;
-        let routines: Vec<RoutineRecord> = rows
+        let mut routines: Vec<RoutineRecord> = rows
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter(|r| scheduled_on(&r.schedule_days, now_kst.weekday))
             .collect();
+        for rec in &mut routines {
+            rec.execution_mode = self.get_routine_execution_mode(&rec.id);
+        }
 
         let employee_names: HashMap<String, String> = self
             .list_employees()?
@@ -1284,8 +1408,12 @@ impl Ledger {
                     "failed"
                 }
             } else if routine.last_run_slot.as_deref() == Some(expected_slot.as_str()) {
-                let stale_threshold =
-                    scheduled_secs + (ROUTINE_TIMEOUT_SECS as i64) + ROUTINE_RUN_GRACE_SECS;
+                let run_timeout = if routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE {
+                    ROUTINE_ASIDE_TIMEOUT_SECS as i64
+                } else {
+                    ROUTINE_TIMEOUT_SECS as i64
+                };
+                let stale_threshold = scheduled_secs + run_timeout + ROUTINE_RUN_GRACE_SECS;
                 if now_secs_of_day >= stale_threshold {
                     delayed_minutes = Some(((now_secs_of_day - scheduled_secs) / 60).max(1));
                     "delayed"
@@ -1343,6 +1471,7 @@ impl Ledger {
                 schedule_time: routine.schedule_time,
                 schedule_days: routine.schedule_days,
                 notify_telegram: routine.notify_telegram,
+                execution_mode: routine.execution_mode,
                 status: status.to_string(),
                 delayed_minutes,
                 last_run_id,
@@ -1666,6 +1795,7 @@ mod tests {
             schedule_days: "weekdays".into(),
             notify_telegram: true,
             enabled: true,
+            execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
             last_run_slot: None,
             last_run_at: None,
             last_status: None,
@@ -1703,6 +1833,7 @@ mod tests {
                 schedule_days: "평일".into(),
                 notify_telegram: true,
                 enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
                 created_by: "elvin".into(),
             })
             .expect("create");
@@ -1747,6 +1878,7 @@ mod tests {
                 schedule_days: days.into(),
                 notify_telegram,
                 enabled,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
                 created_by: "ceo".into(),
             })
             .expect("create routine");
@@ -1938,5 +2070,71 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM elvin_chat_messages", [], |r| r.get(0))
             .expect("chat count");
         assert_eq!(chat_sync_count, 2);
+    }
+
+    #[test]
+    fn routine_execution_mode_persists_validates_and_shares_aside_queue() {
+        let mut ledger = setup_ledger();
+        assert_eq!(
+            normalize_routine_execution_mode("read_only").unwrap(),
+            ROUTINE_EXEC_MODE_READ_ONLY
+        );
+        assert_eq!(
+            normalize_routine_execution_mode("aside").unwrap(),
+            ROUTINE_EXEC_MODE_ASIDE
+        );
+        assert_eq!(
+            normalize_routine_execution_mode("어사이드").unwrap(),
+            ROUTINE_EXEC_MODE_ASIDE
+        );
+        assert!(normalize_routine_execution_mode("invalid_mode").is_err());
+
+        let created = ledger
+            .create_routine(RoutineCreateInput {
+                title: "매일 9시 셀클럽 구인글".into(),
+                employee_id: "connie".into(),
+                project_id: Some("proj-1".into()),
+                prompt: "Aside로 셀클럽 request_maket 구인글을 점검하고 등록해 줘".into(),
+                schedule_time: "09:00".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: true,
+                enabled: true,
+                execution_mode: "aside".into(),
+                created_by: "ceo".into(),
+            })
+            .expect("create aside routine");
+        assert_eq!(created.execution_mode, ROUTINE_EXEC_MODE_ASIDE);
+
+        let fetched = ledger.get_routine(&created.id).expect("get").expect("some");
+        assert_eq!(fetched.execution_mode, ROUTINE_EXEC_MODE_ASIDE);
+
+        // Executing an aside routine must acquire and release autopilot::global_aside_queue().
+        let run = ledger
+            .execute_routine(&created.id, "manual")
+            .expect("execute aside routine");
+        assert_eq!(run.status, "succeeded");
+        let aside_snap = autopilot::global_aside_queue().snapshot();
+        assert!(aside_snap.active.is_none());
+        assert!(aside_snap.waiting.is_empty());
+
+        // Switching back to read_only must persist cleanly.
+        let switched = ledger
+            .update_routine(
+                &created.id,
+                RoutineUpdateInput {
+                    execution_mode: Some("read_only".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("switch mode");
+        assert_eq!(switched.execution_mode, ROUTINE_EXEC_MODE_READ_ONLY);
+
+        let board = ledger.today_automations(0).expect("today board");
+        let item = board
+            .items
+            .iter()
+            .find(|i| i.routine_id == created.id)
+            .expect("item in today board");
+        assert_eq!(item.execution_mode, ROUTINE_EXEC_MODE_READ_ONLY);
     }
 }

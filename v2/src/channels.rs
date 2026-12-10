@@ -1036,8 +1036,10 @@ impl Ledger {
             .map(|ctx| format!("\n\n{ctx}"))
             .unwrap_or_default();
 
+        let direct_role_roster = format_role_roster_prompt_block(&employees);
         let mut working_user_prompt = format!(
             "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n\
+[23자리 역할별 전문 대원 명부 (V2_ELVIN_SOLO_TASK / V2_ELVIN_DISPATCH_MULTI 시 역할에 맞는 employee_id/assign_to 선택)]\n{}\n\n\
 [프로젝트별 지켜야 할 것 · 기억해야 할 것 · 하지 말아야 할 것]\n{}\n\n\
 [실시간 V2 지휘소 장부]\n\
 프로젝트 ({}):\n{}\n\n\
@@ -1046,6 +1048,7 @@ impl Ledger {
 최근 대화 (웹·텔레그램 공용):\n{}\n{}{}\n\n\
 [대표님 새 메시지]\n{}",
             elvin_rules_block,
+            direct_role_roster,
             if project_guides_block.is_empty() {
                 "(현재 대화와 직접 연결된 프로젝트 지침 없음 — 필요 시 프로젝트명을 지정하거나 아래 장부 목록을 참고하세요)".to_string()
             } else {
@@ -1308,20 +1311,12 @@ impl Ledger {
                         description.push_str("\n\n[대표님 원문]\n");
                         description.push_str(user_text.trim());
                     }
-                    let assign_emp = item.assign_to.as_deref().and_then(|raw| {
-                        let q = raw.trim();
-                        if q.is_empty() {
-                            return None;
-                        }
-                        employees
-                            .iter()
-                            .find(|e| {
-                                e.id.eq_ignore_ascii_case(q)
-                                    || e.display_name.eq_ignore_ascii_case(q)
-                                    || e.display_name.contains(q)
-                            })
-                            .map(|e| e.id.clone())
-                    });
+                    let assign_emp = resolve_role_employee_id(
+                        item.assign_to.as_deref(),
+                        false,
+                        None,
+                        &employees,
+                    );
                     let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
                         dispatch_task_to_local_server(
                             &proj.id,
@@ -1483,6 +1478,12 @@ impl Ledger {
                 } else {
                     r_intent.prompt.trim().to_string()
                 };
+                let r_exec_mode = if crate::autopilot::task_uses_aside_browser(&r_title, &r_prompt)
+                {
+                    crate::routines::ROUTINE_EXEC_MODE_ASIDE.to_string()
+                } else {
+                    crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string()
+                };
                 match self.create_routine(crate::routines::RoutineCreateInput {
                     title: r_title,
                     employee_id: resolved_emp.0.clone(),
@@ -1500,6 +1501,7 @@ impl Ledger {
                     },
                     notify_telegram: r_intent.notify_telegram,
                     enabled: true,
+                    execution_mode: r_exec_mode,
                     created_by: "elvin".to_string(),
                 }) {
                     Ok(saved) => {
@@ -1560,9 +1562,26 @@ impl Ledger {
                         }
                     }
 
+                    let resolved_solo_emp = resolve_role_employee_id(
+                        intent.employee_id.as_deref(),
+                        false,
+                        None,
+                        &employees,
+                    );
+                    let (target_assign, use_solo) = match resolved_solo_emp {
+                        Some(emp_id) => (Some(emp_id), false),
+                        None => (Some("elvin".to_string()), true),
+                    };
                     let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
-                        dispatch_elvin_solo_task_to_local_server(&proj.id, &title, &description)
-                            .map(|id| (id, "queued"))
+                        dispatch_task_to_local_server(
+                            &proj.id,
+                            &title,
+                            &description,
+                            target_assign.as_deref(),
+                            use_solo,
+                            None,
+                        )
+                        .map(|id| (id, "queued"))
                     } else {
                         self.create_task(TaskInput {
                             project_id: proj.id.clone(),
@@ -1578,8 +1597,8 @@ impl Ledger {
                                 self,
                                 autopilot::AutopilotJob {
                                     task_id: task.id.clone(),
-                                    assign_to: Some("elvin".to_string()),
-                                    solo: true,
+                                    assign_to: target_assign.clone(),
+                                    solo: use_solo,
                                     plan_only: false,
                                 },
                             )?;
@@ -1864,7 +1883,7 @@ impl Ledger {
 4-1. **23자리 역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
    - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
    - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
-   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 브라우저·어사이드 자동화면 `reiner`, 안드로이드·모바일이면 `petra`를 고르세요.\n\
+   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 브라우저·어사이드 자동화면 `reiner`, UX 카피·상세페이지 문구면 `petra`를 고르세요.\n\
    - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. `kind:\"consult\"`·`\"remember\"`는 `employee_id:\"elvin\"`으로 두세요.\n\
    - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
 5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트·역할로 나눠야 하면 대표님 허락을 묻지 말고 별도 task 항목으로 자율 분담하세요.\n\
@@ -2243,6 +2262,12 @@ impl Ledger {
                     } else {
                         rt.prompt.trim().to_string()
                     };
+                    let rt_exec_mode =
+                        if crate::autopilot::task_uses_aside_browser(&rt_title, &rt_prompt) {
+                            crate::routines::ROUTINE_EXEC_MODE_ASIDE.to_string()
+                        } else {
+                            crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string()
+                        };
                     let rt_res = self.create_routine(crate::routines::RoutineCreateInput {
                         title: rt_title.clone(),
                         employee_id: rt_emp,
@@ -2252,6 +2277,7 @@ impl Ledger {
                         prompt: rt_prompt,
                         notify_telegram: true,
                         enabled: true,
+                        execution_mode: rt_exec_mode,
                         created_by: "ceo".to_string(),
                     });
                     if let Ok(saved_rt) = rt_res {
@@ -2440,7 +2466,7 @@ impl Ledger {
                 &active_employees,
             );
             let queued = run_autopilot
-                && autopilot::enqueue(
+                && autopilot::enqueue_with_role_reason(
                     self,
                     autopilot::AutopilotJob {
                         task_id: task.id.clone(),
@@ -2448,6 +2474,7 @@ impl Ledger {
                         solo: false,
                         plan_only: is_consult,
                     },
+                    item.role_reason.as_deref(),
                 )?;
             created.push(ElvinAutoDispatchTaskItem {
                 id: task.id,
@@ -4187,8 +4214,8 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
      * 폴더 목록: [[V2_ELVIN_READ:{{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}}]]\n\
      * 파일 읽기: [[V2_ELVIN_READ:{{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}}]]\n\
 8. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
-   - 아래 [실시간 V2 지휘소 장부]와 각 프로젝트의 폴더·기술 스택·[대표님 영구 업무 분배 수첩]을 보고 실제 코드가 들어 있는 해당 프로젝트 id를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요 (대표님이 부른 사업명과 실제 코드 저장소가 달라도 실제 코드가 있는 프로젝트 직원에게 대표님 허락 없이 바로 배정하세요):\n\
-     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}}]]\n\
+   - 아래 [23자리 역할별 전문 대원 명부], [실시간 V2 지휘소 장부], [대표님 영구 업무 분배 수첩]을 보고 (1) 실제 코드가 들어 있는 `project_id`와 (2) 작업 성격에 맞는 23자리 역할 전문 대원 `employee_id`를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
+     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"employee_id\":\"23자리_역할_직원_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}}]]\n\
    - 등록된 어떤 프로젝트와도 연결 근거가 전혀 없을 때만 프로젝트 목록을 보여주며 정중히 되물으세요.\n\
    - 대표님이 '딥시크로 해 / 딥시크 4.1 플래시 1017 맥스'로 지정하면 description 안에 반드시 '딥시크로 진행 (deepseek-v4.1-flash-1017 max)' 문구를 포함해 자동 라우팅되게 하세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
@@ -4201,9 +4228,9 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
      [[V2_ELVIN_REMEMBER:{{\"title\":\"규칙제목\",\"rule_text\":\"앞으로 적용할 구체적 분배·업무 규칙\"}}]]\n\
    - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 원탁회의 규칙에 자동 반영됩니다):\n\
      [[V2_PROJECT_MEMORY:{{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}}]]\n\
-11. 대표님이 여러 프로젝트 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나(예: 플레이스 세팅에서 리워드는 셀프마케팅연구소, 블로그는 셀프배포), 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 프로젝트로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
-   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (프로젝트별 담당 직원에게 각각 과제를 접수하고 자동 착수합니다):\n\
-     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 프로젝트 담당 직원이 수행할 구체적 지시문\",\"assign_to\":null}}]}}]]\n\
+11. 대표님이 여러 프로젝트나 여러 역할 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나, 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 과제로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
+   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [23자리 역할별 전문 대원 명부]의 역할 직원 id를 지정합니다):\n\
+     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 역할 전문 직원이 수행할 구체적 지시문\",\"assign_to\":\"23자리_역할_직원_id\"}}]}}]]\n\
    - V2_ELVIN_DISPATCH_MULTI를 쓸 때는 V2_ELVIN_SOLO_TASK를 함께 넣지 마세요."
     )
 }
@@ -5138,7 +5165,7 @@ struct ElvinMultiDispatchItem {
     title: String,
     #[serde(default)]
     description: String,
-    #[serde(default)]
+    #[serde(default, alias = "employee_id")]
     assign_to: Option<String>,
 }
 
@@ -5236,6 +5263,8 @@ fn extract_elvin_routine_intent(raw: &str) -> (String, Option<ElvinRoutineIntent
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
 struct ElvinSoloTaskIntent {
     project_id: String,
+    #[serde(default, alias = "assign_to")]
+    employee_id: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -5810,6 +5839,32 @@ fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) ->
             ));
         }
     }
+    let seat_id_set: std::collections::HashSet<String> = roster
+        .iter()
+        .map(|s| s.employee_id.to_ascii_lowercase())
+        .collect();
+    let reserve_lines: Vec<String> = employees
+        .iter()
+        .filter(|e| {
+            let id_low = e.id.to_ascii_lowercase();
+            e.availability != "unavailable"
+                && !matches!(
+                    id_low.as_str(),
+                    "elvin" | "levi" | "hange" | "unassigned-dev"
+                )
+                && !seat_id_set.contains(&id_low)
+        })
+        .map(|e| {
+            format!(
+                "- id: \"{}\" | 이름: \"{}\" | 상태: \"예비 대원 (미배정 대기 — 대표님이 직접 지목할 때만 투입)\"",
+                e.id, e.display_name
+            )
+        })
+        .collect();
+    if !reserve_lines.is_empty() {
+        lines.push("\n[활성 예비 대원 (미배정 대기)]".to_string());
+        lines.extend(reserve_lines);
+    }
     lines.join("\n")
 }
 
@@ -5909,6 +5964,7 @@ fn derive_master_order_title(raw: &str, count: usize) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn dispatch_elvin_solo_task_to_local_server(
     project_id: &str,
     title: &str,

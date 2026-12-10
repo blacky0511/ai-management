@@ -459,37 +459,42 @@ pub fn is_packet_fidelity_context(
     })
 }
 
-/// Detects whether a task or project guide involves web browsing, site login, or Ego Lite.
+/// Detects whether a task or project guide involves live Aside / web browser automation.
+/// Delegates task text detection to the unified `autopilot::task_uses_aside_browser` classifier
+/// so ordinary frontend/CSS/cache/layout tasks never receive browser-automation instructions.
 pub fn is_browser_automation_context(
     project_id: &str,
     title: &str,
     description: &str,
     project_guide: Option<&str>,
 ) -> bool {
-    let combined = format!(
-        "{project_id}\n{title}\n{description}\n{}",
-        project_guide.unwrap_or("")
-    )
-    .to_ascii_lowercase();
-    [
-        "aside",
-        "어사이드",
-        "ego-browser",
-        "ego lite",
-        "에고라이트",
-        "에고 브라우저",
-        "브라우저",
-        "playwright",
-        "selenium",
-        "puppeteer",
-        "웹 자동화",
-        "웹 로그인",
-        "사이트 로그인",
-        "홈택스",
-        "hometax",
-    ]
-    .iter()
-    .any(|kw| combined.contains(kw))
+    if crate::autopilot::task_uses_aside_browser(title, description) {
+        return true;
+    }
+    let proj_lower = project_id.to_ascii_lowercase();
+    if proj_lower.contains("hometax") || proj_lower.contains("aside") {
+        return true;
+    }
+    if let Some(guide) = project_guide {
+        let g = guide.to_ascii_lowercase();
+        const EXPLICIT_GUIDE_MARKERS: &[&str] = &[
+            "aside-browser",
+            "어사이드",
+            "ego-browser",
+            "ego lite",
+            "에고라이트",
+            "에고 브라우저",
+            "playwright",
+            "selenium",
+            "puppeteer",
+            "홈택스",
+            "hometax",
+        ];
+        if EXPLICIT_GUIDE_MARKERS.iter().any(|kw| g.contains(kw)) {
+            return true;
+        }
+    }
+    false
 }
 
 const WORKER_UI_MAJOR_REDESIGN_ADDON: &str = "\n\
@@ -616,8 +621,29 @@ pub fn build_worker_prompts_with_design(
         }
         FastGateMode::Strict => WORKER_CHECK_WEAKENING_RULE,
     };
+    let role_clause = crate::core::final_23_seat_roster()
+        .into_iter()
+        .find(|s| s.employee_id.eq_ignore_ascii_case(&context.employee_id))
+        .map(|s| {
+            format!(
+                " Assigned role: {} ({} — specialties: {}).",
+                s.role_short_ko,
+                s.role_title_ko,
+                s.capabilities.join(", ")
+            )
+        })
+        .unwrap_or_else(|| {
+            if matches!(
+                context.employee_id.to_ascii_lowercase().as_str(),
+                "floch" | "kenny" | "nile" | "porco" | "yelena"
+            ) {
+                " Assigned role: 예비 대원 (standby specialist).".to_string()
+            } else {
+                String::new()
+            }
+        });
     let system_prompt = format!(
-        "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}. \
+        "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}.{} \
          Modify ONLY these repository paths: {}. Never commit, push, or merge main: leave your edits \
          uncommitted in the working tree and the core will verify and record them. \
          If the task mentions merging a prior step into main alongside code edits, skip the git merge \
@@ -631,7 +657,13 @@ pub fn build_worker_prompts_with_design(
          and the core handles recording and merging after you finish. \
          {weakening_clause}{model_clause}{packet_clause}{browser_clause} \
          Return a brief summary of edits.{}{}{}",
-        context.employee_id, context.worktree_id, allowed, guide_block, common_block, design_block
+        context.employee_id,
+        context.worktree_id,
+        role_clause,
+        allowed,
+        guide_block,
+        common_block,
+        design_block
     );
     let description = if context.task_description.trim().is_empty() {
         "(no description recorded)".to_string()
@@ -7900,6 +7932,21 @@ mod tests {
         let (browser_sys, _) = build_worker_prompts(&browser_ctx, "");
         assert!(browser_sys.contains("aside repl"));
         assert!(browser_sys.contains("Aside Vault"));
+
+        // Natural Korean browser sentence triggers Aside rule
+        let mut natural_ctx = guide_prompt_context(None);
+        natural_ctx.task_title = "브라우저로 네이버 열어줘".to_string();
+        let (natural_sys, _) = build_worker_prompts(&natural_ctx, "");
+        assert!(natural_sys.contains("aside repl"));
+
+        // Frontend CSS/cache/<aside> tasks must NOT trigger Aside browser rule
+        let mut css_ctx = guide_prompt_context(None);
+        css_ctx.task_title = "브라우저 캐시 문제 및 aside 스타일 깨짐 수정".to_string();
+        css_ctx.task_description = "aside.ts 컴포넌트 호환성 개선".to_string();
+        css_ctx.employee_id = "mikasa".to_string();
+        let (css_sys, _) = build_worker_prompts(&css_ctx, "");
+        assert!(!css_sys.contains("aside repl"));
+        assert!(css_sys.contains("Assigned role: 프론트엔드"));
     }
 
     #[test]

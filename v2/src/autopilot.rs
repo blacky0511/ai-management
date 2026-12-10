@@ -2801,11 +2801,11 @@ pub fn should_run_full_council(title: &str, description: &str) -> bool {
     classify_council_tier(title, description).tier == CouncilTier::Tier3FullCouncil
 }
 
-/// Returns `true` when a task should run non-blocking parallel MoA advisory (Tier 2 or Tier 3),
+/// Returns `true` when a task should run non-blocking parallel MoA advisory (Tier 2 only),
 /// delegating to the unified 3-tier `classify_council_tier` classifier.
 #[cfg(test)]
 pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
-    classify_council_tier(title, description).tier != CouncilTier::Tier1Direct
+    classify_council_tier(title, description).tier == CouncilTier::Tier2Advisory
 }
 
 /// Enables direct autonomous execution (worktree isolation + CEO merge approval only):
@@ -3052,7 +3052,10 @@ fn run_job_with_aside_queue(
         let manual_council = tier_decision.stage == "manual_council";
         let manual_advisory = tier_decision.stage == "manual_advisory";
         let is_tier3_full_council = tier_decision.tier == CouncilTier::Tier3FullCouncil;
-        let effective_solo = job.solo && !manual_council && !manual_advisory;
+        // Never allow `job.solo` to bypass Tier 3 full 3-way council (manual `[회의]` or automatic
+        // 5 high-risk categories), manual `[자문]`, or `plan_only` consultation report generation.
+        let effective_solo =
+            job.solo && !is_tier3_full_council && !manual_advisory && !job.plan_only;
         // Tier 3 (manual `[회의]` or 5 high-risk categories) must never be bypassed by
         // `direct_autopilot` or downgraded into non-blocking MoA advisory under production config.
         let direct_bypass = direct_autopilot && !job.plan_only && !is_tier3_full_council;
@@ -4385,25 +4388,38 @@ fn contains_aside_tool_mention(text_lower: &str) -> bool {
     let is_disallowed_before =
         |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'<' | b'/' | b'.' | b'#');
     let is_disallowed_after =
-        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'>' | b'/');
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'>' | b'/' | b'{' | b':');
     const HTML_LAYOUT_AFTER: &[&str] = &[
         " 태그",
+        "태그",
+        " 스타일",
+        "스타일",
         " 요소",
+        "요소",
         " 엘리먼트",
         " 영역",
         " 사이드바",
         " 패널",
         " 레이아웃",
+        " 컴포넌트",
         " tag",
+        " style",
         " element",
         " sidebar",
         " panel",
         " layout",
+        " component",
         ".css",
         ".scss",
         ".html",
+        ".ts",
         ".tsx",
+        ".js",
         ".jsx",
+        ".mjs",
+        ".cjs",
+        ".vue",
+        ".svelte",
     ];
 
     let token = "aside";
@@ -4439,7 +4455,9 @@ pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
     }
     // Mask known project names whose literal Korean name contains "브라우저" (e.g. "햄브라우저")
     // so coding/maintenance tasks on that project are never serialized on the live Aside queue.
-    let masked_browser = combined.replace("햄브라우저", " ");
+    let masked_browser = combined
+        .replace("햄브라우저", " ")
+        .replace("햄 브라우저", " ");
     let scan = masked_browser.as_str();
 
     const PHRASE_KEYWORDS: &[&str] = &[
@@ -4483,9 +4501,64 @@ pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
         "puppeteer",
         "hometax",
     ];
-    ASCII_TOKEN_KEYWORDS
+    if ASCII_TOKEN_KEYWORDS
         .iter()
         .any(|tok| contains_ascii_token(scan, tok))
+    {
+        return true;
+    }
+
+    // Natural Korean sentence combination rule: e.g. "브라우저로 네이버 열어줘",
+    // "브라우저에서 셀클럽 로그인해 줘", "브라우저를 열어서 확인해 줘", "브라우저 켜서 확인해 줘",
+    // "브라우저에서 결제창 캡처해 줘". Excludes pure frontend CSS/cache/compatibility issues.
+    if scan.contains("브라우저") {
+        const FRONTEND_FALSE_POSITIVE_CUES: &[&str] = &[
+            "캐시",
+            "호환성",
+            "화면 깨",
+            "화면깨",
+            "레이아웃 깨",
+            "레이아웃깨",
+            "크로스 브라우징",
+            "크로스브라우징",
+            "css",
+            "스타일",
+            "반응형",
+            "브라우저 버전",
+            "새로고침",
+        ];
+        const LIVE_BROWSER_ACTIONS: &[&str] = &[
+            "열어",
+            "열기",
+            "열고",
+            "켜서",
+            "켜고",
+            "띄워",
+            "띄우",
+            "접속",
+            "로그인",
+            "캡처",
+            "스크린샷",
+            "클릭",
+            "입력해",
+            "자동화",
+            "조작",
+            "제어",
+            "크롤링",
+            "스크래핑",
+            "발행",
+            "업로드",
+            "들어가",
+        ];
+        let is_frontend_only = FRONTEND_FALSE_POSITIVE_CUES
+            .iter()
+            .any(|cue| scan.contains(cue));
+        let has_live_action = LIVE_BROWSER_ACTIONS.iter().any(|act| scan.contains(act));
+        if has_live_action && !is_frontend_only {
+            return true;
+        }
+    }
+    false
 }
 
 enum AsideAcquireOutcome<'a> {
@@ -5294,6 +5367,28 @@ fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>,
     (assign_to, solo, plan_only)
 }
 
+fn latest_queued_role_reason(ledger: &Ledger, task_id: &str) -> Option<String> {
+    let payload_json: String = ledger
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM events
+             WHERE task_id = ?1 AND event_type = ?2
+             ORDER BY created_at DESC, event_id DESC
+             LIMIT 1",
+            params![task_id, EVENT_QUEUED],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()?;
+    let val: Value = serde_json::from_str(&payload_json).ok()?;
+    let detail = val.get("detail").unwrap_or(&val);
+    detail
+        .get("role_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Resolves retry options for `POST /api/v1/tasks/{task_id}/autopilot` so re-sending a stopped
 /// consultation (`plan_only`) or Elvin-assigned task never drops `plan_only` / `assign_to` and
 /// crashes in `preflight` (e.g. non-Git workspace projects).
@@ -5734,6 +5829,14 @@ fn stop_by_task(ledger: &mut Ledger, task_id: &str, stage: &str, reason: String)
 /// can tell the job was accepted. Returns false (and records nothing) when autopilot is off.
 /// A task already waiting or moving is refused, so one task never runs twice at once.
 pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
+    enqueue_with_role_reason(ledger, job, None)
+}
+
+pub fn enqueue_with_role_reason(
+    ledger: &mut Ledger,
+    job: AutopilotJob,
+    role_reason: Option<&str>,
+) -> CoreResult<bool> {
     let Some(runner) = RUNNER.get() else {
         return Ok(false);
     };
@@ -5753,19 +5856,29 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
         )));
     }
     clear_task_cancelled(&task.id);
+    let clean_reason = role_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     record(
         ledger,
         &task.id,
         &task.project_id,
         None,
         EVENT_QUEUED,
-        json!({ "assign_to": job.assign_to, "solo": job.solo, "plan_only": job.plan_only }),
+        json!({
+            "assign_to": job.assign_to,
+            "employee_id": job.assign_to,
+            "role_reason": clean_reason,
+            "solo": job.solo,
+            "plan_only": job.plan_only
+        }),
     )?;
     if runner.parallel == 0 {
         board.running.push(CurrentJob {
             task_id: job.task_id.clone(),
             stage: "council".to_string(),
-            employee_id: None,
+            employee_id: job.assign_to.clone(),
         });
         drop(board);
         let db_path = runner.db_path.clone();
@@ -5842,6 +5955,8 @@ pub struct MasterChildDetailView {
     pub task_state: String,
     pub employee_id: String,
     pub employee_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_reason: Option<String>,
     pub status: String,
     pub is_active_child: bool,
     pub is_terminal: bool,
@@ -5949,6 +6064,14 @@ fn inspect_master_child(
         .or_else(|| runs.last())
         .cloned();
 
+    let (queued_emp, _, _) = latest_queued_job_options(ledger, &child.id);
+    let role_reason = ev_detail
+        .get("role_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| latest_queued_role_reason(ledger, &child.id));
     let assigned_emp = ledger
         .get_active_assignment(&child.project_id, Some(&child.id))?
         .map(|a| a.employee_id);
@@ -5958,9 +6081,13 @@ fn inspect_master_child(
         .or_else(|| {
             ev_detail
                 .get("employee_id")
+                .or_else(|| ev_detail.get("assign_to"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
+        .or(queued_emp)
         .or(assigned_emp)
         .unwrap_or_else(|| "elvin".to_string());
     let employee_name = ledger
@@ -6139,6 +6266,7 @@ fn inspect_master_child(
         task_state: child.state.clone(),
         employee_id,
         employee_name,
+        role_reason,
         status,
         is_active_child: !superseded,
         is_terminal,
@@ -9766,18 +9894,35 @@ mod tests {
             )
         ));
 
-        // Included: debugging, feature edits, feature additions, architecture.
-        assert!(should_run_moa_advisory(
+        // Tier 3 high-risk tasks route to Full 3-Way Council (NOT lightweight Tier 2 MoA advisory).
+        assert!(should_run_full_council(
             "셀프배포 로그인 버그 디버깅",
             "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정"
         ));
-        assert!(should_run_moa_advisory(
+        assert!(!should_run_moa_advisory(
+            "셀프배포 로그인 버그 디버깅",
+            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정"
+        ));
+        assert!(should_run_full_council(
             "신규 결제 알림 기능 추가",
             "텔레그램 결제 완료 알림 웹훅 연동 구현"
         ));
-        assert!(should_run_moa_advisory(
+        assert!(should_run_full_council(
             "워커 파이프라인 아키텍처 개편",
             "격리 작업실 구조 설계 변경 및 리팩터링"
+        ));
+
+        // Tier 2 MoA advisory includes explicit `[자문]` and long non-high-risk feature work.
+        assert!(should_run_moa_advisory(
+            "[자문] 대시보드 정렬 필터 추가",
+            "목록 정렬 기준과 UX 흐름을 함께 검토해 줘"
+        ));
+        let long_feature =
+            "새 필터 조건을 목록 상단에 배치하고 선택 값을 저장하는 일반 화면 기능을 구현해 줘. "
+                .repeat(5);
+        assert!(should_run_moa_advisory(
+            "목록 필터 기능 추가",
+            &long_feature
         ));
     }
 
@@ -10887,7 +11032,8 @@ mod tests {
         assert_eq!(d_title.stage, "manual_council");
         assert!(d_title.reason.contains("title"));
         assert!(!should_fast_track_elvin_solo(t_council, r_council));
-        assert!(should_run_moa_advisory(t_council, r_council));
+        assert!(should_run_full_council(t_council, r_council));
+        assert!(!should_run_moa_advisory(t_council, r_council));
 
         let t_plain = "버튼 오타 수정";
         let r_tagged = "[회의] 글자만 바꿔 줘";
@@ -12031,6 +12177,7 @@ mod tests {
             task_state: "failed".to_string(),
             employee_id: "sasha".to_string(),
             employee_name: "사샤".to_string(),
+            role_reason: None,
             status: "failed".to_string(),
             is_active_child: true,
             is_terminal: true,
@@ -12123,10 +12270,10 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210p12"));
-        assert!(index_html.contains("/app.js?v=20261210p12"));
-        assert!(sw_js.contains("/styles.css?v=20261210p12"));
-        assert!(sw_js.contains("/app.js?v=20261210p12"));
+        assert!(index_html.contains("/styles.css?v=20261210p13"));
+        assert!(index_html.contains("/app.js?v=20261210p13"));
+        assert!(sw_js.contains("/styles.css?v=20261210p13"));
+        assert!(sw_js.contains("/app.js?v=20261210p13"));
         assert!(styles_css.contains(".st-fig.is-broken"));
     }
 
@@ -13062,5 +13209,191 @@ mod tests {
             "[대표님 원문]\nautopilot.rs와 core.rs의 미사용 경고 5건을 정리해 줘\n\n[이전 대화 맥락]\n본 폴더에 미저장 수정본 7개를 커밋하고 합병"
         )
         .is_none());
+    }
+
+    #[test]
+    fn task_uses_aside_browser_matches_korean_natural_sentences_and_rejects_frontend_false_positives(
+    ) {
+        // 5+ natural Korean live-browser positive cases
+        assert!(task_uses_aside_browser(
+            "네이버 확인",
+            "브라우저로 네이버 열어줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "셀클럽 로그인",
+            "브라우저에서 셀클럽 로그인해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "화면 확인",
+            "브라우저를 열어서 확인해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "상태 확인",
+            "브라우저 켜서 확인해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "결제창 캡처",
+            "브라우저에서 결제창 캡처해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "홈택스 발행",
+            "어사이드로 홈택스 들어가서 발행해 줘"
+        ));
+
+        // 5+ false-positive negative cases
+        assert!(!task_uses_aside_browser(
+            "햄브라우저 설정 개선",
+            "햄브라우저 프로필 목록 UI 정렬 수정"
+        ));
+        assert!(!task_uses_aside_browser(
+            "햄 브라우저 빌드 수정",
+            "햄 브라우저 실행 스크립트 경로 정리"
+        ));
+        assert!(!task_uses_aside_browser(
+            "브라우저 캐시 및 호환성 수정",
+            "브라우저 호환성 문제로 화면 깨짐 수정해 줘"
+        ));
+        assert!(!task_uses_aside_browser(
+            "aside 스타일 수정",
+            "aside태그 여백과 레이아웃 CSS 정리해 줘"
+        ));
+        assert!(!task_uses_aside_browser(
+            "aside.ts 리팩터링",
+            "aside.js 컴포넌트 상태 정리"
+        ));
+        assert!(!task_uses_aside_browser(
+            "CSS 크로스 브라우징 대응",
+            "반응형 브라우저 CSS 스타일 깨짐 보정"
+        ));
+    }
+
+    #[test]
+    fn solo_job_never_bypasses_auto_tier3_high_risk_or_plan_only_consult() {
+        let (_dir, mut ledger, _t0) = setup();
+        assign(&mut ledger, "jean", None);
+
+        struct SoloGuardSteps {
+            inner: FakeSteps,
+            consult_calls: RefCell<usize>,
+            council_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for SoloGuardSteps {
+            fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+                *self.consult_calls.borrow_mut() += 1;
+                Ok(Some("elvin consult report".to_string()))
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                *self.council_calls.borrow_mut() += 1;
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                self.inner.work(ledger, task_id, employee, assignment)
+            }
+            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                self.inner.merge(ledger, run_id)
+            }
+        }
+
+        // 1) solo=true + automatic Tier 3 high-risk (security/payment/DB) -> must enter full 3-way council.
+        let risky_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 보안 모듈 수정".to_string(),
+                description: "결제 토큰 검증과 DB 스키마 마이그레이션을 수정해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("risky task");
+        let steps1 = SoloGuardSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let ev1 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: risky_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps1,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            false,
+            true,
+            1,
+        )
+        .expect("solo high-risk");
+        assert_eq!(ev1, EVENT_FINISHED);
+        assert_eq!(
+            *steps1.council_calls.borrow(),
+            1,
+            "solo=true must never bypass automatic Tier 3 full 3-way council"
+        );
+
+        // 2) solo=true + plan_only=true -> must still generate consult_completed report cleanly.
+        let consult_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "현황 간단 점검".to_string(),
+                description: "현재 남은 항목만 간단히 정리해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("consult task");
+        let steps2 = SoloGuardSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let ev2 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: consult_task.id.clone(),
+                assign_to: Some("elvin".to_string()),
+                solo: true,
+                plan_only: true,
+            },
+            &steps2,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            false,
+            true,
+            1,
+        )
+        .expect("solo plan_only");
+        assert_eq!(ev2, EVENT_FINISHED);
+        assert_eq!(
+            *steps2.consult_calls.borrow(),
+            1,
+            "solo=true + plan_only=true must still run consult report generation"
+        );
+        let finished_payload: String = ledger
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE task_id = ?1 AND event_type = ?2 ORDER BY event_id DESC LIMIT 1",
+                params![consult_task.id, EVENT_FINISHED],
+                |row| row.get(0),
+            )
+            .expect("finished event");
+        assert!(
+            finished_payload.contains("consult_completed"),
+            "solo plan_only must finish with consult_completed, got: {finished_payload}"
+        );
     }
 }

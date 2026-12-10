@@ -1076,6 +1076,75 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))
     }
 
+    /// Officially rejects (discards) a queued or awaiting-merge item without mutating `main` or
+    /// deleting any database row. Person actors only; updates `merge_queue.status = 'rejected'`
+    /// and writes a `merge_queue_rejected` audit event in the same immediate transaction.
+    pub fn reject_merge_queue_item(
+        &mut self,
+        queue_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<MergeQueueItem> {
+        let item = self
+            .get_merge_queue_item(queue_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))?;
+        let clean_actor = actor.trim();
+        let low_actor = clean_actor.to_ascii_lowercase();
+        if clean_actor.is_empty()
+            || matches!(
+                low_actor.as_str(),
+                "worker" | "auto" | "elvin" | "autopilot" | "ceo-standing-approval" | "system"
+            )
+        {
+            return Err(CoreError::PolicyBlocked(
+                "merge queue rejection requires an explicit human actor".to_string(),
+            ));
+        }
+        if !matches!(item.status.as_str(), "queued" | "approved_for_human_merge") {
+            return Err(CoreError::InvalidState(format!(
+                "merge queue item {} cannot be rejected from state {}",
+                item.id, item.status
+            )));
+        }
+        let clean_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "UPDATE merge_queue SET status = 'rejected', updated_at = ? WHERE id = ?",
+            params![timestamp, item.id],
+        )?;
+        tx.execute(
+            "UPDATE runs SET state = 'rejected', updated_at = ? WHERE id = ? AND state IN ('ready_for_human_merge', 'verified')",
+            params![timestamp, item.run_id],
+        )?;
+        append_event(
+            &tx,
+            "merge_queue",
+            &item.id,
+            Some(&item.task_id),
+            Some(&item.run_id),
+            "merge_queue_rejected",
+            clean_actor,
+            json!({
+                "queue_id": item.id,
+                "run_id": item.run_id,
+                "branch_name": item.branch_name,
+                "base_branch": item.base_branch,
+                "diff_hash": item.diff_hash,
+                "previous_status": item.status,
+                "status": "rejected",
+                "reason": clean_reason,
+                "rejected_by": clean_actor
+            }),
+        )?;
+        tx.commit()?;
+        self.get_merge_queue_item(queue_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("merge queue item {queue_id}")))
+    }
+
     /// Records the human merge receipt after the human has manually merged into `main`.
     /// Transitions Run to `merged` and Task to `completed` (`TASK_LIFECYCLE.md` §7–8).
     pub fn record_human_merge(
@@ -1885,5 +1954,91 @@ mod tests {
             .get_active_assignment("p-iso-2", None)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn reject_merge_queue_item_requires_human_actor_and_records_audit_event() {
+        let (_dir, mut ledger) = setup_ledger();
+        let t1 = ledger
+            .create_task(TaskInput {
+                project_id: "p-iso".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                request_hash: Some("mq-reject-1".to_string()),
+                title: "Old merge queue".to_string(),
+                description: "Verify human reject gate".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("t1");
+        ledger.run_council(&t1.id, FixtureMode::Agree).expect("c1");
+        let r1 = ledger
+            .create_isolated_run(IsolatedRunInput {
+                task_id: t1.id.clone(),
+                employee_id: "emp-a".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+                execution_mode: "worker_execution".to_string(),
+                worktree_id: "wt-rej".to_string(),
+                worktree_path: "/tmp/wt-rej".to_string(),
+                branch_name: "codex/v2-worker/old".to_string(),
+                base_commit: "1234567".to_string(),
+            })
+            .expect("r1");
+        let art = ledger
+            .create_artifact(ArtifactInput {
+                run_id: r1.id.clone(),
+                fixture_payload: json!({ "ok": true }),
+                test_command: "cargo test --locked".to_string(),
+                test_exit_code: 0,
+                test_output: "all passed".to_string(),
+            })
+            .expect("art");
+        ledger
+            .create_review(ReviewInput {
+                run_id: r1.id.clone(),
+                artifact_id: art.id.clone(),
+                verdict: "pass".to_string(),
+                reviewer: "elvin".to_string(),
+                checked_artifact_hash: Some(art.diff_hash.clone()),
+            })
+            .expect("review");
+        let queued = ledger.enqueue_for_merge(&r1.id).expect("enqueue");
+        let mq_id = queued.id.as_str();
+
+        // Automated/non-human actors are rejected with PolicyBlocked.
+        for bad in ["", "worker", "auto", "elvin", "ceo-standing-approval"] {
+            let err = ledger
+                .reject_merge_queue_item(mq_id, bad, Some("stale"))
+                .expect_err("non-human actor must be blocked");
+            assert!(matches!(err, CoreError::PolicyBlocked(_)));
+        }
+
+        // Explicit human actor succeeds and writes an audit event in the same transaction.
+        let rejected = ledger
+            .reject_merge_queue_item(mq_id, "ceo", Some("구버전 중복 대기열 폐기"))
+            .expect("human reject");
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(
+            ledger.get_run(&r1.id).expect("run").unwrap().state,
+            "rejected"
+        );
+
+        let ev_count: i64 = ledger
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE aggregate_id = ?1 AND event_type = 'merge_queue_rejected' AND actor = 'ceo'",
+                params![mq_id],
+                |r| r.get(0),
+            )
+            .expect("audit event count");
+        assert_eq!(ev_count, 1);
+
+        // Rejecting again fails cleanly with InvalidState.
+        let dup_err = ledger
+            .reject_merge_queue_item(mq_id, "ceo", None)
+            .expect_err("already rejected");
+        assert!(matches!(dup_err, CoreError::InvalidState(_)));
     }
 }

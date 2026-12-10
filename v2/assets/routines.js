@@ -98,6 +98,8 @@
     const projName = findProjectName(r.project_id);
     const daysKo = formatDaysKo(r.schedule_days);
     const isRunning = state.runningId === r.id;
+    const isAside = r.execution_mode === "aside";
+    const modeLabel = isAside ? "Aside 브라우저 실행" : "읽기 전용 보고";
     const statusBadge =
       r.last_status === "succeeded"
         ? `<span class="routine-status-ok">최근 보고 성공</span>`
@@ -126,6 +128,7 @@
         </div>
 
         <div class="routine-meta">
+          <span>모드: <b>${esc(modeLabel)}</b></span>
           <span>담당: <b>${esc(empName)}</b></span>
           <span>대상: <b>${esc(projName)}</b></span>
           <span>보고: <b>${r.notify_telegram ? "텔레그램 + 화면" : "화면만"}</b></span>
@@ -304,7 +307,14 @@
               <select id="rtProject" name="project_id">${projOpts}</select>
             </div>
             <div class="routine-field full">
-              <label for="rtPrompt">분석·보고할 내용 (읽기 전용)</label>
+              <label for="rtExecMode">실행 방식</label>
+              <select id="rtExecMode" name="execution_mode">
+                <option value="read_only">읽기 전용 분석·보고 (파일·외부 변경 없음)</option>
+                <option value="aside">Aside 브라우저 실행 (실제 웹 확인·게시, 순차 대기줄 보호)</option>
+              </select>
+            </div>
+            <div class="routine-field full">
+              <label for="rtPrompt">실행·보고할 내용</label>
               <textarea id="rtPrompt" name="prompt" placeholder="예: 어제 끝난 일, 막힌 일, 합병 대기 건을 정리하고 오늘 챙겨야 할 우선순위 3가지를 알려 줘." required></textarea>
             </div>
             <div class="routine-field full">
@@ -334,6 +344,10 @@
     form.elements.schedule_time.value = existing ? existing.schedule_time : "09:00";
     form.elements.employee_id.value = existing ? existing.employee_id : "elvin";
     form.elements.project_id.value = existing && existing.project_id ? existing.project_id : "";
+    if (form.elements.execution_mode) {
+      form.elements.execution_mode.value =
+        existing && existing.execution_mode === "aside" ? "aside" : "read_only";
+    }
     form.elements.prompt.value = existing ? existing.prompt : "";
     form.elements.notify_telegram.checked = existing ? Boolean(existing.notify_telegram) : true;
 
@@ -393,7 +407,8 @@
               const m = todayStatusMeta(item.status, item.delayed_minutes);
               const isAlert = item.status === "failed" || item.status === "delayed";
               const running = state.runningId === item.routine_id;
-              const metaText = `${item.employee_name || item.employee_id} · ${item.project_name || "지휘소 전체"}`;
+              const modeTag = item.execution_mode === "aside" ? "Aside 실행" : "읽기 전용";
+              const metaText = `${modeTag} · ${item.employee_name || item.employee_id} · ${item.project_name || "지휘소 전체"}`;
               const summaryHtml = item.last_report_summary
                 ? `<div class="routines-today-summary">${esc(item.last_report_summary)}</div>`
                 : "";
@@ -534,6 +549,7 @@
           schedule_days: scheduleDays,
           employee_id: form.elements.employee_id.value,
           project_id: form.elements.project_id.value || null,
+          execution_mode: form.elements.execution_mode ? form.elements.execution_mode.value : "read_only",
           prompt: form.elements.prompt.value.trim(),
           notify_telegram: Boolean(form.elements.notify_telegram.checked),
         };

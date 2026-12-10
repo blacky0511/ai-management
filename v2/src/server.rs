@@ -5243,6 +5243,10 @@ fn dispatch_api(
                     .map(str::to_string),
                 notify_telegram: val.get("notify_telegram").and_then(Value::as_bool),
                 enabled: val.get("enabled").and_then(Value::as_bool),
+                execution_mode: val
+                    .get("execution_mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             };
             let updated = ledger.update_routine(routine_id, input)?;
             Ok(HttpResponse::json(200, &json!(updated)))
@@ -5764,6 +5768,25 @@ fn dispatch_api(
         ("POST", ["api", "v1", "merge-queue", queue_id, "record-merged"]) => {
             let parsed: RecordMergedBody = serde_json::from_slice(body)?;
             let item = ledger.record_human_merge(queue_id, &parsed.merge_commit, &parsed.actor)?;
+            Ok(HttpResponse::json(200, &json!(item)))
+        }
+        // Officially reject/discard a stale merge queue item (person actors only; records audit
+        // event in the same transaction and never touches main or deletes DB rows).
+        ("POST", ["api", "v1", "merge-queue", queue_id, "reject"])
+        | ("POST", ["api", "v1", "merge-queue", queue_id, "discard"]) => {
+            let parsed: RevertMergeBody = if body.is_empty() {
+                RevertMergeBody {
+                    actor: String::new(),
+                    reason: None,
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let item = ledger.reject_merge_queue_item(
+                queue_id,
+                &parsed.actor,
+                parsed.reason.as_deref(),
+            )?;
             Ok(HttpResponse::json(200, &json!(item)))
         }
         ("GET", ["api", "v1", "handovers"]) => Ok(HttpResponse::json(
@@ -8759,6 +8782,7 @@ mod tests {
                 schedule_days: "daily".to_string(),
                 notify_telegram: true,
                 enabled: true,
+                execution_mode: crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string(),
                 created_by: "ceo".to_string(),
             })
             .unwrap();
