@@ -1406,6 +1406,37 @@ main.stage-mode {
 }
 .st-stage[data-tod="dusk"] .st-lamp { opacity: 0.55; }
 .st-stage[data-tod="night"] .st-lamp { opacity: 0.95; }
+.st-hangout-ring {
+  position: absolute;
+  width: 11.5cqw;
+  height: 7.4cqh;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1.5px dashed rgba(247, 217, 134, 0.58);
+  background: radial-gradient(ellipse at center, rgba(255, 226, 148, 0.22) 0%, rgba(255, 210, 112, 0.06) 62%, transparent 100%);
+  pointer-events: none;
+  z-index: 2;
+  animation: st-hangout-fade 0.5s ease-out;
+}
+.st-hangout-badge {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: clamp(9px, 1.15cqh, 12px);
+  font-weight: 700;
+  color: #fff4d2;
+  background: rgba(24, 18, 12, 0.78);
+  border: 1px solid rgba(235, 196, 108, 0.55);
+  white-space: nowrap;
+  letter-spacing: -0.02em;
+}
+@keyframes st-hangout-fade {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.84); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
 @keyframes st-lamp-breathe {
   0% { transform: translate(-50%, -50%) scale(0.95); }
   100% { transform: translate(-50%, -50%) scale(1.07); }

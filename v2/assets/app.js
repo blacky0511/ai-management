@@ -3083,33 +3083,33 @@
     jean: { x: 42.5, y: 44.5, n: 2 }, // 성문 왼쪽 보초
     miche: { x: 57.5, y: 44.5, n: 2 }, // 성문 오른쪽 보초
     eld: { x: 33.2, y: 48.0, n: 7 }, // 작전 지도 처마 앞 돌바닥
-    zeke: { x: 64.2, y: 39.2, n: 8 }, // 북동쪽 성벽 아래 전략 구역 (서비스 기획)
-    onyankopon: { x: 73.6, y: 39.2, n: 8 }, // 북동쪽 성벽 아래 비행선 관측 구역 (배포·운영)
-    moblit: { x: 67.2, y: 52.8, n: 8 }, // 북동쪽 망원경 아치 앞
-    ymir: { x: 77.5, y: 50.2, n: 8 }, // 동쪽 본부 아치 앞
+    zeke: { x: 63.8, y: 39.6, n: 8 }, // 북동쪽 성벽 아래 전략 구역 (서비스 기획)
+    onyankopon: { x: 72.6, y: 39.6, n: 8 }, // 북동쪽 성벽 아래 비행선 관측 구역 (배포·운영)
+    moblit: { x: 66.8, y: 52.8, n: 8 }, // 북동쪽 망원경 아치 앞
+    ymir: { x: 76.5, y: 48.8, n: 8 }, // 동쪽 본부 아치 앞
     // 서쪽 광장 & 서남 대마당 (9인)
     oluo: { x: 28.8, y: 54.0, n: 14 }, // 서북쪽 마차 앞 돌바닥
     petra: { x: 21.2, y: 60.5, n: 14 }, // 서쪽 건물 앞 마당
-    hitch: { x: 15.0, y: 70.5, n: 19 }, // 서쪽 가로등 옆 광장 (SNS·바이럴)
+    hitch: { x: 14.0, y: 69.2, n: 19 }, // 서쪽 가로등 옆 광장 (SNS·바이럴)
     annie: { x: 25.2, y: 67.6, n: 17 }, // 서쪽 원탁 외곽 돌바닥
-    reiner: { x: 18.8, y: 74.5, n: 19 }, // 남서쪽 넓은 마당
+    reiner: { x: 19.8, y: 74.2, n: 19 }, // 남서쪽 넓은 마당
     bertholdt: { x: 30.6, y: 79.4, n: 10 }, // 남서쪽 광장 중앙
-    marlo: { x: 12.5, y: 84.8, n: 19 }, // 남서쪽 외곽 경비 (보안·감사)
-    nile: { x: 22.8, y: 87.2, n: 10 }, // 남서쪽 성벽 앞 대기 (예비 대원)
+    marlo: { x: 13.2, y: 84.8, n: 19 }, // 남서쪽 외곽 경비 (보안·감사)
+    nile: { x: 23.5, y: 87.2, n: 10 }, // 남서쪽 성벽 앞 대기 (예비 대원)
     yelena: { x: 35.0, y: 86.8, n: 9 }, // 남서쪽 다리 왼쪽 앞 (예비 대원)
     // 중앙 벤치 & 남쪽 수문 돌다리 (4인)
     mikasa: { x: 38.2, y: 73.6, n: 17 }, // 왼쪽 나무 벤치 (빨간 책 독서)
     sasha: { x: 61.8, y: 73.6, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
     falco: { x: 45.2, y: 79.8, n: 6 }, // 남쪽 수문 돌다리 왼쪽 (CRM·리텐션)
     eren: { x: 54.8, y: 79.8, n: 6 }, // 남쪽 수문 돌다리 오른쪽
-    // 동쪽 공방 앞 & 남동 대광장 (7인)
-    armin: { x: 75.2, y: 63.4, n: 13 }, // 동쪽 연구 공방 앞 돌길
-    kenny: { x: 67.5, y: 65.8, n: 18 }, // 원탁 동남 외곽 (예비 대원)
-    connie: { x: 67.5, y: 79.4, n: 11 }, // 남동쪽 광장 (사샤 근처)
-    historia: { x: 79.4, y: 75.2, n: 12 }, // 남동쪽 공방 앞 대마당
-    pieck: { x: 89.5, y: 76.2, n: 20 }, // 남동쪽 대로 끝 (시장 리서치)
-    floch: { x: 74.8, y: 86.8, n: 12 }, // 남동쪽 성벽 앞 대기 (예비 대원)
-    porco: { x: 85.5, y: 86.8, n: 20 }, // 남동쪽 성벽 끝 (피크 근처 · 예비 대원)
+    // 동쪽 공방 앞 & 남동 대광장 (7인 — 3단 화면 오른쪽 경계 안쪽 85% 이내 안전 배치)
+    armin: { x: 74.5, y: 62.2, n: 13 }, // 동쪽 연구 공방 앞 돌길
+    kenny: { x: 67.2, y: 65.8, n: 18 }, // 원탁 동남 외곽 (예비 대원)
+    connie: { x: 66.2, y: 79.4, n: 11 }, // 남동쪽 광장 (사샤 근처)
+    historia: { x: 76.6, y: 74.5, n: 12 }, // 남동쪽 공방 앞 대마당
+    pieck: { x: 84.8, y: 74.0, n: 20 }, // 남동쪽 대로 (시장 리서치)
+    floch: { x: 73.2, y: 87.2, n: 12 }, // 남동쪽 성벽 앞 대기 (예비 대원)
+    porco: { x: 83.2, y: 87.2, n: 20 }, // 남동쪽 성벽 끝 (피크 근처 · 예비 대원)
   };
   // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
   const ST_HOMES = [
@@ -3516,6 +3516,7 @@
   }
 
   function stShortName(emp) {
+    if (emp && String(emp.id || "").toLowerCase() === "pixis") return "픽시스";
     return String((emp && (emp.display_name || emp.id)) || "대원").split(/[\s(]/)[0];
   }
   function stSprite(empId) {
@@ -12488,16 +12489,17 @@
 
   // ---------- 광장 옹기종기 소모임 · 놀기 시스템 (A안: 최대 1~2팀 × 3~4인, 업무 발생 시 즉시 해산) ----------
   const ST_HANGOUT_HUBS = [
-    { id: "sw-plaza", x: 24.0, y: 78.5, n: 10 }, // 남서쪽 대마당
-    { id: "se-plaza", x: 78.5, y: 79.5, n: 12 }, // 남동쪽 대마당
-    { id: "ne-plaza", x: 70.5, y: 45.8, n: 8 },  // 북동쪽 성벽 앞 대광장
-    { id: "w-plaza",  x: 24.5, y: 63.0, n: 14 }, // 서쪽 광장
-    { id: "e-plaza",  x: 72.0, y: 58.0, n: 13 }, // 동쪽 공방 앞
-    { id: "s-bridge", x: 50.0, y: 77.5, n: 6 },  // 남쪽 돌다리 앞
+    { id: "sw-plaza", x: 26.5, y: 77.5, n: 10 }, // 남서쪽 대마당
+    { id: "se-plaza", x: 73.5, y: 78.5, n: 12 }, // 남동쪽 대마당
+    { id: "ne-plaza", x: 67.5, y: 47.0, n: 8 },  // 북동쪽 성벽 앞 대광장
+    { id: "w-plaza",  x: 27.5, y: 62.5, n: 14 }, // 서쪽 광장
+    { id: "e-plaza",  x: 70.5, y: 58.0, n: 13 }, // 동쪽 공방 앞
+    { id: "s-bridge", x: 50.0, y: 77.2, n: 6 },  // 남쪽 돌다리 앞
   ];
   const ST_HANGOUT_THEMES = [
     {
       id: "feast",
+      badge: "🍖 간식 타임",
       prefer: ["sasha", "connie", "jean", "hitch", "falco", "pieck", "kenny"],
       pops: ["🍖", "♪", "😄"],
       cheerful: true,
@@ -12521,6 +12523,7 @@
     },
     {
       id: "spar",
+      badge: "⚔️ 훈련 수다",
       prefer: ["mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
       pops: ["⚔️", "🔥", "✨"],
       cheerful: true,
@@ -12544,6 +12547,7 @@
     },
     {
       id: "tea",
+      badge: "☕ 티타임",
       prefer: ["armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
       pops: ["☕", "💡", "✨"],
       cheerful: false,
@@ -12567,6 +12571,7 @@
     },
     {
       id: "patrol",
+      badge: "🍻 전우 수다",
       prefer: ["pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
       pops: ["🍻", "♪", "😄"],
       cheerful: true,
@@ -12631,9 +12636,24 @@
 
   function stDissolveHangout(g) {
     if (!g) return;
+    if (g.ringEl) {
+      g.ringEl.remove();
+      g.ringEl = null;
+    }
     const list = (g.members || []).slice();
     g.members = [];
     list.forEach((a) => stLeaveHangout(a, true));
+  }
+
+  function stEnsureHangoutRing(g) {
+    if (!g || g.ringEl || !st.dom || !st.dom.villageLayer) return;
+    const ring = document.createElement("div");
+    ring.className = "st-hangout-ring";
+    ring.style.left = `${g.hub.x.toFixed(2)}%`;
+    ring.style.top = `${g.hub.y.toFixed(2)}%`;
+    ring.innerHTML = `<span class="st-hangout-badge">${esc(g.theme.badge || "♪ 모임")}</span>`;
+    st.dom.villageLayer.appendChild(ring);
+    g.ringEl = ring;
   }
 
   function stVillageAnySpeaking() {
@@ -12729,9 +12749,10 @@
       if (g.phase === "gather") {
         if (arrived.length >= 2) {
           g.phase = "chat";
-          g.nextLineAt = st.clock + stRand(0.7, 1.4);
-          g.endAt = st.clock + stRand(14, 18);
-        } else if (st.clock - g.createdAt > 12) {
+          g.nextLineAt = st.clock + stRand(0.4, 0.9);
+          g.endAt = st.clock + stRand(18, 24);
+          stEnsureHangoutRing(g);
+        } else if (st.clock - g.createdAt > 14) {
           stDissolveHangout(g);
           continue;
         }
@@ -12747,23 +12768,23 @@
           if (pop) stVillagePop(speaker, pop, true);
           if (g.theme.cheerful && (g.step === 0 || g.step === g.script.length - 1)) {
             speaker.playPose = "cheer";
-            speaker.playPoseT = 1.5;
+            speaker.playPoseT = 1.6;
             listener.playHopT = 0.55;
           } else {
             speaker.playHopT = 0.55;
             listener.act = "nod";
           }
           g.step += 1;
-          g.nextLineAt = st.clock + stRand(3.6, 4.6);
-        } else if (g.step >= g.script.length && Math.random() < dt * 0.25) {
+          g.nextLineAt = st.clock + stRand(3.4, 4.3);
+        } else if (g.step >= g.script.length && Math.random() < dt * 0.35) {
           // 대화가 끝난 뒤 잠깐 서로 점프·환호하며 놀다 해산
           const buddy = arrived[Math.floor(Math.random() * arrived.length)];
           if (buddy && buddy.playHopT <= 0 && buddy.playPoseT <= 0) {
-            if (g.theme.cheerful && Math.random() < 0.5) {
+            if (g.theme.cheerful && Math.random() < 0.55) {
               buddy.playPose = "cheer";
-              buddy.playPoseT = 1.25;
+              buddy.playPoseT = 1.3;
             } else {
-              buddy.playHopT = 0.5;
+              buddy.playHopT = 0.55;
             }
           }
         }
@@ -12772,12 +12793,12 @@
     }
     st.hangouts = active;
 
-    if (!st.nextHangoutAt) st.nextHangoutAt = st.clock + stRand(5.5, 9.5);
+    if (!st.nextHangoutAt) st.nextHangoutAt = st.clock + stRand(1.2, 2.0);
     if (st.clock >= st.nextHangoutAt) {
       if (st.hangouts.length < 2) {
         stSpawnHangout();
       }
-      st.nextHangoutAt = st.clock + stRand(18, 26);
+      st.nextHangoutAt = st.clock + (st.hangouts.length < 2 ? stRand(7, 11) : stRand(12, 18));
     }
   }
 
@@ -13139,8 +13160,6 @@
       st.catchup = true;
       st.clock += Math.min(rawGap, 30);
       st.nextProgressAt = 0;
-    st.hangouts = [];
-    st.nextHangoutAt = 0;
       stTickLiveProgress();
       stStep(0.05);
       st.catchup = false;
@@ -13179,6 +13198,11 @@
     st.nextColossalAt = 0;
     st.lastFlareAt = 0;
     st.nextProgressAt = 0;
+    if (st.hangouts && st.hangouts.length) {
+      st.hangouts.forEach((g) => {
+        if (g && g.ringEl) g.ringEl.remove();
+      });
+    }
     st.hangouts = [];
     st.nextHangoutAt = 0;
     if (st.ro) st.ro.disconnect();
