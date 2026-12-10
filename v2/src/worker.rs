@@ -297,18 +297,19 @@ impl<'a, P: ModelProvider + ?Sized> ProviderWorkerExecutor<'a, P> {
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let clipped: String = trimmed.chars().take(max_chars).collect();
-    format!("{clipped}\n[... truncated by v2-core ...]")
+    crate::autopilot::clip_preserving_report_images(
+        text,
+        max_chars,
+        "작업 결과 캡처",
+        "\n[... truncated by v2-core ...]",
+    )
 }
 
 /// What the core keeps of an executor's summary: secrets masked, reasoning lines dropped,
-/// clipped to `WORKER_SUMMARY_MAX_CHARS` with a visible marker. The Run flow applies it to
-/// every executor's output before the summary is stored in the append-only ledger or put in
-/// a report, so masking does not depend on each executor remembering to do it.
+/// clipped to `WORKER_SUMMARY_MAX_CHARS` with a visible marker (while preserving trailing
+/// capture image links). The Run flow applies it to every executor's output before the summary
+/// is stored in the append-only ledger or put in a report, so masking does not depend on each
+/// executor remembering to do it.
 fn worker_report_text(raw: &str) -> String {
     redact_secrets_in_text(raw)
         .map(|summary| clip_chars(&summary, crate::core::WORKER_SUMMARY_MAX_CHARS))
@@ -7978,5 +7979,40 @@ mod tests {
         assert!(outcome.all_passed);
         assert_eq!(outcome.checks.len(), 1);
         assert_eq!(outcome.checks[0].command, "fast_no_gate_bypass");
+    }
+
+    #[test]
+    fn worker_report_text_and_clip_chars_preserve_tail_capture_images() {
+        let att_id = "0123456789abcdef0123456789abcdef";
+        let expected_url = format!("/api/v1/attachments/{att_id}/hometax(1).png");
+        let long_worker_out = format!(
+            "작업 요약 시작\n```text\n{}\n```\n\n### 출력 화면 캡처\n![홈택스 발행 완료](http://127.0.0.1:8787/api/v1/attachments/{att_id}/hometax(1).png)",
+            "점검 로그 상세 출력 줄입니다.\n".repeat(350)
+        );
+        assert!(long_worker_out.chars().count() > crate::core::WORKER_SUMMARY_MAX_CHARS);
+
+        let kept = worker_report_text(&long_worker_out);
+        assert!(
+            kept.chars().count() <= crate::core::WORKER_SUMMARY_MAX_CHARS,
+            "worker_report_text exceeded max chars: {}",
+            kept.chars().count()
+        );
+        assert!(
+            kept.contains(&expected_url),
+            "worker_report_text dropped trailing capture image: {kept}"
+        );
+        assert!(kept.contains("[... truncated by v2-core ...]"));
+
+        // No-change worker_note (1200 char budget) must also preserve trailing V2 attachment capture lines.
+        let long_note = format!(
+            "{}\n- 영수증.png : /api/v1/attachments/{att_id}/receipt_tail.png (PC 저장 위치: C:\\temp\\receipt_tail.png)",
+            "변경 불필요 확인 메모입니다.\n".repeat(120)
+        );
+        let clipped_note = clip_chars(&long_note, 1200);
+        assert!(clipped_note.chars().count() <= 1200);
+        assert!(
+            clipped_note.contains(&format!("/api/v1/attachments/{att_id}/receipt_tail.png")),
+            "1200-char worker_note dropped trailing capture image: {clipped_note}"
+        );
     }
 }

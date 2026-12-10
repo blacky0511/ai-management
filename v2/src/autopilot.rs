@@ -4100,7 +4100,7 @@ fn parse_reroute_project_choice(raw: &str, candidates: &[ProjectRecord]) -> Opti
         .cloned()
 }
 
-fn latest_worker_summary_for_run(
+pub(crate) fn latest_worker_summary_for_run(
     ledger: &Ledger,
     task_id: &str,
     run_id: &str,
@@ -4109,6 +4109,24 @@ fn latest_worker_summary_for_run(
     if let Ok(summary) = ledger.conn().query_row(
         "SELECT payload_json FROM events
          WHERE task_id = ?1 AND run_id = ?2 AND event_type = 'worker_summary_recorded'
+         ORDER BY created_at DESC, event_id DESC
+         LIMIT 1",
+        params![task_id, run_id],
+        |row| row.get::<_, String>(0),
+    ) {
+        if let Ok(val) = serde_json::from_str::<Value>(&summary) {
+            if let Some(s) = val
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return s.to_string();
+            }
+        }
+    }
+    if let Ok(summary) = ledger.conn().query_row(
+        "SELECT payload_json FROM events
+         WHERE task_id = ?1 AND run_id = ?2 AND event_type = 'run_completed_no_changes'
          ORDER BY created_at DESC, event_id DESC
          LIMIT 1",
         params![task_id, run_id],
@@ -5391,10 +5409,39 @@ fn has_image_extension(url: &str) -> bool {
     let Some((_, ext)) = base.rsplit_once('.') else {
         return false;
     };
+    // Keep raster image extensions aligned with `attachments.rs` (SVG is served as
+    // `application/octet-stream` for XSS safety and must not be rendered as an inline image).
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif"
     )
+}
+
+fn strip_local_attachment_origin(url: &str) -> Option<&str> {
+    if url.starts_with("/api/v1/attachments/") {
+        return Some(url);
+    }
+    let after_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("HTTP://"))
+        .or_else(|| url.strip_prefix("HTTPS://"))?;
+    let slash_idx = after_scheme.find('/')?;
+    let host_port = &after_scheme[..slash_idx];
+    let path = &after_scheme[slash_idx..];
+    if !path.starts_with("/api/v1/attachments/") {
+        return None;
+    }
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn is_valid_attachment_image_url(url: &str) -> bool {
@@ -5408,16 +5455,26 @@ fn is_valid_attachment_image_url(url: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_hexdigit())
         && !name.is_empty()
         && !name.contains("..")
-        && !name.chars().any(char::is_whitespace)
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
         && has_image_extension(name)
 }
 
 fn is_valid_data_image_url(url: &str) -> bool {
-    if url.len() > 2_000_000 || url.chars().any(char::is_whitespace) {
+    if url.len() > 2_000_000 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("data:image/") && lower.contains(";base64,")
+    let Some(rest) = lower.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some((mime_sub, _payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    matches!(
+        mime_sub,
+        "png" | "jpeg" | "jpg" | "gif" | "webp" | "bmp" | "avif"
+    )
 }
 
 fn is_valid_http_image_url(url: &str, require_ext: bool) -> bool {
@@ -5442,20 +5499,43 @@ fn is_valid_http_image_url(url: &str, require_ext: bool) -> bool {
     !require_ext || has_image_extension(url)
 }
 
+fn strip_optional_markdown_title(raw: &str) -> &str {
+    // Markdown image syntax may include an optional title: `url "caption"` or `url 'caption'`.
+    // Only strip trailing quoted titles so spaces inside `<...>` or attachment filenames are preserved.
+    let s = raw.trim();
+    if let Some(last) = s.chars().last() {
+        if last == '"' || last == '\'' {
+            let without_last = &s[..s.len() - 1];
+            if let Some(open_idx) = without_last.rfind(last) {
+                let before = &s[..open_idx];
+                if before.chars().last().is_some_and(char::is_whitespace) {
+                    return before.trim_end();
+                }
+            }
+        }
+    }
+    s
+}
+
 fn normalize_report_image_url(raw: &str, from_image_syntax: bool) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() {
         return None;
     }
+    let mut was_angle_bracketed = false;
     if let Some(unwrapped) = s.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
-        s = unwrapped;
+        s = unwrapped.trim();
+        was_angle_bracketed = true;
     }
-    if from_image_syntax {
-        // Markdown image syntax may include an optional title: `url "caption"`.
-        if let Some(ws) = s.find(char::is_whitespace) {
-            s = &s[..ws];
+    if from_image_syntax && !was_angle_bracketed {
+        s = strip_optional_markdown_title(s);
+        // Re-check angle brackets when Markdown had `<url with spaces> "title"`.
+        if let Some(unwrapped) = s.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+            s = unwrapped.trim();
+            was_angle_bracketed = true;
         }
-    } else {
+    }
+    if !from_image_syntax && !was_angle_bracketed {
         while let Some(last) = s.chars().last() {
             if matches!(
                 last,
@@ -5470,11 +5550,44 @@ fn normalize_report_image_url(raw: &str, from_image_syntax: bool) -> Option<Stri
             }
         }
     }
-    if is_valid_attachment_image_url(s)
-        || is_valid_data_image_url(s)
-        || is_valid_http_image_url(s, !from_image_syntax)
+    if s.is_empty() {
+        return None;
+    }
+    // Percent-encode raw ASCII spaces when wrapped in `<...>` or when pointing to a V2 attachment
+    // filename with spaces (e.g., `/api/v1/attachments/<id>/홈택스 발행 화면.png`).
+    let encoded_owned: String;
+    let candidate = if s.contains(' ') {
+        if was_angle_bracketed
+            || s.starts_with("/api/v1/attachments/")
+            || strip_local_attachment_origin(s).is_some()
+        {
+            encoded_owned = s.replace(' ', "%20");
+            encoded_owned.as_str()
+        } else if from_image_syntax {
+            if let Some(ws) = s.find(char::is_whitespace) {
+                &s[..ws]
+            } else {
+                s
+            }
+        } else {
+            return None;
+        }
+    } else {
+        s
+    };
+
+    if let Some(att_path) = strip_local_attachment_origin(candidate) {
+        return if is_valid_attachment_image_url(att_path) {
+            Some(att_path.to_string())
+        } else {
+            None
+        };
+    }
+
+    if is_valid_data_image_url(candidate)
+        || is_valid_http_image_url(candidate, !from_image_syntax)
     {
-        Some(s.to_string())
+        Some(candidate.to_string())
     } else {
         None
     }
@@ -5567,11 +5680,25 @@ pub(crate) fn extract_report_images(text: &str, default_alt: &str) -> Vec<Report
             i += 1;
         }
 
-        // 2) V2 attachment line `- name.png : /api/v1/attachments/<32hex>/<name.png> ...`
-        if let Some(rest) = trimmed.strip_prefix("- ") {
+        // 2) V2 attachment line `- name.png : /api/v1/attachments/<32hex>/<name.png> (PC 저장 위치: ...)`
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
             if let Some((name_part, after_colon)) = rest.split_once(" : ") {
-                let first_tok = after_colon.split_whitespace().next().unwrap_or("");
-                if let Some(url) = normalize_report_image_url(first_tok, false) {
+                let url_part = after_colon
+                    .split(" (PC 저장 위치:")
+                    .next()
+                    .unwrap_or(after_colon)
+                    .trim();
+                let candidate = if let Some(u) = normalize_report_image_url(url_part, false) {
+                    Some(u)
+                } else {
+                    let first_tok = url_part.split_whitespace().next().unwrap_or("");
+                    normalize_report_image_url(first_tok, false)
+                };
+                if let Some(url) = candidate {
                     push_img(name_part, url);
                 }
             }
@@ -5598,6 +5725,8 @@ pub(crate) fn extract_report_images(text: &str, default_alt: &str) -> Vec<Report
 }
 
 fn markdown_has_embedded_image(body: &str, target_url: &str) -> bool {
+    let normalized_target = normalize_report_image_url(target_url, true)
+        .unwrap_or_else(|| target_url.to_string());
     let mut in_code = false;
     for line in body.lines() {
         let trimmed = line.trim();
@@ -5634,7 +5763,7 @@ fn markdown_has_embedded_image(body: &str, target_url: &str) -> bool {
                         }
                         if depth == 0 {
                             if normalize_report_image_url(&line[url_start..j], true).as_deref()
-                                == Some(target_url)
+                                == Some(normalized_target.as_str())
                             {
                                 return true;
                             }
@@ -5650,6 +5779,31 @@ fn markdown_has_embedded_image(body: &str, target_url: &str) -> bool {
     false
 }
 
+fn has_unclosed_code_fence(body: &str) -> bool {
+    let mut in_code = false;
+    for line in body.lines() {
+        if line.trim().starts_with("```") {
+            in_code = !in_code;
+        }
+    }
+    in_code
+}
+
+fn has_heading_outside_code_blocks(body: &str, heading: &str) -> bool {
+    let mut in_code = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if !in_code && trimmed == heading {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_master_child_images(children: &[MasterChildDetailView]) -> Vec<ReportImageRef> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -5659,9 +5813,13 @@ fn collect_master_child_images(children: &[MasterChildDetailView]) -> Vec<Report
         } else {
             format!("{} 작업 결과 캡처", c.project_name.trim())
         };
-        for src in [c.consult_report.as_deref(), c.worker_summary.as_deref()]
-            .into_iter()
-            .flatten()
+        for src in [
+            c.consult_report.as_deref(),
+            c.worker_summary.as_deref(),
+            c.failure_reason.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             for img in extract_report_images(src, &fallback_alt) {
                 if seen.insert(img.url.clone()) {
@@ -5701,6 +5859,73 @@ fn trim_body_to_char_budget(body: &str, max_chars: usize) -> String {
     taken.trim_end().to_string()
 }
 
+pub(crate) fn clip_preserving_report_images(
+    text: &str,
+    max_chars: usize,
+    default_alt: &str,
+    truncation_note: &str,
+) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let images: Vec<ReportImageRef> = extract_report_images(trimmed, default_alt)
+        .into_iter()
+        .take(MAX_MASTER_TAIL_IMAGES)
+        .collect();
+    if images.is_empty() {
+        let clipped: String = trimmed.chars().take(max_chars).collect();
+        return format!("{clipped}{truncation_note}");
+    }
+
+    let build_missing_tail = |kept_body: &str| -> String {
+        let missing: Vec<String> = images
+            .iter()
+            .filter(|img| !markdown_has_embedded_image(kept_body, &img.url))
+            .map(|img| format!("![{}]({})", img.alt, img.url))
+            .collect();
+        if missing.is_empty() {
+            return String::new();
+        }
+        if has_heading_outside_code_blocks(kept_body, MASTER_CAPTURE_SECTION_HEADER) {
+            format!("\n{}", missing.join("\n"))
+        } else if kept_body.is_empty() {
+            format!("{MASTER_CAPTURE_SECTION_HEADER}\n{}", missing.join("\n"))
+        } else {
+            format!(
+                "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
+                missing.join("\n")
+            )
+        }
+    };
+
+    let worst_case_tail = {
+        let lines: Vec<String> = images
+            .iter()
+            .map(|img| format!("![{}]({})", img.alt, img.url))
+            .collect();
+        format!(
+            "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
+            lines.join("\n")
+        )
+    };
+    let fence_close = "\n```";
+    let reserved = worst_case_tail.chars().count()
+        + truncation_note.chars().count()
+        + fence_close.chars().count();
+    let body_budget = max_chars.saturating_sub(reserved);
+    let mut trimmed_body = trim_body_to_char_budget(trimmed, body_budget);
+    if !trimmed_body.is_empty() && has_unclosed_code_fence(&trimmed_body) {
+        trimmed_body.push_str(fence_close);
+    }
+    let final_tail = build_missing_tail(&trimmed_body);
+    if trimmed_body.is_empty() {
+        final_tail
+    } else {
+        format!("{trimmed_body}{truncation_note}{final_tail}")
+    }
+}
+
 fn ensure_master_report_tail_images(
     report_md: &str,
     child_images: &[ReportImageRef],
@@ -5734,7 +5959,7 @@ fn ensure_master_report_tail_images(
         if missing.is_empty() {
             return String::new();
         }
-        if kept_body.contains(MASTER_CAPTURE_SECTION_HEADER) {
+        if has_heading_outside_code_blocks(kept_body, MASTER_CAPTURE_SECTION_HEADER) {
             format!("\n{}", missing.join("\n"))
         } else if kept_body.is_empty() {
             format!("{MASTER_CAPTURE_SECTION_HEADER}\n{}", missing.join("\n"))
@@ -5756,15 +5981,21 @@ fn ensure_master_report_tail_images(
         })
         .unwrap_or_default();
 
-    let direct_tail = build_missing_tail(raw_body);
+    let fence_close = "\n```";
+    let direct_body = if !raw_body.is_empty() && has_unclosed_code_fence(raw_body) {
+        format!("{raw_body}{fence_close}")
+    } else {
+        raw_body.to_string()
+    };
+    let direct_tail = build_missing_tail(&direct_body);
     let direct_len =
-        raw_body.chars().count() + direct_tail.chars().count() + choices_suffix.chars().count();
+        direct_body.chars().count() + direct_tail.chars().count() + choices_suffix.chars().count();
     if direct_len <= max_chars {
-        return format!("{raw_body}{direct_tail}{choices_suffix}");
+        return format!("{direct_body}{direct_tail}{choices_suffix}");
     }
 
-    // Body exceeds `max_chars`: reserve room for all required tail images + choices so neither
-    // capture images nor `[[V2_NEXT_CHOICES:...]]` are ever truncated.
+    // Body exceeds `max_chars`: reserve room for closing any open code fence + all required tail
+    // images + choices so neither capture images nor `[[V2_NEXT_CHOICES:...]]` are ever truncated.
     let worst_case_tail = if required.is_empty() {
         String::new()
     } else {
@@ -5780,9 +6011,13 @@ fn ensure_master_report_tail_images(
     let ellipsis = "\n\n... (보고서 본문이 길어 일부를 줄였습니다)";
     let reserved = worst_case_tail.chars().count()
         + choices_suffix.chars().count()
-        + ellipsis.chars().count();
+        + ellipsis.chars().count()
+        + fence_close.chars().count();
     let body_budget = max_chars.saturating_sub(reserved);
-    let trimmed_body = trim_body_to_char_budget(raw_body, body_budget);
+    let mut trimmed_body = trim_body_to_char_budget(raw_body, body_budget);
+    if !trimmed_body.is_empty() && has_unclosed_code_fence(&trimmed_body) {
+        trimmed_body.push_str(fence_close);
+    }
     let final_tail = build_missing_tail(&trimmed_body);
     if trimmed_body.is_empty() {
         format!("{final_tail}{choices_suffix}")
@@ -5856,9 +6091,13 @@ fn build_master_evidence_packet(master: &TaskRecord, children: &[MasterChildDeta
         };
         let mut child_imgs = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
-        for src in [c.consult_report.as_deref(), c.worker_summary.as_deref()]
-            .into_iter()
-            .flatten()
+        for src in [
+            c.consult_report.as_deref(),
+            c.worker_summary.as_deref(),
+            c.failure_reason.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             for img in extract_report_images(src, &fallback_alt) {
                 if seen_urls.insert(img.url.clone()) {
@@ -10563,5 +10802,234 @@ mod tests {
             extracted[0].url,
             "/api/v1/attachments/cccccccccccccccccccccccccccccccc/real.png"
         );
+    }
+
+    #[test]
+    fn report_capture_eleven_scenario_regression_suite() {
+        let id1 = "0123456789abcdef0123456789abcdef";
+        let id2 = "fedcba9876543210fedcba9876543210";
+        let id3 = "11112222333344445555666677778888";
+        let id4 = "9999aaaabbbbccccddddeeeeffff0000";
+
+        // Scenario 1 & 2: Relative attachment + optional title & loopback origins normalized to relative path.
+        assert_eq!(
+            normalize_report_image_url(
+                &format!("/api/v1/attachments/{id1}/shot.png \"홈택스 발행\""),
+                true
+            ),
+            Some(format!("/api/v1/attachments/{id1}/shot.png"))
+        );
+        for origin in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "https://localhost:8787",
+        ] {
+            let raw = format!("{origin}/api/v1/attachments/{id1}/hometax.png");
+            assert_eq!(
+                normalize_report_image_url(&raw, false),
+                Some(format!("/api/v1/attachments/{id1}/hometax.png")),
+                "failed to normalize {raw}"
+            );
+        }
+
+        // Scenario 3: Korean names, angle-bracketed spaces, unquoted attachment spaces, balanced parens, query/fragment.
+        assert_eq!(
+            normalize_report_image_url(
+                &format!("</api/v1/attachments/{id1}/홈택스 출력 화면 1.png>"),
+                true
+            ),
+            Some(format!("/api/v1/attachments/{id1}/홈택스%20출력%20화면%201.png"))
+        );
+        assert_eq!(
+            normalize_report_image_url(
+                &format!("/api/v1/attachments/{id1}/홈택스 화면 2.png"),
+                true
+            ),
+            Some(format!("/api/v1/attachments/{id1}/홈택스%20화면%202.png"))
+        );
+        assert_eq!(
+            normalize_report_image_url(
+                &format!("/api/v1/attachments/{id1}/홈택스(1).png?v=2#p1"),
+                false
+            ),
+            Some(format!("/api/v1/attachments/{id1}/홈택스(1).png?v=2#p1"))
+        );
+
+        // Scenario 4 & 5: V2 attachment lines (dash/asterisk + localhost), bare paths, links, data:image/png.
+        let mixed = format!(
+            "- 홈택스(1).png : http://127.0.0.1:8787/api/v1/attachments/{id1}/홈택스(1).png (PC 저장 위치: C:\\temp\\홈택스(1).png)\n\
+             * 보조 캡처.png : /api/v1/attachments/{id2}/보조 캡처.png (PC 저장 위치: C:\\temp\\보조 캡처.png)\n\
+             [외부 캡처](https://cdn.example.com/shots/tax(2).webp)\n\
+             참고: /api/v1/attachments/{id3}/bare_shot.jpg\n\
+             ![인라인](data:image/png;base64,iVBORw0KGgo=)"
+        );
+        let imgs = extract_report_images(&mixed, "기본");
+        let urls: Vec<String> = imgs.into_iter().map(|r| r.url).collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("/api/v1/attachments/{id1}/홈택스(1).png"),
+                format!("/api/v1/attachments/{id2}/보조%20캡처.png"),
+                "https://cdn.example.com/shots/tax(2).webp".to_string(),
+                format!("/api/v1/attachments/{id3}/bare_shot.jpg"),
+                "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            ]
+        );
+
+        // Scenario 6: Security & XSS rejections (code block, file://, path traversal, svg, data:image/svg+xml, javascript:).
+        let unsafe_md = format!(
+            "```markdown\n\
+             ![예시](/api/v1/attachments/{id4}/code.png)\n\
+             ```\n\
+             ![로컬](file:///C:/temp/local.png)\n\
+             ![트래버설](/api/v1/attachments/{id4}/../secret.png)\n\
+             ![svg첨부](/api/v1/attachments/{id4}/vector.svg)\n\
+             ![svg데이터](data:image/svg+xml;base64,PHN2Zy8+)\n\
+             ![스크립트](javascript:alert(1))"
+        );
+        assert!(
+            extract_report_images(&unsafe_md, "기본").is_empty(),
+            "unsafe URLs must be rejected"
+        );
+
+        // Scenario 7 & 8: Over-length truncation inside an open code fence closes the fence cleanly
+        // AND ignores a fake `### 작업 결과 캡처 화면` heading inside a code block.
+        let tail_img = ReportImageRef {
+            alt: "홈택스 최종 출력".to_string(),
+            url: format!("/api/v1/attachments/{id1}/final_invoice.png"),
+        };
+        let choices = "[[V2_NEXT_CHOICES:[{\"label\":\"확인\",\"prompt\":\"확인\"}]]]";
+        let open_fence_report = format!(
+            "### 쉬운 비유로 먼저 이해하기\n요약 본문입니다.\n\n```text\n{MASTER_CAPTURE_SECTION_HEADER}\n{}\n```\n\n{choices}",
+            "로그 라인 내용입니다. ".repeat(90)
+        );
+        let clipped = ensure_master_report_tail_images(&open_fence_report, &[tail_img.clone()], 480);
+        assert!(
+            clipped.chars().count() <= 480,
+            "clipped length {} exceeded budget 480",
+            clipped.chars().count()
+        );
+        assert!(
+            !has_unclosed_code_fence(&clipped),
+            "code fence left unclosed before tail images: {clipped}"
+        );
+        assert!(
+            has_heading_outside_code_blocks(&clipped, MASTER_CAPTURE_SECTION_HEADER),
+            "real capture heading missing outside code block: {clipped}"
+        );
+        assert!(
+            markdown_has_embedded_image(&clipped, &tail_img.url),
+            "tail image must be outside code block and embedded: {clipped}"
+        );
+        assert!(clipped.ends_with(choices));
+
+        // Scenario 9: Dedup across localhost URL in LLM report vs relative child URL + failure_reason capture.
+        let llm_with_localhost = format!(
+            "### 쉬운 비유로 먼저 이해하기\n완료했습니다.\n\n![홈택스 최종 출력](http://127.0.0.1:8787/api/v1/attachments/{id1}/final_invoice.png)\n\n{choices}"
+        );
+        let deduped =
+            ensure_master_report_tail_images(&llm_with_localhost, &[tail_img.clone()], 2000);
+        assert_eq!(
+            deduped.matches("final_invoice.png").count(),
+            1,
+            "localhost and relative attachment URL must deduplicate: {deduped}"
+        );
+        let failed_child = MasterChildDetailView {
+            task_id: "c-fail".to_string(),
+            project_id: "p1".to_string(),
+            project_name: "홈택스".to_string(),
+            title: "발행 점검".to_string(),
+            description: "점검".to_string(),
+            task_state: "failed".to_string(),
+            employee_id: "sasha".to_string(),
+            employee_name: "사샤".to_string(),
+            status: "failed".to_string(),
+            is_active_child: true,
+            is_terminal: true,
+            has_error: true,
+            run_id: Some("r1".to_string()),
+            run_state: Some("failed".to_string()),
+            merge_queue_id: None,
+            merge_status: None,
+            merge_problem_kind: None,
+            merge_reason: None,
+            weakening_count: 0,
+            weakening_approval_blocked: false,
+            check_weakenings: None,
+            independent_review: None,
+            receipt_lines: vec![],
+            changed_files: vec![],
+            verification_checks: vec![],
+            worker_summary: None,
+            failure_reason: Some(format!(
+                "로그인 화면에서 중단됨: ![오류 화면](/api/v1/attachments/{id2}/error_screen.png)"
+            )),
+            consult_report: None,
+            self_repair_attempts: 0,
+            rerouted_to_task_id: None,
+            superseded_by_task_id: None,
+            created_at: "0".to_string(),
+        };
+        let failed_imgs = collect_master_child_images(&[failed_child]);
+        assert_eq!(failed_imgs.len(), 1);
+        assert_eq!(
+            failed_imgs[0].url,
+            format!("/api/v1/attachments/{id2}/error_screen.png")
+        );
+
+        // Scenario 10: `clip_preserving_report_images` preserves trailing images on long worker reports
+        // and keeps plain-text clipping unchanged when no images exist.
+        let plain_long = "가".repeat(200);
+        let plain_clipped =
+            clip_preserving_report_images(&plain_long, 50, "캡처", "\n[... truncated by v2-core ...]");
+        assert_eq!(
+            plain_clipped,
+            format!("{}\n[... truncated by v2-core ...]", "가".repeat(50))
+        );
+        let img_long = format!(
+            "```log\n{}\n```\n\n- 최종_영수증.png : http://127.0.0.1:8787/api/v1/attachments/{id3}/final_rcpt.png (PC 저장 위치: C:\\temp\\final_rcpt.png)",
+            "긴 실행 로그 줄입니다.\n".repeat(120)
+        );
+        let img_clipped =
+            clip_preserving_report_images(&img_long, 400, "작업 결과 캡처", "\n[... truncated by v2-core ...]");
+        assert!(img_clipped.chars().count() <= 400);
+        assert!(!has_unclosed_code_fence(&img_clipped));
+        assert!(markdown_has_embedded_image(
+            &img_clipped,
+            &format!("/api/v1/attachments/{id3}/final_rcpt.png")
+        ));
+
+        // Scenario 11: Embedded PWA assets enforce ordering, drawer hoisting, intro/stuck fallback, and cache busting.
+        let app_js = include_str!("../assets/app.js");
+        let index_html = include_str!("../assets/index.html");
+        let sw_js = include_str!("../assets/sw.js");
+        let styles_css = include_str!("../assets/styles.css");
+
+        let md_fn_start = app_js
+            .find("function stMarkdownHtml(")
+            .expect("stMarkdownHtml in app.js");
+        let md_fn = &app_js[md_fn_start..];
+        let standalone_pos = md_fn
+            .find("if (stTryParseStandaloneImageLine(trim))")
+            .expect("standalone image block in stMarkdownHtml");
+        let ul_pos = md_fn
+            .find("if (/^[-*•]\\s+/.test(trim))")
+            .expect("unordered list block in stMarkdownHtml");
+        assert!(
+            standalone_pos < ul_pos,
+            "standalone image parser must run before unordered-list rule in stMarkdownHtml"
+        );
+        assert!(app_js.contains("function stNormalizeAttachmentUrl("));
+        assert!(app_js.contains("function stReplaceMdLinksOrImages("));
+        assert!(app_js.contains("if (inDevSection && !inCode && stTryParseStandaloneImageLine(trim))"));
+        assert!(app_js.contains("visibleTailCaptureImages"));
+        assert!(app_js.contains("stuckImgSources"));
+        assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
+        assert!(index_html.contains("/styles.css?v=20261210cap2"));
+        assert!(index_html.contains("/app.js?v=20261210cap2"));
+        assert!(sw_js.contains("/styles.css?v=20261210cap2"));
+        assert!(sw_js.contains("/app.js?v=20261210cap2"));
+        assert!(styles_css.contains(".st-fig.is-broken"));
     }
 }
