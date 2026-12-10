@@ -363,6 +363,8 @@ pub struct RunCreateArgs {
 pub enum EmployeeCommand {
     Seed(EmployeeSeedArgs),
     SeedCouncil,
+    /// Seed all 23 practical seats of the finalized Survey Corps V2 organization roster (D-042).
+    SeedRoster,
 }
 
 #[derive(Debug, Args)]
@@ -1196,6 +1198,10 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             EmployeeCommand::SeedCouncil => {
                 let leads = ledger.ensure_council_leads_seeded()?;
                 print_json(&leads)?;
+            }
+            EmployeeCommand::SeedRoster => {
+                let seats = ledger.ensure_final_roster_seeded()?;
+                print_json(&seats)?;
             }
         },
         Commands::Worker { command } => match command {

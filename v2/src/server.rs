@@ -3401,15 +3401,19 @@ fn handle_aside_direct_connection(
 
 fn handle_aside_remote_route(req: &HttpRequest, path: &str, query: &str) -> HttpResponse {
     match (req.method.as_str(), path) {
-        ("GET", "/api/v1/aside/status") => match win_aside_remote::find_aside_window() {
-            Some(info) => {
-                HttpResponse::json(200, &json!({ "ok": true, "running": true, "window": info }))
+        ("GET", "/api/v1/aside/status") => {
+            let queue = autopilot::aside_queue_status();
+            match win_aside_remote::find_aside_window() {
+                Some(info) => HttpResponse::json(
+                    200,
+                    &json!({ "ok": true, "running": true, "window": info, "queue": queue }),
+                ),
+                None => HttpResponse::json(
+                    200,
+                    &json!({ "ok": true, "running": false, "window": null, "queue": queue }),
+                ),
             }
-            None => HttpResponse::json(
-                200,
-                &json!({ "ok": true, "running": false, "window": null }),
-            ),
-        },
+        }
         ("GET", "/api/v1/aside/frame") => {
             let quality = query_param(query, "quality")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -5384,12 +5388,36 @@ fn dispatch_api(
                 ))),
             }
         }
+        ("POST", ["api", "v1", "council", "classify"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(default)]
+                title: String,
+                #[serde(default)]
+                description: String,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let decision = autopilot::classify_council_tier(&parsed.title, &parsed.description);
+            Ok(HttpResponse::json(200, &json!(decision)))
+        }
+        ("GET", ["api", "v1", "organization", "roster"]) => Ok(HttpResponse::json(
+            200,
+            &json!(crate::core::organization_roster_overview()),
+        )),
         ("GET", ["api", "v1", "providers", "catalog"]) => {
             Ok(HttpResponse::json(200, &json!(provider_catalog())))
         }
         ("POST", ["api", "v1", "employees", "seed-council"]) => {
             let leads = ledger.ensure_council_leads_seeded()?;
             Ok(HttpResponse::json(200, &json!(leads)))
+        }
+        ("POST", ["api", "v1", "employees", "seed-roster"]) => {
+            let seats = ledger.ensure_final_roster_seeded()?;
+            Ok(HttpResponse::json(200, &json!(seats)))
         }
         ("GET", ["api", "v1", "employees"]) => {
             let employees = ledger.list_employees()?;
@@ -9159,5 +9187,63 @@ mod tests {
             .as_str()
             .expect("no-change worker_summary present");
         assert!(ws2.contains(img2), "no-change worker_summary missing image: {ws2}");
+    }
+
+    #[test]
+    fn phase1_engine_routes_expose_roster_three_tier_classifier_and_aside_queue() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "phase1-test-token";
+
+        // 1) GET /api/v1/organization/roster returns 23 seats + 3-tier tech stack guidelines.
+        let r_roster = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/organization/roster", Some(token), &[]),
+            token,
+        );
+        assert_eq!(r_roster.status, 200);
+        let roster_json: Value = serde_json::from_slice(&r_roster.body).expect("roster json");
+        assert_eq!(roster_json["total_seats"], 23);
+        assert_eq!(roster_json["division1_seats"], 11);
+        assert_eq!(roster_json["python_maintenance_restored"], true);
+        assert_eq!(roster_json["java_seat_created"], false);
+        assert_eq!(roster_json["design_specialist_active"], true);
+        assert_eq!(roster_json["tech_stack_tiers"].as_array().unwrap().len(), 3);
+
+        // 2) POST /api/v1/employees/seed-roster seeds all 23 seats idempotently.
+        let r_seed = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/employees/seed-roster", Some(token), &[]),
+            token,
+        );
+        assert_eq!(r_seed.status, 200);
+        let seeded_json: Value = serde_json::from_slice(&r_seed.body).expect("seeded json");
+        assert_eq!(seeded_json.as_array().unwrap().len(), 23);
+
+        // 3) POST /api/v1/council/classify returns 3-tier council decisions.
+        let req_t3 = serde_json::to_vec(&json!({
+            "title": "결제 정산 로직 수정",
+            "description": "환불 금액 검증 보강"
+        }))
+        .unwrap();
+        let r_cls = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/council/classify", Some(token), &req_t3),
+            token,
+        );
+        assert_eq!(r_cls.status, 200);
+        let cls_json: Value = serde_json::from_slice(&r_cls.body).expect("cls json");
+        assert_eq!(cls_json["tier"], "tier3_full_council");
+        assert_eq!(cls_json["tier_number"], 3);
+
+        // 4) GET /api/v1/autopilot exposes `aside_queue` snapshot.
+        let r_auto = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
+            token,
+        );
+        assert_eq!(r_auto.status, 200);
+        let auto_json: Value = serde_json::from_slice(&r_auto.body).expect("auto json");
+        assert!(auto_json["aside_queue"].is_object());
+        assert_eq!(auto_json["aside_queue"]["waiting_count"], 0);
     }
 }

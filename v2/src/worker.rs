@@ -45,6 +45,9 @@ pub struct WorkerRunRequest {
     pub include_project_guide: bool,
     pub include_common_guide: bool,
     pub include_reinjection: bool,
+    /// Grants 1 bounded extra child-run slot in the ledger when running the single
+    /// cross-provider fallback attempt after primary self-repair retries fail.
+    pub allow_cross_provider_fallback_slot: bool,
 }
 
 impl WorkerRunRequest {
@@ -66,6 +69,7 @@ impl WorkerRunRequest {
             include_project_guide: true,
             include_common_guide: true,
             include_reinjection: crate::reinject::reinject_enabled_from_env(),
+            allow_cross_provider_fallback_slot: false,
         }
     }
 }
@@ -1945,19 +1949,24 @@ fn execute_run_with_gate_and_review(
     let worktree_isolated =
         verify_worktree_isolation(&repo_root, &worktree_path, &branch_name, &base_commit)?;
 
-    let (run, assignment_snapshot) = ledger.create_worker_run(WorkerRunInput {
-        task_id: task.id.clone(),
-        employee_id: employee.id.clone(),
-        parent_run_id: request.parent_run_id.clone(),
-        provider_override: request.provider_override.clone(),
-        model_override: request.model_override.clone(),
-        reasoning_override: request.reasoning_override.clone(),
-        execution_mode: ExecutionMode::WorkerExecution.as_str().to_string(),
-        worktree_id: worktree_id.clone(),
-        worktree_path: worktree_path.display().to_string(),
-        branch_name: branch_name.clone(),
-        base_commit: base_commit.clone(),
-    })?;
+    let max_repairs = crate::core::max_worker_self_repair_runs_from_env()
+        .saturating_add(usize::from(request.allow_cross_provider_fallback_slot));
+    let (run, assignment_snapshot) = ledger.create_worker_run_with_max_repairs(
+        WorkerRunInput {
+            task_id: task.id.clone(),
+            employee_id: employee.id.clone(),
+            parent_run_id: request.parent_run_id.clone(),
+            provider_override: request.provider_override.clone(),
+            model_override: request.model_override.clone(),
+            reasoning_override: request.reasoning_override.clone(),
+            execution_mode: ExecutionMode::WorkerExecution.as_str().to_string(),
+            worktree_id: worktree_id.clone(),
+            worktree_path: worktree_path.display().to_string(),
+            branch_name: branch_name.clone(),
+            base_commit: base_commit.clone(),
+        },
+        max_repairs,
+    )?;
 
     ledger.record_worktree(WorktreeInput {
         id: worktree_id.clone(),
