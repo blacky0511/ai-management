@@ -2220,6 +2220,7 @@ fn execute_run_with_gate_and_review(
             let reason: String = $reason;
             let stopped_run = ledger.fail_or_block_run(&run.id, $state, &reason)?;
             record_run_stop(ledger, &project.id, &task.id, &run.id, &reason);
+            let _ = ledger.record_run_model_evaluation(&run.id, "v2-core");
             let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), $state);
             let main_unchanged = verify_main_unchanged(
                 &repo_root,
@@ -2384,6 +2385,7 @@ fn execute_run_with_gate_and_review(
                     let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
                 }
                 let _ = ledger.record_run_receipt_event(&completed_run.id, "v2-core");
+                let _ = ledger.record_run_model_evaluation(&completed_run.id, "v2-core");
                 return Ok(WorkerRunReport {
                     project_id: project.id,
                     goal_version_id: task.goal_version_id,
@@ -2792,6 +2794,7 @@ fn execute_run_with_gate_and_review(
         .ok_or_else(|| CoreError::NotFound(format!("run {} after review", run.id)))?;
     // Audit snapshot of the 3-line Korean receipt built from core evidence (D-037).
     let _ = ledger.record_run_receipt_event(&final_run.id, "v2-core");
+    let _ = ledger.record_run_model_evaluation(&final_run.id, "v2-core");
 
     Ok(WorkerRunReport {
         project_id: project.id,

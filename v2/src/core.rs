@@ -1459,6 +1459,147 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'a rule proposal decision needs the name of a person');
             END;
 
+            -- Automated objective run evaluations for AI model feedback (Stage 1). Append-only.
+            CREATE TABLE IF NOT EXISTS model_run_evaluations (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                employee_id TEXT NOT NULL REFERENCES employees(id),
+                task_kind TEXT NOT NULL,
+                resolved_provider TEXT NOT NULL,
+                resolved_model_id TEXT NOT NULL,
+                resolved_reasoning_effort TEXT NOT NULL,
+                outcome_state TEXT NOT NULL,
+                score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+                verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+                review_status TEXT,
+                weakening_count INTEGER NOT NULL DEFAULT 0,
+                reverted INTEGER NOT NULL CHECK (reverted IN (0, 1)),
+                intervention_count INTEGER NOT NULL DEFAULT 0,
+                policy_refusal INTEGER NOT NULL CHECK (policy_refusal IN (0, 1)),
+                quota_fallback INTEGER NOT NULL CHECK (quota_fallback IN (0, 1)),
+                breakdown_json TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_run_evaluations_emp_model
+                ON model_run_evaluations(employee_id, resolved_provider, resolved_model_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_model_run_evaluations_run
+                ON model_run_evaluations(run_id, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS model_run_evaluations_no_update
+            BEFORE UPDATE ON model_run_evaluations
+            BEGIN
+                SELECT RAISE(ABORT, 'model run evaluations are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_run_evaluations_no_delete
+            BEFORE DELETE ON model_run_evaluations
+            BEGIN
+                SELECT RAISE(ABORT, 'model run evaluations are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_run_evaluations_no_replace
+            BEFORE INSERT ON model_run_evaluations
+            WHEN EXISTS (SELECT 1 FROM model_run_evaluations WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'model run evaluations are append-only');
+            END;
+
+            -- Evidence-backed model replacement proposals (Stage 2). Append-only, human-approved only.
+            CREATE TABLE IF NOT EXISTS model_change_proposals (
+                id TEXT PRIMARY KEY,
+                employee_id TEXT NOT NULL REFERENCES employees(id),
+                project_id TEXT REFERENCES projects(id),
+                scope_kind TEXT NOT NULL CHECK (scope_kind IN ('employee_default', 'project_assignment')),
+                current_provider TEXT NOT NULL,
+                current_model_id TEXT NOT NULL,
+                current_reasoning_effort TEXT NOT NULL,
+                proposed_provider TEXT NOT NULL,
+                proposed_model_id TEXT NOT NULL,
+                proposed_reasoning_effort TEXT NOT NULL,
+                trigger_reason_code TEXT NOT NULL CHECK (
+                    trigger_reason_code IN (
+                        'low_score_and_verification',
+                        'high_review_fail_rate',
+                        'high_weakening_or_revert',
+                        'repeated_policy_refusal',
+                        'repeated_quota_fallback'
+                    )
+                ),
+                sample_count INTEGER NOT NULL CHECK (sample_count >= 1),
+                avg_score REAL NOT NULL,
+                evidence_run_ids_json TEXT NOT NULL,
+                metrics_snapshot_json TEXT NOT NULL,
+                title_ko TEXT NOT NULL,
+                rationale_ko TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_change_proposals_emp
+                ON model_change_proposals(employee_id, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS model_change_proposals_no_update
+            BEFORE UPDATE ON model_change_proposals
+            BEGIN
+                SELECT RAISE(ABORT, 'model change proposals are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_change_proposals_no_delete
+            BEFORE DELETE ON model_change_proposals
+            BEGIN
+                SELECT RAISE(ABORT, 'model change proposals are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_change_proposals_no_replace
+            BEFORE INSERT ON model_change_proposals
+            WHEN EXISTS (SELECT 1 FROM model_change_proposals WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'model change proposals are append-only');
+            END;
+
+            -- Human-only decisions, applications, and rollbacks for model change proposals. Append-only.
+            CREATE TABLE IF NOT EXISTS model_change_decisions (
+                id TEXT PRIMARY KEY,
+                proposal_id TEXT NOT NULL REFERENCES model_change_proposals(id),
+                decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected', 'applied', 'rolled_back')),
+                actor TEXT NOT NULL,
+                note TEXT,
+                previous_provider TEXT,
+                previous_model_id TEXT,
+                previous_reasoning_effort TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_change_decisions_proposal
+                ON model_change_decisions(proposal_id, created_at);
+
+            CREATE TRIGGER IF NOT EXISTS model_change_decisions_no_update
+            BEFORE UPDATE ON model_change_decisions
+            BEGIN
+                SELECT RAISE(ABORT, 'model change decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_change_decisions_no_delete
+            BEFORE DELETE ON model_change_decisions
+            BEGIN
+                SELECT RAISE(ABORT, 'model change decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_change_decisions_no_replace
+            BEFORE INSERT ON model_change_decisions
+            WHEN EXISTS (SELECT 1 FROM model_change_decisions WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'model change decisions are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS model_change_decisions_need_actor
+            BEFORE INSERT ON model_change_decisions
+            WHEN trim(NEW.actor) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'a model change decision needs the name of a person');
+            END;
+
             -- Cross-device CEO acknowledgement state for completed/stuck tasks (PC <-> Mobile sync).
             CREATE TABLE IF NOT EXISTS ui_acked_tasks (
                 task_id TEXT PRIMARY KEY,

@@ -4284,6 +4284,7 @@ fn dispatch_api(
                 .iter()
                 .filter(|h| h.status == "pending_acceptance")
                 .count();
+            let pending_model_proposals_count = ledger.count_pending_model_change_proposals()?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -4295,6 +4296,7 @@ fn dispatch_api(
                     "merge_queue_count": merge_queue.len(),
                     "pending_outbox_count": pending_outbox_count,
                     "pending_handovers_count": pending_handovers_count,
+                    "pending_model_proposals_count": pending_model_proposals_count,
                     "blocked_runs": blocked_runs
                 }),
             ))
@@ -4380,6 +4382,7 @@ fn dispatch_api(
                 .iter()
                 .filter(|h| h.status == "pending_acceptance")
                 .count();
+            let pending_model_proposals_count = ledger.count_pending_model_change_proposals()?;
             let server_time_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -4398,6 +4401,7 @@ fn dispatch_api(
                         "merge_queue_count": merge_queue.len(),
                         "pending_outbox_count": pending_outbox_count,
                         "pending_handovers_count": pending_handovers_count,
+                        "pending_model_proposals_count": pending_model_proposals_count,
                         "blocked_runs": blocked_runs
                     },
                     "employees": enriched_employees,
@@ -5110,6 +5114,22 @@ fn dispatch_api(
                 ledger.build_worker_reinjection_packet(project_id, task_id.as_deref(), None)?;
             Ok(HttpResponse::json(200, &json!(packet)))
         }
+        ("GET", ["api", "v1", "metrics", "models"]) => {
+            let project_id = query_param(query, "project_id");
+            let employee_id = query_param(query, "employee_id");
+            let days = match query_param(query, "days") {
+                Some(raw) => Some(raw.parse::<u32>().map_err(|_| {
+                    CoreError::InvalidState(format!("invalid days query parameter: {raw}"))
+                })?),
+                None => None,
+            };
+            let scorecard = ledger.build_model_performance_scorecard(
+                project_id.as_deref(),
+                employee_id.as_deref(),
+                days,
+            )?;
+            Ok(HttpResponse::json(200, &json!(scorecard)))
+        }
         ("GET", ["api", "v1", "metrics", "scorecard"]) => {
             let project_id = query_param(query, "project_id");
             let days = match query_param(query, "days") {
@@ -5345,6 +5365,126 @@ fn dispatch_api(
             let parsed: Body = serde_json::from_slice(body)?;
             let applied = ledger.apply_rule_proposal(proposal_id, &parsed.actor)?;
             Ok(HttpResponse::json(200, &json!(applied)))
+        }
+        ("GET", ["api", "v1", "evolve", "model-proposals", "analyze"]) => {
+            let project_id = query_param(query, "project_id");
+            let employee_id = query_param(query, "employee_id");
+            let days = match query_param(query, "days") {
+                Some(raw) => Some(raw.parse::<u32>().map_err(|_| {
+                    CoreError::InvalidState(format!("invalid days query parameter: {raw}"))
+                })?),
+                None => None,
+            };
+            let min_samples = match query_param(query, "min_samples") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    CoreError::InvalidState(format!("invalid min_samples query parameter: {raw}"))
+                })?),
+                None => None,
+            };
+            let include_council_leads = query_param(query, "include_council_leads")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            let opts = crate::model_feedback::ModelProposalAnalysisOptions {
+                project_id,
+                employee_id,
+                days,
+                min_samples,
+                include_council_leads,
+            };
+            let report = ledger.analyze_model_change_proposals(&opts)?;
+            Ok(HttpResponse::json(200, &json!(report)))
+        }
+        ("GET", ["api", "v1", "evolve", "model-proposals"]) => {
+            let status = query_param(query, "status");
+            let employee_id = query_param(query, "employee_id");
+            let proposals =
+                ledger.list_model_change_proposals(status.as_deref(), employee_id.as_deref())?;
+            Ok(HttpResponse::json(200, &json!({ "proposals": proposals })))
+        }
+        ("POST", ["api", "v1", "evolve", "model-proposals"]) => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(default)]
+                project_id: Option<String>,
+                #[serde(default)]
+                employee_id: Option<String>,
+                #[serde(default)]
+                days: Option<u32>,
+                #[serde(default)]
+                min_samples: Option<usize>,
+                #[serde(default)]
+                include_council_leads: bool,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            let parsed: Body = if body.is_empty() {
+                Body {
+                    actor: default_actor(),
+                    ..Body::default()
+                }
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let opts = crate::model_feedback::ModelProposalAnalysisOptions {
+                project_id: parsed.project_id,
+                employee_id: parsed.employee_id,
+                days: parsed.days,
+                min_samples: parsed.min_samples,
+                include_council_leads: parsed.include_council_leads,
+            };
+            let created =
+                ledger.create_model_change_proposals_from_analysis(&opts, &parsed.actor)?;
+            Ok(HttpResponse::json(201, &json!(created)))
+        }
+        ("POST", ["api", "v1", "evolve", "model-proposals", proposal_id, "approve-apply"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                actor: String,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let applied = ledger.approve_and_apply_model_change_proposal(
+                proposal_id,
+                &parsed.actor,
+                parsed.note.as_deref(),
+            )?;
+            Ok(HttpResponse::json(200, &json!(applied)))
+        }
+        ("POST", ["api", "v1", "evolve", "model-proposals", proposal_id, "reject"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                actor: String,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let rejected = ledger.reject_model_change_proposal(
+                proposal_id,
+                &parsed.actor,
+                parsed.note.as_deref(),
+            )?;
+            Ok(HttpResponse::json(200, &json!(rejected)))
+        }
+        ("POST", ["api", "v1", "evolve", "model-proposals", proposal_id, "rollback"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                actor: String,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let rolled = ledger.rollback_model_change_proposal(
+                proposal_id,
+                &parsed.actor,
+                parsed.note.as_deref(),
+            )?;
+            Ok(HttpResponse::json(200, &json!(rolled)))
         }
         ("POST", ["api", "v1", "projects", project_id, "worker-guide"]) => {
             #[derive(Deserialize)]
@@ -9601,5 +9741,208 @@ mod tests {
                 "sw.js SHELL_ASSETS missing exact versioned URL from index.html: {url}"
             );
         }
+    }
+
+    #[test]
+    fn model_feedback_and_change_proposal_http_api_e2e_flow() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "mf-test-token";
+        ledger.ensure_council_leads_seeded().expect("leads");
+        ledger.ensure_final_roster_seeded().expect("roster");
+        let project = ledger
+            .init_project(ProjectInput {
+                project_id: Some("p-mf-api".to_string()),
+                name: "Model Feedback API".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "s".to_string(),
+                objective: "o".to_string(),
+                scope: vec!["v2/**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("project");
+        let goal = ledger.get_active_goal(&project.id).expect("goal");
+        let jean = ledger.get_employee("jean").expect("get").expect("jean");
+
+        // Seed 5 failed terminal runs for jean so analysis produces a replacement proposal.
+        for i in 0..5 {
+            let task = ledger
+                .create_task(TaskInput {
+                    project_id: project.id.clone(),
+                    goal_version_id: None,
+                    origin: "test".to_string(),
+                    request_hash: Some(format!("mf-api-task-{i}")),
+                    title: format!("Failed run {i}"),
+                    description: "Synthetic failure".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                })
+                .expect("task");
+            let run_id = format!("mf-api-run-{i}");
+            let ts = crate::core::now_micros().to_string();
+            let tx = ledger.immediate_transaction().expect("tx");
+            tx.execute(
+                "INSERT INTO runs (id, task_id, goal_version_id, employee_id, parent_run_id, state, policy_state, resolved_provider, resolved_model_id, resolved_reasoning_effort, workspace_metadata_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'jean', NULL, 'failed', 'auto_allowed', ?4, ?5, ?6, '{}', ?7, ?7)",
+                rusqlite::params![
+                    run_id,
+                    task.id,
+                    goal.id,
+                    jean.default_provider,
+                    jean.default_model_id,
+                    jean.default_reasoning_effort,
+                    ts
+                ],
+            )
+            .expect("insert run");
+            tx.commit().expect("commit");
+        }
+
+        // 1) Auth check + GET /api/v1/metrics/models
+        let unauth = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/metrics/models", None, &[]),
+            token,
+        );
+        assert_eq!(unauth.status, 401);
+        let metrics_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/metrics/models?employee_id=jean",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(metrics_resp.status, 200);
+        let metrics_json: Value = serde_json::from_slice(&metrics_resp.body).expect("metrics json");
+        assert_eq!(metrics_json["total_runs"], 5);
+        assert_eq!(metrics_json["rows"][0]["employee_id"], "jean");
+        assert_eq!(metrics_json["rows"][0]["grade_ko"], "교체 검토");
+
+        // 2) GET analyze (read-only) + POST create proposal
+        let analyze_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/evolve/model-proposals/analyze?employee_id=jean",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(analyze_resp.status, 200);
+        let analyze_json: Value = serde_json::from_slice(&analyze_resp.body).expect("analyze json");
+        assert_eq!(
+            analyze_json["actionable_candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let create_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/evolve/model-proposals",
+                Some(token),
+                br#"{"employee_id":"jean","actor":"ceo"}"#,
+            ),
+            token,
+        );
+        assert_eq!(create_resp.status, 201);
+        let create_json: Value = serde_json::from_slice(&create_resp.body).expect("create json");
+        let prop_id = create_json["created"][0]["id"]
+            .as_str()
+            .expect("proposal id")
+            .to_string();
+
+        // 3) Dashboard includes pending_model_proposals_count == 1
+        let dash_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/dashboard", Some(token), &[]),
+            token,
+        );
+        assert_eq!(dash_resp.status, 200);
+        let dash_json: Value = serde_json::from_slice(&dash_resp.body).expect("dash json");
+        assert_eq!(dash_json["pending_model_proposals_count"], 1);
+
+        // 4) Non-human approve-apply returns 403 PolicyBlocked
+        let blocked_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/evolve/model-proposals/{prop_id}/approve-apply"),
+                Some(token),
+                br#"{"actor":"elvin"}"#,
+            ),
+            token,
+        );
+        assert_eq!(blocked_resp.status, 403);
+
+        // 5) Human 1-click approve-apply succeeds and mutates employee default
+        let apply_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/evolve/model-proposals/{prop_id}/approve-apply"),
+                Some(token),
+                r#"{"actor":"ceo","note":"1클릭 승인"}"#.as_bytes(),
+            ),
+            token,
+        );
+        assert_eq!(apply_resp.status, 200);
+        let apply_json: Value = serde_json::from_slice(&apply_resp.body).expect("apply json");
+        assert_eq!(apply_json["proposal"]["status"], "applied");
+        assert_ne!(
+            apply_json["employee"]["default_provider"],
+            jean.default_provider
+        );
+
+        // 6) Human rollback restores exact previous defaults
+        let rb_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/evolve/model-proposals/{prop_id}/rollback"),
+                Some(token),
+                r#"{"actor":"ceo","note":"원복"}"#.as_bytes(),
+            ),
+            token,
+        );
+        assert_eq!(rb_resp.status, 200);
+        let rb_json: Value = serde_json::from_slice(&rb_resp.body).expect("rb json");
+        assert_eq!(rb_json["proposal"]["status"], "rolled_back");
+        assert_eq!(
+            rb_json["employee"]["default_provider"],
+            jean.default_provider
+        );
+        assert_eq!(
+            rb_json["employee"]["default_model_id"],
+            jean.default_model_id
+        );
+        assert_eq!(
+            rb_json["employee"]["default_reasoning_effort"],
+            jean.default_reasoning_effort
+        );
+
+        // 7) List endpoint filters by status cleanly
+        let list_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/evolve/model-proposals?status=rolled_back",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(list_resp.status, 200);
+        let list_json: Value = serde_json::from_slice(&list_resp.body).expect("list json");
+        assert_eq!(list_json["proposals"].as_array().unwrap().len(), 1);
     }
 }

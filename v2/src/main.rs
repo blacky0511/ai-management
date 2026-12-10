@@ -12,6 +12,7 @@ mod limits;
 mod memory;
 mod merge;
 mod metrics;
+mod model_feedback;
 mod probe;
 mod project_admin;
 mod providers;

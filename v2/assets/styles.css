@@ -10032,3 +10032,418 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   }
 }
 
+/* ---------- 모델 성적·교체 제안 (1·2단계) ---------- */
+.mf-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--crimson);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.mf-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  margin-top: 0.75rem;
+}
+.mf-section {
+  padding-top: 0.25rem;
+}
+.mf-section + .mf-section {
+  padding-top: 1rem;
+  border-top: 1px solid rgba(90, 62, 40, 0.22);
+}
+.mf-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.65rem;
+}
+.mf-section-head h3 {
+  margin: 0 0 0.15rem;
+  font-size: 1rem;
+  color: var(--scout-green);
+}
+.mf-empty {
+  margin: 0.4rem 0;
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius);
+  border: 1px dashed rgba(90, 62, 40, 0.3);
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+}
+.mf-proposal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.mf-proposal-row {
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid rgba(194, 150, 66, 0.48);
+  background: #fffdf6;
+}
+.mf-proposal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.45rem;
+}
+.mf-model-swap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.4rem;
+}
+.mf-model-pill {
+  display: inline-block;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  background: rgba(29, 59, 44, 0.08);
+  color: var(--ink);
+  border: 1px solid rgba(29, 59, 44, 0.16);
+}
+.mf-model-pill.is-target {
+  background: rgba(194, 150, 66, 0.18);
+  border-color: rgba(194, 150, 66, 0.52);
+  color: #4f3509;
+  font-weight: 600;
+}
+.mf-swap-sep {
+  color: var(--ink-muted);
+  font-weight: 700;
+}
+.mf-proposal-meta {
+  margin: 0 0 0.25rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--scout-green);
+}
+.mf-proposal-reason {
+  margin: 0 0 0.65rem;
+  font-size: 0.86rem;
+  line-height: 1.48;
+  color: var(--ink-muted);
+}
+.mf-proposal-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.mf-applied-wrap {
+  margin-top: 0.85rem;
+}
+.mf-applied-wrap h4 {
+  margin: 0 0 0.45rem;
+  font-size: 0.88rem;
+  color: var(--ink-muted);
+}
+.mf-applied-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.mf-applied-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 0.85rem;
+  border-radius: var(--radius);
+  border: 1px solid rgba(90, 62, 40, 0.24);
+  background: rgba(255, 255, 255, 0.55);
+}
+.mf-applied-info {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+.mf-history-details {
+  margin-top: 0.7rem;
+  font-size: 0.84rem;
+  color: var(--ink-muted);
+}
+.mf-history-details summary {
+  cursor: pointer;
+  padding: 0.25rem 0;
+}
+.mf-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+}
+.mf-history-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 8px;
+  background: rgba(29, 59, 44, 0.05);
+}
+.mf-period-tabs {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 999px;
+  background: rgba(29, 59, 44, 0.08);
+}
+.mf-period-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.28rem 0.72rem;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.mf-period-btn.is-on {
+  background: var(--scout-green);
+  color: #f6efe0;
+}
+.mf-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.mf-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+.mf-table th,
+.mf-table td {
+  padding: 0.58rem 0.65rem;
+  text-align: left;
+  border-bottom: 1px solid rgba(90, 62, 40, 0.18);
+  white-space: nowrap;
+}
+.mf-table th {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+.mf-cur-tag {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(29, 59, 44, 0.12);
+  color: var(--scout-green);
+}
+.mf-badge {
+  display: inline-block;
+  padding: 0.16rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+.mf-badge.is-great {
+  background: rgba(29, 98, 63, 0.15);
+  color: #165637;
+}
+.mf-badge.is-good {
+  background: rgba(42, 84, 63, 0.12);
+  color: #24503a;
+}
+.mf-badge.is-warn {
+  background: rgba(194, 150, 66, 0.22);
+  color: #6b470c;
+}
+.mf-badge.is-alert {
+  background: rgba(166, 44, 43, 0.14);
+  color: #8f201f;
+}
+.mf-badge.is-low {
+  background: rgba(75, 85, 80, 0.12);
+  color: var(--ink-muted);
+}
+.mf-settings-banner {
+  border-color: rgba(194, 150, 66, 0.58);
+}
+.mf-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+}
+
+/* 밤 모드(다크모드) — 수동 dark */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-section + .mf-section {
+  border-top-color: rgba(212, 168, 79, 0.22);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-section-head h3 {
+  color: #f4e2b8;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-empty {
+  border-color: rgba(212, 168, 79, 0.26);
+  color: #b7c2bc;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-proposal-row {
+  background: #172720;
+  border-color: rgba(224, 186, 108, 0.42);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-model-pill {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #edf2ee;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-model-pill.is-target {
+  background: rgba(212, 168, 79, 0.22);
+  border-color: rgba(224, 186, 108, 0.55);
+  color: #f7e4b6;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-proposal-meta {
+  color: #9be2b7;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-proposal-reason {
+  color: #c7d2cb;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-applied-row {
+  background: #13251c;
+  border-color: rgba(212, 168, 79, 0.25);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-history-item {
+  background: rgba(255, 255, 255, 0.05);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-period-tabs {
+  background: rgba(255, 255, 255, 0.07);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-period-btn {
+  color: #c5d0c9;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-period-btn.is-on {
+  background: #2b5d44;
+  color: #f6efe0;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-table th,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-table td {
+  border-bottom-color: rgba(212, 168, 79, 0.16);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-cur-tag {
+  background: rgba(126, 227, 162, 0.16);
+  color: #9ee5b8;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-badge.is-great {
+  background: rgba(78, 158, 110, 0.24);
+  color: #a4ebc0;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-badge.is-good {
+  background: rgba(78, 158, 110, 0.16);
+  color: #93d8ae;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-badge.is-warn {
+  background: rgba(224, 186, 108, 0.2);
+  color: #f4d68c;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-badge.is-alert {
+  background: rgba(224, 90, 89, 0.24);
+  color: #f6a8a7;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mf-badge.is-low {
+  background: rgba(255, 255, 255, 0.08);
+  color: #b7c2bc;
+}
+
+/* OS 다크모드 대응 */
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-section + .mf-section {
+    border-top-color: rgba(212, 168, 79, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-section-head h3 {
+    color: #f4e2b8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-empty {
+    border-color: rgba(212, 168, 79, 0.26);
+    color: #b7c2bc;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-proposal-row {
+    background: #172720;
+    border-color: rgba(224, 186, 108, 0.42);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-model-pill {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: #edf2ee;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-model-pill.is-target {
+    background: rgba(212, 168, 79, 0.22);
+    border-color: rgba(224, 186, 108, 0.55);
+    color: #f7e4b6;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-proposal-meta {
+    color: #9be2b7;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-proposal-reason {
+    color: #c7d2cb;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-applied-row {
+    background: #13251c;
+    border-color: rgba(212, 168, 79, 0.25);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-history-item {
+    background: rgba(255, 255, 255, 0.05);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-period-tabs {
+    background: rgba(255, 255, 255, 0.07);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-period-btn {
+    color: #c5d0c9;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-period-btn.is-on {
+    background: #2b5d44;
+    color: #f6efe0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-table th,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-table td {
+    border-bottom-color: rgba(212, 168, 79, 0.16);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-cur-tag {
+    background: rgba(126, 227, 162, 0.16);
+    color: #9ee5b8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-badge.is-great {
+    background: rgba(78, 158, 110, 0.24);
+    color: #a4ebc0;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-badge.is-good {
+    background: rgba(78, 158, 110, 0.16);
+    color: #93d8ae;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-badge.is-warn {
+    background: rgba(224, 186, 108, 0.2);
+    color: #f4d68c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-badge.is-alert {
+    background: rgba(224, 90, 89, 0.24);
+    color: #f6a8a7;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .mf-badge.is-low {
+    background: rgba(255, 255, 255, 0.08);
+    color: #b7c2bc;
+  }
+}
+
+

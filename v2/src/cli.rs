@@ -869,6 +869,18 @@ pub enum MetricsCommand {
     Compare(MetricsCompareArgs),
     /// List recorded A/B Run comparisons with win/loss/tie totals (D-039).
     Comparisons(OptionalProjectIdArgs),
+    /// Objective per-employee/model performance scorecard (Stage 1 model feedback).
+    Models(MetricsModelsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MetricsModelsArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long)]
+    pub employee_id: Option<String>,
+    #[arg(long)]
+    pub days: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -904,6 +916,54 @@ pub enum EvolveCommand {
     Decide(EvolveDecideArgs),
     /// Explicitly apply a person-approved guide rule proposal to project/common Worker guides (D-040).
     Apply(EvolveApplyArgs),
+    /// Analyze model performance and propose replacements; pass `--create` to save proposals.
+    ModelAnalyze(EvolveModelAnalyzeArgs),
+    /// List recorded model change proposals and their latest human decision status.
+    ModelList(EvolveModelListArgs),
+    /// Person-only 1-click approval and application of a model change proposal.
+    ModelApproveApply(EvolveModelDecisionArgs),
+    /// Person-only rejection of a pending model change proposal.
+    ModelReject(EvolveModelDecisionArgs),
+    /// Person-only rollback of an applied model change proposal back to the previous model.
+    ModelRollback(EvolveModelDecisionArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveModelAnalyzeArgs {
+    #[arg(long)]
+    pub project_id: Option<String>,
+    #[arg(long)]
+    pub employee_id: Option<String>,
+    #[arg(long)]
+    pub days: Option<u32>,
+    #[arg(long, default_value_t = 5)]
+    pub min_samples: usize,
+    #[arg(long, default_value_t = false)]
+    pub include_council_leads: bool,
+    #[arg(long, default_value_t = false)]
+    pub create: bool,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveModelListArgs {
+    /// Optional status filter: pending, applied, rejected, or rolled_back.
+    #[arg(long)]
+    pub status: Option<String>,
+    #[arg(long)]
+    pub employee_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EvolveModelDecisionArgs {
+    /// Target model change proposal ID.
+    pub proposal_id: String,
+    /// Human actor name (AI/worker actors are refused).
+    #[arg(long)]
+    pub actor: String,
+    #[arg(long)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1682,6 +1742,13 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             MetricsCommand::Comparisons(args) => {
                 print_json(&ledger.list_measurement_comparisons(args.project_id.as_deref())?)?;
             }
+            MetricsCommand::Models(args) => {
+                print_json(&ledger.build_model_performance_scorecard(
+                    args.project_id.as_deref(),
+                    args.employee_id.as_deref(),
+                    args.days,
+                )?)?;
+            }
         },
         Commands::Evolve { command } => match command {
             EvolveCommand::Analyze(args) => {
@@ -1714,6 +1781,49 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
             EvolveCommand::Apply(args) => {
                 print_json(&ledger.apply_rule_proposal(&args.proposal_id, &args.actor)?)?;
+            }
+            EvolveCommand::ModelAnalyze(args) => {
+                let opts = crate::model_feedback::ModelProposalAnalysisOptions {
+                    project_id: args.project_id.clone(),
+                    employee_id: args.employee_id.clone(),
+                    days: args.days,
+                    min_samples: Some(args.min_samples),
+                    include_council_leads: args.include_council_leads,
+                };
+                if args.create {
+                    print_json(
+                        &ledger.create_model_change_proposals_from_analysis(&opts, &args.actor)?,
+                    )?;
+                } else {
+                    print_json(&ledger.analyze_model_change_proposals(&opts)?)?;
+                }
+            }
+            EvolveCommand::ModelList(args) => {
+                print_json(&ledger.list_model_change_proposals(
+                    args.status.as_deref(),
+                    args.employee_id.as_deref(),
+                )?)?;
+            }
+            EvolveCommand::ModelApproveApply(args) => {
+                print_json(&ledger.approve_and_apply_model_change_proposal(
+                    &args.proposal_id,
+                    &args.actor,
+                    args.note.as_deref(),
+                )?)?;
+            }
+            EvolveCommand::ModelReject(args) => {
+                print_json(&ledger.reject_model_change_proposal(
+                    &args.proposal_id,
+                    &args.actor,
+                    args.note.as_deref(),
+                )?)?;
+            }
+            EvolveCommand::ModelRollback(args) => {
+                print_json(&ledger.rollback_model_change_proposal(
+                    &args.proposal_id,
+                    &args.actor,
+                    args.note.as_deref(),
+                )?)?;
             }
         },
         Commands::Provider { .. } => unreachable!("provider is handled before opening the ledger"),

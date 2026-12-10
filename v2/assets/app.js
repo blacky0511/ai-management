@@ -844,9 +844,12 @@
     ownerOf: {},
     nameOf: {},
     orgOverview: null,
-    subTab: "active", // "active" | "seats23" | "tech3"
+    subTab: "active", // "active" | "seats23" | "tech3" | "model-feedback"
     divTab: "div1", // "div1" | "div2" | "div3"
     tierTab: "standard_new", // "standard_new" | "active_maintenance_migration" | "prohibited_legacy"
+    mfDays: "", // "" | "7" | "30"
+    mfScorecard: null,
+    mfProposals: [],
   };
   const ROSTER_AVAIL_KO = { available: "일할 수 있음", busy: "작업 중", paused: "쉬는 중" };
   let supportsDisplayTransitionCache;
@@ -1200,10 +1203,176 @@
     return !["unavailable", "paused", "inactive", "standby", "archived"].includes(avail);
   }
 
+  const MF_TRIGGER_KO = {
+    repeated_policy_refusal: "정책 거절 반복",
+    high_weakening_or_revert: "약화·되돌림 과다",
+    high_review_fail_rate: "검수 불합격 과다",
+    low_score_and_verification: "점수·통과율 저하",
+    repeated_quota_fallback: "한도 초과 우회 반복",
+  };
+  const MF_PROVIDER_KO = {
+    "openai-codex": "코덱스",
+    "claude-cli": "클로드",
+    "gemini-cli": "제미나이",
+    inferhub: "딥시크·키미",
+    "omp-cli": "통합 실행기",
+  };
+  const MF_EFFORT_KO = {
+    max: "최대 깊게",
+    xhigh: "아주 깊게",
+    high: "깊게",
+    medium: "보통",
+    standard: "기본",
+    low: "가볍게",
+    minimal: "최소",
+    auto: "자동",
+  };
+  function mfModelLabel(prov, model, effort) {
+    const p = MF_PROVIDER_KO[prov] || prov || "기타 AI";
+    const e = effort ? ` · ${MF_EFFORT_KO[effort] || effort}` : "";
+    return `${p} (${model || "-"}${e})`;
+  }
+  function mfGradeClass(grade) {
+    if (grade === "우수") return "is-great";
+    if (grade === "양호") return "is-good";
+    if (grade === "주의") return "is-warn";
+    if (grade === "교체 검토") return "is-alert";
+    return "is-low";
+  }
+
+  function rosterModelFeedbackHtml() {
+    const proposals = Array.isArray(rosterState.mfProposals) ? rosterState.mfProposals : [];
+    const pending = proposals.filter((p) => p.status === "pending");
+    const applied = proposals.filter((p) => p.status === "applied");
+    const historyOther = proposals.filter((p) => p.status === "rejected" || p.status === "rolled_back");
+    const sc = rosterState.mfScorecard || { total_runs: 0, rows: [], summary_ko: "" };
+    const rows = Array.isArray(sc.rows) ? sc.rows : [];
+    const curDays = rosterState.mfDays || "";
+
+    const pendingHtml = pending.length
+      ? `<div class="mf-proposal-list">${pending.map((p) => {
+          const snap = p.metrics_snapshot || {};
+          const passRate = typeof snap.verified_rate_pct === "number" ? `${snap.verified_rate_pct}%` : "-";
+          const triggerKo = MF_TRIGGER_KO[p.trigger_reason_code] || "성능 저하 감지";
+          return `<div class="mf-proposal-row">
+            <div class="mf-proposal-head">
+              <strong>${esc(p.employee_display_name || p.employee_id)}</strong>
+              <span class="mf-badge is-alert">${esc(triggerKo)}</span>
+            </div>
+            <div class="mf-model-swap">
+              <span class="mf-model-pill">${esc(mfModelLabel(p.current_provider, p.current_model_id, p.current_reasoning_effort))}</span>
+              <span class="mf-swap-sep" aria-hidden="true">→</span>
+              <span class="mf-model-pill is-target">${esc(mfModelLabel(p.proposed_provider, p.proposed_model_id, p.proposed_reasoning_effort))}</span>
+            </div>
+            <p class="mf-proposal-meta">최근 실행 ${esc(p.sample_count)}건 · 평균 ${esc(p.avg_score)}점 · 검증 통과율 ${esc(passRate)}</p>
+            <p class="mf-proposal-reason">${esc(p.rationale_ko || "")}</p>
+            <div class="mf-proposal-actions">
+              <button type="button" class="btn btn-sm btn-brass" data-mf-approve-apply="${esc(p.id)}">승인 후 바로 교체</button>
+              <button type="button" class="btn btn-sm btn-quiet" data-mf-reject="${esc(p.id)}">거절</button>
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : `<p class="mf-empty">현재 대표님 결재를 기다리는 모델 교체 제안이 없습니다. 위 버튼으로 최신 성적을 분석해 교체안을 찾을 수 있습니다.</p>`;
+
+    const appliedHtml = applied.length
+      ? `<div class="mf-applied-wrap">
+          <h4>최근 반영된 교체 이력 (${applied.length}건)</h4>
+          <div class="mf-applied-list">${applied.map((p) => {
+            const dec = p.latest_decision || {};
+            const prevLabel = dec.previous_model_id
+              ? mfModelLabel(dec.previous_provider, dec.previous_model_id, dec.previous_reasoning_effort)
+              : mfModelLabel(p.current_provider, p.current_model_id, p.current_reasoning_effort);
+            const nextLabel = mfModelLabel(p.proposed_provider, p.proposed_model_id, p.proposed_reasoning_effort);
+            return `<div class="mf-applied-row">
+              <div class="mf-applied-info">
+                <strong>${esc(p.employee_display_name || p.employee_id)}</strong>
+                <span>${esc(prevLabel)} → ${esc(nextLabel)}</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-quiet" data-mf-rollback="${esc(p.id)}">이전 모델로 되돌리기</button>
+            </div>`;
+          }).join("")}</div>
+        </div>`
+      : "";
+
+    const historyHtml = historyOther.length
+      ? `<details class="mf-history-details">
+          <summary>지난 거절 · 되돌림 기록 보기 (${historyOther.length}건)</summary>
+          <div class="mf-history-list">${historyOther.slice(0, 12).map((p) => {
+            const stKo = p.status === "rolled_back" ? "되돌림 완료" : "거절됨";
+            return `<div class="mf-history-item">
+              <span><strong>${esc(p.employee_display_name || p.employee_id)}</strong> · ${esc(mfModelLabel(p.current_provider, p.current_model_id, ""))} → ${esc(mfModelLabel(p.proposed_provider, p.proposed_model_id, ""))}</span>
+              <span class="mf-badge is-low">${esc(stKo)}</span>
+            </div>`;
+          }).join("")}</div>
+        </details>`
+      : "";
+
+    const rowsHtml = rows.length
+      ? `<div class="mf-table-wrap">
+          <table class="mf-table">
+            <thead>
+              <tr>
+                <th>대원</th>
+                <th>실행 모델</th>
+                <th>실행</th>
+                <th>평균 점수</th>
+                <th>검증 통과율</th>
+                <th>상태</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map((r) => `<tr>
+                <td><strong>${esc(r.employee_display_name || r.employee_id)}</strong></td>
+                <td>
+                  <span class="mf-table-model">${esc(mfModelLabel(r.resolved_provider, r.resolved_model_id, r.resolved_reasoning_effort))}</span>
+                  ${r.is_current_default ? `<span class="mf-cur-tag">현재 기본</span>` : ""}
+                </td>
+                <td>${esc(r.run_count)}건</td>
+                <td><strong>${esc(r.avg_score)}점</strong></td>
+                <td>${esc(r.verified_rate_pct)}%</td>
+                <td><span class="mf-badge ${mfGradeClass(r.grade_ko)}">${esc(r.grade_ko)}</span></td>
+              </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>`
+      : `<p class="mf-empty">선택한 기간에 채점된 실행 기록이 아직 없습니다.</p>`;
+
+    return `
+      <div class="mf-wrap">
+        <section class="mf-section">
+          <div class="mf-section-head">
+            <div>
+              <h3>교체 제안 상신함</h3>
+              <p class="card-meta">실행 성적 근거로 올라온 모델 교체안입니다. 대표님이 승인하기 전에는 어떤 대원의 모델도 바뀌지 않습니다.</p>
+            </div>
+            <button type="button" class="btn btn-sm btn-quiet" data-mf-analyze="1">지금 성적 분석해 교체안 찾기</button>
+          </div>
+          ${pendingHtml}
+          ${appliedHtml}
+          ${historyHtml}
+        </section>
+        <section class="mf-section">
+          <div class="mf-section-head">
+            <div>
+              <h3>대원·모델별 실행 성적표</h3>
+              <p class="card-meta">${esc(sc.summary_ko || "검증 통과·독립 검수·약화·되돌림 기록으로 100점 만점을 자동 계산합니다.")}</p>
+            </div>
+            <div class="mf-period-tabs" role="group" aria-label="성적표 기간 필터">
+              <button type="button" class="mf-period-btn${curDays === "" ? " is-on" : ""}" data-mf-days="">전체</button>
+              <button type="button" class="mf-period-btn${curDays === "7" ? " is-on" : ""}" data-mf-days="7">최근 7일</button>
+              <button type="button" class="mf-period-btn${curDays === "30" ? " is-on" : ""}" data-mf-days="30">최근 30일</button>
+            </div>
+          </div>
+          ${rowsHtml}
+        </section>
+      </div>`;
+  }
+
   function rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, overview) {
     const tab = rosterState.subTab || "active";
     if (tab === "seats23") return rosterSeats23Html(overview, emps);
     if (tab === "tech3") return rosterTechTiersHtml(overview, projects);
+    if (tab === "model-feedback") return rosterModelFeedbackHtml();
     const activeNamed = (emps || []).filter((e) => !isOrgSeatId(e.id));
     return `
       <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(activeNamed, projects, ownerOf)}</div>
@@ -1211,11 +1380,16 @@
   }
 
   async function renderRoster() {
-    const [emps, assignments, archivedEmps, orgOverview] = await Promise.all([
+    const daysQs = rosterState.mfDays ? `?days=${encodeURIComponent(rosterState.mfDays)}` : "";
+    const [emps, assignments, archivedEmps, orgOverview, mfProposalsResp, mfScorecard] = await Promise.all([
       api("/api/v1/employees"),
       api("/api/v1/assignments"),
       api("/api/v1/employees/archived").catch(() => []),
       api("/api/v1/organization/roster").catch(() => null),
+      api("/api/v1/evolve/model-proposals").catch(() => ({ proposals: [] })),
+      rosterState.subTab === "model-feedback"
+        ? api(`/api/v1/metrics/models${daysQs}`).catch(() => null)
+        : Promise.resolve(rosterState.mfScorecard),
     ]);
     const projects = (state.dashboard && state.dashboard.projects) || [];
     // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 프로젝트 배정이 담당이다 (목록은 최신 순, 프로젝트·마을 화면과 같은 기준).
@@ -1231,6 +1405,13 @@
     rosterState.ownerOf = ownerOf;
     rosterState.nameOf = nameOf;
     rosterState.orgOverview = orgOverview;
+    rosterState.mfProposals = (mfProposalsResp && mfProposalsResp.proposals) || [];
+    if (mfScorecard) rosterState.mfScorecard = mfScorecard;
+
+    const pendingMfCount = rosterState.mfProposals.filter((p) => p.status === "pending").length;
+    const mfTabLabel = pendingMfCount > 0
+      ? `모델 성적·교체 제안 <b class="mf-tab-badge">${pendingMfCount}</b>`
+      : "모델 성적·교체 제안";
 
     const activeNamedCount = (emps || []).filter((e) => !isOrgSeatId(e.id)).length;
     const existingBody = document.getElementById("rosterSubBody");
@@ -1240,6 +1421,8 @@
       if (countEl) countEl.textContent = `${activeNamedCount}명`;
       const tabActiveEl = document.querySelector('[data-roster-tab="active"]');
       if (tabActiveEl) tabActiveEl.textContent = `현역 병단 (${activeNamedCount}명)`;
+      const tabMfEl = document.querySelector('[data-roster-tab="model-feedback"]');
+      if (tabMfEl) tabMfEl.innerHTML = mfTabLabel;
       document.querySelectorAll("[data-roster-tab]").forEach((el) => {
         const on = el.dataset.rosterTab === (rosterState.subTab || "active");
         el.classList.toggle("is-on", on);
@@ -1262,11 +1445,12 @@
               <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명 등록</button>
             </div>
           </div>
-          <p class="card-meta">대원을 누르면 쓰는 AI와 상태를 바꿀 수 있습니다. 23자리 표준 편제와 3단계 기술 지침도 탭으로 바로 전환해 확인하세요.</p>
+          <p class="card-meta">대원을 누르면 쓰는 AI와 상태를 바꿀 수 있습니다. 23자리 표준 편제, 3단계 기술 지침, 모델 성적·교체 제안도 탭으로 바로 전환해 확인하세요.</p>
           <div class="org-top-tabs" role="tablist" aria-label="병단 명부 보기 전환">
             <button type="button" role="tab" class="org-top-tab${activeTab === "active" ? " is-on" : ""}" data-roster-tab="active" aria-selected="${activeTab === "active"}">현역 병단 (${activeNamedCount}명)</button>
             <button type="button" role="tab" class="org-top-tab${activeTab === "seats23" ? " is-on" : ""}" data-roster-tab="seats23" aria-selected="${activeTab === "seats23"}">23자리 표준 편제</button>
             <button type="button" role="tab" class="org-top-tab${activeTab === "tech3" ? " is-on" : ""}" data-roster-tab="tech3" aria-selected="${activeTab === "tech3"}">3단계 기술 지침</button>
+            <button type="button" role="tab" class="org-top-tab${activeTab === "model-feedback" ? " is-on" : ""}" data-roster-tab="model-feedback" aria-selected="${activeTab === "model-feedback"}">${mfTabLabel}</button>
           </div>
           <div id="newEmpBox" class="new-emp-box" hidden>
             <h3>새 직원 등록</h3>
@@ -1339,10 +1523,23 @@
   }
 
   async function renderSettings() {
-    const [settings, emps] = await Promise.all([
+    const [settings, emps, pendingProposalsResp] = await Promise.all([
       api("/api/v1/settings"),
       api("/api/v1/employees").catch(() => []),
+      api("/api/v1/evolve/model-proposals?status=pending").catch(() => ({ proposals: [] })),
     ]);
+    const pendingMfCount = ((pendingProposalsResp && pendingProposalsResp.proposals) || []).length;
+    const mfBannerHtml = pendingMfCount > 0
+      ? `<article class="card set-card mf-settings-banner">
+          <div class="mf-settings-row">
+            <div>
+              <strong>대기 중인 모델 교체 제안 ${pendingMfCount}건</strong>
+              <p class="card-meta" style="margin:0.15rem 0 0;">실행 성적을 바탕으로 올라온 교체안이 있습니다. 병단 명부에서 근거를 보고 1클릭으로 승인하거나 되돌릴 수 있습니다.</p>
+            </div>
+            <button type="button" class="btn btn-sm btn-brass" id="settingsOpenModelFeedbackBtn">병단 명부에서 바로 확인하기</button>
+          </div>
+        </article>`
+      : "";
     const status = (settings.provider_catalog || []).map((c) => {
       const ok = (c.readiness && c.readiness.status) === "ready";
       const why = ok ? "" : setReasonKo(c.readiness && c.readiness.message);
@@ -1373,6 +1570,7 @@
 
     els.viewHost.innerHTML = `
       <div class="set-page">
+        ${mfBannerHtml}
         <article class="card set-card">
           <h2>귀환 보고 알림 · 소리 (PC · 앱 푸시)</h2>
           <p class="card-meta">진행 중이던 일이 <b>확인 대기</b>로 넘어오면 바로 알림과 딩동 소리로 알려 줍니다.</p>
@@ -1402,6 +1600,13 @@
           <ul class="set-ais">${status}</ul>
         </article>
       </div>`;
+    const openMfBtn = document.getElementById("settingsOpenModelFeedbackBtn");
+    if (openMfBtn) {
+      openMfBtn.addEventListener("click", () => {
+        rosterState.subTab = "model-feedback";
+        switchView("roster");
+      });
+    }
     const pushChk = document.getElementById("setNotifyPush");
     const soundChk = document.getElementById("setNotifySound");
     const testBtn = document.getElementById("setNotifyTestBtn");
@@ -2336,6 +2541,72 @@
       if (btn.dataset.rosterTab) {
         rosterState.subTab = btn.dataset.rosterTab;
         await renderRoster();
+        return;
+      }
+      if (typeof btn.dataset.mfDays === "string") {
+        rosterState.mfDays = btn.dataset.mfDays;
+        await renderRoster();
+        return;
+      }
+      if (btn.dataset.mfAnalyze) {
+        btn.disabled = true;
+        try {
+          const daysNum = rosterState.mfDays ? Number(rosterState.mfDays) : null;
+          const body = daysNum ? { days: daysNum, actor: "ceo" } : { actor: "ceo" };
+          const res = await api("/api/v1/evolve/model-proposals", {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          showToast((res && res.summary_ko) || "모델 성적 분석을 마쳤습니다.");
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.mfApproveApply) {
+        const pid = btn.dataset.mfApproveApply;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/v1/evolve/model-proposals/${encodeURIComponent(pid)}/approve-apply`, {
+            method: "POST",
+            body: JSON.stringify({ actor: "ceo" }),
+          });
+          showToast((res && res.note_ko) || "모델 교체를 승인하고 바로 반영했습니다.");
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.mfReject) {
+        const pid = btn.dataset.mfReject;
+        btn.disabled = true;
+        try {
+          await api(`/api/v1/evolve/model-proposals/${encodeURIComponent(pid)}/reject`, {
+            method: "POST",
+            body: JSON.stringify({ actor: "ceo" }),
+          });
+          showToast("모델 교체 제안을 거절했습니다.");
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.mfRollback) {
+        const pid = btn.dataset.mfRollback;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/v1/evolve/model-proposals/${encodeURIComponent(pid)}/rollback`, {
+            method: "POST",
+            body: JSON.stringify({ actor: "ceo" }),
+          });
+          showToast((res && res.note_ko) || "이전 기본 모델로 되돌렸습니다.");
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
         return;
       }
       if (btn.dataset.rosterDiv) {

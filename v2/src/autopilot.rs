@@ -4600,6 +4600,7 @@ fn run_job_with_aside_queue(
             )?;
             if let Some(ref linked_run_id) = run_link {
                 let _ = ledger.record_run_receipt_event(linked_run_id, ACTOR);
+                let _ = ledger.record_run_model_evaluation(linked_run_id, ACTOR);
                 if task.parent_task_id.is_none()
                     && !cfg!(test)
                     && crate::channels::telegram_run_receipt_enabled_from_env()
