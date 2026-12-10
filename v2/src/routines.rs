@@ -198,6 +198,24 @@ fn routine_execution_mode_key(routine_id: &str) -> String {
     format!("{ROUTINE_EXEC_MODE_PREFIX}{routine_id}")
 }
 
+/// Returns true for legacy org-seat ghost IDs, placeholder IDs, or non-active/paused/standby
+/// employees that must not be offered or newly assigned in automation routines.
+pub fn is_ghost_or_inactive_routine_employee(employee: &crate::core::EmployeeRecord) -> bool {
+    let id = employee.id.trim().to_ascii_lowercase();
+    if id.is_empty()
+        || id == "unassigned-dev"
+        || id.starts_with("div1-")
+        || id.starts_with("div2-")
+        || id.starts_with("div3-")
+    {
+        return true;
+    }
+    matches!(
+        employee.availability.trim().to_ascii_lowercase().as_str(),
+        "unavailable" | "paused" | "inactive" | "standby" | "archived"
+    )
+}
+
 /// Returns true only for providers whose CLI adapter unlocks external tools (`aside` CLI)
 /// under `ALLOW_EXTERNAL_TOOLS_METADATA_KEY`.
 pub fn provider_supports_aside_routine(provider_id: &str) -> bool {
@@ -571,6 +589,37 @@ impl Ledger {
         Ok(found)
     }
 
+    fn is_employee_archived(&self, employee_id: &str) -> CoreResult<bool> {
+        let archived: Option<Option<String>> = self
+            .conn()
+            .query_row(
+                "SELECT archived_at FROM employees WHERE id = ?1",
+                [employee_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(matches!(archived, Some(Some(_))))
+    }
+
+    fn validate_selectable_routine_employee(
+        &self,
+        employee: &crate::core::EmployeeRecord,
+    ) -> CoreResult<()> {
+        if self.is_employee_archived(&employee.id)? {
+            return Err(CoreError::InvalidState(format!(
+                "숨김(삭제) 처리된 직원 '{}'({})은 루틴 담당자로 배정할 수 없습니다. 활성 직원을 선택해 주세요.",
+                employee.display_name, employee.id
+            )));
+        }
+        if is_ghost_or_inactive_routine_employee(employee) {
+            return Err(CoreError::InvalidState(format!(
+                "비활성·유령 직원 '{}'({})은 루틴 담당자로 배정할 수 없습니다. 활성 직원을 선택해 주세요.",
+                employee.display_name, employee.id
+            )));
+        }
+        Ok(())
+    }
+
     pub fn create_routine(&mut self, input: RoutineCreateInput) -> CoreResult<RoutineRecord> {
         let title = input.title.trim();
         if title.is_empty() {
@@ -588,6 +637,7 @@ impl Ledger {
         let employee = self
             .get_employee(employee_id)?
             .ok_or_else(|| CoreError::NotFound(format!("employee {employee_id}")))?;
+        self.validate_selectable_routine_employee(&employee)?;
         let project_id = input
             .project_id
             .as_deref()
@@ -663,8 +713,11 @@ impl Ledger {
         let employee_id = match input.employee_id {
             Some(v) => {
                 let emp = v.trim().to_string();
-                if self.get_employee(&emp)?.is_none() {
-                    return Err(CoreError::NotFound(format!("employee {emp}")));
+                let emp_rec = self
+                    .get_employee(&emp)?
+                    .ok_or_else(|| CoreError::NotFound(format!("employee {emp}")))?;
+                if !emp.eq_ignore_ascii_case(&existing.employee_id) {
+                    self.validate_selectable_routine_employee(&emp_rec)?;
                 }
                 emp
             }
@@ -2281,5 +2334,119 @@ mod tests {
         // Aside system prompt must contain login/captcha/point guard rule.
         let prompt = build_routine_aside_system_prompt("엘빈 스미스", "elvin");
         assert!(prompt.contains("로그인 만료·캡차·포인트 부족 등 차단 징후가 보이면 반복 제출하지 말고 즉시 중단 후 보고하세요."));
+    }
+
+    #[test]
+    fn routine_rejects_ghost_archived_and_inactive_employees_but_allows_pausing_legacy_routine() {
+        let mut ledger = setup_ledger();
+        for (id, name, availability) in [
+            ("div1-legacy-1", "구형 부서1 유령", "available"),
+            ("div2-legacy-2", "구형 부서2 유령", "available"),
+            ("unassigned-dev", "미배정 개발자", "available"),
+            ("falco", "팔코 (대기)", "standby"),
+            ("paused-emp", "쉬는 직원", "paused"),
+            ("off-emp", "비활성 직원", "unavailable"),
+            ("archived-emp", "숨김 직원", "available"),
+        ] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.into(),
+                    display_name: name.into(),
+                    default_provider: "gemini-cli".into(),
+                    default_model_id: "gemini-4-neon".into(),
+                    default_reasoning_effort: "medium".into(),
+                    capabilities: vec![],
+                    availability: availability.into(),
+                })
+                .expect("seed emp");
+        }
+        ledger
+            .archive_employee("archived-emp", "ceo")
+            .expect("archive emp");
+
+        for bad_id in [
+            "div1-legacy-1",
+            "div2-legacy-2",
+            "unassigned-dev",
+            "falco",
+            "paused-emp",
+            "off-emp",
+            "archived-emp",
+        ] {
+            let err = ledger
+                .create_routine(RoutineCreateInput {
+                    title: "유령 직원 테스트".into(),
+                    employee_id: bad_id.into(),
+                    project_id: None,
+                    prompt: "현황 점검".into(),
+                    schedule_time: "09:00".into(),
+                    schedule_days: "daily".into(),
+                    notify_telegram: false,
+                    enabled: true,
+                    execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
+                    created_by: "ceo".into(),
+                })
+                .expect_err("ghost/inactive/archived employee must be rejected on create");
+            assert!(
+                matches!(err, CoreError::InvalidState(_)),
+                "unexpected error for {bad_id}: {err:?}"
+            );
+        }
+
+        // Valid active employee succeeds, and switching to a ghost/archived employee fails.
+        let rt = ledger
+            .create_routine(RoutineCreateInput {
+                title: "정상 루틴".into(),
+                employee_id: "connie".into(),
+                project_id: None,
+                prompt: "현황 점검".into(),
+                schedule_time: "09:00".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: false,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
+                created_by: "ceo".into(),
+            })
+            .expect("active employee succeeds");
+
+        assert!(matches!(
+            ledger.update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    employee_id: Some("archived-emp".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            ledger.update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    employee_id: Some("div1-legacy-1".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::InvalidState(_))
+        ));
+
+        // If the assigned employee is archived later, pausing or updating time without changing
+        // employee_id must still succeed cleanly.
+        ledger
+            .archive_employee("connie", "ceo")
+            .expect("archive connie later");
+        let paused = ledger
+            .update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    employee_id: Some("connie".into()),
+                    enabled: Some(false),
+                    schedule_time: Some("10:00".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("updating non-employee fields on legacy routine must succeed");
+        assert!(!paused.enabled);
+        assert_eq!(paused.schedule_time, "10:00");
     }
 }

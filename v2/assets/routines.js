@@ -18,6 +18,109 @@
     ["sun", "일"],
   ];
 
+  const ASIDE_SUPPORTED_PROVIDERS = new Set([
+    "gemini-cli",
+    "gemini",
+    "google-gemini",
+    "claude-cli",
+    "claude",
+    "anthropic-claude",
+    "omp-cli",
+    "omp",
+    "oh-my-pi",
+  ]);
+
+  const INACTIVE_AVAILABILITIES = new Set([
+    "unavailable",
+    "paused",
+    "inactive",
+    "standby",
+    "archived",
+  ]);
+
+  function isGhostOrHiddenEmployee(e) {
+    if (!e || !e.id) return true;
+    const id = String(e.id).trim().toLowerCase();
+    if (!id || id === "unassigned-dev" || /^(div1|div2|div3)-/.test(id)) return true;
+    if (e.archived_at) return true;
+    const avail = String(e.availability || "available").trim().toLowerCase();
+    return INACTIVE_AVAILABILITIES.has(avail);
+  }
+
+  function providerSupportsAside(providerId) {
+    return ASIDE_SUPPORTED_PROVIDERS.has(String(providerId || "").trim().toLowerCase());
+  }
+
+  function getSelectableRoutineEmployees(mode) {
+    const all = (state.data && state.data.employees) || [];
+    const active = all.filter((e) => !isGhostOrHiddenEmployee(e));
+    if (mode === "aside") {
+      return active.filter((e) => providerSupportsAside(e.default_provider));
+    }
+    return active;
+  }
+
+  function formatRoutineEmployeeOption(e) {
+    return `<option value="${esc(e.id)}">${esc(e.display_name)} (${esc(e.default_model_id)})</option>`;
+  }
+
+  function syncRoutineEmployeeSelect(form, preferredEmpId, opts = {}) {
+    if (!form || !form.elements || !form.elements.employee_id) return;
+    const empSel = form.elements.employee_id;
+    const mode = form.elements.execution_mode ? form.elements.execution_mode.value : "read_only";
+    const isAside = mode === "aside";
+    const emps = getSelectableRoutineEmployees(mode);
+    const hasPreferred = Boolean(preferredEmpId && emps.some((e) => e.id === preferredEmpId));
+
+    let optionsHtml = emps.map(formatRoutineEmployeeOption).join("");
+    let nextId = "";
+    if (isAside) {
+      if (!emps.length) {
+        optionsHtml = `<option value="" disabled selected>Aside 지원 활성 직원 없음</option>`;
+      } else if (hasPreferred) {
+        nextId = preferredEmpId;
+      } else {
+        const elvin = emps.find((e) => e.id === "elvin");
+        const reiner = emps.find((e) => e.id === "reiner");
+        nextId = (elvin && elvin.id) || (reiner && reiner.id) || emps[0].id;
+      }
+    } else {
+      if (opts.editingExisting && preferredEmpId && !hasPreferred) {
+        const legacyLabel = `${findEmployeeName(preferredEmpId)} (현재 비활성 · 변경 권장)`;
+        optionsHtml = `<option value="${esc(preferredEmpId)}">${esc(legacyLabel)}</option>` + optionsHtml;
+        nextId = preferredEmpId;
+      } else if (hasPreferred) {
+        nextId = preferredEmpId;
+      } else {
+        const elvin = emps.find((e) => e.id === "elvin");
+        nextId = (elvin && elvin.id) || (emps[0] ? emps[0].id : "");
+      }
+    }
+
+    empSel.innerHTML = optionsHtml;
+    if (nextId) empSel.value = nextId;
+
+    const hintEl = form.querySelector("#rtAsideEmpHint");
+    if (hintEl) {
+      if (!isAside) {
+        hintEl.hidden = true;
+        hintEl.textContent = "";
+      } else if (!emps.length) {
+        hintEl.hidden = false;
+        hintEl.textContent =
+          "현재 Aside 브라우저 실행을 지원하는 활성 직원(Gemini · Claude · OMP)이 없습니다. 병단 명부에서 AI 회사를 변경하거나 읽기 전용 모드를 선택해 주세요.";
+      } else if (preferredEmpId && preferredEmpId !== nextId && opts.notifyAutoSwitch) {
+        hintEl.hidden = false;
+        hintEl.textContent =
+          "Aside 브라우저 실행은 외부 CLI 지원 직원(Gemini · Claude · OMP)만 가능해 담당 직원을 자동 전환했습니다.";
+      } else {
+        hintEl.hidden = false;
+        hintEl.textContent =
+          "Aside 브라우저 실행은 외부 CLI 지원 직원(Gemini · Claude · OMP)만 선택할 수 있습니다.";
+      }
+    }
+  }
+
   function esc(v) {
     return String(v ?? "")
       .replace(/&/g, "&amp;")
@@ -257,13 +360,9 @@
   }
 
   function renderModalMarkup() {
-    const emps = ((state.data && state.data.employees) || []).filter(
-      (e) => e.id !== "unassigned-dev"
-    );
+    const emps = getSelectableRoutineEmployees("read_only");
     const projs = (state.data && state.data.projects) || [];
-    const empOpts = emps
-      .map((e) => `<option value="${esc(e.id)}">${esc(e.display_name)} (${esc(e.default_model_id)})</option>`)
-      .join("");
+    const empOpts = emps.map(formatRoutineEmployeeOption).join("");
     const projOpts =
       `<option value="">지휘소 전체 (모든 프로젝트 요약)</option>` +
       projs.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
@@ -312,6 +411,7 @@
                 <option value="read_only">읽기 전용 분석·보고 (파일·외부 변경 없음)</option>
                 <option value="aside">Aside 브라우저 실행 (실제 웹 확인·게시, 순차 대기줄 보호)</option>
               </select>
+              <small id="rtAsideEmpHint" class="routine-field-hint" hidden></small>
             </div>
             <div class="routine-field full">
               <label for="rtPrompt">실행·보고할 내용</label>
@@ -342,12 +442,15 @@
     if (titleEl) titleEl.textContent = existing ? "루틴 수정" : "새 정기 보고 루틴 만들기";
     form.elements.title.value = existing ? existing.title : "";
     form.elements.schedule_time.value = existing ? existing.schedule_time : "09:00";
-    form.elements.employee_id.value = existing ? existing.employee_id : "elvin";
     form.elements.project_id.value = existing && existing.project_id ? existing.project_id : "";
     if (form.elements.execution_mode) {
       form.elements.execution_mode.value =
         existing && existing.execution_mode === "aside" ? "aside" : "read_only";
     }
+    syncRoutineEmployeeSelect(form, existing ? existing.employee_id : "elvin", {
+      editingExisting: Boolean(existing),
+      notifyAutoSwitch: Boolean(existing && existing.execution_mode === "aside"),
+    });
     form.elements.prompt.value = existing ? existing.prompt : "";
     form.elements.notify_telegram.checked = existing ? Boolean(existing.notify_telegram) : true;
 
@@ -520,12 +623,21 @@
     const cancelBtn = host.querySelector("#rtCancelBtn");
     const presetSel = host.querySelector("#rtDaysPreset");
     const customRow = host.querySelector("#rtCustomDaysRow");
+    const execModeSel = host.querySelector("#rtExecMode");
     if (cancelBtn && dlg) {
       cancelBtn.addEventListener("click", () => dlg.close());
     }
     if (presetSel && customRow) {
       presetSel.addEventListener("change", () => {
         customRow.hidden = presetSel.value !== "custom";
+      });
+    }
+    if (execModeSel && form) {
+      execModeSel.addEventListener("change", () => {
+        syncRoutineEmployeeSelect(form, form.elements.employee_id.value, {
+          editingExisting: Boolean(state.editingId),
+          notifyAutoSwitch: execModeSel.value === "aside",
+        });
       });
     }
     if (form && dlg) {
@@ -543,13 +655,25 @@
           }
           scheduleDays = picked.join(",");
         }
+        const executionMode = form.elements.execution_mode ? form.elements.execution_mode.value : "read_only";
+        const selectedEmpId = form.elements.employee_id.value;
+        if (executionMode === "aside") {
+          const allowedAside = getSelectableRoutineEmployees("aside");
+          if (!selectedEmpId || !allowedAside.some((emp) => emp.id === selectedEmpId)) {
+            showBannerNotice(
+              "Aside 브라우저 실행은 외부 CLI 지원 활성 직원(Gemini · Claude · OMP)만 선택할 수 있습니다.",
+              true
+            );
+            return;
+          }
+        }
         const payload = {
           title: form.elements.title.value.trim(),
           schedule_time: form.elements.schedule_time.value,
           schedule_days: scheduleDays,
-          employee_id: form.elements.employee_id.value,
+          employee_id: selectedEmpId,
           project_id: form.elements.project_id.value || null,
-          execution_mode: form.elements.execution_mode ? form.elements.execution_mode.value : "read_only",
+          execution_mode: executionMode,
           prompt: form.elements.prompt.value.trim(),
           notify_telegram: Boolean(form.elements.notify_telegram.checked),
         };

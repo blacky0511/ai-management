@@ -404,6 +404,13 @@ dialog.routine-modal h3 {
   line-height: 1.5;
 }
 
+.routine-field-hint {
+  font-size: 0.77rem;
+  line-height: 1.45;
+  color: #f2d58a;
+  word-break: keep-all;
+}
+
 .routine-day-chips {
   display: flex;
   flex-wrap: wrap;
@@ -525,6 +532,10 @@ dialog.routine-modal h3 {
   html:not([data-theme="dark"]) .routine-field label,
   html[data-theme="light"] .routine-field label {
     color: #3a4654;
+  }
+  html:not([data-theme="dark"]) .routine-field-hint,
+  html[data-theme="light"] .routine-field-hint {
+    color: #7a5612;
   }
   html:not([data-theme="dark"]) .routine-field input[type="text"],
   html:not([data-theme="dark"]) .routine-field input[type="time"],
@@ -869,6 +880,11 @@ html[data-theme="light"] .routines-today-badge.is-failed {
 html[data-theme="light"] .routines-today-badge.is-tomorrow {
   background: #ece4d5;
   color: #5b6760;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .routine-field-hint,
+html[data-theme="light"] .routine-field-hint {
+  color: #7a5612;
 }
 
 @media (prefers-color-scheme: light) {

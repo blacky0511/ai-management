@@ -668,6 +668,34 @@ pub const READ_ONLY_REPO_DIR_METADATA_KEY: &str = "read_only_repo_dir";
 /// (`yt-dlp`, `ffmpeg`, `aside`, etc.) without lifting isolation on automated code-review calls.
 pub const ALLOW_EXTERNAL_TOOLS_METADATA_KEY: &str = "allow_external_tools";
 
+/// Returns whether the request explicitly opted into external research / browser (`aside`) tools.
+fn request_allows_external_tools(request: &ModelRequest) -> bool {
+    request
+        .metadata
+        .get(ALLOW_EXTERNAL_TOOLS_METADATA_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Applies the request's tool permission tier (`allow_external_tools` > `read_only_repo_mode` >
+/// `evidence_file_placed`) uniformly across primary CLI calls and emergency OMP fallback paths.
+fn apply_cli_tool_permissions(
+    kind: SubscriptionCliKind,
+    command: &str,
+    allow_external_tools: bool,
+    read_only_repo_mode: bool,
+    evidence_file_placed: bool,
+    args: &mut Vec<String>,
+) {
+    if allow_external_tools {
+        allow_external_research_tools(kind, command, args);
+    } else if read_only_repo_mode {
+        allow_read_only_repo_inspection(kind, args);
+    } else if evidence_file_placed {
+        allow_reading_the_evidence_file(kind, args);
+    }
+}
+
 /// Unlocks web search, skills, MCP, and external research tools for Elvin's orchestrator calls.
 fn allow_external_research_tools(kind: SubscriptionCliKind, command: &str, args: &mut Vec<String>) {
     let base = Path::new(command)
@@ -1020,11 +1048,14 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
             request.execution_mode,
             clamped_effort.as_deref(),
         );
-        if read_only_repo_mode {
-            allow_read_only_repo_inspection(SubscriptionCliKind::Omp, &mut args);
-        } else if evidence_file_placed {
-            allow_reading_the_evidence_file(SubscriptionCliKind::Omp, &mut args);
-        }
+        apply_cli_tool_permissions(
+            SubscriptionCliKind::Omp,
+            &omp_command,
+            request_allows_external_tools(request),
+            read_only_repo_mode,
+            evidence_file_placed,
+            &mut args,
+        );
         let command_line_units = windows_command_line_units(&omp_command, &args);
         if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
             let msg = format!(
@@ -1229,11 +1260,14 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
             request.execution_mode,
             Some(crate::routing::DEEPSEEK_SPECIAL_EFFORT),
         );
-        if read_only_repo_mode {
-            allow_read_only_repo_inspection(SubscriptionCliKind::Omp, &mut args);
-        } else if evidence_file_placed {
-            allow_reading_the_evidence_file(SubscriptionCliKind::Omp, &mut args);
-        }
+        apply_cli_tool_permissions(
+            SubscriptionCliKind::Omp,
+            &omp_command,
+            request_allows_external_tools(request),
+            read_only_repo_mode,
+            evidence_file_placed,
+            &mut args,
+        );
         let command_line_units = windows_command_line_units(&omp_command, &args);
         if cfg!(windows) && command_line_units > WINDOWS_COMMAND_LINE_MAX_UNITS {
             return None;
@@ -1660,18 +1694,15 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             request.execution_mode,
             reasoning_effort,
         );
-        let allow_external_tools = request
-            .metadata
-            .get(ALLOW_EXTERNAL_TOOLS_METADATA_KEY)
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if allow_external_tools {
-            allow_external_research_tools(self.config.kind, command, &mut args);
-        } else if read_only_repo_mode {
-            allow_read_only_repo_inspection(self.config.kind, &mut args);
-        } else if evidence_file_placed {
-            allow_reading_the_evidence_file(self.config.kind, &mut args);
-        }
+        let allow_external_tools = request_allows_external_tools(request);
+        apply_cli_tool_permissions(
+            self.config.kind,
+            command,
+            allow_external_tools,
+            read_only_repo_mode,
+            evidence_file_placed,
+            &mut args,
+        );
         // Windows refuses a longer command line with an error that reads like a missing
         // program. Stop here with the real reason instead of starting a process that cannot
         // start.
@@ -1980,12 +2011,18 @@ fn swap_model_discipline_for_deepseek(prompt: &str) -> String {
                 let mut out = String::with_capacity(prompt.len() + 64);
                 out.push_str(&prompt[..start]);
                 out.push_str(crate::worker::DEEPSEEK_WORKER_DISCIPLINE);
-                // Preserve any conditional clause (such as Packet/HTTP-impersonation discipline) between
-                // the end of the model discipline sentence and ` Return a brief summary of edits.`.
-                if let Some(pkt_pos) =
-                    tail[..end_marker].find(" Packet/HTTP-impersonation discipline:")
-                {
-                    out.push_str(&tail[pkt_pos..end_marker]);
+                // Preserve any conditional clauses (such as Packet/HTTP-impersonation or Browser
+                // automation discipline) between the model discipline sentence and
+                // ` Return a brief summary of edits.`.
+                let preserved_start = [
+                    " Packet/HTTP-impersonation discipline:",
+                    " Browser automation discipline:",
+                ]
+                .iter()
+                .filter_map(|marker| tail[..end_marker].find(marker))
+                .min();
+                if let Some(pos) = preserved_start {
+                    out.push_str(&tail[pos..end_marker]);
                 }
                 out.push_str(&tail[end_marker..]);
                 return out;
@@ -3114,5 +3151,83 @@ mod tests {
             format_cli_timeout_message("Gemini CLI", 3600, "normal stderr"),
             "Gemini CLI timed out after 3600s"
         );
+    }
+
+    #[test]
+    fn emergency_omp_fallbacks_preserve_external_tools_permission_when_opted_in() {
+        let opted_in_req = ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Aside routine".to_string(),
+            user_prompt: "Run aside browser check".to_string(),
+            frozen_packet_hash: "hash-ext-tools".to_string(),
+            timeout_seconds: 120,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true
+            }),
+        };
+        assert!(request_allows_external_tools(&opted_in_req));
+
+        let mut omp_args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            "google/gemini-4-neon",
+            "Run aside browser check",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        assert!(omp_args.contains(&"--no-tools".to_string()));
+
+        // Even when read-only repo or evidence flags are also active, explicit external tools
+        // permission (e.g. Aside routine on Gemini API key or DeepSeek fallback) must win.
+        apply_cli_tool_permissions(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            request_allows_external_tools(&opted_in_req),
+            true,
+            true,
+            &mut omp_args,
+        );
+        assert!(!omp_args.contains(&"--no-tools".to_string()));
+        assert!(omp_args
+            .windows(2)
+            .any(|w| w == ["--tools", "read,grep,glob,bash,web"]));
+        let tools_pos = omp_args
+            .iter()
+            .position(|a| a == "--tools")
+            .expect("--tools");
+        let prompt_pos = omp_args.iter().position(|a| a == "-p").expect("-p");
+        assert!(tools_pos < prompt_pos);
+
+        // Without opt-in, OMP fallback keeps `--no-tools` isolation intact.
+        let mut plain_req = opted_in_req.clone();
+        plain_req.metadata = json!({});
+        assert!(!request_allows_external_tools(&plain_req));
+        let mut locked_args = build_cli_args_for_command(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            "google/gemini-4-neon",
+            "Plain council review",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        apply_cli_tool_permissions(
+            SubscriptionCliKind::Omp,
+            "omp.exe",
+            request_allows_external_tools(&plain_req),
+            false,
+            false,
+            &mut locked_args,
+        );
+        assert!(locked_args.contains(&"--no-tools".to_string()));
+        assert!(!locked_args.contains(&"--tools".to_string()));
+
+        // DeepSeek refusal fallback also preserves Browser automation discipline clause.
+        let with_browser = "Core rules. Model discipline (Gemini): Deliver working edits directly. Browser automation discipline: Use aside repl for web logins. Return a brief summary of edits.\n\nTask: login";
+        let swapped = swap_model_discipline_for_deepseek(with_browser);
+        assert!(swapped.contains("Model discipline (DeepSeek):"));
+        assert!(swapped.contains("Browser automation discipline: Use aside repl for web logins."));
+        assert!(swapped.contains("Return a brief summary of edits."));
     }
 }

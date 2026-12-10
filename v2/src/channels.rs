@@ -1438,30 +1438,6 @@ impl Ledger {
                         .find(|p| p.id.eq_ignore_ascii_case(q) || p.name.eq_ignore_ascii_case(q))
                         .map(|p| (p.id.clone(), p.name.clone()))
                 });
-                let resolved_emp = employees
-                    .iter()
-                    .find(|e| {
-                        let q = r_intent.employee_id.trim();
-                        !q.is_empty()
-                            && (e.id.eq_ignore_ascii_case(q)
-                                || e.display_name.eq_ignore_ascii_case(q)
-                                || e.display_name.contains(q))
-                    })
-                    .map(|e| (e.id.clone(), e.display_name.clone()))
-                    .or_else(|| {
-                        matched_project
-                            .as_ref()
-                            .and_then(|(pid, _)| {
-                                self.get_active_assignment(pid, None).ok().flatten()
-                            })
-                            .and_then(|a| {
-                                employees
-                                    .iter()
-                                    .find(|e| e.id == a.employee_id)
-                                    .map(|e| (e.id.clone(), e.display_name.clone()))
-                            })
-                    })
-                    .unwrap_or_else(|| ("elvin".to_string(), "엘빈 단장".to_string()));
                 let r_title = if r_intent.title.trim().is_empty() {
                     user_text
                         .lines()
@@ -1478,12 +1454,25 @@ impl Ledger {
                 } else {
                     r_intent.prompt.trim().to_string()
                 };
-                let r_exec_mode = if crate::autopilot::task_uses_aside_browser(&r_title, &r_prompt)
-                {
+                let is_aside_routine =
+                    crate::autopilot::task_uses_aside_browser(&r_title, &r_prompt);
+                let r_exec_mode = if is_aside_routine {
                     crate::routines::ROUTINE_EXEC_MODE_ASIDE.to_string()
                 } else {
                     crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string()
                 };
+                let project_owner_id = matched_project.as_ref().and_then(|(pid, _)| {
+                    self.get_active_assignment(pid, None)
+                        .ok()
+                        .flatten()
+                        .map(|a| a.employee_id)
+                });
+                let resolved_emp = select_routine_employee_for_chat(
+                    &r_intent.employee_id,
+                    project_owner_id.as_deref(),
+                    is_aside_routine,
+                    &employees,
+                );
                 match self.create_routine(crate::routines::RoutineCreateInput {
                     title: r_title,
                     employee_id: resolved_emp.0.clone(),
@@ -5805,6 +5794,63 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
     }
 }
 
+fn select_routine_employee_for_chat(
+    requested_employee: &str,
+    project_owner_id: Option<&str>,
+    is_aside_mode: bool,
+    employees: &[crate::core::EmployeeRecord],
+) -> (String, String) {
+    let selectable: Vec<&crate::core::EmployeeRecord> = employees
+        .iter()
+        .filter(|e| !crate::routines::is_ghost_or_inactive_routine_employee(e))
+        .collect();
+    let q = requested_employee.trim();
+    if !q.is_empty() {
+        if let Some(found) = selectable.iter().find(|e| {
+            e.id.eq_ignore_ascii_case(q)
+                || e.display_name.eq_ignore_ascii_case(q)
+                || e.display_name.contains(q)
+        }) {
+            return (found.id.clone(), found.display_name.clone());
+        }
+    }
+    if let Some(owner_id) = project_owner_id {
+        if let Some(owner) = selectable.iter().find(|e| {
+            e.id == owner_id
+                && (!is_aside_mode
+                    || crate::routines::provider_supports_aside_routine(&e.default_provider))
+        }) {
+            return (owner.id.clone(), owner.display_name.clone());
+        }
+    }
+    if is_aside_mode {
+        if let Some(aside_fallback) = selectable
+            .iter()
+            .find(|e| {
+                e.id.eq_ignore_ascii_case("elvin")
+                    && crate::routines::provider_supports_aside_routine(&e.default_provider)
+            })
+            .or_else(|| {
+                selectable.iter().find(|e| {
+                    e.id.eq_ignore_ascii_case("reiner")
+                        && crate::routines::provider_supports_aside_routine(&e.default_provider)
+                })
+            })
+            .or_else(|| {
+                selectable
+                    .iter()
+                    .find(|e| crate::routines::provider_supports_aside_routine(&e.default_provider))
+            })
+        {
+            return (aside_fallback.id.clone(), aside_fallback.display_name.clone());
+        }
+    }
+    if let Some(elvin) = selectable.iter().find(|e| e.id.eq_ignore_ascii_case("elvin")) {
+        return (elvin.id.clone(), elvin.display_name.clone());
+    }
+    ("elvin".to_string(), "엘빈 단장".to_string())
+}
+
 fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) -> String {
     let active_ids: std::collections::HashSet<String> = employees
         .iter()
@@ -7149,5 +7195,37 @@ mod tests {
         assert!(!block.contains("div2-legacy-b"));
         assert!(!block.contains("div3-legacy-c"));
         assert!(!block.contains("div9-ghost"));
+    }
+
+    #[test]
+    fn select_routine_employee_for_chat_skips_ghosts_and_picks_aside_supported_fallback() {
+        let emp = |id: &str, name: &str, provider: &str, availability: &str| {
+            crate::core::EmployeeRecord {
+                id: id.into(),
+                display_name: name.into(),
+                default_provider: provider.into(),
+                default_model_id: "test-model".into(),
+                default_reasoning_effort: "medium".into(),
+                capabilities: vec![],
+                availability: availability.into(),
+            }
+        };
+        let employees = vec![
+            emp("div1-legacy-a", "구형 부서1 유령", "gemini-cli", "available"),
+            emp("falco", "팔코", "gemini-cli", "standby"),
+            emp("armin", "아르민", "openai-codex", "available"),
+            emp("reiner", "라이너", "gemini-cli", "available"),
+            emp("elvin", "엘빈 스미스", "openai-codex", "available"),
+        ];
+
+        // Ghost / standby employees are skipped even if requested; aside fallback prefers reiner
+        // when elvin is on an unsupported provider.
+        let picked_aside =
+            select_routine_employee_for_chat("div1-legacy-a", Some("armin"), true, &employees);
+        assert_eq!(picked_aside.0, "reiner");
+
+        // Read-only fallback allows active project owner (armin).
+        let picked_ro = select_routine_employee_for_chat("", Some("armin"), false, &employees);
+        assert_eq!(picked_ro.0, "armin");
     }
 }
