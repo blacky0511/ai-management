@@ -1141,12 +1141,17 @@
       </div>`;
   }
 
+  function isOrgSeatId(id) {
+    return /^(div1|div2|div3)-/.test(String(id || ""));
+  }
+
   function rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, overview) {
     const tab = rosterState.subTab || "active";
     if (tab === "seats23") return rosterSeats23Html(overview, emps);
     if (tab === "tech3") return rosterTechTiersHtml(overview, projects);
+    const activeNamed = (emps || []).filter((e) => !isOrgSeatId(e.id));
     return `
-      <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(emps, projects, ownerOf)}</div>
+      <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(activeNamed, projects, ownerOf)}</div>
       <div id="rosterArchivedWrap">${rosterArchivedHtml(archivedEmps)}</div>`;
   }
 
@@ -1172,11 +1177,14 @@
     rosterState.nameOf = nameOf;
     rosterState.orgOverview = orgOverview;
 
+    const activeNamedCount = (emps || []).filter((e) => !isOrgSeatId(e.id)).length;
     const existingBody = document.getElementById("rosterSubBody");
     const existingModal = document.getElementById("rosterEmpModal");
     if (existingBody && existingModal) {
       const countEl = document.getElementById("rosterCount");
       if (countEl) countEl.textContent = `${emps.length}명`;
+      const tabActiveEl = document.querySelector('[data-roster-tab="active"]');
+      if (tabActiveEl) tabActiveEl.textContent = `현역 병단 (${activeNamedCount}명)`;
       document.querySelectorAll("[data-roster-tab]").forEach((el) => {
         const on = el.dataset.rosterTab === (rosterState.subTab || "active");
         el.classList.toggle("is-on", on);
@@ -1201,7 +1209,7 @@
           </div>
           <p class="card-meta">대원을 누르면 쓰는 AI와 상태를 바꿀 수 있습니다. 23자리 표준 편제와 3단계 기술 지침도 탭으로 바로 전환해 확인하세요.</p>
           <div class="org-top-tabs" role="tablist" aria-label="병단 명부 보기 전환">
-            <button type="button" role="tab" class="org-top-tab${activeTab === "active" ? " is-on" : ""}" data-roster-tab="active" aria-selected="${activeTab === "active"}">현역 병단 (${emps.length}명)</button>
+            <button type="button" role="tab" class="org-top-tab${activeTab === "active" ? " is-on" : ""}" data-roster-tab="active" aria-selected="${activeTab === "active"}">현역 병단 (${activeNamedCount}명)</button>
             <button type="button" role="tab" class="org-top-tab${activeTab === "seats23" ? " is-on" : ""}" data-roster-tab="seats23" aria-selected="${activeTab === "seats23"}">23자리 표준 편제</button>
             <button type="button" role="tab" class="org-top-tab${activeTab === "tech3" ? " is-on" : ""}" data-roster-tab="tech3" aria-selected="${activeTab === "tech3"}">3단계 기술 지침</button>
           </div>
@@ -3907,7 +3915,14 @@
     stLinkMasterChildren(jobs);
     st.projects = projects;
     st.employees = employees || [];
-    st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id)); // 마을·전장에 실제로 서는 대원
+    const activeWorkingEmpIds = new Set(
+      jobs.filter((j) => j.status === "working" && j.employeeId).map((j) => j.employeeId)
+    );
+    // Keep the pixel-art village uncluttered: show HD Survey Corps cast plus any 23-seat role
+    // specialist currently on an active mission (all 23 seats remain fully browsable in 병단 명부).
+    st.cast = st.employees.filter(
+      (e) => !ST_HIDDEN.has(e.id) && (!isOrgSeatId(e.id) || activeWorkingEmpIds.has(e.id))
+    );
     st.owner = owner;
     st.realJobs = jobs;
     v2Notify.checkTransitions(jobs);
