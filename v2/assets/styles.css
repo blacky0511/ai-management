@@ -9505,3 +9505,69 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   color: #f7d5d0;
 }
 
+/* 보고서·말풍선 말미 작업 결과 캡처 사진 갤러리 */
+.st-fig-link {
+  display: block;
+  cursor: zoom-in;
+}
+.st-fig-cap {
+  margin-top: 0.28rem;
+  font-size: 0.75rem;
+  line-height: 1.38;
+  color: var(--ink-muted);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.st-md-pics {
+  margin: 0.55rem 0 0.75rem;
+}
+.st-cb-captures {
+  margin-top: 0.62rem;
+  padding-top: 0.52rem;
+  border-top: 1px dashed rgba(90, 62, 40, 0.24);
+}
+.st-cb-captures-head {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--scout-green);
+  margin-bottom: 0.38rem;
+}
+.st-cb-pics {
+  margin-top: 0;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 0.5rem;
+}
+.st-cb-pics .st-fig img {
+  max-height: 280px;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-captures {
+  border-top-color: rgba(212, 174, 96, 0.28);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-captures-head {
+  color: #e8cb84;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-fig-cap {
+  color: #a9b6ae;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-pics .st-fig img,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-pics .st-fig img {
+  border-color: rgba(212, 174, 96, 0.34);
+  background: #101714;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-captures {
+    border-top-color: rgba(212, 174, 96, 0.28);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-captures-head {
+    color: #e8cb84;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-fig-cap {
+    color: #a9b6ae;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-pics .st-fig img,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-pics .st-fig img {
+    border-color: rgba(212, 174, 96, 0.34);
+    background: #101714;
+  }
+}
+

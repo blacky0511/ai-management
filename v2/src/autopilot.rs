@@ -5288,6 +5288,7 @@ pub fn build_master_task_view(
         latest_master_ev.as_ref().map(|(_, et, _)| et.as_str()),
         Some(EVENT_MASTER_AGGREGATING)
     );
+    let child_images = collect_master_child_images(&active_children);
     let report_ko = latest_master_ev.as_ref().and_then(|(_, et, detail)| {
         if et == EVENT_FINISHED {
             detail
@@ -5295,7 +5296,9 @@ pub fn build_master_task_view(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
+                .map(|md| {
+                    ensure_master_report_tail_images(md, &child_images, MASTER_REPORT_MAX_CHARS)
+                })
         } else {
             None
         }
@@ -5367,6 +5370,427 @@ fn child_status_ko(c: &MasterChildDetailView) -> &'static str {
     }
 }
 
+const MAX_MASTER_TAIL_IMAGES: usize = 12;
+const MASTER_REPORT_MAX_CHARS: usize = 20_000;
+const MASTER_CAPTURE_SECTION_HEADER: &str = "### 작업 결과 캡처 화면";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportImageRef {
+    pub alt: String,
+    pub url: String,
+}
+
+fn has_image_extension(url: &str) -> bool {
+    let base = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url);
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif"
+    )
+}
+
+fn is_valid_attachment_image_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("/api/v1/attachments/") else {
+        return false;
+    };
+    let Some((id, name)) = rest.split_once('/') else {
+        return false;
+    };
+    id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && !name.is_empty()
+        && !name.contains("..")
+        && !name.chars().any(char::is_whitespace)
+        && has_image_extension(name)
+}
+
+fn is_valid_data_image_url(url: &str) -> bool {
+    if url.len() > 2_000_000 || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("data:image/") && lower.contains(";base64,")
+}
+
+fn is_valid_http_image_url(url: &str, require_ext: bool) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || url.contains('"')
+        || url.contains('<')
+        || url.contains('>')
+    {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let after_scheme = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return false;
+    }
+    !require_ext || has_image_extension(url)
+}
+
+fn normalize_report_image_url(raw: &str, from_image_syntax: bool) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(unwrapped) = s.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        s = unwrapped;
+    }
+    if from_image_syntax {
+        // Markdown image syntax may include an optional title: `url "caption"`.
+        if let Some(ws) = s.find(char::is_whitespace) {
+            s = &s[..ws];
+        }
+    } else {
+        while let Some(last) = s.chars().last() {
+            if matches!(
+                last,
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '”' | '’' | ')' | ']'
+            ) {
+                if last == ')' && s.matches('(').count() >= s.matches(')').count() {
+                    break;
+                }
+                s = &s[..s.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+    }
+    if is_valid_attachment_image_url(s)
+        || is_valid_data_image_url(s)
+        || is_valid_http_image_url(s, !from_image_syntax)
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_image_alt(raw: &str, fallback: &str) -> String {
+    let clean = |src: &str| -> String {
+        src.replace(['\r', '\n', '[', ']'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect()
+    };
+    let primary = clean(raw);
+    if !primary.is_empty() {
+        return primary;
+    }
+    let fb = clean(fallback);
+    if !fb.is_empty() {
+        return fb;
+    }
+    "작업 결과 캡처".to_string()
+}
+
+pub(crate) fn extract_report_images(text: &str, default_alt: &str) -> Vec<ReportImageRef> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut in_code = false;
+
+    let mut push_img = |alt_raw: &str, url: String| {
+        if seen.insert(url.clone()) {
+            out.push(ReportImageRef {
+                alt: sanitize_image_alt(alt_raw, default_alt),
+                url,
+            });
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.is_empty() {
+            continue;
+        }
+
+        // 1) Markdown images `![alt](url)` and image links `[label](url)`
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let is_img = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+            let is_link = bytes[i] == b'[';
+            if is_img || is_link {
+                let alt_start = if is_img { i + 2 } else { i + 1 };
+                if let Some(rel_close) = line[alt_start..].find(']') {
+                    let alt_end = alt_start + rel_close;
+                    if alt_end + 1 < bytes.len() && bytes[alt_end + 1] == b'(' {
+                        let url_start = alt_end + 2;
+                        let mut depth = 1usize;
+                        let mut j = url_start;
+                        while j < bytes.len() {
+                            match bytes[j] {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if depth == 0 {
+                            let alt_raw = &line[alt_start..alt_end];
+                            let target_raw = &line[url_start..j];
+                            if let Some(url) = normalize_report_image_url(target_raw, is_img) {
+                                push_img(alt_raw, url);
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        // 2) V2 attachment line `- name.png : /api/v1/attachments/<32hex>/<name.png> ...`
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if let Some((name_part, after_colon)) = rest.split_once(" : ") {
+                let first_tok = after_colon.split_whitespace().next().unwrap_or("");
+                if let Some(url) = normalize_report_image_url(first_tok, false) {
+                    push_img(name_part, url);
+                }
+            }
+        }
+
+        // 3) Bare attachment image paths or bare http(s)/data image URLs
+        for raw_tok in trimmed.split_whitespace() {
+            let tok = raw_tok.trim_matches(|c| {
+                matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '\'' | '"' | '`')
+            });
+            if tok.starts_with("/api/v1/attachments/")
+                || tok.starts_with("http://")
+                || tok.starts_with("https://")
+                || tok.starts_with("data:image/")
+            {
+                if let Some(url) = normalize_report_image_url(tok, false) {
+                    push_img("", url);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn markdown_has_embedded_image(body: &str, target_url: &str) -> bool {
+    let mut in_code = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+                let alt_start = i + 2;
+                if let Some(rel_close) = line[alt_start..].find(']') {
+                    let alt_end = alt_start + rel_close;
+                    if alt_end + 1 < bytes.len() && bytes[alt_end + 1] == b'(' {
+                        let url_start = alt_end + 2;
+                        let mut depth = 1usize;
+                        let mut j = url_start;
+                        while j < bytes.len() {
+                            match bytes[j] {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if depth == 0 {
+                            if normalize_report_image_url(&line[url_start..j], true).as_deref()
+                                == Some(target_url)
+                            {
+                                return true;
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn collect_master_child_images(children: &[MasterChildDetailView]) -> Vec<ReportImageRef> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for c in children {
+        let fallback_alt = if c.project_name.trim().is_empty() {
+            c.title.clone()
+        } else {
+            format!("{} 작업 결과 캡처", c.project_name.trim())
+        };
+        for src in [c.consult_report.as_deref(), c.worker_summary.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for img in extract_report_images(src, &fallback_alt) {
+                if seen.insert(img.url.clone()) {
+                    out.push(img);
+                    if out.len() >= MAX_MASTER_TAIL_IMAGES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_next_choices_tail(md: &str) -> (&str, Option<&str>) {
+    if let Some(pos) = md.rfind("[[V2_NEXT_CHOICES:") {
+        (md[..pos].trim_end(), Some(md[pos..].trim()))
+    } else {
+        (md.trim_end(), None)
+    }
+}
+
+fn trim_body_to_char_budget(body: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let taken: String = body.chars().take(max_chars).collect();
+    if taken.len() == body.len() {
+        return taken;
+    }
+    // Prefer a clean newline break in the second half so Markdown syntax is not cut mid-line.
+    if let Some(nl) = taken.rfind('\n') {
+        if nl >= taken.len() / 2 {
+            return taken[..nl].trim_end().to_string();
+        }
+    }
+    taken.trim_end().to_string()
+}
+
+fn ensure_master_report_tail_images(
+    report_md: &str,
+    child_images: &[ReportImageRef],
+    max_chars: usize,
+) -> String {
+    let (raw_body, choices_opt) = split_next_choices_tail(report_md);
+
+    // Merge child capture images + any capture images already placed inside `raw_body` so
+    // length clipping can never slice off trailing images from either source.
+    let mut required: Vec<ReportImageRef> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for img in child_images
+        .iter()
+        .cloned()
+        .chain(extract_report_images(raw_body, "작업 결과 캡처"))
+    {
+        if seen.insert(img.url.clone()) {
+            required.push(img);
+            if required.len() >= MAX_MASTER_TAIL_IMAGES {
+                break;
+            }
+        }
+    }
+
+    let build_missing_tail = |kept_body: &str| -> String {
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|img| !markdown_has_embedded_image(kept_body, &img.url))
+            .map(|img| format!("![{}]({})", img.alt, img.url))
+            .collect();
+        if missing.is_empty() {
+            return String::new();
+        }
+        if kept_body.contains(MASTER_CAPTURE_SECTION_HEADER) {
+            format!("\n{}", missing.join("\n"))
+        } else if kept_body.is_empty() {
+            format!("{MASTER_CAPTURE_SECTION_HEADER}\n{}", missing.join("\n"))
+        } else {
+            format!(
+                "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
+                missing.join("\n")
+            )
+        }
+    };
+
+    let choices_suffix = choices_opt
+        .map(|c| {
+            if raw_body.is_empty() && required.is_empty() {
+                c.to_string()
+            } else {
+                format!("\n\n{c}")
+            }
+        })
+        .unwrap_or_default();
+
+    let direct_tail = build_missing_tail(raw_body);
+    let direct_len =
+        raw_body.chars().count() + direct_tail.chars().count() + choices_suffix.chars().count();
+    if direct_len <= max_chars {
+        return format!("{raw_body}{direct_tail}{choices_suffix}");
+    }
+
+    // Body exceeds `max_chars`: reserve room for all required tail images + choices so neither
+    // capture images nor `[[V2_NEXT_CHOICES:...]]` are ever truncated.
+    let worst_case_tail = if required.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = required
+            .iter()
+            .map(|img| format!("![{}]({})", img.alt, img.url))
+            .collect();
+        format!(
+            "\n\n{MASTER_CAPTURE_SECTION_HEADER}\n{}",
+            lines.join("\n")
+        )
+    };
+    let ellipsis = "\n\n... (보고서 본문이 길어 일부를 줄였습니다)";
+    let reserved = worst_case_tail.chars().count()
+        + choices_suffix.chars().count()
+        + ellipsis.chars().count();
+    let body_budget = max_chars.saturating_sub(reserved);
+    let trimmed_body = trim_body_to_char_budget(raw_body, body_budget);
+    let final_tail = build_missing_tail(&trimmed_body);
+    if trimmed_body.is_empty() {
+        format!("{final_tail}{choices_suffix}")
+    } else {
+        format!("{trimmed_body}{ellipsis}{final_tail}{choices_suffix}")
+    }
+}
+
 fn build_master_evidence_packet(master: &TaskRecord, children: &[MasterChildDetailView]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -5422,6 +5846,37 @@ fn build_master_evidence_packet(master: &TaskRecord, children: &[MasterChildDeta
         if let Some(ref cr) = c.consult_report {
             let short: String = cr.chars().take(700).collect();
             out.push_str(&format!("   - [기획·점검 요약]: {short}\n"));
+        }
+        // Extract capture images from the FULL consult_report & worker_summary before truncation
+        // so images located at the tail of long child reports are never dropped.
+        let fallback_alt = if c.project_name.trim().is_empty() {
+            c.title.clone()
+        } else {
+            format!("{} 작업 결과 캡처", c.project_name.trim())
+        };
+        let mut child_imgs = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        for src in [c.consult_report.as_deref(), c.worker_summary.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for img in extract_report_images(src, &fallback_alt) {
+                if seen_urls.insert(img.url.clone()) {
+                    child_imgs.push(img);
+                    if child_imgs.len() >= MAX_MASTER_TAIL_IMAGES {
+                        break;
+                    }
+                }
+            }
+            if child_imgs.len() >= MAX_MASTER_TAIL_IMAGES {
+                break;
+            }
+        }
+        if !child_imgs.is_empty() {
+            out.push_str("   - [작업 결과 캡처 사진 — 보고서 말미에 원문 그대로 표시]:\n");
+            for img in &child_imgs {
+                out.push_str(&format!("     ![{}]({})\n", img.alt, img.url));
+            }
         }
     }
     out
@@ -5567,7 +6022,8 @@ fn build_deterministic_master_report_ko(
             "\n[[V2_NEXT_CHOICES:[{\"label\":\"다음 단계 작업 추천 (추천)\",\"prompt\":\"다음 단계로 이어서 진행할 작업을 추천해 줘\"},{\"label\":\"놓친 예외 상황 점검\",\"prompt\":\"방금 끝낸 내용 중 놓친 예외 상황을 점검해 줘\"},{\"label\":\"그대로 유지할게\",\"prompt\":\"그대로 유지할게\"}]]]",
         );
     }
-    md
+    let child_images = collect_master_child_images(children);
+    ensure_master_report_tail_images(&md, &child_images, MASTER_REPORT_MAX_CHARS)
 }
 
 fn synthesize_elvin_master_report_ko(
@@ -5613,7 +6069,8 @@ fn synthesize_elvin_master_report_ko(
 4. 오류가 1건이라도 있으면 `### 오류가 난 작업과 해결 방법` 구역을 따로 만들고, 성공한 작업은 유지한 채 오류 난 작업만 어떻게 고칠지 구체적으로 제안하세요.\n\
 5. `### 지금 바로 하실 일`과 `### 오늘의 1분 원리`를 정확히 3줄로 붙이세요: ① **전체 흐름** (`A → B → C`) ② **오늘의 핵심 개념:** `정식 영문 용어` = 쉬운 1줄 비유 (딱 1개) ③ **다음에 이렇게 시켜 보세요:** 실전 주문 문장 1줄. (큰 수정·오류에는 `5층 지도` 위치와 `Blast Radius (폭발 반경)` 1줄 포함)\n\
 6. 한 문단은 3줄 이하로 짧게 쓰고, 맨 마지막 줄에 맞춤 선택지 태그 1줄을 반드시 붙이세요: `[[V2_NEXT_CHOICES:[{\"label\":\"짧은 버튼명 (추천)\",\"prompt\":\"대표님이 엘빈에게 보낼 전체 지시 문장\"},{\"label\":\"선택2\",\"prompt\":\"...\"}]]]`.\n\
-7. 내부 도구 호출 태그나 영문 로그 원문을 그대로 덤프하지 마세요.";
+7. 내부 도구 호출 태그나 영문 로그 원문을 그대로 덤프하지 마세요.\n\
+8. 아래 증거에 `[작업 결과 캡처 사진]`(`![설명](주소)`)이 하나라도 있으면 절대 생략·요약·잘림 없이 보고서 맨 끝 `### 작업 결과 캡처 화면` 구역(선택지 태그 바로 위)에 원본 마크다운 이미지 그대로 모두 표시하세요.";
 
     let evidence = build_master_evidence_packet(master, children);
     let req = ModelRequest {
@@ -5641,10 +6098,7 @@ fn synthesize_elvin_master_report_ko(
     {
         return fallback;
     }
-    let mut final_md: String = redact_secrets_preserving_newlines(&cleaned)
-        .chars()
-        .take(20_000)
-        .collect();
+    let mut final_md = redact_secrets_preserving_newlines(&cleaned);
     let _ = crate::server::record_learning_journal_from_markdown(&master.project_id, &final_md);
     // Safety guardrail: if any child has test-weakening blocks or errors, ensure deterministic
     // core warning lines are never omitted even if the LLM softened them.
@@ -5664,9 +6118,14 @@ fn synthesize_elvin_master_report_ko(
             })
             .collect();
         warn.push_str(&items.join(", "));
-        final_md.push_str(&warn);
+        let (body, choices_opt) = split_next_choices_tail(&final_md);
+        final_md = match choices_opt {
+            Some(choices) => format!("{body}{warn}\n\n{choices}"),
+            None => format!("{body}{warn}"),
+        };
     }
-    final_md
+    let child_images = collect_master_child_images(children);
+    ensure_master_report_tail_images(&final_md, &child_images, MASTER_REPORT_MAX_CHARS)
 }
 
 /// Checks whether all active children of `master_id` have reached terminal states.
@@ -9862,5 +10321,247 @@ mod tests {
         assert_eq!(finished4["mode"], "elvin_solo");
         assert_eq!(finished4["classifier_skip"], true);
         assert_eq!(finished4["classifier_stage"], "simple_copy_or_ui");
+    }
+
+    #[test]
+    fn master_report_preserves_child_tail_capture_images_across_evidence_aggregation_and_view() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("hq".to_string()),
+                name: "세무 운영".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "HQ".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("hq");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "elvin".to_string(),
+                display_name: "엘빈".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-v1".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec![],
+                availability: "available".to_string(),
+            })
+            .expect("elvin");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "sasha".to_string(),
+                display_name: "사샤".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-v1".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec![],
+                availability: "available".to_string(),
+            })
+            .expect("sasha");
+
+        let master = ledger
+            .create_master_task(TaskInput {
+                project_id: "hq".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "홈택스 세금계산서 발행 및 캡처 보고".to_string(),
+                description: "발행 완료 후 출력 화면 캡처 표시".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("master");
+        let consult_child = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "홈택스 세금계산서 발행".to_string(),
+                    description: "세금계산서 발행 및 출력 화면 촬영".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("consult child");
+        let worker_child = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: "hq".to_string(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "발행 확인 영수증 저장".to_string(),
+                    description: "확인 캡처 첨부".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "child",
+            )
+            .expect("worker child");
+
+        // Child 1: long consult report (> 700 chars) with a capture image at the very end.
+        let hometax_img =
+            "/api/v1/attachments/0123456789abcdef0123456789abcdef/hometax_invoice.png";
+        let long_consult = format!(
+            "### 쉬운 비유로 먼저 이해하기\n{}\n\n### 출력 화면 캡처\n![홈택스 세금계산서 출력 화면]({hometax_img})\n\n[[V2_NEXT_CHOICES:[{{\"label\":\"확인\",\"prompt\":\"확인\"}}]]]",
+            "세금계산서 품목·공급가액·세액 입력과 보안카드 확인을 모두 정상 완료했습니다. ".repeat(25)
+        );
+        assert!(long_consult.chars().count() > 900);
+        record(
+            &mut ledger,
+            &consult_child.id,
+            "hq",
+            None,
+            EVENT_FINISHED,
+            json!({
+                "final_state": "consult_completed",
+                "employee_id": "elvin",
+                "report_ko": long_consult
+            }),
+        )
+        .expect("consult fin");
+
+        // Child 2: completed coding/tool worker whose summary contains a V2 attachment image line.
+        let receipt_img = "/api/v1/attachments/fedcba9876543210fedcba9876543210/receipt_shot.png";
+        let run = ledger
+            .create_run(RunInput {
+                task_id: worker_child.id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        ledger
+            .create_artifact(crate::core::ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({
+                    "changed_files": ["v2/ops/hometax.ps1"],
+                    "summary": format!(
+                        "발행 검증 완료.\n- 발행_영수증.png : {receipt_img} (PC 저장 위치: C:\\temp\\receipt_shot.png)"
+                    )
+                }),
+                test_command: "ok".to_string(),
+                test_exit_code: 0,
+                test_output: "ok".to_string(),
+            })
+            .expect("art");
+        record(
+            &mut ledger,
+            &worker_child.id,
+            "hq",
+            Some(&run.id),
+            EVENT_FINISHED,
+            json!({
+                "final_state": "completed",
+                "employee_id": "sasha"
+            }),
+        )
+        .expect("worker fin");
+
+        // 1) Evidence packet must include BOTH capture images despite 700-char consult clipping.
+        let pre_view = build_master_task_view(&ledger, &master.id).expect("pre view");
+        let evidence = build_master_evidence_packet(&master, &pre_view.children);
+        assert!(
+            evidence.contains(&format!("![홈택스 세금계산서 출력 화면]({hometax_img})")),
+            "evidence dropped tail consult capture: {evidence}"
+        );
+        assert!(
+            evidence.contains(&format!("![발행_영수증.png]({receipt_img})")),
+            "evidence dropped worker_summary capture: {evidence}"
+        );
+
+        // 2) Master aggregation includes both images at the end of report_ko before V2_NEXT_CHOICES.
+        let aggregated = maybe_aggregate_master_task(&mut ledger, &master.id, false).expect("agg");
+        assert!(aggregated);
+        let view = build_master_task_view(&ledger, &master.id).expect("view");
+        let report = view.report_ko.as_deref().expect("report_ko");
+        let idx_hometax = report
+            .find(&format!("![홈택스 세금계산서 출력 화면]({hometax_img})"))
+            .expect("hometax img in master report");
+        let idx_receipt = report
+            .find(&format!("![발행_영수증.png]({receipt_img})"))
+            .expect("receipt img in master report");
+        let idx_choices = report
+            .find("[[V2_NEXT_CHOICES:")
+            .expect("choices tag preserved at end");
+        assert!(idx_hometax < idx_choices);
+        assert!(idx_receipt < idx_choices);
+    }
+
+    #[test]
+    fn ensure_master_report_tail_images_handles_omission_dedup_and_overlength_clipping() {
+        let img1 = ReportImageRef {
+            alt: "홈택스 출력".to_string(),
+            url: "/api/v1/attachments/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tax1.png".to_string(),
+        };
+        let img2 = ReportImageRef {
+            alt: "보조 캡처".to_string(),
+            url: "https://example.com/shots/tax2.png".to_string(),
+        };
+        let choices = "[[V2_NEXT_CHOICES:[{\"label\":\"확인\",\"prompt\":\"확인\"}]]]";
+
+        // 1) Omitted images are appended before V2_NEXT_CHOICES; already-embedded images are not duplicated.
+        let llm_partial = format!(
+            "### 쉬운 비유로 먼저 이해하기\n끝났습니다.\n\n![홈택스 출력]({})\n\n{choices}",
+            img1.url
+        );
+        let ensured = ensure_master_report_tail_images(
+            &llm_partial,
+            &[img1.clone(), img2.clone()],
+            4000,
+        );
+        assert_eq!(
+            ensured.matches(&img1.url).count(),
+            1,
+            "img1 duplicated: {ensured}"
+        );
+        assert_eq!(
+            ensured.matches(&img2.url).count(),
+            1,
+            "img2 missing: {ensured}"
+        );
+        assert!(
+            ensured.find(&img2.url).unwrap() < ensured.find("[[V2_NEXT_CHOICES:").unwrap(),
+            "appended image must precede choices tag: {ensured}"
+        );
+
+        // 2) Over-length report trims the body prefix while keeping ALL tail images and choices intact.
+        let long_md = format!(
+            "### 쉬운 비유로 먼저 이해하기\n{}\n\n{choices}",
+            "긴 보고서 본문 문장입니다.\n".repeat(120)
+        );
+        let clipped =
+            ensure_master_report_tail_images(&long_md, &[img1.clone(), img2.clone()], 600);
+        assert!(
+            clipped.chars().count() <= 600,
+            "clipped length {} exceeded budget 600",
+            clipped.chars().count()
+        );
+        assert!(clipped.contains(&format!("![홈택스 출력]({})", img1.url)));
+        assert!(clipped.contains(&format!("![보조 캡처]({})", img2.url)));
+        assert!(clipped.ends_with(choices));
+
+        // 3) Extractor ignores fenced code blocks and non-web file:// paths.
+        let sample = "\
+```markdown
+![코드예시](/api/v1/attachments/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ignored.png)
+```
+![로컬파일](file:///C:/temp/local.png)
+![실제캡처](/api/v1/attachments/cccccccccccccccccccccccccccccccc/real.png)";
+        let extracted = extract_report_images(sample, "기본");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(
+            extracted[0].url,
+            "/api/v1/attachments/cccccccccccccccccccccccccccccccc/real.png"
+        );
     }
 }
