@@ -198,6 +198,56 @@ fn routine_execution_mode_key(routine_id: &str) -> String {
     format!("{ROUTINE_EXEC_MODE_PREFIX}{routine_id}")
 }
 
+/// Returns true only for providers whose CLI adapter unlocks external tools (`aside` CLI)
+/// under `ALLOW_EXTERNAL_TOOLS_METADATA_KEY`.
+pub fn provider_supports_aside_routine(provider_id: &str) -> bool {
+    matches!(
+        provider_id.trim().to_ascii_lowercase().as_str(),
+        "gemini-cli"
+            | "gemini"
+            | "google-gemini"
+            | "claude-cli"
+            | "claude"
+            | "anthropic-claude"
+            | "omp-cli"
+            | "omp"
+            | "oh-my-pi"
+    )
+}
+
+fn validate_aside_routine_employee(employee: &crate::core::EmployeeRecord) -> CoreResult<()> {
+    let supported = provider_supports_aside_routine(&employee.default_provider)
+        || (cfg!(test)
+            && employee
+                .default_provider
+                .trim()
+                .eq_ignore_ascii_case("fixture"));
+    if !supported {
+        return Err(CoreError::InvalidState(format!(
+            "Aside 브라우저 실행 루틴은 외부 CLI 실행을 지원하는 프로바이더(gemini-cli, claude-cli, omp-cli) 담당 대원만 맡을 수 있습니다. 현재 '{}'({})의 프로바이더는 '{}'입니다. 엘빈(elvin)이나 라이너(reiner) 등 지원 대원으로 변경하거나 읽기 전용 모드를 선택해 주세요.",
+            employee.display_name, employee.id, employee.default_provider
+        )));
+    }
+    Ok(())
+}
+
+fn build_routine_aside_system_prompt(display_name: &str, employee_id: &str) -> String {
+    format!(
+        "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
+         지금은 정기 자동화 루틴(**Aside 브라우저 실행 모드**)을 실행 중입니다.\n\
+         규칙:\n\
+         1. Aside 브라우저 CLI(`aside`)를 사용해 요청된 웹 확인·점검·게시 작업을 순서대로 실행하고, 매 단계의 실제 결과(URL·로그인 상태·포인트·작성/게시 여부)를 확인하세요.\n\
+         2. 로그인 만료·캡차·포인트 부족 등 차단 징후가 보이면 반복 제출하지 말고 즉시 중단 후 보고하세요.\n\
+         3. 로컬 코드 저장소 파일 수정, git 커밋/푸시, 요청 범위 밖의 결제·삭제·외부 발송은 절대 수행하지 마세요.\n\
+         4. 작업 결과를 비개발자 대표님이 30초 안에 판단할 수 있게 쉬운 한국어로 보고하세요:\n\
+            - 한 줄 요약 (성공/막힘 여부)\n\
+            - 실제 실행 내역 및 확인 수치 (3~5줄)\n\
+            - 남은 확인 사항 / 대표님 조치 필요 여부 (없으면 '특이사항 없음')\n\
+         5. 확인하지 못한 내용은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
+        display_name, employee_id
+    )
+}
+
 fn default_schedule_days() -> String {
     "daily".to_string()
 }
@@ -535,9 +585,9 @@ impl Ledger {
             ));
         }
         let employee_id = input.employee_id.trim();
-        if self.get_employee(employee_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("employee {employee_id}")));
-        }
+        let employee = self
+            .get_employee(employee_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("employee {employee_id}")))?;
         let project_id = input
             .project_id
             .as_deref()
@@ -552,6 +602,9 @@ impl Ledger {
         let schedule_time = normalize_schedule_time(&input.schedule_time)?;
         let schedule_days = normalize_schedule_days(&input.schedule_days)?;
         let execution_mode = normalize_routine_execution_mode(&input.execution_mode)?;
+        if execution_mode == ROUTINE_EXEC_MODE_ASIDE {
+            validate_aside_routine_employee(&employee)?;
+        }
         let created_by = if input.created_by.trim().is_empty() {
             "ceo"
         } else {
@@ -659,6 +712,15 @@ impl Ledger {
             Some(v) => Some(normalize_routine_execution_mode(&v)?),
             None => None,
         };
+        let effective_mode = next_execution_mode
+            .as_deref()
+            .unwrap_or(existing.execution_mode.as_str());
+        if effective_mode == ROUTINE_EXEC_MODE_ASIDE {
+            let emp_rec = self
+                .get_employee(&employee_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("employee {employee_id}")))?;
+            validate_aside_routine_employee(&emp_rec)?;
+        }
         let ts = now_micros_string();
 
         self.conn().execute(
@@ -907,20 +969,11 @@ impl Ledger {
             .unwrap_or_else(|| "지휘소 전체".to_string());
 
         let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
+        if is_aside_mode {
+            validate_aside_routine_employee(&employee)?;
+        }
         let system_prompt = if is_aside_mode {
-            format!(
-                "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
-                 지금은 정기 자동화 루틴(**Aside 브라우저 실행 모드**)을 실행 중입니다.\n\
-                 규칙:\n\
-                 1. Aside 브라우저 CLI(`aside`)를 사용해 요청된 웹 확인·점검·게시 작업을 순서대로 실행하고, 매 단계의 실제 결과(URL·로그인 상태·포인트·작성/게시 여부)를 확인하세요.\n\
-                 2. 로컬 코드 저장소 파일 수정, git 커밋/푸시, 요청 범위 밖의 결제·삭제·외부 발송은 절대 수행하지 마세요.\n\
-                 3. 작업 결과를 비개발자 대표님이 30초 안에 판단할 수 있게 쉬운 한국어로 보고하세요:\n\
-                    - 한 줄 요약 (성공/막힘 여부)\n\
-                    - 실제 실행 내역 및 확인 수치 (3~5줄)\n\
-                    - 남은 확인 사항 / 대표님 조치 필요 여부 (없으면 '특이사항 없음')\n\
-                 4. 확인하지 못한 내용은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
-                employee.display_name, employee.id
-            )
+            build_routine_aside_system_prompt(&employee.display_name, &employee.id)
         } else {
             format!(
                 "당신은 조사병단 V2 소속 대원 '{}'(id: {})입니다.\n\
@@ -2136,5 +2189,97 @@ mod tests {
             .find(|i| i.routine_id == created.id)
             .expect("item in today board");
         assert_eq!(item.execution_mode, ROUTINE_EXEC_MODE_READ_ONLY);
+    }
+
+    #[test]
+    fn aside_routine_blocks_unsupported_providers_and_includes_login_point_guard_prompt() {
+        assert!(provider_supports_aside_routine("gemini-cli"));
+        assert!(provider_supports_aside_routine("claude-cli"));
+        assert!(provider_supports_aside_routine("omp-cli"));
+        assert!(provider_supports_aside_routine("omp"));
+        assert!(!provider_supports_aside_routine("openai-codex"));
+        assert!(!provider_supports_aside_routine("inferhub"));
+
+        let mut ledger = setup_ledger();
+        for (id, prov, model) in [
+            ("codex-emp", "openai-codex", "gpt-6.1-sol"),
+            ("infer-emp", "inferhub", "combo/ds1017"),
+            ("gemini-emp", "gemini-cli", "gemini-4-neon"),
+        ] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.into(),
+                    display_name: id.into(),
+                    default_provider: prov.into(),
+                    default_model_id: model.into(),
+                    default_reasoning_effort: "medium".into(),
+                    capabilities: vec![],
+                    availability: "available".into(),
+                })
+                .expect("seed emp");
+        }
+
+        // Unsupported providers must be rejected when creating an aside routine.
+        for bad_emp in ["codex-emp", "infer-emp"] {
+            let err = ledger
+                .create_routine(RoutineCreateInput {
+                    title: "Aside 테스트".into(),
+                    employee_id: bad_emp.into(),
+                    project_id: None,
+                    prompt: "셀클럽 확인".into(),
+                    schedule_time: "09:00".into(),
+                    schedule_days: "daily".into(),
+                    notify_telegram: true,
+                    enabled: true,
+                    execution_mode: "aside".into(),
+                    created_by: "ceo".into(),
+                })
+                .expect_err("unsupported provider must fail on create");
+            assert!(matches!(err, CoreError::InvalidState(_)));
+        }
+
+        // Supported provider succeeds on create, and switching its employee to unsupported fails.
+        let ok_rt = ledger
+            .create_routine(RoutineCreateInput {
+                title: "Aside 지원 대원".into(),
+                employee_id: "gemini-emp".into(),
+                project_id: None,
+                prompt: "셀클럽 확인".into(),
+                schedule_time: "09:00".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: true,
+                enabled: true,
+                execution_mode: "aside".into(),
+                created_by: "ceo".into(),
+            })
+            .expect("gemini-cli aside routine must succeed");
+
+        let upd_err = ledger
+            .update_routine(
+                &ok_rt.id,
+                RoutineUpdateInput {
+                    employee_id: Some("codex-emp".into()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("switching aside routine to openai-codex must fail");
+        assert!(matches!(upd_err, CoreError::InvalidState(_)));
+
+        // Even if an employee's provider was downgraded later, execute_routine must reject it.
+        ledger
+            .conn()
+            .execute(
+                "UPDATE employees SET default_provider = 'inferhub' WHERE id = 'gemini-emp'",
+                [],
+            )
+            .expect("downgrade provider");
+        let exec_err = ledger
+            .execute_routine(&ok_rt.id, "manual")
+            .expect_err("execute_routine must reject downgraded provider");
+        assert!(matches!(exec_err, CoreError::InvalidState(_)));
+
+        // Aside system prompt must contain login/captcha/point guard rule.
+        let prompt = build_routine_aside_system_prompt("엘빈 스미스", "elvin");
+        assert!(prompt.contains("로그인 만료·캡차·포인트 부족 등 차단 징후가 보이면 반복 제출하지 말고 즉시 중단 후 보고하세요."));
     }
 }

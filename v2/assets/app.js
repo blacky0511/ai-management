@@ -2509,7 +2509,7 @@
   // =====================================================================
   const ST_POLL_MS = 3000;
   const ST_RUN_WORKING = ["queued", "running"];
-  const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed", "reverted"];
+  const ST_RUN_DONE = ["ready_for_human_merge", "merged", "completed", "reverted", "rejected"];
   const ST_ACK_KEY = "v2_stage_acked_jobs";
   // 마을 길 지도 (배경 bg-village.webp 트로스트구 성벽 내부 시가지 기준, 단위 %). 0번이 성벽 밖 원정 출정 길.
   const ST_NODES = [
@@ -3757,9 +3757,11 @@
       job.stageLabel =
         run.state === "ready_for_human_merge"
           ? "완료 · 병합 승인 대기"
-          : run.state === "reverted"
-            ? "되돌림 완료"
-            : "완료";
+          : run.state === "rejected"
+            ? "합병 폐기됨"
+            : run.state === "reverted"
+              ? "되돌림 완료"
+              : "완료";
     } else if (run) {
       job.stuck = true;
       job.step = 2;
@@ -3963,7 +3965,12 @@
           ? `${d.rerouted_to_project_name}로 자율 인계됨`
           : "타 프로젝트로 자율 인계됨";
       } else if (l.event_type === "autopilot_finished" && d.merge) {
-        if (j.runState === "reverted") {
+        if (j.runState === "rejected") {
+          j.stuck = false;
+          j.status = "done";
+          j.merge = { status: "rejected" };
+          j.stageLabel = "합병 폐기됨";
+        } else if (j.runState === "reverted") {
           j.stuck = false;
           j.merge = { status: "reverted" };
           j.stageLabel = "되돌림 완료";
@@ -5906,7 +5913,7 @@
   function stBucket(j) {
     if (stIsPreDeploy(j)) return "given";
     if (j.status === "working") return "working";
-    if (j.runState === "reverted") return "done";
+    if (j.runState === "reverted" || j.runState === "rejected") return "done";
     // 자동 합병이 끝난 일도 대표님이 보고를 읽고 '확인 완료'를 누르기 전까지는 확인 대기에 남겨 둔다.
     if ((j.merge && j.merge.status === "merged") || j.runState === "merged") {
       return st.acked.has(j.id) ? "done" : "approval";
@@ -6158,6 +6165,7 @@
     if (j.status === "working") return j.autoStage && j.autoStage !== "work" ? j.stageLabel : "진행 중";
     const acked = st.acked.has(j.id);
     if (j.consultCompleted) return acked ? "보고 완료" : "기획·보고 확인 필요";
+    if (j.runState === "rejected") return "합병 폐기됨";
     if (j.runState === "reverted") return "되돌림 완료";
     if (j.merge && j.merge.status === "merged") {
       if (acked) return j.stageLabel === "완료 · 합병됨" ? "완료 · 합병됨" : "완료 · 자동 합병됨";
@@ -11611,6 +11619,8 @@
         return { badge: "취소됨", cls: "closed", icon: "–" };
       case "reverted":
         return { badge: "되돌림", cls: "closed", icon: "↩" };
+      case "rejected":
+        return { badge: "폐기됨", cls: "closed", icon: "✕" };
       default:
         return { badge: "진행 중", cls: "work", icon: "…" };
     }

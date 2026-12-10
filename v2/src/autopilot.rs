@@ -6057,7 +6057,7 @@ fn inspect_master_child(
             runs.iter().rev().find(|r| {
                 matches!(
                     r.state.as_str(),
-                    "merged" | "reverted" | "ready_for_human_merge" | "completed"
+                    "merged" | "reverted" | "rejected" | "ready_for_human_merge" | "completed"
                 )
             })
         })
@@ -6233,6 +6233,10 @@ fn inspect_master_child(
             .unwrap_or("");
         if final_st == "consult_completed" {
             ("consult_completed".to_string(), false)
+        } else if run_state.as_deref() == Some("rejected")
+            || merge_status.as_deref() == Some("rejected")
+        {
+            ("rejected".to_string(), false)
         } else if run_state.as_deref() == Some("reverted") {
             ("reverted".to_string(), false)
         } else if run_state.as_deref() == Some("merged")
@@ -6329,7 +6333,11 @@ pub fn build_master_task_view(
     let succeeded_count = active_children
         .iter()
         .filter(|c| {
-            c.is_terminal && !c.has_error && c.status != "cancelled" && c.status != "reverted"
+            c.is_terminal
+                && !c.has_error
+                && c.status != "cancelled"
+                && c.status != "reverted"
+                && c.status != "rejected"
         })
         .count();
 
@@ -6416,6 +6424,7 @@ fn child_status_ko(c: &MasterChildDetailView) -> &'static str {
         "cancelled" => "취소됨",
         "failed" | "stopped" => "오류 · 확인 필요",
         "reverted" => "되돌림 완료",
+        "rejected" => "합병 폐기됨",
         _ => "진행 중",
     }
 }
@@ -7434,7 +7443,11 @@ pub fn maybe_aggregate_master_task(
     let succeeded_count = active_views
         .iter()
         .filter(|(v, _)| {
-            v.is_terminal && !v.has_error && v.status != "cancelled" && v.status != "reverted"
+            v.is_terminal
+                && !v.has_error
+                && v.status != "cancelled"
+                && v.status != "reverted"
+                && v.status != "rejected"
         })
         .count();
     let failed_count = active_views.iter().filter(|(v, _)| v.has_error).count();
@@ -12270,10 +12283,13 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210p13"));
-        assert!(index_html.contains("/app.js?v=20261210p13"));
-        assert!(sw_js.contains("/styles.css?v=20261210p13"));
-        assert!(sw_js.contains("/app.js?v=20261210p13"));
+        assert!(index_html.contains("/styles.css?v=20261210p14"));
+        assert!(index_html.contains("/app.js?v=20261210p14"));
+        assert!(sw_js.contains("/styles.css?v=20261210p14"));
+        assert!(sw_js.contains("/app.js?v=20261210p14"));
+        assert!(app_js.contains("\"합병 폐기됨\""));
+        assert!(app_js.contains("case \"rejected\":"));
+        assert!(app_js.contains("badge: \"폐기됨\""));
         assert!(styles_css.contains(".st-fig.is-broken"));
     }
 
@@ -13395,5 +13411,68 @@ mod tests {
             finished_payload.contains("consult_completed"),
             "solo plan_only must finish with consult_completed, got: {finished_payload}"
         );
+    }
+
+    #[test]
+    fn inspect_master_child_treats_rejected_merge_queue_as_terminal_non_error() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "sasha", None);
+        ledger
+            .run_council(&task_id, FixtureMode::Agree)
+            .expect("council");
+        let run = ledger
+            .create_isolated_run(crate::isolation::IsolatedRunInput {
+                task_id: task_id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+                execution_mode: "worker_execution".to_string(),
+                worktree_id: "wt-rej-child".to_string(),
+                worktree_path: "/tmp/wt-rej-child".to_string(),
+                branch_name: "codex/v2-worker/rej-child".to_string(),
+                base_commit: "1234567".to_string(),
+            })
+            .expect("run");
+        let art = ledger
+            .create_artifact(crate::core::ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({ "ok": true }),
+                test_command: "cargo test --locked".to_string(),
+                test_exit_code: 0,
+                test_output: "ok".to_string(),
+            })
+            .expect("art");
+        ledger
+            .create_review(crate::core::ReviewInput {
+                run_id: run.id.clone(),
+                artifact_id: art.id.clone(),
+                verdict: "pass".to_string(),
+                reviewer: "elvin".to_string(),
+                checked_artifact_hash: Some(art.diff_hash.clone()),
+            })
+            .expect("review");
+        let mq = ledger.enqueue_for_merge(&run.id).expect("enqueue");
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            Some(&run.id),
+            EVENT_FINISHED,
+            json!({ "final_state": "ready_for_human_merge", "employee_id": "sasha" }),
+        )
+        .expect("record finished");
+
+        ledger
+            .reject_merge_queue_item(&mq.id, "ceo", Some("구버전 폐기"))
+            .expect("reject");
+
+        let refreshed_task = ledger.get_task(&task_id).expect("get").expect("task");
+        let (view, _) = inspect_master_child(&ledger, &refreshed_task).expect("inspect");
+        assert_eq!(view.status, "rejected");
+        assert!(view.is_terminal);
+        assert!(!view.has_error);
+        assert_eq!(child_status_ko(&view), "합병 폐기됨");
     }
 }

@@ -5843,15 +5843,16 @@ fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) ->
         .iter()
         .map(|s| s.employee_id.to_ascii_lowercase())
         .collect();
+    const OFFICIAL_RESERVE_IDS: &[&str] = &["floch", "kenny", "nile", "porco", "yelena"];
     let reserve_lines: Vec<String> = employees
         .iter()
         .filter(|e| {
             let id_low = e.id.to_ascii_lowercase();
             e.availability != "unavailable"
-                && !matches!(
-                    id_low.as_str(),
-                    "elvin" | "levi" | "hange" | "unassigned-dev"
-                )
+                && !id_low.starts_with("div1-")
+                && !id_low.starts_with("div2-")
+                && !id_low.starts_with("div3-")
+                && OFFICIAL_RESERVE_IDS.contains(&id_low.as_str())
                 && !seat_id_set.contains(&id_low)
         })
         .map(|e| {
@@ -7111,5 +7112,42 @@ mod tests {
             resolve_role_employee_id(Some("mikasa"), true, Some("sasha"), &active).as_deref(),
             Some("elvin")
         );
+    }
+
+    #[test]
+    fn format_role_roster_prompt_block_excludes_legacy_div_ghost_employees_and_keeps_official_reserves(
+    ) {
+        let emp = |id: &str, name: &str, availability: &str| crate::core::EmployeeRecord {
+            id: id.into(),
+            display_name: name.into(),
+            default_provider: "gemini-cli".into(),
+            default_model_id: "gemini-4-neon".into(),
+            default_reasoning_effort: "medium".into(),
+            capabilities: vec![],
+            availability: availability.into(),
+        };
+        let employees = vec![
+            emp("sasha", "사샤 브라우스", "available"),
+            emp("floch", "플록 포르스터", "available"),
+            emp("kenny", "케니 아커만", "available"),
+            emp("nile", "나일 독", "unavailable"),
+            emp("div1-legacy-a", "구형 부서1 직원", "available"),
+            emp("div2-legacy-b", "구형 부서2 직원", "available"),
+            emp("div3-legacy-c", "구형 부서3 직원", "available"),
+            emp("div9-ghost", "기타 유령 직원", "available"),
+        ];
+        let block = format_role_roster_prompt_block(&employees);
+        assert!(block.contains("- id: \"sasha\""));
+        assert!(block.contains("[활성 예비 대원 (미배정 대기)]"));
+        assert!(block.contains("- id: \"floch\""));
+        assert!(block.contains("- id: \"kenny\""));
+        assert!(
+            !block.contains("nile"),
+            "unavailable reserve must be excluded"
+        );
+        assert!(!block.contains("div1-legacy-a"));
+        assert!(!block.contains("div2-legacy-b"));
+        assert!(!block.contains("div3-legacy-c"));
+        assert!(!block.contains("div9-ghost"));
     }
 }
