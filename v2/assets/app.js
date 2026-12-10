@@ -72,7 +72,7 @@
   };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js?v=20261208thread2", { updateViaCache: "none" }).catch(() => {});
+    navigator.serviceWorker.register("/sw.js?v=20261210p15", { updateViaCache: "none" }).catch(() => {});
   }
 
   function esc(val) {
@@ -674,6 +674,11 @@
         if (eid) assignedCount[eid] = (assignedCount[eid] || 0) + 1;
       });
       const ownerEmp = pj.emps.find((e) => e.id === curOwner) || null;
+      const selectableEmps = (pj.emps || []).filter(isSelectableActiveEmployee);
+      const hasCurOwnerInSelectable = Boolean(curOwner && selectableEmps.some((e) => e.id === curOwner));
+      const legacyCurOwnerOpt = curOwner && !hasCurOwnerInSelectable
+        ? `<option value="${esc(curOwner)}" selected>${esc(ownerEmp ? ownerEmp.display_name : (pj.nameOf[curOwner] || curOwner))} (현재 비활성·유령 · 변경 권장)</option>`
+        : "";
       const curTechTier =
         (pj.techTiers && pj.techTiers[projectId]) ||
         ((projectId === "adspower-packet" || projectId === "adspower-global") ? "active_maintenance_migration" : "standard_new");
@@ -696,7 +701,8 @@
                 <label for="pjOwnerSelect">담당 직원</label>
                 <select id="pjOwnerSelect" name="employee_id" autofocus>
                   <option value="" ${!curOwner ? "selected" : ""}>담당 없음 (미배정)</option>
-                  ${pj.emps.map((e) => {
+                  ${legacyCurOwnerOpt}
+                  ${selectableEmps.map((e) => {
                     const cnt = assignedCount[e.id] || 0;
                     const suffix = cnt ? ` · ${cnt}개 담당 중` : "";
                     return `<option value="${esc(e.id)}" ${curOwner === e.id ? "selected" : ""}>${esc(e.display_name)} — ${esc(stAiName(e.default_provider, e.default_model_id))}${suffix}</option>`;
@@ -1184,7 +1190,14 @@
   }
 
   function isOrgSeatId(id) {
-    return /^(div1|div2|div3)-/.test(String(id || ""));
+    const norm = String(id || "").trim().toLowerCase();
+    return !norm || norm === "unassigned-dev" || /^div\d+(?:[-_]|$)/.test(norm);
+  }
+
+  function isSelectableActiveEmployee(e) {
+    if (!e || isOrgSeatId(e.id) || e.archived_at) return false;
+    const avail = String(e.availability || "available").trim().toLowerCase();
+    return !["unavailable", "paused", "inactive", "standby", "archived"].includes(avail);
   }
 
   function rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, overview) {
@@ -1224,7 +1237,7 @@
     const existingModal = document.getElementById("rosterEmpModal");
     if (existingBody && existingModal) {
       const countEl = document.getElementById("rosterCount");
-      if (countEl) countEl.textContent = `${emps.length}명`;
+      if (countEl) countEl.textContent = `${activeNamedCount}명`;
       const tabActiveEl = document.querySelector('[data-roster-tab="active"]');
       if (tabActiveEl) tabActiveEl.textContent = `현역 병단 (${activeNamedCount}명)`;
       document.querySelectorAll("[data-roster-tab]").forEach((el) => {
@@ -1243,7 +1256,7 @@
     els.viewHost.innerHTML = `
         <article class="card roster-card">
           <div class="row-header" style="margin-bottom:0.3rem;">
-            <h2>병단 명부 <small id="rosterCount">${emps.length}명</small></h2>
+            <h2>병단 명부 <small id="rosterCount">${activeNamedCount}명</small></h2>
             <div class="btn-row">
               <button class="btn btn-sm" type="button" id="newEmpBtn">＋ 새 직원 등록</button>
               <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명 등록</button>
@@ -4146,15 +4159,9 @@
     });
     stLinkMasterChildren(jobs);
     st.projects = projects;
-    st.employees = employees || [];
-    const activeWorkingEmpIds = new Set(
-      jobs.filter((j) => j.status === "working" && j.employeeId).map((j) => j.employeeId)
-    );
-    // Keep the pixel-art village uncluttered: show HD Survey Corps cast plus any 23-seat role
-    // specialist currently on an active mission (all 23 seats remain fully browsable in 병단 명부).
-    st.cast = st.employees.filter(
-      (e) => !ST_HIDDEN.has(e.id) && (!isOrgSeatId(e.id) || activeWorkingEmpIds.has(e.id))
-    );
+    st.employees = (employees || []).filter((e) => !isOrgSeatId(e.id));
+    // Keep the pixel-art village uncluttered and strictly exclude legacy ghost/hidden seats.
+    st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id) && !isOrgSeatId(e.id));
     st.owner = owner;
     st.realJobs = jobs;
     v2Notify.checkTransitions(jobs);

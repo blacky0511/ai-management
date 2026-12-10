@@ -3699,6 +3699,7 @@ fn run_job_with_aside_queue(
             let mut fallback_to_provider: Option<String> = None;
             let mut fallback_to_model: Option<String> = None;
             if !is_task_cancelled(task_id)
+                && !uses_aside
                 && crate::routing::cross_provider_retry_fallback_enabled_from_env()
                 && steps.supports_cross_provider_fallback()
                 && matches!(work.final_state.as_str(), "failed" | "blocked")
@@ -13474,5 +13475,111 @@ mod tests {
         assert!(view.is_terminal);
         assert!(!view.has_error);
         assert_eq!(child_status_ko(&view), "합병 폐기됨");
+    }
+
+    #[test]
+    fn aside_browser_task_failure_skips_cross_provider_fallback_to_prevent_duplicate_actions() {
+        let (_dir, mut ledger, _) = setup();
+        assign(&mut ledger, "sasha", None);
+        let aside_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "셀클럽 자동 게시".to_string(),
+                description: "어사이드로 셀클럽 들어가서 구인글 작성해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("aside task");
+
+        struct FailingAsideSteps {
+            work_calls: RefCell<usize>,
+            fallback_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for FailingAsideSteps {
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                let s = ledger.run_council(task_id, FixtureMode::Agree)?;
+                Ok(CouncilStep {
+                    session_id: Some(s.id),
+                    decision: "proceed".to_string(),
+                    proceed: true,
+                    reason: None,
+                })
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                *self.work_calls.borrow_mut() += 1;
+                Ok(WorkStep {
+                    run_id: "aside-run-1".to_string(),
+                    final_state: "failed".to_string(),
+                    failure_reason: Some("transient aside browser disconnect".to_string()),
+                    preserved_commit: None,
+                    repair_feedback: None,
+                })
+            }
+            fn supports_cross_provider_fallback(&self) -> bool {
+                true
+            }
+            fn fallback_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _fallback_provider: &str,
+                _fallback_model: &str,
+                _fallback_effort: &str,
+                _fallback_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.fallback_calls.borrow_mut() += 1;
+                Ok(Some(WorkStep {
+                    run_id: "aside-fallback-run".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: None,
+                    repair_feedback: None,
+                }))
+            }
+            fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+                unreachable!("failed aside task must not merge")
+            }
+        }
+
+        let steps = FailingAsideSteps {
+            work_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(0),
+        };
+        let ev = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: aside_task.id,
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("run aside job");
+        assert_eq!(ev, EVENT_STOPPED);
+        assert_eq!(*steps.work_calls.borrow(), 1);
+        assert_eq!(
+            *steps.fallback_calls.borrow(),
+            0,
+            "failed Aside task must never trigger cross-provider fallback re-execution"
+        );
     }
 }

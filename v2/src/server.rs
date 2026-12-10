@@ -4252,7 +4252,11 @@ fn dispatch_api(
     match (method, segs.as_slice()) {
         ("GET", ["api", "v1", "dashboard"]) => {
             let projects = ledger.list_projects()?;
-            let employees = ledger.list_employees()?;
+            let employees: Vec<_> = ledger
+                .list_employees()?
+                .into_iter()
+                .filter(|e| !crate::routines::is_legacy_ghost_employee_id(&e.id))
+                .collect();
             let merge_queue = ledger.list_merge_queue(None)?;
             let outbox = ledger.list_telegram_outbox(50)?;
             let handovers = ledger.list_handovers(None)?;
@@ -4297,7 +4301,11 @@ fn dispatch_api(
         }
         ("GET", ["api", "v1", "stage"]) => {
             let projects = ledger.list_projects()?;
-            let employees = ledger.list_employees()?;
+            let employees: Vec<_> = ledger
+                .list_employees()?
+                .into_iter()
+                .filter(|e| !crate::routines::is_legacy_ghost_employee_id(&e.id))
+                .collect();
             let assignments = ledger.list_project_assignments(None)?;
             let merge_queue = ledger.list_merge_queue(None)?;
             let outbox = ledger.list_telegram_outbox(50)?;
@@ -5160,7 +5168,11 @@ fn dispatch_api(
             let routines = ledger.list_routines()?;
             let runs = ledger.list_recent_routine_runs(30)?;
             let elvin_rules = ledger.list_elvin_dispatch_rules()?;
-            let employees = ledger.list_employees()?;
+            let employees: Vec<_> = ledger
+                .list_employees()?
+                .into_iter()
+                .filter(|e| !crate::routines::is_legacy_ghost_employee_id(&e.id))
+                .collect();
             let projects = ledger.list_projects()?;
             let today = ledger.today_automations_now()?;
             let kst_now = today.kst_now.clone();
@@ -5443,7 +5455,11 @@ fn dispatch_api(
             Ok(HttpResponse::json(200, &json!(seats)))
         }
         ("GET", ["api", "v1", "employees"]) => {
-            let employees = ledger.list_employees()?;
+            let employees: Vec<_> = ledger
+                .list_employees()?
+                .into_iter()
+                .filter(|e| !crate::routines::is_legacy_ghost_employee_id(&e.id))
+                .collect();
             let mut enriched = Vec::with_capacity(employees.len());
             for emp in employees {
                 let runs = ledger.list_runs_for_employee(&emp.id)?;
@@ -9441,17 +9457,122 @@ mod tests {
         );
         assert_eq!(ok_aside_resp.status, 201);
 
-        // Embedded frontend assets include ghost-employee filtering, Aside provider sync, and matching cache versions.
+        // Main roster API & stage snapshot exclude legacy ghost IDs (div1..divN, unassigned-dev).
+        for ghost_id in ["div4-legacy-ghost", "unassigned-dev"] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: ghost_id.into(),
+                    display_name: "유령 자리".into(),
+                    default_provider: "gemini-cli".into(),
+                    default_model_id: "test-model".into(),
+                    default_reasoning_effort: "medium".into(),
+                    capabilities: vec![],
+                    availability: "available".into(),
+                })
+                .expect("seed extra ghost");
+        }
+        let emps_resp = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/employees", Some(token), &[]),
+            token,
+        );
+        assert_eq!(emps_resp.status, 200);
+        let emps_json: Value = serde_json::from_slice(&emps_resp.body).expect("emps json");
+        let emp_ids: Vec<&str> = emps_json
+            .as_array()
+            .expect("emps array")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert!(emp_ids.contains(&"reiner"));
+        assert!(!emp_ids.contains(&"div1-legacy-ghost"));
+        assert!(!emp_ids.contains(&"div4-legacy-ghost"));
+        assert!(!emp_ids.contains(&"unassigned-dev"));
+        assert!(!emp_ids.contains(&"archived-staff"));
+
+        // Project assignment API rejects ghost, standby, and archived employees with 400.
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("proj-ghost-guard".to_string()),
+                name: "유령 차단 프로젝트".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "s".to_string(),
+                objective: "o".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("proj");
+        for bad_emp in [
+            "div1-legacy-ghost",
+            "div4-legacy-ghost",
+            "unassigned-dev",
+            "falco",
+            "archived-staff",
+        ] {
+            let assign_body = serde_json::to_vec(&json!({
+                "project_id": "proj-ghost-guard",
+                "employee_id": bad_emp,
+                "reviewer": "elvin",
+                "scope": ["**"]
+            }))
+            .unwrap();
+            let assign_resp = route_request(
+                &mut ledger,
+                &make_req("POST", "/api/v1/assignments", Some(token), &assign_body),
+                token,
+            );
+            assert_eq!(
+                assign_resp.status, 400,
+                "expected 400 when assigning {bad_emp}"
+            );
+        }
+
+        // Embedded frontend assets include ghost-employee filtering, Aside provider sync, and
+        // 1:1 matching versioned offline SW cache URLs against index.html.
         let routines_js = include_str!("../assets/routines.js");
         assert!(routines_js.contains("isGhostOrHiddenEmployee"));
         assert!(routines_js.contains("providerSupportsAside"));
         assert!(routines_js.contains("syncRoutineEmployeeSelect"));
         assert!(routines_js.contains("rtAsideEmpHint"));
 
+        let app_js = include_str!("../assets/app.js");
+        assert!(app_js.contains("/^div\\d+(?:[-_]|$)/"));
+        assert!(app_js.contains("isSelectableActiveEmployee"));
+
         let index_html = include_str!("../assets/index.html");
         let sw_js = include_str!("../assets/sw.js");
-        assert!(index_html.contains("/routines.js?v=20261210rt3"));
-        assert!(sw_js.contains("/routines.js?v=20261210rt3"));
+        let mut checked_versioned = 0usize;
+        for attr in ["href=\"/", "src=\"/"] {
+            let mut rest = index_html;
+            while let Some(pos) = rest.find(attr) {
+                let after = &rest[pos + attr.len() - 1..];
+                if let Some(end) = after.find('"') {
+                    let url = &after[..end];
+                    if url.contains("?v=") {
+                        assert!(
+                            sw_js.contains(url),
+                            "sw.js SHELL_ASSETS missing versioned asset from index.html: {url}"
+                        );
+                        checked_versioned += 1;
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(
+            checked_versioned >= 6,
+            "expected at least 6 versioned assets synced between index.html and sw.js, got {checked_versioned}"
+        );
+        assert!(index_html.contains("/routines.js?v=20261210rt4"));
+        assert!(sw_js.contains("/routines.js?v=20261210rt4"));
+        assert!(index_html.contains("/app.js?v=20261210p15"));
+        assert!(sw_js.contains("/app.js?v=20261210p15"));
         assert!(index_html.contains("/routines.css?v=20261210auto2"));
         assert!(sw_js.contains("/routines.css?v=20261210auto2"));
     }

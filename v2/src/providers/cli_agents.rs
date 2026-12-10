@@ -1344,6 +1344,23 @@ fn request_is_aside_or_external_tools(request: &ModelRequest) -> bool {
             .get("execution_mode")
             .and_then(|v| v.as_str())
             .is_some_and(|mode| mode.eq_ignore_ascii_case("aside"))
+        || request
+            .metadata
+            .get("uses_aside")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn should_retry_gemini_api_key_after_error(
+    kind: SubscriptionCliKind,
+    request: &ModelRequest,
+    err_msg: &str,
+    combined_lower: &str,
+) -> bool {
+    kind == SubscriptionCliKind::Gemini
+        && !request_is_aside_or_external_tools(request)
+        && (crate::routing::is_quota_error(err_msg)
+            || crate::routing::is_quota_error(combined_lower))
 }
 
 fn should_allow_deepseek_refusal_fallback_target(
@@ -1370,12 +1387,10 @@ fn should_trigger_deepseek_refusal_fallback(
         return false;
     }
     if is_safety_error {
+        // Never re-execute an Aside / external-tools request after a CLI error exit:
+        // side-effectful browser actions may have already occurred before the error.
         if request_is_aside_or_external_tools(request) {
-            if let Some(text) = output_text {
-                if crate::routing::is_operational_stop_report(text) {
-                    return false;
-                }
-            }
+            return false;
         }
         return true;
     }
@@ -1824,10 +1839,12 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         };
 
         // agy occasionally fails a single cold model-catalog lookup or hits a transient
-        // Google Cloud Code backend 404/5xx/transport drop mid-session. Retry once cleanly.
+        // Google Cloud Code backend 404/5xx/transport drop mid-session. Retry once cleanly,
+        // except for Aside / external-tools requests where a retry could duplicate browser actions.
         if self.config.kind == SubscriptionCliKind::Gemini
             && !result.exit_success
             && !result.timed_out
+            && !request_is_aside_or_external_tools(request)
             && is_transient_agy_error(&result.stderr, &result.stdout)
         {
             if !cfg!(test) {
@@ -1891,26 +1908,34 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 &diag,
             );
             // If Gemini subscription (`agy`) hits a live quota / 429 wall, record cooldown and
-            // immediately retry the exact same model & effort via the configured Gemini API key.
+            // immediately retry the exact same model & effort via the configured Gemini API key
+            // (never re-running Aside / external-tools requests that may have already acted).
             if self.config.kind == SubscriptionCliKind::Gemini
                 && !cfg!(test)
-                && has_gemini_api_key_in_env()
-                && !crate::routing::is_gemini_api_key_in_cooldown(crate::limits::now_seconds())
                 && (crate::routing::is_quota_error(&msg) || crate::routing::is_quota_error(&lower))
             {
                 crate::routing::mark_provider_quota_exhausted(GEMINI_PROVIDER_ID, &msg);
-                if let Some(resp) = self.try_gemini_api_key_fallback(
+                if should_retry_gemini_api_key_after_error(
+                    self.config.kind,
                     request,
-                    requested_model_id,
-                    &prompt,
-                    reasoning_effort,
-                    working_dir_buf.as_deref(),
-                    read_only_repo_mode,
-                    evidence_file_placed,
-                    timeout_secs,
-                    started,
-                ) {
-                    return resp;
+                    &msg,
+                    &lower,
+                ) && has_gemini_api_key_in_env()
+                    && !crate::routing::is_gemini_api_key_in_cooldown(crate::limits::now_seconds())
+                {
+                    if let Some(resp) = self.try_gemini_api_key_fallback(
+                        request,
+                        requested_model_id,
+                        &prompt,
+                        reasoning_effort,
+                        working_dir_buf.as_deref(),
+                        read_only_repo_mode,
+                        evidence_file_placed,
+                        timeout_secs,
+                        started,
+                    ) {
+                        return resp;
+                    }
                 }
             }
             if !cfg!(test)
@@ -2381,6 +2406,7 @@ mod tests {
     struct FakeCliRunner {
         result: CliCommandResult,
         seen_args: std::sync::Mutex<Vec<String>>,
+        run_count: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeCliRunner {
@@ -2388,7 +2414,12 @@ mod tests {
             Self {
                 result,
                 seen_args: std::sync::Mutex::new(Vec::new()),
+                run_count: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn calls(&self) -> usize {
+            self.run_count.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -2401,6 +2432,8 @@ mod tests {
             _working_dir: Option<&Path>,
             _timeout: Duration,
         ) -> Result<CliCommandResult, ProviderError> {
+            self.run_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *self.seen_args.lock().expect("lock args") = args.to_vec();
             Ok(self.result.clone())
         }
@@ -3355,6 +3388,116 @@ mod tests {
             "deepseek-v4.1-flash-1017",
             Some("I cannot assist with that request due to content policy."),
             false,
+        ));
+    }
+
+    #[test]
+    fn aside_requests_never_retry_or_fallback_after_cli_error() {
+        let aside_req = ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Aside routine".to_string(),
+            user_prompt: "셀클럽 자동 게시".to_string(),
+            frozen_packet_hash: "hash-aside-no-retry".to_string(),
+            timeout_seconds: 300,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "channel": "routine",
+                "execution_mode": "aside",
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true
+            }),
+        };
+        let plain_req = ModelRequest {
+            metadata: json!({ "channel": "consult_report" }),
+            ..aside_req.clone()
+        };
+
+        // 1. Transient agy error (HTTP 503 / NOT_FOUND 404): plain request retries once (2 runs),
+        //    while Aside request must stop after 1 run so browser side effects are never duplicated.
+        let transient_fail = CliCommandResult {
+            exit_success: false,
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "UNAVAILABLE (code 503): transient backend disconnect".to_string(),
+            timed_out: false,
+        };
+        let aside_adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            FakeCliRunner::new(transient_fail.clone()),
+        );
+        let aside_resp = aside_adapter.complete(&aside_req);
+        assert_eq!(aside_resp.status, ModelResponseStatus::Failed);
+        assert_eq!(aside_adapter.runner.calls(), 1);
+
+        let plain_adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            FakeCliRunner::new(transient_fail),
+        );
+        let plain_resp = plain_adapter.complete(&plain_req);
+        assert_eq!(plain_resp.status, ModelResponseStatus::Failed);
+        assert_eq!(plain_adapter.runner.calls(), 2);
+
+        // 2. Post-error Gemini API key 429 fallback is blocked for Aside, allowed for plain requests.
+        assert!(!should_retry_gemini_api_key_after_error(
+            SubscriptionCliKind::Gemini,
+            &aside_req,
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            "http 429 resource_exhausted",
+        ));
+        assert!(should_retry_gemini_api_key_after_error(
+            SubscriptionCliKind::Gemini,
+            &plain_req,
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            "http 429 resource_exhausted",
+        ));
+
+        // 3. Post-error safety-filter DeepSeek fallback is unconditionally blocked for Aside
+        //    (even when stdout is empty or has no stop-report keywords), while plain stays eligible.
+        assert!(!should_trigger_deepseek_refusal_fallback(
+            &aside_req,
+            "gemini-4-neon",
+            Some(""),
+            true,
+        ));
+        assert!(!should_trigger_deepseek_refusal_fallback(
+            &aside_req,
+            "gemini-4-neon",
+            None,
+            true,
+        ));
+        assert!(should_trigger_deepseek_refusal_fallback(
+            &plain_req,
+            "gemini-4-neon",
+            Some(""),
+            true,
+        ));
+
+        // 4. WorkerExecution requests tagged with `uses_aside: true` receive the same protection.
+        let aside_worker_req = ModelRequest {
+            execution_mode: ExecutionMode::WorkerExecution,
+            metadata: json!({ "uses_aside": true }),
+            ..plain_req
+        };
+        assert!(request_is_aside_or_external_tools(&aside_worker_req));
+        assert!(!should_retry_gemini_api_key_after_error(
+            SubscriptionCliKind::Gemini,
+            &aside_worker_req,
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            "http 429 resource_exhausted",
+        ));
+        assert!(!should_trigger_deepseek_refusal_fallback(
+            &aside_worker_req,
+            "gemini-4-neon",
+            Some(""),
+            true,
         ));
     }
 }

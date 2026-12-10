@@ -819,6 +819,10 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
             &self.task_instruction,
             effective_design_tier,
         );
+        let uses_aside = crate::autopilot::task_uses_aside_browser(
+            &context.task_title,
+            &context.task_description,
+        );
         let frozen_packet_hash = sha256_hex(&format!("{system_prompt}\n{user_prompt}"));
         let request = ModelRequest {
             provider_id: context.provider_id.clone(),
@@ -834,7 +838,8 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                 "goal_version_id": context.goal_version_id,
                 "task_id": context.task_id,
                 "run_id": context.run_id,
-                "worktree_id": context.worktree_id
+                "worktree_id": context.worktree_id,
+                "uses_aside": uses_aside
             }),
         };
 
@@ -842,6 +847,10 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
         let try_quota_fallback =
             |err_msg: &str| -> Option<Result<WorkerExecutionOutput, WorkerFailure>> {
                 if !self.allow_quota_fallback || !crate::routing::is_quota_error(err_msg) {
+                    return None;
+                }
+                if uses_aside {
+                    crate::routing::mark_provider_quota_exhausted(&context.provider_id, err_msg);
                     return None;
                 }
                 let (fb_prov, fb_model, fb_eff, note) =

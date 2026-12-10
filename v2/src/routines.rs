@@ -606,7 +606,7 @@ impl Ledger {
         Ok(found)
     }
 
-    fn is_employee_archived(&self, employee_id: &str) -> CoreResult<bool> {
+    pub(crate) fn is_employee_archived(&self, employee_id: &str) -> CoreResult<bool> {
         let archived: Option<Option<String>> = self
             .conn()
             .query_row(
@@ -1077,7 +1077,7 @@ impl Ledger {
             params![finished_at, status, safe_report, routine.id],
         )?;
 
-        if status == "failed" && !cfg!(test) {
+        if status == "failed" && kind_norm == "schedule" && !cfg!(test) {
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1116,20 +1116,20 @@ impl Ledger {
         let employee = match self.get_employee(&routine.employee_id)? {
             Some(emp) => emp,
             None => {
-                let err_msg = format!(
-                    "루틴 담당 직원('{}')을 찾을 수 없어 실행을 차단했습니다. 활성 직원으로 변경해 주세요.",
-                    routine.employee_id
-                );
-                let failed_run = self.persist_routine_run(
-                    &routine,
-                    trigger_kind,
-                    "failed",
-                    &err_msg,
-                    "",
-                    "",
-                    &started_at,
-                )?;
                 if is_scheduled {
+                    let err_msg = format!(
+                        "루틴 담당 직원('{}')을 찾을 수 없어 실행을 차단했습니다. 활성 직원으로 변경해 주세요.",
+                        routine.employee_id
+                    );
+                    let failed_run = self.persist_routine_run(
+                        &routine,
+                        trigger_kind,
+                        "failed",
+                        &err_msg,
+                        "",
+                        "",
+                        &started_at,
+                    )?;
                     return Ok(failed_run);
                 }
                 return Err(CoreError::NotFound(format!(
@@ -1140,26 +1140,11 @@ impl Ledger {
         };
 
         // Re-validate archived/ghost/inactive status at execution time so retired or hidden
-        // employees can never keep running scheduled or manual routines.
+        // employees can never keep running scheduled or manual routines. Only scheduled runs
+        // persist a failed run record; blocked manual runs return an error directly without
+        // polluting routine_runs or triggering Telegram failure alerts.
         if let Err(err) = self.validate_selectable_routine_employee(&employee) {
-            let failed_run = self.persist_routine_run(
-                &routine,
-                trigger_kind,
-                "failed",
-                &format!("루틴 실행이 차단되었습니다: {err}"),
-                &employee.default_provider,
-                &employee.default_model_id,
-                &started_at,
-            )?;
             if is_scheduled {
-                return Ok(failed_run);
-            }
-            return Err(err);
-        }
-
-        let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
-        if is_aside_mode {
-            if let Err(err) = validate_aside_routine_employee(&employee) {
                 let failed_run = self.persist_routine_run(
                     &routine,
                     trigger_kind,
@@ -1169,7 +1154,24 @@ impl Ledger {
                     &employee.default_model_id,
                     &started_at,
                 )?;
+                return Ok(failed_run);
+            }
+            return Err(err);
+        }
+
+        let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
+        if is_aside_mode {
+            if let Err(err) = validate_aside_routine_employee(&employee) {
                 if is_scheduled {
+                    let failed_run = self.persist_routine_run(
+                        &routine,
+                        trigger_kind,
+                        "failed",
+                        &format!("루틴 실행이 차단되었습니다: {err}"),
+                        &employee.default_provider,
+                        &employee.default_model_id,
+                        &started_at,
+                    )?;
                     return Ok(failed_run);
                 }
                 return Err(err);
@@ -1295,9 +1297,9 @@ impl Ledger {
                 Err(err) => (
                     "failed",
                     format!(
-                    "담당 대원({})의 AI 모델({provider_id}/{model_id})을 준비할 수 없습니다: {err}",
-                    employee.display_name
-                ),
+                        "담당 대원({})의 AI 모델({provider_id}/{model_id})을 준비할 수 없습니다: {err}",
+                        employee.display_name
+                    ),
                 ),
             };
         drop(aside_guard);
@@ -2782,5 +2784,115 @@ mod tests {
             )
             .expect_err("re-enabling unsupported aside routine must fail");
         assert!(matches!(reenable_err, CoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn blocked_manual_routine_execution_does_not_persist_failure_or_send_telegram_alert() {
+        let mut ledger = setup_ledger();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "aside-manual-emp".into(),
+                display_name: "수동 점검 대원".into(),
+                default_provider: "gemini-cli".into(),
+                default_model_id: "gemini-4-neon".into(),
+                default_reasoning_effort: "medium".into(),
+                capabilities: vec![],
+                availability: "available".into(),
+            })
+            .expect("seed emp");
+
+        // Schedule late in the day (23:55 KST) so it is pending (not delayed) during the test.
+        let rt_archived = ledger
+            .create_routine(RoutineCreateInput {
+                title: "수동 차단 테스트(퇴사)".into(),
+                employee_id: "connie".into(),
+                project_id: None,
+                prompt: "현황 요약".into(),
+                schedule_time: "23:55".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: true,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
+                created_by: "ceo".into(),
+            })
+            .expect("create archived routine");
+        let rt_aside = ledger
+            .create_routine(RoutineCreateInput {
+                title: "수동 차단 테스트(Aside 미지원)".into(),
+                employee_id: "aside-manual-emp".into(),
+                project_id: None,
+                prompt: "웹 점검".into(),
+                schedule_time: "23:56".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: true,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_ASIDE.into(),
+                created_by: "ceo".into(),
+            })
+            .expect("create aside routine");
+
+        ledger
+            .archive_employee("connie", "ceo")
+            .expect("archive connie");
+        ledger
+            .conn()
+            .execute(
+                "UPDATE employees SET default_provider = 'openai-codex' WHERE id = 'aside-manual-emp'",
+                [],
+            )
+            .expect("downgrade provider");
+
+        // Blocked manual runs return Err without recording routine_runs or failing the routine.
+        assert!(matches!(
+            ledger.execute_routine(&rt_archived.id, "manual"),
+            Err(CoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            ledger.execute_routine(&rt_aside.id, "manual"),
+            Err(CoreError::InvalidState(_))
+        ));
+
+        let run_count: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM routine_runs", [], |r| r.get(0))
+            .expect("run count");
+        assert_eq!(
+            run_count, 0,
+            "blocked manual runs must not insert failed routine_runs rows"
+        );
+        assert!(ledger
+            .get_routine(&rt_archived.id)
+            .expect("get")
+            .unwrap()
+            .last_status
+            .is_none());
+        assert!(ledger
+            .get_routine(&rt_aside.id)
+            .expect("get")
+            .unwrap()
+            .last_status
+            .is_none());
+
+        // Running alert sweep afterwards (at 09:00 KST on the current day) must enqueue 0 alerts.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let kst_start_of_day = now_secs - kst_secs_of_day_from_unix_secs(now_secs);
+        let sweep_at = kst_start_of_day + 9 * 3600;
+        let chats = vec!["777001".to_string()];
+        let triggered = ledger
+            .sweep_routine_alerts_with_chats(sweep_at, &chats)
+            .expect("sweep");
+        assert_eq!(triggered, 0);
+
+        let outbox_count: i64 = ledger
+            .conn()
+            .query_row("SELECT COUNT(*) FROM telegram_outbox", [], |r| r.get(0))
+            .expect("outbox count");
+        assert_eq!(
+            outbox_count, 0,
+            "blocked manual runs must never enqueue Telegram failure alerts"
+        );
     }
 }
