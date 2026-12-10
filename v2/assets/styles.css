@@ -866,7 +866,7 @@ main.stage-mode {
   visibility: visible;
   transition: opacity 0.6s ease;
 }
-.st-village { background-image: url("/sprites/bg-village.webp?v=wartable-1"); }
+.st-village { background-image: url("/sprites/bg-village.webp?v=wideplaza-1"); }
 .st-battle { background-image: url("/sprites/bg-battle.webp?v=seta-1"); }
 /* isolation + contain: 레이아웃·스타일 경계를 가둬 전장 파티클이 전체 페이지 리플로우를 유발하지 않게 한다 */
 .st-layer { position: absolute; inset: 0; isolation: isolate; contain: layout style; }
@@ -907,7 +907,7 @@ main.stage-mode {
 .actor:focus-visible { outline-offset: 4px; border-radius: 6px; }
 .actor-sprite {
   display: block;
-  height: 11.5cqh;
+  height: 9.5cqh;
   width: auto;
   image-rendering: pixelated;
   translate: 0px 0px;
@@ -917,13 +917,16 @@ main.stage-mode {
   transform: scaleX(var(--f, 1)) rotate(var(--r, 0deg));
   filter: drop-shadow(0 0.4cqh 0.3cqh rgba(0, 0, 0, 0.45));
 }
-/* 새 그림(아틀라스) 대원: 칸 320x240, 0열 평상복 · 1열 입체기동 */
+/* 새 그림(아틀라스) 대원: 칸 320x240, 0열 평상복 · 1열 입체기동 (와이드 대광장 31명 기준 10.0cqh, 전장 출격 시 12.4cqh 유지) */
 .actor-sprite.hd {
-  height: 12.4cqh;
+  height: 10.0cqh;
   aspect-ratio: 4 / 3;
   background-image: url("/sprites/cast.webp?v=cast31-1");
   background-repeat: no-repeat;
   image-rendering: auto;
+}
+.actor.in-battle .actor-sprite.hd {
+  height: 12.4cqh;
 }
 .st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd, .st-council-av.hd, .st-face-av.hd, .st-cd-av.hd, .st-cb-av.hd {
   display: inline-block;
@@ -2507,7 +2510,7 @@ a.st-att:hover { background: #fff1cf; border-color: var(--brass); }
 }
 
 /* 큰 화면에서 이름표·말풍선·카드 글씨가 그림만큼 커지지 않게 상한을 둔다 */
-.actor-tag { font-size: clamp(10px, 1.56cqh, 17px); }
+.actor-tag { font-size: clamp(9.5px, 1.32cqh, 14px); }
 .actor-mark { font-size: clamp(10px, 1.7cqh, 18px); }
 .bubble { font-size: clamp(13px, 2.3cqh, 24px); }
 .titan-label { font-size: clamp(10px, 1.65cqh, 17px); }
