@@ -3449,8 +3449,8 @@
 
   // 마주치면 인사: 쉬는 대원 둘이 가까워지면 서로 마주 보고 손을 든다 (같은 짝은 1분에 한 번).
   function stCanGreet(a) {
-    // 지시·보고하러 가는 중(hurry)이거나 보고를 기다리는 중(expectT)에는 인사하느라 멈추지 않는다.
-    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.stuckJob && !a.rest && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0 && a.saluteT <= 0 && a.saluteDelay <= 0;
+    // 지시·보고하러 가는 중(hurry)이거나 보고를 기다리는 중(expectT)·소모임 중(hangout)에는 인사하느라 멈추지 않는다.
+    return a.loc === "village" && !a.leaving && !a.hurry && !a.job && !a.task && !a.flagJob && !a.stuckJob && !a.rest && !a.hangout && a.hold <= 0 && a.expectT <= 0 && a.greetT <= 0 && a.cheerT <= 0 && a.sayT <= 0 && a.saluteT <= 0 && a.saluteDelay <= 0;
   }
 
   function stTryGreet(a) {
@@ -4559,6 +4559,19 @@
         return;
       }
     }
+    if (a.playPoseT > 0) {
+      a.playPoseT -= dt;
+      if (a.playPoseT <= 0) {
+        a.playPoseT = 0;
+        a.playPose = "";
+      }
+    }
+    if (a.playHopT > 0) {
+      a.playHopT = Math.max(0, a.playHopT - dt);
+    }
+    if (a.hangout && (a.task || a.job || a.leaving || a.flagJob || a.stuckJob || a.hurry || a.saluteT > 0)) {
+      stLeaveHangout(a, false);
+    }
     if (a.greetT > 0) {
       a.greetT -= dt; // 인사하는 동안은 걸음을 멈춘다
       return;
@@ -4636,7 +4649,12 @@
           if (a.justBack && a.flagJob) a.cheerT = 2.8; // 일 끝내고 돌아와 자리 잡으면 만세
           a.justBack = false;
           a.rest = false;
-          if (a.trip && a.trip.phase === "go") {
+          if (a.hangout && a.hangout.phase === "go") {
+            a.hangout.phase = "here";
+            a.face = a.hangout.cx < a.x ? -1 : 1;
+            a.act = "nod";
+            a.wait = stRand(3.0, 5.5);
+          } else if (a.trip && a.trip.phase === "go") {
             a.trip.phase = "stay"; // 산책 간 곳에서 잠깐 머물며 제자리 행동을 한다
             a.trip.t = stRand(4.5, 7.5);
             stChooseInPlaceAct(a, true);
@@ -4672,6 +4690,14 @@
         return;
       }
       if (a.task || a.expectT > 0) return;
+      if (a.hangout) {
+        // 옹기종기 소모임 중: 모임 중심을 바라보며 대화·놀기 애니메이션을 유지한다.
+        if (a.hangout.phase === "here") {
+          a.face = a.hangout.cx < a.x ? -1 : 1;
+          a.rest = false;
+        }
+        return;
+      }
       // 자기 자리에서 멀리 있으면 먼저 자리로 돌아간다 (지시·보고·출정에서 돌아온 뒤).
       if (!a.trip && !a.parked && Math.hypot((a.home.x - a.x) * 16, (a.home.y - a.y) * 9) > 45) {
         a.rest = false;
@@ -5465,6 +5491,7 @@
     if (a.hold > 0) {
       return blinking && has("idleB") ? "idleB" : "idle";
     }
+    if (a.playPose && a.playPoseT > 0 && a.playPose !== "raise" && has(a.playPose)) return a.playPose;
     if (a.act === "stretch" && has("cheer")) return "cheer";
     if (a.act === "relax" && has("relax")) return "relax";
     if (a.act === "specialty" || a.act === "hum") {
@@ -5524,7 +5551,7 @@
       a.pf = flip;
       el.style.setProperty("--f", String(flip));
     }
-    const cheering = inVillage && !!(a.flagJob || a.stuckJob) && a.cheerT > 0;
+    const cheering = inVillage && ((!!(a.flagJob || a.stuckJob) && a.cheerT > 0) || (!!a.hangout && a.playPose === "cheer" && a.playPoseT > 0));
     if (cheering !== a.pc) {
       a.pc = cheering;
       el.classList.toggle("cheering", cheering);
@@ -5573,7 +5600,7 @@
       el.style.opacity = String(o);
     }
     const walking = inVillage && a.mode === "walk" && a.greetT <= 0 && !saluting;
-    const greeting = inVillage && a.greetT > 0;
+    const greeting = inVillage && (a.greetT > 0 || (a.playHopT || 0) > 0);
     if (greeting !== a.pg) {
       a.pg = greeting;
       el.classList.toggle("greeting", greeting);
@@ -12459,19 +12486,314 @@
     }
   }
 
-  // 걸어 다니는 대원이 책상·화롯불·마차·말뚝·벤치·원탁 위로 올라가지 못하게 하되, 모든 대원의 자기 자리(home)는 100% 열어 둔다.
+  // ---------- 광장 옹기종기 소모임 · 놀기 시스템 (A안: 최대 1~2팀 × 3~4인, 업무 발생 시 즉시 해산) ----------
+  const ST_HANGOUT_HUBS = [
+    { id: "sw-plaza", x: 24.0, y: 78.5, n: 10 }, // 남서쪽 대마당
+    { id: "se-plaza", x: 78.5, y: 79.5, n: 12 }, // 남동쪽 대마당
+    { id: "ne-plaza", x: 70.5, y: 45.8, n: 8 },  // 북동쪽 성벽 앞 대광장
+    { id: "w-plaza",  x: 24.5, y: 63.0, n: 14 }, // 서쪽 광장
+    { id: "e-plaza",  x: 72.0, y: 58.0, n: 13 }, // 동쪽 공방 앞
+    { id: "s-bridge", x: 50.0, y: 77.5, n: 6 },  // 남쪽 돌다리 앞
+  ];
+  const ST_HANGOUT_THEMES = [
+    {
+      id: "feast",
+      prefer: ["sasha", "connie", "jean", "hitch", "falco", "pieck", "kenny"],
+      pops: ["🍖", "♪", "😄"],
+      cheerful: true,
+      scripts: [
+        [
+          "야, 방금 주방에서 갓 구운 감자빵 얻어 왔어! 다들 모여 봐!",
+          "오오, 냄새 미쳤다! 한 입만 나눠 줘!",
+          "이거 먹고 나면 다음 원정도 문제없겠는데?!",
+        ],
+        [
+          "오늘 저녁 메뉴가 고기 스튜라던데 진짜야?!",
+          "몰래 훔쳐봤는데 솥이 아주 묵직하더라니까!",
+          "다들 일 빨리 끝내고 식당 1등으로 달려가자!",
+        ],
+        [
+          "잠깐 숨 좀 돌리고 간식 타임 가질래?",
+          "좋지! 배가 든든해야 코드도 버그 없이 짜지!",
+          "다음엔 내가 간식 쏠게, 약속했다!",
+        ],
+      ],
+    },
+    {
+      id: "spar",
+      prefer: ["mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
+      pops: ["⚔️", "🔥", "✨"],
+      cheerful: true,
+      scripts: [
+        [
+          "몸 좀 풀 겸 입체기동 방향 전환 자세 한번 맞춰 볼래?",
+          "좋아, 가스 아끼면서 꺾는 각도는 내가 안 지지!",
+          "오, 방금 스텝 엄청 깔끔했는데? 실전에서도 기대된다!",
+        ],
+        [
+          "야, 다들 칼날 점검 끝냈어? 누가 제일 빨리 교체하나 볼까?",
+          "그거야 당연히 내가 1등이지, 덤벼 봐!",
+          "하하, 역시 우리 병단 실력은 녹슬지 않았어!",
+        ],
+        [
+          "거인 목덜미 노릴 때 타이밍 얘기 좀 해 볼까?",
+          "무리하게 먼저 들어가지 말고 신호 보고 한 번에 베는 게 정석이지!",
+          "좋아, 다음 출격 땐 호흡 딱 맞춰서 쓸어 버리자!",
+        ],
+      ],
+    },
+    {
+      id: "tea",
+      prefer: ["armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
+      pops: ["☕", "💡", "✨"],
+      cheerful: false,
+      scripts: [
+        [
+          "따뜻한 홍차 한 잔 하면서 아까 아이디어 마저 얘기할래?",
+          "좋아, 아까 그 구조 조금만 다듬으면 훨씬 깔끔해질 것 같아.",
+          "오, 그 관점은 생각 못 했는데! 메모해 뒀다가 써먹자!",
+        ],
+        [
+          "광장이 넓어지니까 여기서 차 마시며 수다 떨기 딱 좋네.",
+          "맞아, 바람도 잘 통하고 다들 얼굴도 한눈에 보여서 편해.",
+          "여유 있을 때 이렇게 숨 고르는 게 오래 가는 비결이지.",
+        ],
+        [
+          "요즘 새 장비랑 책 자료 정리한 거 잠깐 구경할래?",
+          "오오, 핵심만 딱 정리해 놨네! 이거 진짜 도움 되겠다.",
+          "필요하면 언제든 물어봐, 같이 파 보면 금방 풀리니까!",
+        ],
+      ],
+    },
+    {
+      id: "patrol",
+      prefer: ["pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
+      pops: ["🍻", "♪", "😄"],
+      cheerful: true,
+      scripts: [
+        [
+          "다들 오늘 구역 이상 없나? 잠깐 모여서 안부나 나누세!",
+          "성문 쪽도 조용하고, 광장 분위기도 아주 평화롭습니다!",
+          "좋아, 평화로울 때 웃어 둬야 비상시에 힘이 나지!",
+        ],
+        [
+          "어이, 다들 요즘 컨디션 어때? 예비 대원들도 적응 잘하나?",
+          "덕분에 금방 익숙해졌어! 다들 반겨 줘서 든든하네.",
+          "언제든 부르면 바로 출격할 수 있게 대기하고 있을게!",
+        ],
+        [
+          "잠깐 모여 서서 수다 좀 떨다가 교대할까?",
+          "그러지! 혼자 서 있는 것보다 같이 얘기하니까 시간 금방 가네.",
+          "좋아, 이제 슬슬 각자 자리로 돌아가서 경계 서자고!",
+        ],
+      ],
+    },
+  ];
+
+  function stCanJoinHangout(a) {
+    if (!a || ST_TABLE_CHAIRS.has(a.id)) return false;
+    return (
+      a.loc === "village" &&
+      !a.leaving &&
+      !a.hurry &&
+      !a.job &&
+      !a.task &&
+      !a.flagJob &&
+      !a.stuckJob &&
+      !a.rest &&
+      !a.trip &&
+      !a.hangout &&
+      a.hold <= 0 &&
+      a.expectT <= 0 &&
+      a.greetT <= 0 &&
+      a.cheerT <= 0 &&
+      a.sayT <= 0 &&
+      a.saluteT <= 0 &&
+      a.saluteDelay <= 0
+    );
+  }
+
+  function stLeaveHangout(a, walkHome) {
+    if (!a || !a.hangout) return;
+    const g = a.hangout.group;
+    a.hangout = null;
+    a.playPose = "";
+    a.playPoseT = 0;
+    a.playHopT = 0;
+    if (g && Array.isArray(g.members)) {
+      g.members = g.members.filter((m) => m !== a);
+    }
+    if (walkHome && a.loc === "village" && !a.leaving && !a.task && !a.job && !a.flagJob && !a.stuckJob) {
+      a.act = "calm";
+      stWalkTo(a, a.home, true);
+    }
+  }
+
+  function stDissolveHangout(g) {
+    if (!g) return;
+    const list = (g.members || []).slice();
+    g.members = [];
+    list.forEach((a) => stLeaveHangout(a, true));
+  }
+
+  function stVillageAnySpeaking() {
+    for (const a of st.actors.values()) {
+      if (a.loc === "village" && a.sayT > 0) return true;
+    }
+    return false;
+  }
+
+  function stSpawnHangout() {
+    if (!st.hangouts) st.hangouts = [];
+    const usedHubs = new Set(st.hangouts.map((g) => g.hub.id));
+    const freeHubs = ST_HANGOUT_HUBS.filter((h) => !usedHubs.has(h.id));
+    if (!freeHubs.length) return false;
+    const hub = freeHubs[Math.floor(Math.random() * freeHubs.length)];
+    const theme = stPickUnique("hangout:theme", ST_HANGOUT_THEMES, (t) => t.id) || ST_HANGOUT_THEMES[0];
+    const pool = [];
+    st.actors.forEach((a) => {
+      if (stCanJoinHangout(a)) pool.push(a);
+    });
+    if (pool.length < 3) return false;
+    const count = pool.length >= 6 && Math.random() < 0.45 ? 4 : 3;
+    const preferSet = new Set(theme.prefer || []);
+    pool.sort((a, b) => {
+      const pa = preferSet.has(a.id) ? 0 : 1;
+      const pb = preferSet.has(b.id) ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      const da = Math.hypot((a.x - hub.x) * 16, (a.y - hub.y) * 9);
+      const db = Math.hypot((b.x - hub.x) * 16, (b.y - hub.y) * 9);
+      return da - db + stRand(-120, 120);
+    });
+    const picked = pool.slice(0, count);
+    const script = stPickLine(`hangout:script:${theme.id}`, theme.scripts) || theme.scripts[0];
+    const group = {
+      id: `${theme.id}-${Math.round(st.clock * 10)}`,
+      hub,
+      theme,
+      script,
+      members: picked,
+      phase: "gather",
+      step: 0,
+      nextLineAt: 0,
+      endAt: st.clock + 24,
+      createdAt: st.clock,
+    };
+    const angles = count === 4 ? [-2.35, -0.78, 0.78, 2.35] : [-2.45, -0.68, 1.57];
+    picked.forEach((a, idx) => {
+      const ang = angles[idx % angles.length];
+      const spot = {
+        x: stClamp(hub.x + Math.cos(ang) * 4.7, 12.5, 89.5),
+        y: stClamp(hub.y + Math.sin(ang) * 2.9, 40.5, 86.5),
+        n: hub.n,
+      };
+      a.habit = false;
+      a.rest = false;
+      a.act = "calm";
+      a.hangout = { group, phase: "go", cx: hub.x, cy: hub.y };
+      stWalkTo(a, spot, true);
+    });
+    st.hangouts.push(group);
+    return true;
+  }
+
+  function stTickHangouts(dt) {
+    if (ST_REDUCED || st.catchup) return;
+    if (!st.hangouts) st.hangouts = [];
+    const busyGlobal = Boolean(st.councilJobId) || st.clock < (st.rallyEndAt || 0);
+    if (busyGlobal) {
+      if (st.hangouts.length) {
+        st.hangouts.forEach(stDissolveHangout);
+        st.hangouts = [];
+      }
+      return;
+    }
+
+    const active = [];
+    for (const g of st.hangouts) {
+      // 업무·지시·출격 발생 대원은 즉시 모임에서 이탈시킨다 (Preemptive Interrupt)
+      const keep = [];
+      for (const a of g.members) {
+        if (!a || a.loc !== "village" || a.task || a.job || a.leaving || a.flagJob || a.stuckJob || a.hurry || a.saluteT > 0 || !a.hangout || a.hangout.group !== g) {
+          if (a && a.hangout && a.hangout.group === g) stLeaveHangout(a, false);
+        } else {
+          keep.push(a);
+        }
+      }
+      g.members = keep;
+      if (g.members.length < 2 || st.clock >= g.endAt) {
+        stDissolveHangout(g);
+        continue;
+      }
+      const arrived = g.members.filter((a) => a.hangout && a.hangout.phase === "here");
+      if (g.phase === "gather") {
+        if (arrived.length >= 2) {
+          g.phase = "chat";
+          g.nextLineAt = st.clock + stRand(0.7, 1.4);
+          g.endAt = st.clock + stRand(14, 18);
+        } else if (st.clock - g.createdAt > 12) {
+          stDissolveHangout(g);
+          continue;
+        }
+      } else if (g.phase === "chat" && arrived.length >= 2) {
+        if (g.step < g.script.length && st.clock >= g.nextLineAt && !stVillageAnySpeaking()) {
+          const speaker = arrived[g.step % arrived.length];
+          const listener = arrived[(g.step + 1) % arrived.length];
+          const line = g.script[g.step];
+          speaker.face = listener.x < speaker.x ? -1 : 1;
+          listener.face = speaker.x < listener.x ? -1 : 1;
+          stSay(speaker, stShortName(listener.emp), line, 2.9);
+          const pop = g.theme.pops[g.step % g.theme.pops.length];
+          if (pop) stVillagePop(speaker, pop, true);
+          if (g.theme.cheerful && (g.step === 0 || g.step === g.script.length - 1)) {
+            speaker.playPose = "cheer";
+            speaker.playPoseT = 1.5;
+            listener.playHopT = 0.55;
+          } else {
+            speaker.playHopT = 0.55;
+            listener.act = "nod";
+          }
+          g.step += 1;
+          g.nextLineAt = st.clock + stRand(3.6, 4.6);
+        } else if (g.step >= g.script.length && Math.random() < dt * 0.25) {
+          // 대화가 끝난 뒤 잠깐 서로 점프·환호하며 놀다 해산
+          const buddy = arrived[Math.floor(Math.random() * arrived.length)];
+          if (buddy && buddy.playHopT <= 0 && buddy.playPoseT <= 0) {
+            if (g.theme.cheerful && Math.random() < 0.5) {
+              buddy.playPose = "cheer";
+              buddy.playPoseT = 1.25;
+            } else {
+              buddy.playHopT = 0.5;
+            }
+          }
+        }
+      }
+      active.push(g);
+    }
+    st.hangouts = active;
+
+    if (!st.nextHangoutAt) st.nextHangoutAt = st.clock + stRand(5.5, 9.5);
+    if (st.clock >= st.nextHangoutAt) {
+      if (st.hangouts.length < 2) {
+        stSpawnHangout();
+      }
+      st.nextHangoutAt = st.clock + stRand(18, 26);
+    }
+  }
+
+  // 걸어 다니는 대원이 책상·화롯불·마차·공방·건물 위로 올라가지 못하게 하되, 와이드 대광장(31명)의 모든 돌바닥 구역은 100% 열어 둔다.
   function stClampWalkable(a) {
     if (a.leaving && a.y < 42.0) {
       a.x = stClamp(a.x, 46.5, 53.1);
       return;
     }
-    if (a.y < 42.0 && (a.x < 45.6 || a.x > 54.0)) a.y = 42.0; // 북쪽 화롯불·건물 벽 차단
-    if (a.x < 35.8 && a.y < 46.4) a.y = 46.4; // 왼쪽 위 작전 책상 위 차단 (엘드 자리 36.2, 47.6 허용)
-    if (a.x < 26.8 && a.y < 59.0) a.x = 26.8; // 서북쪽 포장마차 몸체 차단 (오르오 28.8·페트라 27.8 허용)
-    if (a.x < 27.6 && a.y > 73.2 && a.y < 79.5) a.x = 27.6; // 서남쪽 나무 말뚝 차단 (애니 23.5,68.8 · 라이너 29.2,79.2 허용)
-    if (a.x > 76.5 && a.y > 50.5) a.x = 76.5; // 동쪽 공방 내부 차단 (아르민 74.8,64.2 · 히스토리아 82.8,45.2 허용)
-    a.x = stClamp(a.x, 22.0, 84.0);
-    a.y = stClamp(a.y, 23.0, 80.2);
+    if (a.y < 38.5 && (a.x < 45.6 || a.x > 54.0)) a.y = 38.5; // 북쪽 성벽·화롯불 차단
+    if (a.x < 35.5 && a.y < 46.0) a.y = 46.0; // 왼쪽 위 작전 지도 처마 차단
+    if (a.x < 25.5 && a.y < 58.0) a.x = 25.5; // 서북쪽 포장마차 몸체 차단
+    if (a.x > 79.0 && a.y < 48.0) a.x = 79.0; // 북동쪽 건물 몸체 차단
+    if (a.x > 79.5 && a.y > 51.0 && a.y < 71.5) a.x = 79.5; // 동쪽 연금 공방 내부 차단
+    a.x = stClamp(a.x, 10.5, 91.5);
+    a.y = stClamp(a.y, 23.0, 88.2);
   }
 
   // 마을 안 보행 회피: 발끝 기준 좁은 반경(3.4% x 3.2%)에서만 진행 방향의 옆(접선)으로 살짝 비켜 가게 해 뒷걸음질·제자리 걸음을 원천 방지한다.
@@ -12789,6 +13111,7 @@
     if (st.demo) stDemoTick(dt);
     stTickLiveProgress();
     stTickCouncilAndBanter();
+    stTickHangouts(dt);
     stTickSaluteEvents();
     stTickAmbientEvents();
     stTickChief(dt);
@@ -12816,6 +13139,8 @@
       st.catchup = true;
       st.clock += Math.min(rawGap, 30);
       st.nextProgressAt = 0;
+    st.hangouts = [];
+    st.nextHangoutAt = 0;
       stTickLiveProgress();
       stStep(0.05);
       st.catchup = false;
@@ -12854,6 +13179,8 @@
     st.nextColossalAt = 0;
     st.lastFlareAt = 0;
     st.nextProgressAt = 0;
+    st.hangouts = [];
+    st.nextHangoutAt = 0;
     if (st.ro) st.ro.disconnect();
     st.ro = null;
     document.body.style.removeProperty("--st-right");
