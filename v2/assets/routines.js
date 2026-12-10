@@ -41,7 +41,7 @@
   function isGhostOrHiddenEmployee(e) {
     if (!e || !e.id) return true;
     const id = String(e.id).trim().toLowerCase();
-    if (!id || id === "unassigned-dev" || /^(div1|div2|div3)-/.test(id)) return true;
+    if (!id || id === "unassigned-dev" || /^div\d+(?:[-_]|$)/.test(id)) return true;
     if (e.archived_at) return true;
     const avail = String(e.availability || "available").trim().toLowerCase();
     return INACTIVE_AVAILABILITIES.has(avail);

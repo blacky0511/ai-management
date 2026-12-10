@@ -1189,7 +1189,14 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
             return Some(resp);
         }
 
-        if !cfg!(test) && crate::routing::is_policy_refusal_text(&output_text) {
+        if !cfg!(test)
+            && should_trigger_deepseek_refusal_fallback(
+                request,
+                requested_model_id,
+                Some(&output_text),
+                false,
+            )
+        {
             if let Some(resp) = self.try_deepseek_refusal_fallback(
                 request,
                 requested_model_id,
@@ -1234,11 +1241,7 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         timeout_secs: u64,
         started: Instant,
     ) -> Option<ModelResponse> {
-        let lower_req = requested_model_id.to_ascii_lowercase();
-        if lower_req.contains("deepseek") || lower_req.contains("inferhub") {
-            return None;
-        }
-        if request.metadata.get("channel").and_then(|v| v.as_str()) == Some("independent_review") {
+        if !should_allow_deepseek_refusal_fallback_target(request, requested_model_id) {
             return None;
         }
         let api_key = first_env(&["INFERHUB_API_KEY", "DSH_INFERHUB_API_KEY"])?;
@@ -1331,6 +1334,58 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         );
         resp.diagnostic = Some(diag);
         Some(resp)
+    }
+}
+
+fn request_is_aside_or_external_tools(request: &ModelRequest) -> bool {
+    request_allows_external_tools(request)
+        || request
+            .metadata
+            .get("execution_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("aside"))
+}
+
+fn should_allow_deepseek_refusal_fallback_target(
+    request: &ModelRequest,
+    requested_model_id: &str,
+) -> bool {
+    let lower_req = requested_model_id.to_ascii_lowercase();
+    if lower_req.contains("deepseek") || lower_req.contains("inferhub") {
+        return false;
+    }
+    if request.metadata.get("channel").and_then(|v| v.as_str()) == Some("independent_review") {
+        return false;
+    }
+    true
+}
+
+fn should_trigger_deepseek_refusal_fallback(
+    request: &ModelRequest,
+    requested_model_id: &str,
+    output_text: Option<&str>,
+    is_safety_error: bool,
+) -> bool {
+    if !should_allow_deepseek_refusal_fallback_target(request, requested_model_id) {
+        return false;
+    }
+    if is_safety_error {
+        if request_is_aside_or_external_tools(request) {
+            if let Some(text) = output_text {
+                if crate::routing::is_operational_stop_report(text) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let Some(text) = output_text else {
+        return false;
+    };
+    if request_is_aside_or_external_tools(request) {
+        crate::routing::is_policy_refusal_for_external_tools(text)
+    } else {
+        crate::routing::is_policy_refusal_text(text)
     }
 }
 
@@ -1858,7 +1913,15 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                     return resp;
                 }
             }
-            if !cfg!(test) && crate::routing::is_safety_error_text(&lower) {
+            if !cfg!(test)
+                && crate::routing::is_safety_error_text(&lower)
+                && should_trigger_deepseek_refusal_fallback(
+                    request,
+                    requested_model_id,
+                    Some(&result.stdout),
+                    true,
+                )
+            {
                 if let Some(resp) = self.try_deepseek_refusal_fallback(
                     request,
                     requested_model_id,
@@ -1923,7 +1986,14 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             return resp;
         }
 
-        if !cfg!(test) && crate::routing::is_policy_refusal_text(&output_text) {
+        if !cfg!(test)
+            && should_trigger_deepseek_refusal_fallback(
+                request,
+                requested_model_id,
+                Some(&output_text),
+                false,
+            )
+        {
             if let Some(resp) = self.try_deepseek_refusal_fallback(
                 request,
                 requested_model_id,
@@ -3229,5 +3299,62 @@ mod tests {
         assert!(swapped.contains("Model discipline (DeepSeek):"));
         assert!(swapped.contains("Browser automation discipline: Use aside repl for web logins."));
         assert!(swapped.contains("Return a brief summary of edits."));
+    }
+
+    #[test]
+    fn aside_routine_operational_stop_reports_do_not_trigger_duplicate_deepseek_fallback() {
+        let aside_routine_req = ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Aside routine".to_string(),
+            user_prompt: "셀클럽 자동 게시".to_string(),
+            frozen_packet_hash: "hash-aside-stop".to_string(),
+            timeout_seconds: 300,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "channel": "routine",
+                "execution_mode": "aside",
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true
+            }),
+        };
+
+        for stop_report in [
+            "죄송합니다. 로그인 만료로 게시글 작성을 진행할 수 없어 안전하게 중단했습니다.",
+            "한 줄 요약: 포인트 부족으로 게시 중단\n실제 실행 내역: https://sellclub.co.kr 확인 결과 잔여 포인트가 부족해 즉시 중단했습니다.",
+            "캡차 인증 화면이 표시되어 자동 진행할 수 없어 안전하게 중단 후 보고드립니다.",
+            "https://sellclub.co.kr 에서 이미 작성 완료된 항목이 있어 추가로 도와드릴 수 없습니다.",
+        ] {
+            assert!(
+                !should_trigger_deepseek_refusal_fallback(
+                    &aside_routine_req,
+                    "gemini-4-neon",
+                    Some(stop_report),
+                    false,
+                ),
+                "Aside operational stop report must never trigger duplicate DeepSeek fallback: {stop_report}"
+            );
+        }
+
+        // Pure immediate AI policy refusal (before any browser execution/stop report) is still eligible.
+        assert!(should_trigger_deepseek_refusal_fallback(
+            &aside_routine_req,
+            "gemini-4-neon",
+            Some("죄송하지만 정책상 해당 요청은 도와드릴 수 없습니다."),
+            false,
+        ));
+        assert!(should_trigger_deepseek_refusal_fallback(
+            &aside_routine_req,
+            "gemini-4-neon",
+            Some("I cannot assist with that request due to content policy."),
+            false,
+        ));
+
+        // Independent review and DeepSeek models are never eligible.
+        assert!(!should_trigger_deepseek_refusal_fallback(
+            &aside_routine_req,
+            "deepseek-v4.1-flash-1017",
+            Some("I cannot assist with that request due to content policy."),
+            false,
+        ));
     }
 }

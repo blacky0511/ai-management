@@ -1853,7 +1853,10 @@ impl Ledger {
             .list_employees()
             .unwrap_or_default()
             .into_iter()
-            .filter(|e| e.availability != "unavailable" && e.id != "unassigned-dev")
+            .filter(|e| {
+                e.availability != "unavailable"
+                    && !crate::routines::is_legacy_ghost_employee_id(&e.id)
+            })
             .collect();
         let role_roster_block = format_role_roster_prompt_block(&active_employees);
         let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
@@ -2100,12 +2103,50 @@ impl Ledger {
             let items: Vec<ElvinAutoDispatchTaskItem> = planned_items
                 .into_iter()
                 .map(|it| {
-                    let resolved_emp = resolve_role_employee_id(
-                        it.employee_id.as_deref(),
-                        it.kind == "consult",
-                        None,
-                        &active_employees,
-                    );
+                    let resolved_emp = if it.kind == "routine" {
+                        let rt_title = it
+                            .routine
+                            .as_ref()
+                            .map(|rt| rt.title.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(it.title.as_str());
+                        let rt_prompt = it
+                            .routine
+                            .as_ref()
+                            .map(|rt| rt.prompt.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(it.description.as_str());
+                        let is_aside =
+                            crate::autopilot::task_uses_aside_browser(rt_title, rt_prompt);
+                        let project_owner_id = self
+                            .get_active_assignment(&it.project_id, None)
+                            .ok()
+                            .flatten()
+                            .map(|a| a.employee_id);
+                        let req_rt_emp = it
+                            .routine
+                            .as_ref()
+                            .map(|rt| rt.employee_id.as_str())
+                            .unwrap_or("");
+                        Some(
+                            resolve_auto_dispatch_routine_employee(
+                                req_rt_emp,
+                                it.employee_id.as_deref(),
+                                assign_to,
+                                project_owner_id.as_deref(),
+                                is_aside,
+                                &active_employees,
+                            )
+                            .0,
+                        )
+                    } else {
+                        resolve_role_employee_id(
+                            it.employee_id.as_deref(),
+                            it.kind == "consult",
+                            None,
+                            &active_employees,
+                        )
+                    };
                     ElvinAutoDispatchTaskItem {
                         id: String::new(),
                         kind: it.kind,
@@ -2241,25 +2282,34 @@ impl Ledger {
                     } else {
                         rt.schedule_days.trim().to_string()
                     };
-                    let rt_emp = if rt.employee_id.trim().is_empty() {
-                        "elvin".to_string()
-                    } else {
-                        rt.employee_id.trim().to_string()
-                    };
                     let rt_prompt = if rt.prompt.trim().is_empty() {
                         full_desc.clone()
                     } else {
                         rt.prompt.trim().to_string()
                     };
-                    let rt_exec_mode =
-                        if crate::autopilot::task_uses_aside_browser(&rt_title, &rt_prompt) {
-                            crate::routines::ROUTINE_EXEC_MODE_ASIDE.to_string()
-                        } else {
-                            crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string()
-                        };
+                    let is_aside_routine =
+                        crate::autopilot::task_uses_aside_browser(&rt_title, &rt_prompt);
+                    let rt_exec_mode = if is_aside_routine {
+                        crate::routines::ROUTINE_EXEC_MODE_ASIDE.to_string()
+                    } else {
+                        crate::routines::ROUTINE_EXEC_MODE_READ_ONLY.to_string()
+                    };
+                    let project_owner_id = self
+                        .get_active_assignment(&item.project_id, None)
+                        .ok()
+                        .flatten()
+                        .map(|a| a.employee_id);
+                    let resolved_emp = resolve_auto_dispatch_routine_employee(
+                        &rt.employee_id,
+                        item.employee_id.as_deref(),
+                        clean_assign.as_deref(),
+                        project_owner_id.as_deref(),
+                        is_aside_routine,
+                        &active_employees,
+                    );
                     let rt_res = self.create_routine(crate::routines::RoutineCreateInput {
                         title: rt_title.clone(),
-                        employee_id: rt_emp,
+                        employee_id: resolved_emp.0.clone(),
                         project_id: Some(item.project_id.clone()),
                         schedule_time: rt_time.clone(),
                         schedule_days: rt_days.clone(),
@@ -2269,56 +2319,113 @@ impl Ledger {
                         execution_mode: rt_exec_mode,
                         created_by: "ceo".to_string(),
                     });
-                    if let Ok(saved_rt) = rt_res {
-                        let report_ko = format!(
-                            "정기 루틴 「{}」을 등록했습니다. ({} {} · 담당: {})\n상단 [루틴] 탭에서 언제든 수정하거나 지금 실행해 볼 수 있습니다.",
-                            saved_rt.title, saved_rt.schedule_days, saved_rt.schedule_time, saved_rt.employee_id
-                        );
-                        let task = self.create_task_with_hierarchy(
-                            TaskInput {
-                                project_id: item.project_id.clone(),
-                                goal_version_id: None,
-                                origin: clean_origin.to_string(),
-                                request_hash: task_request_hash.clone(),
-                                title: format!("루틴 등록: {}", saved_rt.title)
-                                    .chars()
-                                    .take(80)
-                                    .collect(),
-                                description: full_desc.clone(),
-                                policy_state: "auto_allowed".to_string(),
-                            },
-                            parent_id_ref,
-                            child_kind,
-                        )?;
-                        if parent_id_ref.is_some() {
-                            let _ = self.set_task_acked(&task.id, true);
+                    match rt_res {
+                        Ok(saved_rt) => {
+                            let report_ko = format!(
+                                "정기 루틴 「{}」을 등록했습니다. ({} {} · 담당: {} ({}))\n상단 [루틴] 탭에서 언제든 수정하거나 지금 실행해 볼 수 있습니다.",
+                                saved_rt.title,
+                                saved_rt.schedule_days,
+                                saved_rt.schedule_time,
+                                resolved_emp.1,
+                                saved_rt.employee_id
+                            );
+                            let task = self.create_task_with_hierarchy(
+                                TaskInput {
+                                    project_id: item.project_id.clone(),
+                                    goal_version_id: None,
+                                    origin: clean_origin.to_string(),
+                                    request_hash: task_request_hash.clone(),
+                                    title: format!("루틴 등록: {}", saved_rt.title)
+                                        .chars()
+                                        .take(80)
+                                        .collect(),
+                                    description: full_desc.clone(),
+                                    policy_state: "auto_allowed".to_string(),
+                                },
+                                parent_id_ref,
+                                child_kind,
+                            )?;
+                            if parent_id_ref.is_some() {
+                                let _ = self.set_task_acked(&task.id, true);
+                            }
+                            let _ = self.complete_consult_task(&task.id, &report_ko)?;
+                            let _ = autopilot::record(
+                                self,
+                                &task.id,
+                                &item.project_id,
+                                None,
+                                autopilot::EVENT_FINISHED,
+                                json!({
+                                    "employee_id": saved_rt.employee_id,
+                                    "final_state": "consult_completed",
+                                    "plan_only": true,
+                                    "report_ko": report_ko
+                                }),
+                            );
+                            created.push(ElvinAutoDispatchTaskItem {
+                                id: task.id,
+                                kind: "routine".to_string(),
+                                project_id: item.project_id,
+                                project_name: item.project_name,
+                                employee_id: Some(saved_rt.employee_id),
+                                role_reason: Some("루틴 등록".to_string()),
+                                title: item.title,
+                                description: full_desc,
+                                autopilot: "done".to_string(),
+                            });
+                            continue;
                         }
-                        let _ = self.complete_consult_task(&task.id, &report_ko)?;
-                        let _ = autopilot::record(
-                            self,
-                            &task.id,
-                            &item.project_id,
-                            None,
-                            autopilot::EVENT_FINISHED,
-                            json!({
-                                "employee_id": "elvin",
-                                "final_state": "consult_completed",
-                                "plan_only": true,
-                                "report_ko": report_ko
-                            }),
-                        );
-                        created.push(ElvinAutoDispatchTaskItem {
-                            id: task.id,
-                            kind: "routine".to_string(),
-                            project_id: item.project_id,
-                            project_name: item.project_name,
-                            employee_id: Some("elvin".to_string()),
-                            role_reason: Some("루틴 등록".to_string()),
-                            title: item.title,
-                            description: full_desc,
-                            autopilot: "done".to_string(),
-                        });
-                        continue;
+                        Err(err) => {
+                            let report_ko = format!(
+                                "정기 루틴 「{}」을 등록하지 못했습니다: {err}\n상단 [루틴] 탭에서 지원 가능한 활성 담당 직원과 실행 모드를 확인해 주세요.",
+                                rt_title
+                            );
+                            let task = self.create_task_with_hierarchy(
+                                TaskInput {
+                                    project_id: item.project_id.clone(),
+                                    goal_version_id: None,
+                                    origin: clean_origin.to_string(),
+                                    request_hash: task_request_hash.clone(),
+                                    title: format!("루틴 등록 실패: {}", rt_title)
+                                        .chars()
+                                        .take(80)
+                                        .collect(),
+                                    description: full_desc.clone(),
+                                    policy_state: "auto_allowed".to_string(),
+                                },
+                                parent_id_ref,
+                                child_kind,
+                            )?;
+                            if parent_id_ref.is_some() {
+                                let _ = self.set_task_acked(&task.id, true);
+                            }
+                            let _ = self.complete_consult_task(&task.id, &report_ko)?;
+                            let _ = autopilot::record(
+                                self,
+                                &task.id,
+                                &item.project_id,
+                                None,
+                                autopilot::EVENT_FINISHED,
+                                json!({
+                                    "employee_id": "elvin",
+                                    "final_state": "consult_completed",
+                                    "plan_only": true,
+                                    "report_ko": report_ko
+                                }),
+                            );
+                            created.push(ElvinAutoDispatchTaskItem {
+                                id: task.id,
+                                kind: "routine".to_string(),
+                                project_id: item.project_id,
+                                project_name: item.project_name,
+                                employee_id: Some(resolved_emp.0),
+                                role_reason: Some("루틴 등록 실패".to_string()),
+                                title: item.title,
+                                description: full_desc,
+                                autopilot: "failed".to_string(),
+                            });
+                            continue;
+                        }
                     }
                 }
             } else if kind == "remember" {
@@ -5807,9 +5914,11 @@ fn select_routine_employee_for_chat(
     let q = requested_employee.trim();
     if !q.is_empty() {
         if let Some(found) = selectable.iter().find(|e| {
-            e.id.eq_ignore_ascii_case(q)
-                || e.display_name.eq_ignore_ascii_case(q)
-                || e.display_name.contains(q)
+            (!is_aside_mode
+                || crate::routines::provider_supports_aside_routine(&e.default_provider))
+                && (e.id.eq_ignore_ascii_case(q)
+                    || e.display_name.eq_ignore_ascii_case(q)
+                    || e.display_name.contains(q))
         }) {
             return (found.id.clone(), found.display_name.clone());
         }
@@ -5848,7 +5957,34 @@ fn select_routine_employee_for_chat(
     if let Some(elvin) = selectable.iter().find(|e| e.id.eq_ignore_ascii_case("elvin")) {
         return (elvin.id.clone(), elvin.display_name.clone());
     }
+    if let Some(first_active) = selectable.first() {
+        return (first_active.id.clone(), first_active.display_name.clone());
+    }
     ("elvin".to_string(), "엘빈 단장".to_string())
+}
+
+fn resolve_auto_dispatch_routine_employee(
+    requested_routine_emp: &str,
+    fallback_item_emp: Option<&str>,
+    explicit_assign: Option<&str>,
+    project_owner_id: Option<&str>,
+    is_aside_mode: bool,
+    employees: &[crate::core::EmployeeRecord],
+) -> (String, String) {
+    let requested = explicit_assign
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = requested_routine_emp.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+        .or_else(|| fallback_item_emp.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    select_routine_employee_for_chat(requested, project_owner_id, is_aside_mode, employees)
 }
 
 fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) -> String {
@@ -5895,9 +6031,7 @@ fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) ->
         .filter(|e| {
             let id_low = e.id.to_ascii_lowercase();
             e.availability != "unavailable"
-                && !id_low.starts_with("div1-")
-                && !id_low.starts_with("div2-")
-                && !id_low.starts_with("div3-")
+                && !crate::routines::is_legacy_ghost_employee_id(&id_low)
                 && OFFICIAL_RESERVE_IDS.contains(&id_low.as_str())
                 && !seat_id_set.contains(&id_low)
         })
@@ -5948,18 +6082,22 @@ fn resolve_role_employee_id(
     }
     let raw = planned_emp.map(str::trim).filter(|s| !s.is_empty())?;
     let low = raw.to_ascii_lowercase();
-    if low == "elvin" || low == "unassigned-dev" {
+    if low == "elvin" || crate::routines::is_legacy_ghost_employee_id(&low) {
         return None;
     }
-    if let Some(emp) = active_employees
-        .iter()
-        .find(|e| e.availability != "unavailable" && e.id.eq_ignore_ascii_case(&low))
-    {
+    if let Some(emp) = active_employees.iter().find(|e| {
+        e.availability != "unavailable"
+            && !crate::routines::is_legacy_ghost_employee_id(&e.id)
+            && e.id.eq_ignore_ascii_case(&low)
+    }) {
         return Some(emp.id.clone());
     }
     // Fallback: match by Korean character name or first word (e.g., "미카사" -> "mikasa")
     if let Some(emp) = active_employees.iter().find(|e| {
-        if e.availability == "unavailable" || e.id == "elvin" || e.id == "unassigned-dev" {
+        if e.availability == "unavailable"
+            || e.id == "elvin"
+            || crate::routines::is_legacy_ghost_employee_id(&e.id)
+        {
             return false;
         }
         let disp = e.display_name.trim();
@@ -7223,6 +7361,45 @@ mod tests {
         let picked_aside =
             select_routine_employee_for_chat("div1-legacy-a", Some("armin"), true, &employees);
         assert_eq!(picked_aside.0, "reiner");
+
+        // Explicitly requesting an Aside-unsupported active employee (armin on openai-codex)
+        // must also skip armin and pick an Aside-supported active employee.
+        let picked_aside_explicit =
+            select_routine_employee_for_chat("armin", None, true, &employees);
+        assert_eq!(picked_aside_explicit.0, "reiner");
+
+        // Legacy division IDs beyond div3 (div4-, div9-) are blocked in both chat & auto-dispatch.
+        let mut with_div4 = employees.clone();
+        with_div4.push(emp("div4-ops", "구형 4본부 유령", "gemini-cli", "available"));
+        with_div4.push(emp("div9-ghost", "구형 9본부 유령", "gemini-cli", "available"));
+        assert_eq!(
+            resolve_auto_dispatch_routine_employee(
+                "div4-ops",
+                Some("div9-ghost"),
+                None,
+                Some("armin"),
+                true,
+                &with_div4
+            )
+            .0,
+            "reiner"
+        );
+        assert_eq!(
+            resolve_auto_dispatch_routine_employee(
+                "",
+                Some("armin"),
+                Some("falco"),
+                Some("armin"),
+                true,
+                &with_div4
+            )
+            .0,
+            "reiner"
+        );
+        assert_eq!(
+            resolve_role_employee_id(Some("div4-ops"), false, None, &with_div4),
+            None
+        );
 
         // Read-only fallback allows active project owner (armin).
         let picked_ro = select_routine_employee_for_chat("", Some("armin"), false, &employees);
