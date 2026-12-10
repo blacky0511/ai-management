@@ -3078,38 +3078,38 @@
     // 중앙 전략 원탁 지휘부 (3인)
     hange: { x: 41.7, y: 60.2, n: 15 }, // 중앙 전략 원탁 왼쪽 의자
     levi: { x: 58.3, y: 60.2, n: 16 }, // 중앙 전략 원탁 오른쪽 의자
-    // 북쪽 성문 & 동북 대광장 (8인)
-    pixis: { x: 50.0, y: 41.0, n: 1 }, // 성문 정면 사령관 자리 (사업 운영·루틴)
-    jean: { x: 42.5, y: 44.5, n: 2 }, // 성문 왼쪽 보초
-    miche: { x: 57.5, y: 44.5, n: 2 }, // 성문 오른쪽 보초
-    eld: { x: 33.2, y: 48.0, n: 7 }, // 작전 지도 처마 앞 돌바닥
-    zeke: { x: 63.8, y: 39.6, n: 8 }, // 북동쪽 성벽 아래 전략 구역 (서비스 기획)
-    onyankopon: { x: 72.6, y: 39.6, n: 8 }, // 북동쪽 성벽 아래 비행선 관측 구역 (배포·운영)
-    moblit: { x: 66.8, y: 52.8, n: 8 }, // 북동쪽 망원경 아치 앞
-    ymir: { x: 76.5, y: 48.8, n: 8 }, // 동쪽 본부 아치 앞
-    // 서쪽 광장 & 서남 대마당 (9인)
-    oluo: { x: 28.8, y: 54.0, n: 14 }, // 서북쪽 마차 앞 돌바닥
-    petra: { x: 21.2, y: 60.5, n: 14 }, // 서쪽 건물 앞 마당
-    hitch: { x: 14.0, y: 69.2, n: 19 }, // 서쪽 가로등 옆 광장 (SNS·바이럴)
-    annie: { x: 25.2, y: 67.6, n: 17 }, // 서쪽 원탁 외곽 돌바닥
-    reiner: { x: 19.8, y: 74.2, n: 19 }, // 남서쪽 넓은 마당
-    bertholdt: { x: 30.6, y: 79.4, n: 10 }, // 남서쪽 광장 중앙
-    marlo: { x: 13.2, y: 84.8, n: 19 }, // 남서쪽 외곽 경비 (보안·감사)
-    nile: { x: 23.5, y: 87.2, n: 10 }, // 남서쪽 성벽 앞 대기 (예비 대원)
-    yelena: { x: 35.0, y: 86.8, n: 9 }, // 남서쪽 다리 왼쪽 앞 (예비 대원)
+    // 북쪽 성문 & 작전실·관측탑 앞 대광장 (8인)
+    pixis: { x: 50.0, y: 40.5, n: 1 }, // 성문 정면 사령관 자리 (운영·루틴)
+    jean: { x: 42.5, y: 44.2, n: 2 }, // 성문 왼쪽 보초
+    miche: { x: 57.5, y: 44.2, n: 2 }, // 성문 오른쪽 보초
+    nile: { x: 37.5, y: 40.8, n: 7 }, // 성문 북서쪽 (예비 대원)
+    eld: { x: 34.5, y: 48.0, n: 7 }, // 작전 지도실 앞 돌바닥
+    zeke: { x: 64.5, y: 39.8, n: 8 }, // 북동쪽 성벽 앞 전략 구역 (서비스 기획)
+    onyankopon: { x: 66.8, y: 53.0, n: 8 }, // 관측탑 앞 돌광장 (배포·운영)
+    moblit: { x: 75.5, y: 49.0, n: 8 }, // 관측탑·홍차 카페 사이 광장
+    // 서쪽 대장간·마차 옆 & 빵집 앞 대마당 (8인)
+    yelena: { x: 20.8, y: 53.0, n: 14 }, // 대장간·가스통 앞 (예비 대원)
+    oluo: { x: 27.0, y: 50.2, n: 14 }, // 작전실·마차 사이 돌길
+    petra: { x: 31.8, y: 61.8, n: 4 }, // 마차 앞 서쪽 돌길
+    hitch: { x: 21.2, y: 74.2, n: 10 }, // 병단 빵집·식당 앞 (SNS·바이럴)
+    annie: { x: 30.5, y: 74.0, n: 17 }, // 서남쪽 광장 돌바닥
+    reiner: { x: 16.5, y: 86.8, n: 19 }, // 빵집 앞 대마당
+    bertholdt: { x: 26.0, y: 87.2, n: 10 }, // 남서쪽 광장 앞줄
+    marlo: { x: 36.2, y: 87.2, n: 9 }, // 남서쪽 다리 왼쪽 성벽 앞 (보안·감사)
     // 중앙 벤치 & 남쪽 수문 돌다리 (4인)
-    mikasa: { x: 38.2, y: 73.6, n: 17 }, // 왼쪽 나무 벤치 (빨간 책 독서)
-    sasha: { x: 61.8, y: 73.6, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
+    mikasa: { x: 38.5, y: 73.2, n: 17 }, // 왼쪽 나무 벤치 (빨간 책 독서)
+    sasha: { x: 61.5, y: 73.2, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
     falco: { x: 45.2, y: 79.8, n: 6 }, // 남쪽 수문 돌다리 왼쪽 (CRM·리텐션)
     eren: { x: 54.8, y: 79.8, n: 6 }, // 남쪽 수문 돌다리 오른쪽
-    // 동쪽 공방 앞 & 남동 대광장 (7인 — 3단 화면 오른쪽 경계 안쪽 85% 이내 안전 배치)
-    armin: { x: 74.5, y: 62.2, n: 13 }, // 동쪽 연구 공방 앞 돌길
-    kenny: { x: 67.2, y: 65.8, n: 18 }, // 원탁 동남 외곽 (예비 대원)
-    connie: { x: 66.2, y: 79.4, n: 11 }, // 남동쪽 광장 (사샤 근처)
-    historia: { x: 76.6, y: 74.5, n: 12 }, // 남동쪽 공방 앞 대마당
-    pieck: { x: 84.8, y: 74.0, n: 20 }, // 남동쪽 대로 (시장 리서치)
-    floch: { x: 73.2, y: 87.2, n: 12 }, // 남동쪽 성벽 앞 대기 (예비 대원)
-    porco: { x: 83.2, y: 87.2, n: 20 }, // 남동쪽 성벽 끝 (피크 근처 · 예비 대원)
+    // 동쪽 공방 앞 & 숙소·카페 대마당 (8인 — 3단 화면 오른쪽 경계 안쪽 안전 배치)
+    ymir: { x: 71.5, y: 62.5, n: 13 }, // 연금 공방 앞 돌길
+    armin: { x: 68.2, y: 75.8, n: 11 }, // 동남쪽 광장 돌길
+    historia: { x: 77.2, y: 74.2, n: 12 }, // 공방·숙소 앞 대마당
+    pieck: { x: 83.0, y: 74.2, n: 20 }, // 의무실·숙소 가로등 앞 (시장 리서치)
+    kenny: { x: 63.2, y: 87.2, n: 11 }, // 남동쪽 다리 오른쪽 (예비 대원)
+    connie: { x: 71.5, y: 87.2, n: 12 }, // 남동쪽 대마당
+    floch: { x: 78.8, y: 87.2, n: 12 }, // 숙소 앞 성벽 길 (예비 대원)
+    porco: { x: 85.2, y: 87.2, n: 20 }, // 숙소 앞 대로 끝 (피크 근처 · 예비 대원)
   };
   // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
   const ST_HOMES = [
@@ -12487,18 +12487,19 @@
     }
   }
 
-  // ---------- 광장 옹기종기 소모임 · 놀기 시스템 (A안: 최대 1~2팀 × 3~4인, 업무 발생 시 즉시 해산) ----------
+  // ---------- 광장 옹기종기 소모임 · 놀기 시스템 (A안: 최대 1~2팀 × 3~4인, 8채 건물 테마 연동 + 업무 시 즉시 해산) ----------
   const ST_HANGOUT_HUBS = [
-    { id: "sw-plaza", x: 26.5, y: 77.5, n: 10 }, // 남서쪽 대마당
-    { id: "se-plaza", x: 73.5, y: 78.5, n: 12 }, // 남동쪽 대마당
-    { id: "ne-plaza", x: 67.5, y: 47.0, n: 8 },  // 북동쪽 성벽 앞 대광장
-    { id: "w-plaza",  x: 27.5, y: 62.5, n: 14 }, // 서쪽 광장
-    { id: "e-plaza",  x: 70.5, y: 58.0, n: 13 }, // 동쪽 공방 앞
-    { id: "s-bridge", x: 50.0, y: 77.2, n: 6 },  // 남쪽 돌다리 앞
+    { id: "bakery-yard",   x: 24.8, y: 80.5, n: 10 }, // 병단 식당·빵집 앞 대마당
+    { id: "forge-plaza",   x: 33.0, y: 53.5, n: 14 }, // 입체기동 대장간·작전실 앞 광장
+    { id: "cafe-plaza",    x: 69.8, y: 50.8, n: 8 },  // 홍차 카페·관측탑 앞 광장
+    { id: "barracks-yard", x: 74.2, y: 80.5, n: 12 }, // 숙소·공방 앞 대마당
+    { id: "s-bridge",      x: 50.0, y: 78.2, n: 6 },  // 남쪽 돌다리 앞
+    { id: "n-gate-lane",   x: 50.0, y: 47.2, n: 2 },  // 성문 앞 중앙 돌길
   ];
   const ST_HANGOUT_THEMES = [
     {
       id: "feast",
+      hubIds: ["bakery-yard", "s-bridge"],
       badge: "🍖 간식 타임",
       prefer: ["sasha", "connie", "jean", "hitch", "falco", "pieck", "kenny"],
       pops: ["🍖", "♪", "😄"],
@@ -12523,6 +12524,7 @@
     },
     {
       id: "spar",
+      hubIds: ["forge-plaza", "n-gate-lane"],
       badge: "⚔️ 훈련 수다",
       prefer: ["mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
       pops: ["⚔️", "🔥", "✨"],
@@ -12547,6 +12549,7 @@
     },
     {
       id: "tea",
+      hubIds: ["cafe-plaza", "barracks-yard"],
       badge: "☕ 티타임",
       prefer: ["armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
       pops: ["☕", "💡", "✨"],
@@ -12571,6 +12574,7 @@
     },
     {
       id: "patrol",
+      hubIds: ["barracks-yard", "s-bridge", "n-gate-lane"],
       badge: "🍻 전우 수다",
       prefer: ["pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
       pops: ["🍻", "♪", "😄"],
@@ -12668,8 +12672,13 @@
     const usedHubs = new Set(st.hangouts.map((g) => g.hub.id));
     const freeHubs = ST_HANGOUT_HUBS.filter((h) => !usedHubs.has(h.id));
     if (!freeHubs.length) return false;
-    const hub = freeHubs[Math.floor(Math.random() * freeHubs.length)];
     const theme = stPickUnique("hangout:theme", ST_HANGOUT_THEMES, (t) => t.id) || ST_HANGOUT_THEMES[0];
+    const preferredHubs = (theme.hubIds || [])
+      .map((hid) => freeHubs.find((h) => h.id === hid))
+      .filter(Boolean);
+    const hub = preferredHubs.length
+      ? preferredHubs[Math.floor(Math.random() * preferredHubs.length)]
+      : freeHubs[Math.floor(Math.random() * freeHubs.length)];
     const pool = [];
     st.actors.forEach((a) => {
       if (stCanJoinHangout(a)) pool.push(a);
@@ -12802,18 +12811,20 @@
     }
   }
 
-  // 걸어 다니는 대원이 책상·화롯불·마차·공방·건물 위로 올라가지 못하게 하되, 와이드 대광장(31명)의 모든 돌바닥 구역은 100% 열어 둔다.
+  // 걸어 다니는 대원이 8채 미니어처 건물(대장간·마구간·빵집·관측탑·카페·공방·숙소)과 화롯불 위로 올라가지 못하게 하되, 모든 돌바닥 구역은 100% 열어 둔다.
   function stClampWalkable(a) {
     if (a.leaving && a.y < 42.0) {
       a.x = stClamp(a.x, 46.5, 53.1);
       return;
     }
     if (a.y < 38.5 && (a.x < 45.6 || a.x > 54.0)) a.y = 38.5; // 북쪽 성벽·화롯불 차단
-    if (a.x < 35.5 && a.y < 46.0) a.y = 46.0; // 왼쪽 위 작전 지도 처마 차단
-    if (a.x < 25.5 && a.y < 58.0) a.x = 25.5; // 서북쪽 포장마차 몸체 차단
-    if (a.x > 79.0 && a.y < 48.0) a.x = 79.0; // 북동쪽 건물 몸체 차단
-    if (a.x > 79.5 && a.y > 51.0 && a.y < 71.5) a.x = 79.5; // 동쪽 연금 공방 내부 차단
-    a.x = stClamp(a.x, 10.5, 91.5);
+    if (a.x < 35.2 && a.y < 45.2) a.y = 45.2; // 왼쪽 위 작전 지도실 차단
+    if (a.x < 28.5 && a.y > 54.5 && a.y < 70.0) a.x = 28.5; // 서쪽 보급 마구간·포장마차 차단
+    if (a.x < 15.0 && a.y > 68.0) a.x = 15.0; // 남서쪽 병단 빵집·식당 차단
+    if (a.x > 69.0 && a.y < 46.2) a.x = 69.0; // 북동쪽 관측탑 차단
+    if (a.x > 74.2 && a.y > 52.0 && a.y < 71.5) a.x = 74.2; // 동쪽 연금 공방 내부 차단
+    if (a.x > 85.8 && a.y > 68.0) a.x = 85.8; // 남동쪽 의무실·숙소 차단
+    a.x = stClamp(a.x, 14.5, 86.5);
     a.y = stClamp(a.y, 23.0, 88.2);
   }
 
@@ -13331,12 +13342,12 @@
       .map((b) => `<span class="st-brazier" style="left:${b.x}%;top:${b.y}%"><i class="st-brazier-glow"></i>${embers(b.s)}</span>`)
       .join("");
     const lamps = [
-      { x: 6.7, y: 63.4, w: 4.4, h: 7.4, dl: 0 },
-      { x: 14.7, y: 52.8, w: 3.8, h: 6.4, dl: -1.1 },
-      { x: 19.0, y: 47.0, w: 3.4, h: 5.8, dl: -1.8 },
-      { x: 77.6, y: 39.2, w: 4.0, h: 6.6, dl: -2.4 },
-      { x: 82.1, y: 56.2, w: 4.8, h: 7.8, dl: -0.7 },
-      { x: 91.5, y: 57.5, w: 4.8, h: 7.8, dl: -2.9 },
+      { x: 13.8, y: 49.2, w: 4.8, h: 7.4, dl: 0 },    // 왼쪽 대장간 화덕 불빛
+      { x: 14.2, y: 71.2, w: 4.0, h: 6.6, dl: -1.1 }, // 병단 빵집·식당 처마 등불
+      { x: 83.2, y: 46.8, w: 5.0, h: 7.6, dl: -1.8 }, // 홍차 카페·도서관 창문 불빛
+      { x: 76.1, y: 58.6, w: 4.4, h: 7.0, dl: -0.7 }, // 연금 공방 왼쪽 등불
+      { x: 83.8, y: 59.5, w: 4.4, h: 7.0, dl: -2.4 }, // 연금 공방 오른쪽 등불
+      { x: 85.0, y: 71.2, w: 4.2, h: 6.8, dl: -2.9 }, // 의무실·숙소 앞 가로등
     ]
       .map((l) => `<i class="st-lamp" style="left:${l.x}%;top:${l.y}%;--w:${l.w}cqw;--h:${l.h}cqh;--dl:${l.dl}s"></i>`)
       .join("");
