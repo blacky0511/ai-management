@@ -1258,50 +1258,49 @@ impl Ledger {
             }
         }
 
-        let (status, raw_report) =
-            match resolve_provider_with_effort(&provider_id, &model_id, Some(&effort)) {
-                Ok(adapter) => {
-                    let req = ModelRequest {
-                        provider_id: provider_id.clone(),
-                        model_id: model_id.clone(),
-                        system_prompt,
-                        user_prompt,
-                        frozen_packet_hash: hash_text(&format!(
-                            "routine|{}|{}|{}",
-                            routine.id, trigger_kind, started_at
-                        )),
-                        timeout_seconds: if is_aside_mode {
-                            ROUTINE_ASIDE_TIMEOUT_SECS
-                        } else {
-                            ROUTINE_TIMEOUT_SECS
-                        },
-                        execution_mode: ExecutionMode::CouncilReview,
-                        metadata: req_meta,
-                    };
-                    let resp = adapter.complete(&req);
-                    if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty()
-                    {
-                        ("succeeded", strip_leaked_tool_markup(resp.text.trim()))
+        let adapter_res = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort));
+        let (status, raw_report) = match adapter_res {
+            Ok(adapter) => {
+                let req = ModelRequest {
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    system_prompt,
+                    user_prompt,
+                    frozen_packet_hash: hash_text(&format!(
+                        "routine|{}|{}|{}",
+                        routine.id, trigger_kind, started_at
+                    )),
+                    timeout_seconds: if is_aside_mode {
+                        ROUTINE_ASIDE_TIMEOUT_SECS
                     } else {
-                        let err = resp
-                            .error_message
-                            .as_deref()
-                            .and_then(redact_diagnostic_text)
-                            .unwrap_or_else(|| "AI 모델 응답을 받지 못했습니다.".to_string());
-                        (
-                            "failed",
-                            format!("루틴 분석 중 AI 호출이 실패했습니다: {err}"),
-                        )
-                    }
+                        ROUTINE_TIMEOUT_SECS
+                    },
+                    execution_mode: ExecutionMode::CouncilReview,
+                    metadata: req_meta,
+                };
+                let resp = adapter.complete(&req);
+                if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
+                    ("succeeded", strip_leaked_tool_markup(resp.text.trim()))
+                } else {
+                    let err = resp
+                        .error_message
+                        .as_deref()
+                        .and_then(redact_diagnostic_text)
+                        .unwrap_or_else(|| "AI 모델 응답을 받지 못했습니다.".to_string());
+                    (
+                        "failed",
+                        format!("루틴 분석 중 AI 호출이 실패했습니다: {err}"),
+                    )
                 }
-                Err(err) => (
-                    "failed",
-                    format!(
-                        "담당 대원({})의 AI 모델({provider_id}/{model_id})을 준비할 수 없습니다: {err}",
-                        employee.display_name
-                    ),
+            }
+            Err(err) => (
+                "failed",
+                format!(
+                    "담당 대원({})의 AI 모델({provider_id}/{model_id})을 준비할 수 없습니다: {err}",
+                    employee.display_name
                 ),
-            };
+            ),
+        };
         drop(aside_guard);
 
         self.persist_routine_run(

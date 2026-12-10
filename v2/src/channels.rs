@@ -5532,9 +5532,10 @@ fn extract_json_object_slice(raw: &str) -> Option<&str> {
 
 fn normalize_auto_dispatch_kind(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "consult" | "plan" | "plan_only" | "question" | "checklist" | "advice" => "consult",
-        "routine" => "routine",
-        "remember" | "memory" | "rule" => "remember",
+        "consult" | "plan" | "plan_only" | "question" | "checklist" | "advice" | "상담"
+        | "기획" => "consult",
+        "routine" | "루틴" => "routine",
+        "remember" | "memory" | "rule" | "기억" | "규칙" => "remember",
         _ => "work",
     }
 }
@@ -5848,10 +5849,16 @@ fn select_routine_employee_for_chat(
                     .find(|e| crate::routines::provider_supports_aside_routine(&e.default_provider))
             })
         {
-            return (aside_fallback.id.clone(), aside_fallback.display_name.clone());
+            return (
+                aside_fallback.id.clone(),
+                aside_fallback.display_name.clone(),
+            );
         }
     }
-    if let Some(elvin) = selectable.iter().find(|e| e.id.eq_ignore_ascii_case("elvin")) {
+    if let Some(elvin) = selectable
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case("elvin"))
+    {
         return (elvin.id.clone(), elvin.display_name.clone());
     }
     if let Some(first_active) = selectable.first() {
@@ -7406,7 +7413,12 @@ mod tests {
             }
         };
         let employees = vec![
-            emp("div1-legacy-a", "구형 부서1 유령", "gemini-cli", "available"),
+            emp(
+                "div1-legacy-a",
+                "구형 부서1 유령",
+                "gemini-cli",
+                "available",
+            ),
             emp("falco", "팔코", "gemini-cli", "standby"),
             emp("armin", "아르민", "openai-codex", "available"),
             emp("reiner", "라이너", "gemini-cli", "available"),
@@ -7427,8 +7439,18 @@ mod tests {
 
         // Legacy division IDs beyond div3 (div4-, div9-) are blocked in both chat & auto-dispatch.
         let mut with_div4 = employees.clone();
-        with_div4.push(emp("div4-ops", "구형 4본부 유령", "gemini-cli", "available"));
-        with_div4.push(emp("div9-ghost", "구형 9본부 유령", "gemini-cli", "available"));
+        with_div4.push(emp(
+            "div4-ops",
+            "구형 4본부 유령",
+            "gemini-cli",
+            "available",
+        ));
+        with_div4.push(emp(
+            "div9-ghost",
+            "구형 9본부 유령",
+            "gemini-cli",
+            "available",
+        ));
         assert_eq!(
             resolve_auto_dispatch_routine_employee(
                 "div4-ops",
@@ -7595,7 +7617,10 @@ mod tests {
         assert_eq!(resolved_rt.employee_id.as_deref(), Some("reiner"));
         assert_eq!(resolved_rt.role_reason.as_deref(), Some("루틴 등록"));
         assert_eq!(
-            resolved_rt.routine_plan.as_ref().map(|p| p.exec_mode.as_str()),
+            resolved_rt
+                .routine_plan
+                .as_ref()
+                .map(|p| p.exec_mode.as_str()),
             Some(crate::routines::ROUTINE_EXEC_MODE_ASIDE)
         );
 

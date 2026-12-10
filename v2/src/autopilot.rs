@@ -12285,9 +12285,13 @@ mod tests {
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
         assert!(index_html.contains("/styles.css?v=20261210p14"));
-        assert!(index_html.contains("/app.js?v=20261210p14"));
+        assert!(index_html.contains("/app.js?v=20261210p16"));
         assert!(sw_js.contains("/styles.css?v=20261210p14"));
-        assert!(sw_js.contains("/app.js?v=20261210p14"));
+        assert!(sw_js.contains("/app.js?v=20261210p16"));
+        assert!(app_js.contains("stRunCacheNeedsRefresh"));
+        assert!(app_js.contains("stMasterCacheNeedsRefresh"));
+        assert!(app_js.contains("stExtractAntigravityHandoffs"));
+        assert!(app_js.contains("stCopyTextToClipboard"));
         assert!(app_js.contains("\"합병 폐기됨\""));
         assert!(app_js.contains("case \"rejected\":"));
         assert!(app_js.contains("badge: \"폐기됨\""));
@@ -13556,6 +13560,7 @@ mod tests {
             work_calls: RefCell::new(0),
             fallback_calls: RefCell::new(0),
         };
+        let aside_task_id = aside_task.id.clone();
         let ev = run_job_with_config(
             &mut ledger,
             &AutopilotJob {
@@ -13574,7 +13579,11 @@ mod tests {
             1,
         )
         .expect("run aside job");
-        assert_eq!(ev, EVENT_STOPPED);
+        assert_eq!(ev, EVENT_FINISHED);
+        let fin = last_detail(&ledger, &aside_task_id);
+        assert_eq!(fin["final_state"], "failed");
+        assert_eq!(fin["cross_provider_fallback_used"], false);
+        assert_eq!(fin["merge"]["status"], "not_verified");
         assert_eq!(*steps.work_calls.borrow(), 1);
         assert_eq!(
             *steps.fallback_calls.borrow(),

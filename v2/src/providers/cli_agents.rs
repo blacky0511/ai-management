@@ -1915,12 +1915,8 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 && (crate::routing::is_quota_error(&msg) || crate::routing::is_quota_error(&lower))
             {
                 crate::routing::mark_provider_quota_exhausted(GEMINI_PROVIDER_ID, &msg);
-                if should_retry_gemini_api_key_after_error(
-                    self.config.kind,
-                    request,
-                    &msg,
-                    &lower,
-                ) && has_gemini_api_key_in_env()
+                if should_retry_gemini_api_key_after_error(self.config.kind, request, &msg, &lower)
+                    && has_gemini_api_key_in_env()
                     && !crate::routing::is_gemini_api_key_in_cooldown(crate::limits::now_seconds())
                 {
                     if let Some(resp) = self.try_gemini_api_key_fallback(

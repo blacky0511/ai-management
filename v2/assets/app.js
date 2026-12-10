@@ -6970,6 +6970,34 @@
     }
   }
 
+  function stRunCacheNeedsRefresh(t, cached) {
+    if (!t || !t.runId) return false;
+    if (!cached) return true;
+    const cachedState = (cached.run && cached.run.state) || "";
+    const liveState = t.runState || "";
+    if (liveState && cachedState && liveState !== cachedState) return true;
+    if (ST_RUN_WORKING.includes(cachedState) && t.status !== "working") return true;
+    const cachedMq = (cached.merge_queue_item && cached.merge_queue_item.status) || "";
+    const liveMq = (t.merge && t.merge.status) || "";
+    if (liveMq && cachedMq && liveMq !== cachedMq) return true;
+    if (
+      t.status !== "working" &&
+      cached.receipt &&
+      String(cached.receipt.line1_what || "").includes("작업 진행 중")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function stMasterCacheNeedsRefresh(t, cached) {
+    if (!t || !t.isMaster) return false;
+    if (!cached) return true;
+    if (Boolean(cached.is_terminal) !== Boolean(t.masterCompleted)) return true;
+    if (t.status !== "working" && !cached.is_terminal) return true;
+    return false;
+  }
+
   async function stHydrateChatThread(room) {
     if (!room || !Array.isArray(room.turns) || !room.turns.length) return;
     if (!st.masterViewCache) st.masterViewCache = new Map();
@@ -6980,7 +7008,7 @@
     await Promise.all(
       targets.map(async (t) => {
         if (!t || t.demo || t.pending) return;
-        if (t.isMaster && !st.masterViewCache.has(t.id) && !st.chatHydrating.has(`m:${t.id}`)) {
+        if (t.isMaster && stMasterCacheNeedsRefresh(t, st.masterViewCache.get(t.id)) && !st.chatHydrating.has(`m:${t.id}`)) {
           st.chatHydrating.add(`m:${t.id}`);
           try {
             const view = await api(`/api/v1/tasks/${stEnc(t.id)}/master`);
@@ -6993,7 +7021,7 @@
           } finally {
             st.chatHydrating.delete(`m:${t.id}`);
           }
-        } else if (t.runId && !st.threadRunCache.has(t.runId) && !st.chatHydrating.has(`r:${t.runId}`)) {
+        } else if (t.runId && stRunCacheNeedsRefresh(t, st.threadRunCache.get(t.runId)) && !st.chatHydrating.has(`r:${t.runId}`)) {
           st.chatHydrating.add(`r:${t.runId}`);
           try {
             const d = await api(`/api/v1/runs/${stEnc(t.runId)}`);
@@ -7397,6 +7425,15 @@
         `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
       );
     }
+    // 엘빈이 안티그래비티 전달용 작업 지시서·프롬프트를 작성한 경우 스크롤 없이 바로 복사할 수 있게 버튼 노출
+    const handoffSrc = turn.consultReport || (cachedMaster && cachedMaster.report_ko) || "";
+    const handoffPrompts = stExtractAntigravityHandoffs(handoffSrc);
+    handoffPrompts.forEach((hp) => {
+      const copyKey = stRegisterLocalExecCmd(hp.text);
+      actBtns.push(
+        `<button type="button" class="btn btn-brass btn-xs" data-st="copy-text" data-cmd-key="${esc(copyKey)}" data-toast="${esc(hp.toast)}" title="안티그래비티 채팅창에 바로 붙여넣을 수 있게 지시서 전문을 복사합니다">${esc(hp.label)}</button>`
+      );
+    });
     // 엘빈이 어사이드·브라우저 화면을 띄워 두었다고 보고한 경우, 지휘소 중앙 무대 어사이드 화면으로 바로 연결
     if (stCanUseEgoLite()) {
       const egoBlob = `${turn.consultReport || ""}\n${summaryHtml || ""}`;
@@ -7607,7 +7644,7 @@
           t.consultCompleted,
           mv ? `${mv.succeeded_count}:${mv.failed_count}:${mv.needs_merge_count}:${mv.done_count}:${(mv.report_ko || "").length}` : "",
           rv
-            ? `${rv.receipt ? rv.receipt.line1_what : ""}:${(rv.worker_summary || "").length}:${Array.isArray(rv.artifacts) ? rv.artifacts.length : 0}:${(rv.failure_reason || "").length}`
+            ? `${rv.run ? rv.run.state : ""}:${rv.merge_queue_item ? rv.merge_queue_item.status : ""}:${rv.receipt ? rv.receipt.line1_what : ""}:${(rv.worker_summary || "").length}:${Array.isArray(rv.artifacts) ? rv.artifacts.length : 0}:${(rv.failure_reason || "").length}`
             : "",
         ];
       }) : [],
@@ -8430,10 +8467,18 @@
       const egoBtn = !isCeo && stCanUseEgoLite() && /어사이드|aside|에고라이트|ego-browser|ego\s*lite/i.test(m.body_text || "")
         ? `<button type="button" class="st-chat-task-link" data-st="open-ego-focus" data-url="${esc(stExtractFirstHttpUrl(m.body_text || ""))}" title="지휘소 중앙 무대에서 서버 PC 어사이드 브라우저를 바로 보고 조작합니다">어사이드 바로 보기</button>`
         : "";
+      const handoffBtns = !isCeo
+        ? stExtractAntigravityHandoffs(m.body_text || "")
+            .map((hp) => {
+              const copyKey = stRegisterLocalExecCmd(hp.text);
+              return `<button type="button" class="st-chat-task-link" data-st="copy-text" data-cmd-key="${esc(copyKey)}" data-toast="${esc(hp.toast)}" title="안티그래비티 채팅창에 바로 붙여넣을 수 있게 지시서 전문을 복사합니다">${esc(hp.label)}</button>`;
+            })
+            .join("")
+        : "";
       return `<div class="st-chat-row ${isCeo ? "is-ceo" : "is-elvin"}">
         <div class="st-chat-bubble">
           <div class="st-chat-body">${stDescHtml(m.body_text || "")}</div>
-          ${taskBtn}${egoBtn}
+          ${taskBtn}${handoffBtns}${egoBtn}
           <div class="st-chat-meta"><span class="st-chat-src ${m.source === "telegram" ? "is-tg" : ""}">${srcLabel}</span>${timeLabel ? `<span>${esc(timeLabel)}</span>` : ""}</div>
         </div>
       </div>`;
@@ -10295,6 +10340,116 @@
     return key;
   }
 
+  function stCopyTextToClipboard(text, btn, okToast) {
+    const val = String(text || "");
+    if (!val) return;
+    const flashBtn = () => {
+      if (btn) {
+        if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent || "복사";
+        btn.textContent = "복사됨 ✓";
+        clearTimeout(btn._copyResetTimer);
+        btn._copyResetTimer = setTimeout(() => {
+          btn.textContent = btn.dataset.origLabel || "복사";
+        }, 1800);
+      }
+      showToast(okToast || "클립보드에 복사했습니다.");
+    };
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = val;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          flashBtn();
+        } else {
+          showToast("클립보드 복사에 실패했습니다.", true);
+        }
+      } catch (_) {
+        showToast("클립보드 복사에 실패했습니다.", true);
+      }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(flashBtn, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function stIsAntigravityHandoffBlock(codeText, headingHint) {
+    const body = String(codeText || "").trim();
+    if (!body) return false;
+    const hint = String(headingHint || "");
+    if (/안티그래비티|antigravity|전달용|그대로\s*복붙|작업\s*지시서|전달\s*프롬프트/i.test(hint)) {
+      return true;
+    }
+    return /^\s*\[작업\s*목표|^\s*저장소\s*:|안티그래비티\s*전달/im.test(body);
+  }
+
+  function stExtractAntigravityHandoffs(rawText) {
+    const src = String(rawText || "");
+    if (!src.trim()) return [];
+    const lines = src.split("\n");
+    const found = [];
+    let recentHint = "";
+    let i = 0;
+    while (i < lines.length) {
+      const trim = lines[i].trim();
+      if (trim.startsWith("```")) {
+        const fenceLang = trim.slice(3).trim().split(/\s+/)[0].toLowerCase();
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const codeText = codeLines.join("\n").trim();
+        const isShellLang = /^(powershell|ps1|pwsh|cmd|bat|sh|bash|shell)$/.test(fenceLang);
+        if (codeText && !isShellLang && stIsAntigravityHandoffBlock(codeText, recentHint)) {
+          const roundMatch =
+            recentHint.match(/(\d+)\s*차/) || codeText.slice(0, 120).match(/(\d+)\s*차/);
+          found.push({
+            text: codeText,
+            round: roundMatch ? `${roundMatch[1]}차` : "",
+          });
+        }
+        recentHint = "";
+        continue;
+      }
+      if (trim) {
+        recentHint = trim;
+      }
+      i += 1;
+    }
+    if (!found.length) {
+      // 코드블록(```) 없이 일반 문단으로 '안티그래비티 전달용 ...' 아래에 지시서를 적은 경우도 지원
+      const m = src.match(/(?:^|\n)#{1,4}\s*[^\n]*(?:안티그래비티[^\n]*(?:전달|지시서|프롬프트|복붙))[^\n]*\n([\s\S]+?)(?=\n#{1,3}\s|\n---+\s*\n|$)/i);
+      if (m && m[1] && m[1].trim().length >= 40) {
+        found.push({ text: m[1].trim(), round: "" });
+      }
+    }
+    return found.slice(0, 4).map((item, idx) => {
+      const label =
+        found.length === 1
+          ? "안티그래비티 지시서 복사"
+          : item.round
+            ? `지시서 ${item.round} 복사`
+            : `안티그래비티 지시서 ${idx + 1} 복사`;
+      const toast =
+        found.length === 1
+          ? "안티그래비티 전달용 지시서를 복사했습니다."
+          : `${label.replace(/\s*복사$/, "")}를 복사했습니다.`;
+      return { text: item.text, label, toast };
+    });
+  }
+
   function stRenderLocalExecOutputHtml(cmdKey) {
     const info = st.localExecState && st.localExecState.get(cmdKey);
     if (!info) return "";
@@ -10632,6 +10787,7 @@
     const jumpItems = [];
     const withJump = Boolean(opts && opts.withJump);
     let i = 0;
+    let lastNonEmptyLine = "";
     while (i < lines.length) {
       const line = lines[i];
       const trim = line.trim();
@@ -10642,6 +10798,8 @@
       // 1) Fenced code block ```
       if (trim.startsWith("```")) {
         const fenceLang = trim.slice(3).trim().split(/\s+/)[0].toLowerCase();
+        const headingHint = lastNonEmptyLine;
+        lastNonEmptyLine = "";
         const codeLines = [];
         i += 1;
         while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -10681,11 +10839,36 @@
               `<div class="st-local-exec-out" id="stLocalExecOut-${esc(cmdKey)}">${outHtml}</div>` +
             `</div>`
           );
+        } else if (codeText.trim()) {
+          const copyKey = stRegisterLocalExecCmd(codeText.trim());
+          const isHandoff = stIsAntigravityHandoffBlock(codeText, headingHint);
+          const label = isHandoff
+            ? "안티그래비티 전달용 지시서"
+            : fenceLang && fenceLang !== "text" && fenceLang !== "txt"
+              ? fenceLang.toUpperCase()
+              : "텍스트 · 프롬프트";
+          const btnCls = isHandoff ? "btn btn-brass btn-xs" : "btn btn-secondary btn-xs";
+          const btnText = isHandoff ? "지시서 복사" : "복사";
+          const toastMsg = isHandoff
+            ? "안티그래비티 전달용 지시서를 복사했습니다."
+            : "내용을 복사했습니다.";
+          out.push(
+            `<div class="st-local-cmd-block" data-cmd-key="${esc(copyKey)}">` +
+              `<div class="st-local-cmd-bar">` +
+                `<span class="st-local-cmd-lang">${esc(label)}</span>` +
+                `<span class="st-local-cmd-acts">` +
+                  `<button type="button" class="${btnCls}" data-st="copy-text" data-cmd-key="${esc(copyKey)}" data-toast="${esc(toastMsg)}">${esc(btnText)}</button>` +
+                `</span>` +
+              `</div>` +
+              `<pre class="st-md-code st-local-cmd-pre"><code>${esc(codeText)}</code></pre>` +
+            `</div>`
+          );
         } else {
           out.push(`<pre class="st-md-code"><code>${esc(codeText)}</code></pre>`);
         }
         continue;
       }
+      lastNonEmptyLine = trim;
       // 2) Horizontal rule ---
       if (/^[-*_]{3,}$/.test(trim)) {
         out.push(`<hr class="st-md-hr">`);
@@ -11292,7 +11475,7 @@
   async function stHydrateThreadRuns(chain) {
     if (!Array.isArray(chain) || !chain.length) return;
     if (!st.threadRunCache) st.threadRunCache = new Map();
-    const missing = chain.filter((t) => t && t.runId && !st.threadRunCache.has(t.runId));
+    const missing = chain.filter((t) => t && t.runId && stRunCacheNeedsRefresh(t, st.threadRunCache.get(t.runId)));
     if (!missing.length) return;
     await Promise.all(
       missing.map(async (t) => {
@@ -13508,9 +13691,9 @@
           const fid = det.dataset.foldJob;
           if (det.open && fid) {
             const job = st.jobs.find((x) => x.id === fid);
-            if (job && job.isMaster && (!st.masterViewCache || !st.masterViewCache.has(job.id))) {
+            if (job && job.isMaster && stMasterCacheNeedsRefresh(job, st.masterViewCache && st.masterViewCache.get(job.id))) {
               void stLoadMasterModal(job);
-            } else if (job && job.runId && (!st.threadRunCache || !st.threadRunCache.has(job.runId))) {
+            } else if (job && job.runId && stRunCacheNeedsRefresh(job, st.threadRunCache && st.threadRunCache.get(job.runId))) {
               void api(`/api/v1/runs/${stEnc(job.runId)}`).then((d) => {
                 if (d) {
                   if (!st.threadRunCache) st.threadRunCache = new Map();
@@ -14013,18 +14196,14 @@
       const targetUrl = String(t.dataset.url || "").trim();
       const hint = String(t.dataset.hint || "").trim();
       void stOpenInEgoLite(targetUrl, { fallbackToTab: false, focusOnly: true, hint });
-    } else if (act === "copy-local-cmd") {
+    } else if (act === "copy-local-cmd" || act === "copy-text") {
       const cmdKey = String(t.dataset.cmdKey || "");
       const cmdText = st.localExecCmds && st.localExecCmds.get(cmdKey);
       if (cmdText) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(cmdText).then(
-            () => stToast("명령을 복사했습니다.", "ok"),
-            () => stToast("클립보드 복사에 실패했습니다.", "err")
-          );
-        } else {
-          stToast("클립보드 복사가 지원되지 않는 브라우저입니다.", "err");
-        }
+        const toastMsg =
+          String(t.dataset.toast || "").trim() ||
+          (act === "copy-local-cmd" ? "명령을 복사했습니다." : "클립보드에 복사했습니다.");
+        stCopyTextToClipboard(cmdText, t, toastMsg);
       }
     } else if (act === "run-local-cmd") {
       const cmdKey = String(t.dataset.cmdKey || "");
@@ -14187,9 +14366,9 @@
         else st.chatPanelByTurn.delete(jid);
         if (next === "detail") {
           const job = st.jobs.find((x) => x.id === jid);
-          if (job && job.isMaster && (!st.masterViewCache || !st.masterViewCache.has(job.id))) {
+          if (job && job.isMaster && stMasterCacheNeedsRefresh(job, st.masterViewCache && st.masterViewCache.get(job.id))) {
             void stLoadMasterModal(job);
-          } else if (job && job.runId && (!st.threadRunCache || !st.threadRunCache.has(job.runId))) {
+          } else if (job && job.runId && stRunCacheNeedsRefresh(job, st.threadRunCache && st.threadRunCache.get(job.runId))) {
             void api(`/api/v1/runs/${stEnc(job.runId)}`).then((d) => {
               if (d) {
                 if (!st.threadRunCache) st.threadRunCache = new Map();

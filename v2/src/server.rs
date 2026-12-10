@@ -9571,8 +9571,8 @@ mod tests {
         );
         assert!(index_html.contains("/routines.js?v=20261210rt4"));
         assert!(sw_js.contains("/routines.js?v=20261210rt4"));
-        assert!(index_html.contains("/app.js?v=20261210p15"));
-        assert!(sw_js.contains("/app.js?v=20261210p15"));
+        assert!(index_html.contains("/app.js?v=20261210p16"));
+        assert!(sw_js.contains("/app.js?v=20261210p16"));
         assert!(index_html.contains("/routines.css?v=20261210auto2"));
         assert!(sw_js.contains("/routines.css?v=20261210auto2"));
     }
