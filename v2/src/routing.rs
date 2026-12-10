@@ -968,7 +968,11 @@ pub fn resolve_auto_effort(
                 "토큰",
                 "권한",
                 "결제",
-                "정산",
+                "차액",
+                "불일치",
+                "역추적",
+                "오차",
+                "세법",
                 "병합",
                 "동시성",
                 "race",
@@ -2367,5 +2371,68 @@ mod tests {
             assert!(!fb_eff.is_empty());
             assert!(note.contains("타사 모델 1회 전환"));
         }
+    }
+
+    #[test]
+    fn miche_routine_tax_settlement_stays_medium_while_discrepancy_or_retry_escalates_to_high() {
+        assert_eq!(
+            resolve_auto_effort(
+                "홈택스 세금계산서 수집",
+                "이번 달 홈택스 세금계산서 수집 및 정산 표 정리해 줘",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "medium"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "통장 차액 불일치 역추적",
+                "매출 정산 내역과 입금액 불일치 원인을 역추적해 줘",
+                &[],
+                DesignTier::None,
+                0
+            ),
+            "high"
+        );
+        assert_eq!(
+            resolve_auto_effort(
+                "홈택스 세금계산서 수집",
+                "이번 달 홈택스 세금계산서 정산 정리",
+                &[],
+                DesignTier::None,
+                1
+            ),
+            "high"
+        );
+    }
+
+    #[test]
+    fn porco_inferhub_deepseek_resolves_to_omp_adapter_with_tools_under_omp_routing() {
+        let omp_model = crate::providers::omp_routed_model_for(
+            "inferhub",
+            "deepseek-v4.1-flash-1017",
+            Some("openai-codex,inferhub"),
+        );
+        assert_eq!(
+            omp_model.as_deref(),
+            Some("inferhub/deepseek-v4.1-flash-1017")
+        );
+        let adapter = crate::providers::resolve_provider_with_effort_and_routing(
+            "inferhub",
+            "deepseek-v4.1-flash-1017",
+            Some("max"),
+            Some("openai-codex,inferhub"),
+        )
+        .expect("resolve OMP-routed inferhub adapter");
+        assert_eq!(adapter.provider_id(), "omp-cli");
+        assert_eq!(
+            adapter.model_id(),
+            Some("inferhub/deepseek-v4.1-flash-1017")
+        );
+        assert!(
+            adapter.capability().supports_tools,
+            "porco routed through OMP must support tools"
+        );
     }
 }

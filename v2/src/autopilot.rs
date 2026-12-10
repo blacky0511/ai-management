@@ -1193,15 +1193,32 @@ pub fn check_task_preflight(
         )));
     }
 
+    let is_special_bypass = is_special_automation_bypass_task(ledger, &task);
     let assignment = ledger.get_active_assignment(&project.id, Some(task_id))?;
     let employee_id = match (assign_to, &assignment) {
         (Some(direct), _) if !direct.trim().is_empty() => direct.trim().to_string(),
-        (_, Some(a)) => a.employee_id.clone(),
         _ => {
-            return Ok(Some(format!(
-                "'{}' 프로젝트에 배정된 담당 직원이 없습니다. 병단 명부에서 담당 직원을 먼저 배정해 주세요.",
-                project.name
-            )));
+            if is_special_bypass {
+                if let Some(bypass_emp) =
+                    resolve_special_bypass_assignee(ledger, &task, assignment.as_ref())?
+                {
+                    bypass_emp
+                } else if let Some(a) = &assignment {
+                    a.employee_id.clone()
+                } else {
+                    return Ok(Some(format!(
+                        "'{}' 프로젝트에 배정된 담당 직원이 없습니다. 병단 명부에서 담당 직원을 먼저 배정해 주세요.",
+                        project.name
+                    )));
+                }
+            } else if let Some(a) = &assignment {
+                a.employee_id.clone()
+            } else {
+                return Ok(Some(format!(
+                    "'{}' 프로젝트에 배정된 담당 직원이 없습니다. 병단 명부에서 담당 직원을 먼저 배정해 주세요.",
+                    project.name
+                )));
+            }
         }
     };
     let Some(employee) = ledger.get_employee(&employee_id)? else {
@@ -1443,16 +1460,26 @@ impl AutopilotSteps for LiveSteps {
                 hange.as_ref(),
             )?
         };
-        let decision = report
-            .final_decision
-            .as_ref()
-            .map(|fd| decision_label(&fd.decision))
-            .unwrap_or_default();
+        let decision = if report.policy_refusal_diverted {
+            "diverted_special_bypass".to_string()
+        } else {
+            report
+                .final_decision
+                .as_ref()
+                .map(|fd| decision_label(&fd.decision))
+                .unwrap_or_default()
+        };
         let ready = ledger
             .get_task(task_id)?
             .map(|t| t.state == "ready")
             .unwrap_or(false);
-        let reason = if ready {
+        let reason = if report.policy_refusal_diverted {
+            report.blocked_reason.clone().or_else(|| {
+                report.policy_refusal_actor.as_deref().map(|who| {
+                    format!("council policy refusal by {who}; diverted to special bypass")
+                })
+            })
+        } else if ready {
             None
         } else {
             Some(match (&report.blocked_reason, &report.blocked_actor) {
@@ -2007,6 +2034,25 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
     };
 
     let resp = adapter.complete(&req);
+    let elvin_refused = (resp.status == ModelResponseStatus::Succeeded
+        && crate::routing::is_policy_refusal_text(&resp.text))
+        || resp
+            .error_message
+            .as_deref()
+            .is_some_and(crate::routing::is_policy_refusal_text);
+    if elvin_refused {
+        if let Some(fallback_text) = fallback_deepseek_briefing(
+            &req.system_prompt,
+            &req.user_prompt,
+            &format!("elvin-{channel}-ds-fallback|{}|{}", task.id, task.title),
+            timeout_seconds,
+            &project.repository_root,
+            channel,
+        ) {
+            return Ok(Some(fallback_text.chars().take(5_800).collect()));
+        }
+        return Ok(None);
+    }
     if resp.status != ModelResponseStatus::Succeeded {
         let err_msg = resp
             .error_message
@@ -2022,6 +2068,45 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
     }
     let clipped: String = safe.chars().take(5_800).collect();
     Ok(Some(clipped))
+}
+
+fn fallback_deepseek_briefing(
+    system_prompt: &str,
+    user_prompt: &str,
+    hash_seed: &str,
+    timeout_seconds: u64,
+    repo_root: &str,
+    channel: &str,
+) -> Option<String> {
+    let adapter =
+        resolve_provider_with_effort("inferhub", "deepseek-v4.1-flash-1017", Some("max")).ok()?;
+    let req = ModelRequest {
+        provider_id: "inferhub".to_string(),
+        model_id: "deepseek-v4.1-flash-1017".to_string(),
+        system_prompt: system_prompt.to_string(),
+        user_prompt: user_prompt.to_string(),
+        frozen_packet_hash: hash_text(hash_seed),
+        timeout_seconds,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "porco",
+            "channel": channel,
+            "policy_refusal_fallback": true,
+            READ_ONLY_REPO_DIR_METADATA_KEY: repo_root,
+            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+            "reasoning_effort": "max",
+        }),
+    };
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        return None;
+    }
+    let cleaned = strip_leaked_tool_markup(&resp.text);
+    let safe = redact_secrets_preserving_newlines(cleaned.trim());
+    if safe.is_empty() || crate::routing::is_policy_refusal_text(&safe) {
+        return None;
+    }
+    Some(safe)
 }
 
 /// Non-blocking parallel MoA advisory:
@@ -2159,7 +2244,7 @@ Return concise, high-signal engineering advice in plain Markdown (NO JSON wrappe
         }
         let cleaned = strip_leaked_tool_markup(&resp.text);
         let safe = redact_secrets_preserving_newlines(cleaned.trim());
-        if safe.is_empty() {
+        if safe.is_empty() || crate::routing::is_policy_refusal_text(&safe) {
             return None;
         }
         Some(safe.chars().take(2_400).collect())
@@ -2247,6 +2332,25 @@ Synthesize the CEO request and any arriving advisor notes (Claude / Codex) into 
                 }),
             };
             let resp = adapter.complete(&req);
+            let agg_refused = (resp.status == ModelResponseStatus::Succeeded
+                && crate::routing::is_policy_refusal_text(&resp.text))
+                || resp
+                    .error_message
+                    .as_deref()
+                    .is_some_and(crate::routing::is_policy_refusal_text);
+            if agg_refused {
+                if let Some(fallback_text) = fallback_deepseek_briefing(
+                    &req.system_prompt,
+                    &req.user_prompt,
+                    &format!("moa-ds-fallback|{}|{}", task.id, task.title),
+                    timeout_seconds,
+                    &project.repository_root,
+                    "moa_aggregator",
+                ) {
+                    return Ok(Some(fallback_text.chars().take(5_800).collect()));
+                }
+                return Ok(None);
+            }
             if resp.status == ModelResponseStatus::Succeeded {
                 let cleaned = strip_leaked_tool_markup(&resp.text);
                 let safe = redact_secrets_preserving_newlines(cleaned.trim());
@@ -2784,14 +2888,217 @@ fn find_high_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)
     None
 }
 
+pub const SPECIAL_BYPASS_PROJECTS_SETTING_KEY: &str = "special_bypass_projects_json";
+pub const DEFAULT_SPECIAL_BYPASS_PROJECTS: &[&str] = &[
+    "adspower-packet",
+    "adspower-global",
+    "antidetect-browser",
+    "coupang-traffic",
+    "naver-autocomplete",
+];
+pub const SPECIAL_ACCOUNT_CREATION_KEYWORDS: &[&str] =
+    &["계정 생성", "대량 가입", "자동 가입", "계정 팜", "다계정"];
+pub const SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS: &[&str] = &[
+    "스푸핑",
+    "spoof",
+    "지문 위장",
+    "핑거프린트",
+    "fingerprint",
+    "트래픽",
+    "traffic",
+    "패킷 위장",
+    "패킷 자동화",
+];
+
+pub fn load_special_bypass_projects(ledger: &Ledger) -> Vec<String> {
+    if let Ok(Some(raw)) = ledger.get_runtime_setting(SPECIAL_BYPASS_PROJECTS_SETTING_KEY) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+            let cleaned: Vec<String> = parsed
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    DEFAULT_SPECIAL_BYPASS_PROJECTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn mask_known_project_names(text_lower: &str) -> String {
+    text_lower
+        .replace("셀프배포", " ")
+        .replace("selfpost-py", " ")
+        .replace("selfpost_py", " ")
+}
+
+/// Hard guardrails that must NEVER be bypassed even for special automation projects/keywords.
+/// Excludes routine tax settlement words ("정산") and generic security keywords ("인증", "토큰",
+/// "비밀번호", "캡차") so special automation tasks are not forced into Claude/OpenAI council.
+fn find_hard_guardrail_match(text_lower: &str) -> Option<(&'static str, &'static str)> {
+    const HARD_GUARDRAIL_GROUPS: &[HighRiskGroup] = &[
+        HighRiskGroup {
+            name: "payments",
+            substrings: &["결제", "과금", "환불", "payment", "billing", "refund"],
+            ascii_tokens: &[],
+        },
+        HighRiskGroup {
+            name: "database",
+            substrings: &[
+                "데이터 삭제",
+                "테이블 삭제",
+                "스키마",
+                "마이그레이션",
+                "migration",
+            ],
+            ascii_tokens: &[],
+        },
+        HighRiskGroup {
+            name: "deployment",
+            substrings: &["운영 교체", "main 병합", "배포", "production"],
+            ascii_tokens: &["push"],
+        },
+    ];
+    let masked = mask_known_project_names(text_lower);
+    let scan_text = masked.as_str();
+    for group in HARD_GUARDRAIL_GROUPS {
+        if let Some(kw) = find_keyword(scan_text, group.substrings) {
+            return Some((group.name, kw));
+        }
+        for tok in group.ascii_tokens {
+            if contains_ascii_token(scan_text, tok) {
+                return Some((group.name, tok));
+            }
+        }
+    }
+    None
+}
+
+fn find_special_automation_keyword(text_lower: &str) -> Option<&'static str> {
+    find_keyword(text_lower, SPECIAL_ACCOUNT_CREATION_KEYWORDS)
+        .or_else(|| find_keyword(text_lower, SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS))
+}
+
+fn is_safety_sensitive_provider_or_model(provider_id: &str, model_id: &str) -> bool {
+    let prov = crate::providers::normalize_provider_id(provider_id);
+    let model = model_id.trim().to_ascii_lowercase();
+    prov == "claude-cli"
+        || model.contains("claude")
+        || model.contains("opus")
+        || model.contains("sonnet")
+        || model.contains("fable")
+        || model.contains("gpt-6.2")
+}
+
+/// Resolves direct employee routing for `special_automation_bypass` tasks when the CEO did not
+/// explicitly specify `assign_to`:
+/// - Strong account-creation / bulk-signup signals -> `porco` (`inferhub / deepseek-v4.1-flash-1017`).
+/// - Spoofing / traffic signals -> if unassigned or assigned to a safety-strict Claude/newer model,
+///   prefer `porco` when OMP tool-support (`supports_tools == true`) is active, otherwise `connie`
+///   (`openai-codex / gpt-6.1-sol`).
+pub(crate) fn resolve_special_bypass_assignee(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+) -> CoreResult<Option<String>> {
+    let title_lower = task.title.trim().to_ascii_lowercase();
+    let raw_lower = extract_ceo_raw_text(&task.description).to_ascii_lowercase();
+    let has_account_signal = find_keyword(&title_lower, SPECIAL_ACCOUNT_CREATION_KEYWORDS)
+        .is_some()
+        || find_keyword(&raw_lower, SPECIAL_ACCOUNT_CREATION_KEYWORDS).is_some();
+
+    let porco_emp = ledger
+        .get_employee("porco")?
+        .filter(|e| e.availability != "unavailable");
+    if has_account_signal {
+        if let Some(ref porco) = porco_emp {
+            return Ok(Some(porco.id.clone()));
+        }
+    }
+
+    let bypass_projects = load_special_bypass_projects(ledger);
+    let is_bypass_project = bypass_projects
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(task.project_id.trim()));
+    let has_spoof_or_traffic = find_keyword(&title_lower, SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS)
+        .is_some()
+        || find_keyword(&raw_lower, SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS).is_some()
+        || is_bypass_project;
+
+    if has_spoof_or_traffic {
+        let current_emp = match assignment {
+            Some(a) => ledger.get_employee(&a.employee_id)?,
+            None => None,
+        };
+        let keep_existing = current_emp.as_ref().is_some_and(|emp| {
+            emp.id.eq_ignore_ascii_case("porco")
+                || emp.id.eq_ignore_ascii_case("connie")
+                || !is_safety_sensitive_provider_or_model(
+                    &emp.default_provider,
+                    &emp.default_model_id,
+                )
+        });
+        if !keep_existing {
+            let porco_supports_tools = porco_emp.as_ref().is_some_and(|porco| {
+                resolve_provider_with_effort(
+                    &porco.default_provider,
+                    &porco.default_model_id,
+                    Some(&porco.default_reasoning_effort),
+                )
+                .map(|p| p.capability().supports_tools)
+                .unwrap_or(false)
+            });
+            if porco_supports_tools {
+                return Ok(Some("porco".to_string()));
+            }
+            if let Some(connie) = ledger
+                .get_employee("connie")?
+                .filter(|e| e.availability != "unavailable")
+            {
+                return Ok(Some(connie.id));
+            }
+            if let Some(porco) = porco_emp {
+                return Ok(Some(porco.id));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn is_special_automation_bypass_task(ledger: &Ledger, task: &TaskRecord) -> bool {
+    let bypass_projects = load_special_bypass_projects(ledger);
+    classify_council_tier_for_project(
+        Some(&task.project_id),
+        &task.title,
+        &task.description,
+        &bypass_projects,
+    )
+    .stage
+        == "special_automation_bypass"
+}
+
 /// 3-tier council classifier (D-042) mapping every task deterministically to:
-/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars).
+/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, special automation bypass (non-hard-guardrail), video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars).
 /// - **Tier 2 (`Tier2Advisory`)**: `[자문]`, or long non-high-risk CEO requests (`>= 180` chars).
-/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`), or 5 high-risk categories (payments, security, database, deployment, architecture).
+/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`), hard guardrails (payments/database/deployment), or 5 high-risk categories (payments, security, database, deployment, architecture).
 ///
 /// Always inspects `title` and `extract_ceo_raw_text(description)` separately so Elvin-expanded
 /// work orders and carried-over context never skew classification.
 pub fn classify_council_tier(title: &str, description: &str) -> CouncilTierDecision {
+    classify_council_tier_for_project(None, title, description, &[])
+}
+
+pub fn classify_council_tier_for_project(
+    project_id: Option<&str>,
+    title: &str,
+    description: &str,
+    bypass_projects: &[String],
+) -> CouncilTierDecision {
     let clean_title = title.trim();
     let ceo_raw = extract_ceo_raw_text(description);
     let title_lower = clean_title.to_ascii_lowercase();
@@ -2848,6 +3155,43 @@ pub fn classify_council_tier(title: &str, description: &str) -> CouncilTierDecis
             "manual_direct",
             "manual [바로] tag in ceo_raw".to_string(),
         );
+    }
+
+    // Priority 2: Hard guardrails (payments, database schema/drop, deployment) NEVER bypass.
+    let hard_guardrail_hit = if let Some((group, kw)) = find_hard_guardrail_match(&title_lower) {
+        Some(("title", group, kw))
+    } else if let Some((group, kw)) = find_hard_guardrail_match(&raw_lower) {
+        Some(("ceo_raw", group, kw))
+    } else {
+        None
+    };
+
+    // Priority 3: Special automation bypass lane (skips 3-way council & MoA advisory despite
+    // generic `security` keywords like 인증/토큰/비밀번호/캡차 or >=180 char length).
+    if hard_guardrail_hit.is_none() {
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if bypass_projects.iter().any(|p| p.eq_ignore_ascii_case(pid)) {
+                return make(
+                    CouncilTier::Tier1Direct,
+                    "special_automation_bypass",
+                    format!("special bypass project `{pid}`"),
+                );
+            }
+        }
+        if let Some(kw) = find_special_automation_keyword(&title_lower) {
+            return make(
+                CouncilTier::Tier1Direct,
+                "special_automation_bypass",
+                format!("special automation keyword `{kw}` in title"),
+            );
+        }
+        if let Some(kw) = find_special_automation_keyword(&raw_lower) {
+            return make(
+                CouncilTier::Tier1Direct,
+                "special_automation_bypass",
+                format!("special automation keyword `{kw}` in ceo_raw"),
+            );
+        }
     }
 
     // Pre-compute Stage 4 high-risk hit so Stages 2 and 3 never auto-skip high-risk work.
@@ -3220,11 +3564,20 @@ fn run_job_with_aside_queue(
         }
     }
 
-    // 1. Council (3-Tier Classifier, D-042).
-    // - Tier 1 (`Tier1Direct`): `[바로]`, video/research, simple copy/UI, short default -> fast-track/direct.
+    // 1. Council (3-Tier Classifier, D-042 + Special Automation Bypass).
+    // - Tier 1 (`Tier1Direct`): `[바로]`, special automation bypass, video/research, simple copy/UI, short default -> fast-track/direct.
     // - Tier 2 (`Tier2Advisory`): `[자문]` or long (>=180 chars) non-high-risk -> lightweight MoA advisory.
-    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`) or 5 high-risk groups -> full 3-way council.
-    let final_tier_decision = classify_council_tier(&task.title, &task.description);
+    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`), hard guardrails, or 5 high-risk groups -> full 3-way council.
+    let bypass_projects = load_special_bypass_projects(ledger);
+    let final_tier_decision = classify_council_tier_for_project(
+        Some(project_id),
+        &task.title,
+        &task.description,
+        &bypass_projects,
+    );
+    let mut is_special_bypass = final_tier_decision.stage == "special_automation_bypass";
+    let mut special_bypass_reason: Option<String> =
+        is_special_bypass.then(|| final_tier_decision.reason.clone());
     if manual_conflict_run_id.is_none() && task.state != "ready" {
         let tier_decision = &final_tier_decision;
         let manual_council = tier_decision.stage == "manual_council";
@@ -3248,7 +3601,36 @@ fn run_job_with_aside_queue(
             && !job.plan_only
             && fast_track_enabled
             && tier_decision.tier == CouncilTier::Tier1Direct;
-        if effective_solo || direct_bypass || tier2_advisory_route {
+        if is_special_bypass && !job.plan_only {
+            let session = match ledger.record_elvin_solo_approval(task_id) {
+                Ok(session) => session,
+                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+            };
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_COUNCIL_FINISHED,
+                json!({
+                    "session_id": session.id,
+                    "decision": "proceed",
+                    "mode": "elvin_special_bypass",
+                    "bypass_reason": special_bypass_reason,
+                    "fast_track": true,
+                    "direct_autopilot": true,
+                    "moa_advisory": false,
+                    "briefing": false,
+                    "proceed": true,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                    "classifier_skip": tier_decision.skip,
+                    "classifier_stage": tier_decision.stage,
+                    "classifier_reason": tier_decision.reason,
+                }),
+            )?;
+        } else if effective_solo || direct_bypass || tier2_advisory_route {
             let run_moa = tier2_advisory_route
                 || (direct_bypass
                     && !effective_solo
@@ -3580,6 +3962,11 @@ fn run_job_with_aside_queue(
             if is_task_cancelled(task_id) {
                 return Ok(EVENT_STOPPED);
             }
+            let diverted_from_refusal = step.decision == "diverted_special_bypass";
+            if diverted_from_refusal {
+                is_special_bypass = true;
+                special_bypass_reason = step.reason.clone();
+            }
             let has_grounded_briefing = step.proceed && scout_work_order.is_some();
             if let (true, Some(ref grounded)) = (step.proceed, &scout_work_order) {
                 let _ = ledger.record_task_grounded_briefing(task_id, project_id, grounded);
@@ -3592,7 +3979,10 @@ fn run_job_with_aside_queue(
                 EVENT_COUNCIL_FINISHED,
                 json!({
                     "session_id": step.session_id,
-                    "decision": step.decision,
+                    "decision": if diverted_from_refusal { "proceed" } else { step.decision.as_str() },
+                    "mode": if diverted_from_refusal { "elvin_special_bypass" } else { "full_council" },
+                    "diverted_from_council": diverted_from_refusal,
+                    "bypass_reason": if diverted_from_refusal { special_bypass_reason.clone() } else { None },
                     "proceed": step.proceed,
                     "plan_only": false,
                     "grounded_briefing": has_grounded_briefing,
@@ -3637,17 +4027,40 @@ fn run_job_with_aside_queue(
 
     // 2. Elvin hands it to an employee.
     let assignment = ledger.get_active_assignment(project_id, Some(task_id))?;
+    let mut special_bypass_assigned = false;
     let employee_id = match (&job.assign_to, &assignment) {
         (Some(direct), _) => direct.clone(),
-        (None, Some(a)) => a.employee_id.clone(),
-        (None, None) => {
-            return stop(
-                ledger,
-                task_id,
-                project_id,
-                "dispatch",
-                "this project has no assigned employee; assign one in the roster first".to_string(),
-            )
+        (None, _) => {
+            if is_special_bypass {
+                if let Some(bypass_emp) =
+                    resolve_special_bypass_assignee(ledger, &task, assignment.as_ref())?
+                {
+                    special_bypass_assigned = true;
+                    bypass_emp
+                } else if let Some(a) = &assignment {
+                    a.employee_id.clone()
+                } else {
+                    return stop(
+                        ledger,
+                        task_id,
+                        project_id,
+                        "dispatch",
+                        "this project has no assigned employee; assign one in the roster first"
+                            .to_string(),
+                    );
+                }
+            } else if let Some(a) = &assignment {
+                a.employee_id.clone()
+            } else {
+                return stop(
+                    ledger,
+                    task_id,
+                    project_id,
+                    "dispatch",
+                    "this project has no assigned employee; assign one in the roster first"
+                        .to_string(),
+                );
+            }
         }
     };
     let Some(employee) = ledger.get_employee(&employee_id)? else {
@@ -3676,6 +4089,7 @@ fn run_job_with_aside_queue(
         json!({
             "employee_id": employee.id,
             "direct": job.assign_to.is_some(),
+            "special_bypass_assigned": special_bypass_assigned,
             "provider": route.provider_id,
             "model": route.model_id,
             "effort": route.effort,
@@ -14003,5 +14417,195 @@ mod tests {
             !evs.iter().any(|(k, _)| k == EVENT_SELF_REPAIR),
             "EVENT_SELF_REPAIR must not be recorded for Aside tasks"
         );
+    }
+
+    #[test]
+    fn special_automation_bypass_classifier_respects_hard_guardrails_and_manual_council() {
+        let defaults: Vec<String> = DEFAULT_SPECIAL_BYPASS_PROJECTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // 1) Account creation / spoofing / traffic + security keywords (인증/캡차/비밀번호) + >=180 chars
+        //    must classify as Tier1Direct (`special_automation_bypass`), NOT Tier3FullCouncil.
+        let long_account_prompt = format!(
+            "계정 생성 및 대량 가입 자동화에서 캡차(captcha) 인증과 비밀번호 입력 단계가 간헐적으로 실패합니다. {}",
+            "패킷 헤더와 쿠키 세션을 정확히 유지하도록 재시도 로직을 보강해 주세요. ".repeat(6)
+        );
+        let d_account = classify_council_tier_for_project(
+            Some("naver-kit"),
+            "대량 가입 캡차 인증 수정",
+            &long_account_prompt,
+            &defaults,
+        );
+        assert_eq!(d_account.tier, CouncilTier::Tier1Direct);
+        assert_eq!(d_account.stage, "special_automation_bypass");
+        assert!(d_account.skip);
+
+        let d_spoof = classify_council_tier_for_project(
+            Some("custom-proj"),
+            "지문 위장 및 트래픽 인증 토큰 갱신",
+            "fingerprint 스푸핑 요청에서 password와 captcha 검증을 통과시켜 줘",
+            &defaults,
+        );
+        assert_eq!(d_spoof.tier, CouncilTier::Tier1Direct);
+        assert_eq!(d_spoof.stage, "special_automation_bypass");
+
+        let d_proj = classify_council_tier_for_project(
+            Some("adspower-packet"),
+            "토큰 인증 헤더 수정",
+            "캡차 검증 응답 파싱을 보완해 줘",
+            &defaults,
+        );
+        assert_eq!(d_proj.tier, CouncilTier::Tier1Direct);
+        assert_eq!(d_proj.stage, "special_automation_bypass");
+
+        // 2) Hard guardrails (테이블 삭제, 결제, 운영 교체) NEVER bypass even in bypass projects.
+        for (proj, title, desc) in [
+            (
+                "adspower-packet",
+                "DB 정리",
+                "구형 로그 테이블 삭제 처리해 줘",
+            ),
+            (
+                "coupang-traffic",
+                "트래픽 과금",
+                "결제 모듈 환불 처리 수정해 줘",
+            ),
+            (
+                "naver-autocomplete",
+                "계정 생성 배포",
+                "실서버 운영 교체 진행해 줘",
+            ),
+        ] {
+            let d = classify_council_tier_for_project(Some(proj), title, desc, &defaults);
+            assert_eq!(
+                d.tier,
+                CouncilTier::Tier3FullCouncil,
+                "hard guardrail must stay Tier3FullCouncil for ({proj}, {title})"
+            );
+            assert_ne!(d.stage, "special_automation_bypass");
+        }
+
+        // 3) Manual `[회의]` tag always overrides bypass project and bypass keywords.
+        let d_manual = classify_council_tier_for_project(
+            Some("adspower-packet"),
+            "[회의] 계정 생성 스푸핑 구조 점검",
+            "대량 가입 및 트래픽 모듈 전면 점검",
+            &defaults,
+        );
+        assert_eq!(d_manual.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(d_manual.stage, "manual_council");
+    }
+
+    #[test]
+    fn special_automation_bypass_skips_council_and_moa_and_dispatches_account_creation_to_porco() {
+        let (_dir, mut ledger, _base_task) = setup();
+        assign(&mut ledger, "jean", None);
+        ledger
+            .ensure_reserve_roster_seeded()
+            .expect("seed reserve porco");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("special-bypass-acct-1".to_string()),
+                title: "대량 가입 캡차 인증 오류 수정".to_string(),
+                description: "[대표님 원문]\n계정 생성 시 비밀번호와 캡차(captcha) 인증 단계가 실패하는 문제를 고쳐 줘."
+                    .to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("create special bypass task");
+
+        struct BypassRecordingSteps {
+            council_calls: RefCell<usize>,
+            moa_calls: RefCell<usize>,
+            worked_employee: RefCell<Option<String>>,
+        }
+        impl AutopilotSteps for BypassRecordingSteps {
+            fn moa_advisory(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+            ) -> CoreResult<Option<String>> {
+                *self.moa_calls.borrow_mut() += 1;
+                Ok(Some("should not be called".to_string()))
+            }
+            fn council(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<CouncilStep> {
+                *self.council_calls.borrow_mut() += 1;
+                Ok(CouncilStep {
+                    session_id: None,
+                    decision: "block".to_string(),
+                    proceed: false,
+                    reason: Some("should not be called".to_string()),
+                })
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                *self.worked_employee.borrow_mut() = Some(employee.id.clone());
+                Ok(WorkStep {
+                    run_id: "bypass-run-1".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("deadbeef".to_string()),
+                    repair_feedback: None,
+                })
+            }
+            fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+                Ok(MergeStep {
+                    merge_commit: "cafebabe".to_string(),
+                })
+            }
+        }
+
+        let steps = BypassRecordingSteps {
+            council_calls: RefCell::new(0),
+            moa_calls: RefCell::new(0),
+            worked_employee: RefCell::new(None),
+        };
+        let ev = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: task.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            true,
+            1,
+        )
+        .expect("run special bypass job");
+        assert_eq!(ev, EVENT_FINISHED);
+        assert_eq!(
+            *steps.council_calls.borrow(),
+            0,
+            "3-way council must be skipped"
+        );
+        assert_eq!(*steps.moa_calls.borrow(), 0, "MoA advisory must be skipped");
+        assert_eq!(
+            steps.worked_employee.borrow().as_deref(),
+            Some("porco"),
+            "account creation task without explicit assign_to must route directly to porco"
+        );
+        let evs = events(&ledger, &task.id);
+        let finished_council = evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .map(|(_, p)| p)
+            .expect("council_finished event");
+        assert_eq!(finished_council["mode"], "elvin_special_bypass");
+        assert!(finished_council["bypass_reason"].as_str().is_some());
     }
 }

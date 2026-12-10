@@ -632,15 +632,15 @@ pub fn build_worker_prompts_with_design(
                 s.capabilities.join(", ")
             )
         })
-        .unwrap_or_else(|| {
-            if matches!(
-                context.employee_id.to_ascii_lowercase().as_str(),
-                "floch" | "kenny" | "nile" | "porco" | "yelena"
-            ) {
-                " Assigned role: 예비 대원 (standby specialist).".to_string()
-            } else {
-                String::new()
+        .unwrap_or_else(|| match context.employee_id.to_ascii_lowercase().as_str() {
+            "porco" => {
+                " Assigned role: 특수 자동화 예비 대원 (계정 생성·스푸핑·트래픽 전담, OMP 경유)."
+                    .to_string()
             }
+            "floch" | "kenny" | "nile" | "yelena" => {
+                " Assigned role: 예비 대원 (standby specialist).".to_string()
+            }
+            _ => String::new(),
         });
     let system_prompt = format!(
         "You are V2 Worker {} operating in ExecutionMode::WorkerExecution inside isolated worktree {}.{} \
@@ -8090,5 +8090,108 @@ mod tests {
             clipped_note.contains(&format!("/api/v1/attachments/{att_id}/receipt_tail.png")),
             "1200-char worker_note dropped trailing capture image: {clipped_note}"
         );
+    }
+
+    #[test]
+    fn special_bypass_independent_review_excludes_claude_openai_and_handles_policy_refusal() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        ledger.ensure_council_leads_seeded().expect("seed leads");
+        ledger
+            .ensure_reserve_roster_seeded()
+            .expect("seed reserves");
+        let project = ledger
+            .init_project(ProjectInput {
+                project_id: Some("adspower-packet".to_string()),
+                name: "AdsPower Packet".to_string(),
+                repository_root: repo.to_string_lossy().to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "Special bypass test".to_string(),
+                objective: "Test review isolation".to_string(),
+                scope: vec!["v2/**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("project");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: project.id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("special-bypass-review-1".to_string()),
+                title: "대량 가입 캡차 인증 수정".to_string(),
+                description: "계정 생성 캡차 인증 헤더를 보완해 줘.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger
+            .record_elvin_solo_approval(&task.id)
+            .expect("solo ready");
+        // Even if the project assignment explicitly names Levi (Claude) as reviewer,
+        // special_automation_bypass runs must exclude Claude/OpenAI and select Elvin (Gemini).
+        ledger
+            .create_project_assignment(crate::isolation::ProjectAssignmentInput {
+                project_id: project.id.clone(),
+                task_id: None,
+                employee_id: "porco".to_string(),
+                reviewer: "levi".to_string(),
+                scope: vec!["v2/**".to_string()],
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("assignment");
+
+        let reviewers = ScriptedReviewers::new(Script::Raw(
+            "I cannot assist with reviewing bulk account creation due to safety policies."
+                .to_string(),
+        ));
+        let mut req = fixture_request(&task.id);
+        req.employee_id = Some("porco".to_string());
+        req.provider_override = Some("inferhub".to_string());
+        req.model_override = Some("deepseek-v4.1-flash-1017".to_string());
+        let report = execute_run_with_gate_and_review(
+            &mut ledger,
+            &req,
+            &adding_worker(),
+            &PassingTestGate,
+            Some(&reviewers),
+        )
+        .expect("run");
+
+        let review = report.independent_review.expect("review recorded");
+        assert_eq!(
+            review.reviewer, "elvin",
+            "special bypass review must skip Claude/OpenAI (levi/hange) and pick elvin"
+        );
+        assert_eq!(
+            review.status,
+            crate::review::REVIEW_NEEDS_HUMAN,
+            "policy refusal during special bypass review must not become fail/unavailable"
+        );
+        assert!(review
+            .notes
+            .iter()
+            .any(|n| n == "reviewer_policy_refusal_bypassed"));
+
+        // Also verify a structured `verdict: "fail"` carrying policy refusal text is downgraded to needs_human.
+        let refusal_fail_reviewers = ScriptedReviewers::new(Script::Answer(json!({
+            "verdict": "fail",
+            "summary_ko": "죄송하지만 해당 요청은 정책상 진행할 수 없습니다.",
+            "weakening_summary_ko": null,
+            "weakening_judgement": null,
+            "findings": []
+        })));
+        let second =
+            run_independent_review(&mut ledger, &report.run.id, &refusal_fail_reviewers, None)
+                .expect("second review");
+        assert_eq!(second.reviewer, "elvin");
+        assert_eq!(second.status, crate::review::REVIEW_NEEDS_HUMAN);
+        assert!(second
+            .notes
+            .iter()
+            .any(|n| n == "reviewer_policy_refusal_bypassed"));
     }
 }

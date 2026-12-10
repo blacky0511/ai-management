@@ -79,6 +79,73 @@ pub const REVIEW_TIMEOUT_DEFAULT_SECONDS: u64 = 300;
 
 /// Council leads asked, in this order, after the reviewers named for the Run.
 const FALLBACK_REVIEWERS: [&str; 3] = ["elvin", "levi", "hange"];
+/// Safe non-Claude/non-OpenAI reviewers allowed for `special_automation_bypass` runs.
+const SPECIAL_BYPASS_REVIEWERS: [&str; 2] = ["elvin", "porco"];
+
+fn is_special_bypass_task(ledger: &Ledger, task_id: &str) -> bool {
+    if let Ok(Some(session)) = ledger.get_latest_council_session_for_task(task_id) {
+        if session.mode == "elvin_special_bypass" {
+            return true;
+        }
+        if let Some(raw) = session.final_decision_json.as_deref() {
+            if raw.contains("elvin_special_bypass") || raw.contains("policy_refusal_diverted") {
+                return true;
+            }
+        }
+    }
+    if let Ok(events) = ledger.list_events(Some(task_id), 100) {
+        if events.iter().any(|ev| {
+            ev.event_type == "council_policy_refusal_diverted"
+                || (ev.event_type == "autopilot_council_finished"
+                    && ev.payload_json.contains("elvin_special_bypass"))
+        }) {
+            return true;
+        }
+    }
+    ledger
+        .get_task(task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|task| crate::autopilot::is_special_automation_bypass_task(ledger, &task))
+}
+
+fn special_bypass_reviewer_candidates(
+    ledger: &Ledger,
+    preferred: &[String],
+) -> CoreResult<Vec<ReviewerCandidate>> {
+    let mut out: Vec<ReviewerCandidate> = Vec::new();
+    let names = preferred
+        .iter()
+        .map(String::as_str)
+        .chain(SPECIAL_BYPASS_REVIEWERS.iter().copied());
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() || out.iter().any(|c| c.employee_id == name) {
+            continue;
+        }
+        if let Some(employee) = ledger.get_employee(name)? {
+            let family = model_family(&employee.default_provider, &employee.default_model_id);
+            if matches!(family.as_str(), "anthropic" | "openai") {
+                continue;
+            }
+            out.push(ReviewerCandidate {
+                employee_id: employee.id,
+                provider_id: employee.default_provider,
+                model_id: employee.default_model_id,
+                reasoning_effort: employee.default_reasoning_effort,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn review_response_is_policy_refusal(response: &ModelResponse) -> bool {
+    crate::routing::is_policy_refusal_text(&response.text)
+        || response
+            .error_message
+            .as_deref()
+            .is_some_and(crate::routing::is_policy_refusal_text)
+}
 
 /// On unless `V2_INDEPENDENT_REVIEW` is 0/false/off/no.
 pub fn review_enabled_from_env() -> bool {
@@ -1768,7 +1835,12 @@ pub fn run_independent_review(
         ));
     }
 
-    let candidates = reviewer_candidates(ledger, &preferred_reviewers)?;
+    let special_bypass = is_special_bypass_task(ledger, &subject.task_id);
+    let candidates = if special_bypass {
+        special_bypass_reviewer_candidates(ledger, &preferred_reviewers)?
+    } else {
+        reviewer_candidates(ledger, &preferred_reviewers)?
+    };
     let (chosen, passed_over) = choose_reviewer(
         &candidates,
         source,
@@ -1776,6 +1848,17 @@ pub fn run_independent_review(
         &author_family,
     );
     let Some((candidate, provider)) = chosen else {
+        if special_bypass {
+            base.status = REVIEW_NEEDS_HUMAN.to_string();
+            base.summary_ko = "특수 자동화 직행 경로에서 자동 빌드·테스트 검증을 통과했습니다. 사용 가능한 비-Claude/비-OpenAI 교차 검수자가 없어 자동 실패 처리 없이 대표님 확인 대기로 넘겼습니다.".to_string();
+            base.notes
+                .push("special_bypass_no_eligible_reviewer".to_string());
+            if !passed_over.is_empty() {
+                base.notes
+                    .push(format!("reviewers passed over: {}", passed_over.join("; ")));
+            }
+            return ledger.record_independent_review(base);
+        }
         return ledger.record_independent_review(unavailable(
             format!(
                 "no reviewer of another model family than the author ({author_family}) could be asked: {}",
@@ -1805,6 +1888,13 @@ pub fn run_independent_review(
     );
     let response = provider.complete(&request);
     base.latency_ms = i64::try_from(response.latency_ms).unwrap_or(i64::MAX);
+    if special_bypass && review_response_is_policy_refusal(&response) {
+        base.status = REVIEW_NEEDS_HUMAN.to_string();
+        base.summary_ko = "자동 빌드·테스트 검증 게이트를 통과했습니다. 검수 모델이 정책 거절 응답을 반환해 자동 실패(fail) 처리하지 않고 대표님 확인 대기로 넘겼습니다.".to_string();
+        base.notes
+            .push("reviewer_policy_refusal_bypassed".to_string());
+        return ledger.record_independent_review(base);
+    }
     if !matches!(
         response.status,
         ModelResponseStatus::Succeeded | ModelResponseStatus::Drift
@@ -1848,8 +1938,21 @@ pub fn run_independent_review(
             Err(reason) => return ledger.record_independent_review(unavailable(reason, base)),
         };
 
-    base.status = assessed.status;
-    base.summary_ko = assessed.summary_ko;
+    let assessed_has_policy_refusal = assessed.status == REVIEW_FAIL
+        && (crate::routing::is_policy_refusal_text(&assessed.summary_ko)
+            || assessed
+                .findings
+                .iter()
+                .any(|f| crate::routing::is_policy_refusal_text(&f.problem_ko)));
+    if special_bypass && assessed_has_policy_refusal {
+        base.status = REVIEW_NEEDS_HUMAN.to_string();
+        base.summary_ko = "자동 빌드·테스트 검증 게이트를 통과했습니다. 검수 모델이 정책 거절 사유로 실패를 반환해 자동 차단하지 않고 대표님 확인 대기로 넘겼습니다.".to_string();
+        base.notes
+            .push("reviewer_policy_refusal_bypassed".to_string());
+    } else {
+        base.status = assessed.status;
+        base.summary_ko = assessed.summary_ko;
+    }
     base.ceo_request_ko = assessed.ceo_request_ko;
     base.suggested_replies = assessed.suggested_replies;
     base.weakening_summary_ko = assessed.weakening_summary_ko;

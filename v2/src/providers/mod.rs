@@ -1595,6 +1595,21 @@ pub fn resolve_provider_with_effort(
     model_id: &str,
     reasoning_effort: Option<&str>,
 ) -> Result<Box<dyn ModelProvider>, String> {
+    let routing_spec = first_env(&[OMP_ROUTING_ENV]);
+    resolve_provider_with_effort_and_routing(
+        provider_id,
+        model_id,
+        reasoning_effort,
+        routing_spec.as_deref(),
+    )
+}
+
+pub fn resolve_provider_with_effort_and_routing(
+    provider_id: &str,
+    model_id: &str,
+    reasoning_effort: Option<&str>,
+    routing_spec: Option<&str>,
+) -> Result<Box<dyn ModelProvider>, String> {
     // Non-task callers (council leads, independent reviewers, manual CLI) pass raw employee
     // effort ("auto") without task-level 5-tier classification. Resolve "auto" to the
     // model-clamped "high" tier so OMP does not call `--thinking auto` without TYPESAFE_API_KEY.
@@ -1604,8 +1619,7 @@ pub fn resolve_provider_with_effort(
         .map(|_| crate::routing::clamp_effort_for_model(provider_id, model_id, "high"));
     let effective_effort = resolved_auto.as_deref().or(reasoning_effort);
 
-    let routing_spec = first_env(&[OMP_ROUTING_ENV]);
-    if let Some(omp_model) = omp_routed_model_for(provider_id, model_id, routing_spec.as_deref()) {
+    if let Some(omp_model) = omp_routed_model_for(provider_id, model_id, routing_spec) {
         return Ok(Box::new(
             cli_agents::OmpCliAdapter::omp_from_env_with_model_and_effort(
                 &omp_model,

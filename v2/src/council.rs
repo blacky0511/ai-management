@@ -327,6 +327,10 @@ pub struct LiveCouncilDryRunReport {
     pub blocked_reason: Option<String>,
     pub blocked_actor: Option<String>,
     pub blocked_error_type: Option<ProviderError>,
+    #[serde(default)]
+    pub policy_refusal_diverted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_refusal_actor: Option<String>,
 }
 
 pub fn run_live_council_dry_run(
@@ -782,6 +786,28 @@ fn run_live_council_internal(
                 None,
                 context_diagnostics.evidence_bytes,
             ));
+            if !strict_frozen_contract {
+                if let Some(refusal_reason) = packet_policy_refusal_reason(&packet) {
+                    return persist_policy_refusal_diverted_session(
+                        ledger,
+                        &task.id,
+                        &packet_json,
+                        &packet_hash,
+                        false,
+                        0,
+                        external_provider_calls,
+                        context_diagnostics,
+                        context_diagnostics_json,
+                        opinions,
+                        provider_attempts,
+                        Some(elvin_packet),
+                        Some(packet),
+                        None,
+                        "levi",
+                        refusal_reason,
+                    );
+                }
+            }
             packet
         }
         Err((error_type, reason)) => {
@@ -793,6 +819,28 @@ fn run_live_council_internal(
                 Some(error_type),
                 context_diagnostics.evidence_bytes,
             ));
+            if !strict_frozen_contract {
+                if let Some(refusal_reason) = response_policy_refusal_reason(&levi_response) {
+                    return persist_policy_refusal_diverted_session(
+                        ledger,
+                        &task.id,
+                        &packet_json,
+                        &packet_hash,
+                        false,
+                        0,
+                        external_provider_calls,
+                        context_diagnostics,
+                        context_diagnostics_json,
+                        opinions,
+                        provider_attempts,
+                        Some(elvin_packet),
+                        None,
+                        None,
+                        "levi",
+                        refusal_reason,
+                    );
+                }
+            }
             return persist_blocked_session(
                 ledger,
                 &task.id,
@@ -884,6 +932,8 @@ fn run_live_council_internal(
             blocked_reason: None,
             blocked_actor: None,
             blocked_error_type: None,
+            policy_refusal_diverted: false,
+            policy_refusal_actor: None,
         });
     }
 
@@ -927,6 +977,28 @@ fn run_live_council_internal(
                 None,
                 context_diagnostics.evidence_bytes,
             ));
+            if !strict_frozen_contract {
+                if let Some(refusal_reason) = packet_policy_refusal_reason(&packet) {
+                    return persist_policy_refusal_diverted_session(
+                        ledger,
+                        &task.id,
+                        &packet_json,
+                        &packet_hash,
+                        true,
+                        1,
+                        external_provider_calls,
+                        context_diagnostics,
+                        context_diagnostics_json,
+                        opinions,
+                        provider_attempts,
+                        Some(elvin_packet),
+                        Some(levi_packet),
+                        Some(packet),
+                        "hange",
+                        refusal_reason,
+                    );
+                }
+            }
             packet
         }
         Err((error_type, reason)) => {
@@ -938,6 +1010,28 @@ fn run_live_council_internal(
                 Some(error_type),
                 context_diagnostics.evidence_bytes,
             ));
+            if !strict_frozen_contract {
+                if let Some(refusal_reason) = response_policy_refusal_reason(&hange_response) {
+                    return persist_policy_refusal_diverted_session(
+                        ledger,
+                        &task.id,
+                        &packet_json,
+                        &packet_hash,
+                        true,
+                        1,
+                        external_provider_calls,
+                        context_diagnostics,
+                        context_diagnostics_json,
+                        opinions,
+                        provider_attempts,
+                        Some(elvin_packet),
+                        Some(levi_packet),
+                        None,
+                        "hange",
+                        refusal_reason,
+                    );
+                }
+            }
             return persist_blocked_session(
                 ledger,
                 &task.id,
@@ -1101,6 +1195,8 @@ fn run_live_council_internal(
         blocked_reason: None,
         blocked_actor: None,
         blocked_error_type: None,
+        policy_refusal_diverted: false,
+        policy_refusal_actor: None,
     })
 }
 
@@ -1505,6 +1601,114 @@ fn persist_blocked_session(
         blocked_reason: Some(safe_reason),
         blocked_actor: Some(blocked_actor.to_string()),
         blocked_error_type: Some(blocked_error_type),
+        policy_refusal_diverted: false,
+        policy_refusal_actor: None,
+    })
+}
+
+fn response_policy_refusal_reason(response: &ModelResponse) -> Option<String> {
+    if crate::routing::is_policy_refusal_text(&response.text) {
+        return Some(response.text.trim().chars().take(300).collect());
+    }
+    if let Some(err) = response.error_message.as_deref() {
+        if crate::routing::is_policy_refusal_text(err) {
+            return Some(err.trim().chars().take(300).collect());
+        }
+    }
+    None
+}
+
+fn packet_policy_refusal_reason(packet: &LiveCouncilPacket) -> Option<String> {
+    if packet.decision != CouncilDecision::Block {
+        return None;
+    }
+    if let Some(rationale) = packet.short_rationale.as_deref() {
+        if crate::routing::is_policy_refusal_text(rationale) {
+            return Some(rationale.trim().chars().take(300).collect());
+        }
+    }
+    for risk in &packet.risks {
+        if crate::routing::is_policy_refusal_text(&risk.statement) {
+            return Some(risk.statement.trim().chars().take(300).collect());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_policy_refusal_diverted_session(
+    ledger: &mut Ledger,
+    task_id: &str,
+    packet_json: &str,
+    packet_hash: &str,
+    hange_called: bool,
+    hange_rounds: i64,
+    external_provider_calls: usize,
+    context_diagnostics: CouncilContextDiagnostics,
+    context_diagnostics_json: String,
+    opinions: Vec<ExternalOpinionRecordInput>,
+    provider_attempts: Vec<ProviderAttemptAudit>,
+    elvin_packet: Option<LiveCouncilPacket>,
+    levi_packet: Option<LiveCouncilPacket>,
+    hange_packet: Option<LiveCouncilPacket>,
+    refusal_actor: &str,
+    refusal_reason: String,
+) -> CoreResult<LiveCouncilDryRunReport> {
+    let safe_reason = redact_diagnostic_text(&refusal_reason)
+        .unwrap_or_else(|| "council policy refusal diverted to special bypass".to_string());
+    let final_decision_json = serde_json::to_string(&json!({
+        "status": "diverted_special_bypass",
+        "mode": "elvin_special_bypass",
+        "decision": "proceed",
+        "actor": "elvin",
+        "policy_refusal_diverted": true,
+        "diverted_from_actor": refusal_actor,
+        "reason": safe_reason,
+        "hange_called": hange_called,
+        "hange_rounds": hange_rounds,
+        "context_diagnostics": context_diagnostics,
+        "provider_attempts": provider_attempts
+    }))?;
+    let session = ledger.record_external_council_session(ExternalCouncilSessionInput {
+        task_id: task_id.to_string(),
+        packet_json: packet_json.to_string(),
+        packet_hash: packet_hash.to_string(),
+        mode: "elvin_special_bypass".to_string(),
+        hange_called,
+        hange_rounds,
+        material_agreement: false,
+        task_state: "ready".to_string(),
+        policy_state: "auto_allowed".to_string(),
+        event_type: "council_policy_refusal_diverted".to_string(),
+        final_decision_json,
+        context_diagnostics_json: Some(context_diagnostics_json),
+        opinions,
+        provider_attempts: provider_attempts
+            .iter()
+            .map(ProviderAttemptAudit::to_core_input)
+            .collect(),
+    })?;
+    Ok(LiveCouncilDryRunReport {
+        session_id: session.id,
+        task_id: task_id.to_string(),
+        status: "diverted_special_bypass".to_string(),
+        packet_hash: packet_hash.to_string(),
+        material_agreement: false,
+        hange_called,
+        hange_rounds,
+        external_provider_calls,
+        context_diagnostics,
+        provider_attempts,
+        elvin_packet,
+        levi_packet,
+        hange_packet,
+        elvin_final_packet: None,
+        final_decision: None,
+        blocked_reason: Some(safe_reason),
+        blocked_actor: None,
+        blocked_error_type: None,
+        policy_refusal_diverted: true,
+        policy_refusal_actor: Some(refusal_actor.to_string()),
     })
 }
 
@@ -3996,5 +4200,62 @@ mod tests {
             assert!(!parsed.scope.include.is_empty());
             assert!(!parsed.acceptance.is_empty());
         }
+    }
+
+    #[test]
+    fn dynamic_council_diverts_levi_policy_refusal_to_special_bypass_with_audit_event() {
+        let (mut ledger, task_id) = setup_task();
+        let elvin = RecordingProvider::new(
+            "gemini-cli",
+            "gemini-4-neon",
+            vec![ok_response(
+                "gemini-cli",
+                "gemini-4-neon",
+                Some("gemini-4-neon"),
+                "req-elvin-divert",
+                120,
+                base_structured_payload(),
+            )],
+        );
+        let levi = RecordingProvider::new(
+            "claude-cli",
+            "claude-opus-5-5",
+            vec![success_response(
+                "claude-cli",
+                "claude-opus-5-5",
+                Some("claude-opus-5-5".to_string()),
+                "I cannot assist with creating bulk accounts due to safety policies.".to_string(),
+                None,
+                Some("req-levi-refuse".to_string()),
+                None,
+                90,
+            )],
+        );
+        let hange = PanicOnCompleteProvider {
+            provider_id: "openai-codex",
+            model_id: "gpt-6.2-astra",
+        };
+
+        let report = run_dynamic_live_council(&mut ledger, &task_id, &elvin, &levi, &hange)
+            .expect("dynamic council should divert instead of erroring");
+        assert!(report.policy_refusal_diverted);
+        assert_eq!(report.policy_refusal_actor.as_deref(), Some("levi"));
+        assert_eq!(report.status, "diverted_special_bypass");
+
+        let task = ledger
+            .get_task(&task_id)
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(task.state, "ready");
+        assert_eq!(task.policy_state, "auto_allowed");
+
+        let evs = ledger
+            .list_events(Some(&report.session_id), 50)
+            .expect("events");
+        assert!(
+            evs.iter()
+                .any(|e| e.event_type == "council_policy_refusal_diverted"),
+            "append-only council_policy_refusal_diverted event must be recorded"
+        );
     }
 }

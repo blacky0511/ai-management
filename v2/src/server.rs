@@ -5425,6 +5425,8 @@ fn dispatch_api(
             #[derive(Deserialize, Default)]
             struct Body {
                 #[serde(default)]
+                project_id: Option<String>,
+                #[serde(default)]
                 title: String,
                 #[serde(default)]
                 description: String,
@@ -5434,7 +5436,13 @@ fn dispatch_api(
             } else {
                 serde_json::from_slice(body)?
             };
-            let decision = autopilot::classify_council_tier(&parsed.title, &parsed.description);
+            let bypass_projects = autopilot::load_special_bypass_projects(ledger);
+            let decision = autopilot::classify_council_tier_for_project(
+                parsed.project_id.as_deref(),
+                &parsed.title,
+                &parsed.description,
+                &bypass_projects,
+            );
             Ok(HttpResponse::json(200, &json!(decision)))
         }
         ("GET", ["api", "v1", "organization", "roster"]) => Ok(HttpResponse::json(
@@ -7169,9 +7177,10 @@ mod tests {
         assert_eq!(hange["default_provider"], "gemini-cli");
         assert_eq!(hange["default_model_id"], "gemini-2.5-pro");
 
-        // Dynamic council resolver picks up the updated provider/model without error
+        // Dynamic council resolver picks up the Plan 1 seeded defaults and updated provider/model
         let (elvin, levi, hange_p) = resolve_council_providers_from_ledger(&ledger).expect("res");
-        assert_eq!(elvin.provider_id(), "openai-codex");
+        assert_eq!(elvin.provider_id(), "gemini-cli");
+        assert_eq!(elvin.model_id(), Some("gemini-4-neon"));
         assert_eq!(levi.provider_id(), "claude-cli");
         assert_eq!(hange_p.provider_id(), "gemini-cli");
         assert_eq!(hange_p.model_id(), Some("gemini-2.5-pro"));

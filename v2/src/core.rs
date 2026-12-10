@@ -5052,14 +5052,16 @@ impl Ledger {
             EmployeeInput {
                 employee_id: "elvin".to_string(),
                 display_name: "엘빈 단장 (원탁 총괄)".to_string(),
-                default_provider: "openai-codex".to_string(),
-                default_model_id: "gpt-6.1-sol".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-neon".to_string(),
                 default_reasoning_effort: "high".to_string(),
                 capabilities: vec![
                     "council".to_string(),
                     "lead".to_string(),
                     "architecture".to_string(),
                     "decision".to_string(),
+                    "aside".to_string(),
+                    "special-bypass".to_string(),
                 ],
                 availability: "available".to_string(),
             },
@@ -5067,8 +5069,8 @@ impl Ledger {
                 employee_id: "levi".to_string(),
                 display_name: "리바이 병장 (원탁 검수)".to_string(),
                 default_provider: "claude-cli".to_string(),
-                default_model_id: "claude-sonnet-4-6".to_string(),
-                default_reasoning_effort: "high".to_string(),
+                default_model_id: "claude-opus-5-5".to_string(),
+                default_reasoning_effort: "xhigh".to_string(),
                 capabilities: vec![
                     "council".to_string(),
                     "lead".to_string(),
@@ -5080,14 +5082,15 @@ impl Ledger {
             EmployeeInput {
                 employee_id: "hange".to_string(),
                 display_name: "한지 분대장 (원탁 중재)".to_string(),
-                default_provider: "inferhub".to_string(),
-                default_model_id: "deepseek-v4.1-flash".to_string(),
-                default_reasoning_effort: "medium".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.2-astra".to_string(),
+                default_reasoning_effort: "xhigh".to_string(),
                 capabilities: vec![
                     "council".to_string(),
                     "lead".to_string(),
                     "research".to_string(),
                     "arbitration".to_string(),
+                    "system-design".to_string(),
                 ],
                 availability: "available".to_string(),
             },
@@ -5130,7 +5133,21 @@ impl Ledger {
         Ok(out)
     }
 
-    /// Returns the effective 3-tier technology stack code for every active project, merging
+    /// Idempotently seeds the 5 canonical reserve/special-specialist seats (Plan 1: porco, kenny,
+    /// yelena, floch, nile). Existing employee rows are preserved as-is.
+    #[allow(dead_code)]
+    pub fn ensure_reserve_roster_seeded(&mut self) -> CoreResult<Vec<EmployeeRecord>> {
+        let reserves = reserve_5_seat_roster();
+        let mut out = Vec::with_capacity(reserves.len());
+        for seat in reserves {
+            if let Some(existing) = self.get_employee(&seat.employee_id)? {
+                out.push(existing);
+            } else {
+                out.push(self.seed_employee(seat)?);
+            }
+        }
+        Ok(out)
+    }
     /// CEO-configured overrides in `runtime_settings` over the D-042 defaults.
     pub fn get_project_tech_tiers(&self) -> CoreResult<BTreeMap<String, String>> {
         let mut stored: BTreeMap<String, String> = self
@@ -6044,8 +6061,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "V2 코어·axum/tokio/sqlx 신규 표준 백엔드와 CLI 개발 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
+            "openai-codex",
+            "gpt-6.2-astra",
             "high",
             &["rust", "backend", "axum", "tokio", "sqlx"],
         ),
@@ -6060,8 +6077,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "TLS/HTTP2 패킷 1:1 재현·네이버키트·고성능 자동화 엔진 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
+            "openai-codex",
+            "gpt-6.2-astra",
             "high",
             &["rust", "packet", "http2", "tls", "automation"],
         ),
@@ -6088,14 +6105,14 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "파이썬 유지",
             "div1",
             DIV1,
-            "현행 파이썬 유지보수·이관 지원 전담",
-            "국비실·해비실 등 안정 운영 중인 기존 Python 서비스 유지보수 및 추후 이관 지원(복원 1자리)",
+            "현행 파이썬 유지보수·스푸핑·트래픽 병행",
+            "국비실·해비실 등 안정 운영 중인 기존 Python 서비스 유지보수 및 스푸핑·트래픽 자동화 병행 지원(복원 1자리)",
             "active",
             Some("jean"),
-            "gemini-cli",
-            "gemini-4-neon",
+            "openai-codex",
+            "gpt-6.1-sol",
             "medium",
-            &["python", "maintenance", "migration-support"],
+            &["python", "maintenance", "migration-support", "spoof", "traffic"],
         ),
         seat(
             5,
@@ -6108,8 +6125,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "Vite·React·TypeScript·Tailwind 구현 및 2본부 디자인 전담(모블릿)과 2인 1조 협업",
             "active",
             Some("moblit"),
-            "gemini-cli",
-            "gemini-4-neon",
+            "claude-cli",
+            "claude-sonnet-5-5",
             "high",
             &["react", "vite", "typescript", "tailwind", "frontend"],
         ),
@@ -6124,8 +6141,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "PostgreSQL 스키마·순번 마이그레이션 및 V2 SQLite 원장 무결성 관리",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
+            "openai-codex",
+            "gpt-6.2-sol",
             "high",
             &["postgresql", "sqlite", "schema", "migration"],
         ),
@@ -6152,13 +6169,13 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "QA·테스트",
             "div1",
             DIV1,
-            "테스트·자동 검증 QA 전담",
-            "단위·통합·회귀 테스트 보강 및 테스트 약화 방지 검증 전담",
+            "이기종 테스트·자동 검증 QA 전담",
+            "단위·통합·회귀 테스트 보강 및 테스트 약화 방지 이기종 교차 검증 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
-            "medium",
+            "claude-cli",
+            "claude-sonnet-5-5",
+            "high",
             &["qa", "testing", "regression", "verification"],
         ),
         seat(
@@ -6168,13 +6185,13 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "배포·운영",
             "div1",
             DIV1,
-            "배포·운영·모니터링 전담",
+            "배포·윈도우 서버 운영·모니터링 전담",
             "Windows 서버·터널·백업·장애 복구 및 릴리스 절차 점검 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
-            "medium",
+            "openai-codex",
+            "gpt-6.1-sol",
+            "high",
             &["ops", "windows", "backup", "monitoring"],
         ),
         seat(
@@ -6185,12 +6202,12 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "div1",
             DIV1,
             "보안·비밀값·코드 감사 전담",
-            "인증·권한·시크릿 유출 차단 및 교차 모델 보안 감사 전담",
+            "인증·권한·시크릿 유출 차단 및 교차 모델 보안 감사 전담(심층 취약점 보조 시 gemini-4-carbon 옵션 활용 가능)",
             "active",
             None,
             "claude-cli",
             "claude-opus-5-5",
-            "high",
+            "xhigh",
             &["security", "audit", "auth", "secret-guard"],
         ),
         seat(
@@ -6223,7 +6240,7 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             Some("mikasa"),
             "openai-codex",
             "gpt-6.2-astra",
-            "xhigh",
+            "high",
             &["design", "ui-ux", "brand", "design-system", "figma"],
         ),
         seat(
@@ -6237,8 +6254,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "랜딩·전환 문구·비개발자 안내 문구 및 화면 마이크로카피 전담",
             "active",
             Some("moblit"),
-            "gemini-cli",
-            "gemini-4-neon",
+            "claude-cli",
+            "claude-sonnet-5-5",
             "medium",
             &["copywriting", "ux-writing", "landing"],
         ),
@@ -6249,13 +6266,13 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "영상·쇼츠",
             "div2",
             DIV2,
-            "영상·쇼츠·콘텐츠 분석 전담",
-            "유튜브·릴스·틱톡 훅 분석 및 콘텐츠 스크립트 제작 전담",
+            "영상·쇼츠·멀티모달 콘텐츠 분석 전담",
+            "유튜브·릴스·틱톡 훅 분석 및 멀티모달 콘텐츠 스크립트 제작 전담",
             "active",
             None,
             "gemini-cli",
             "gemini-4-neon",
-            "medium",
+            "high",
             &["video", "shorts", "content", "analysis"],
         ),
         seat(
@@ -6269,8 +6286,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "스레드·X·카페·커뮤니티 여론 분석 및 배포 콘텐츠 운영 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
+            "claude-cli",
+            "claude-sonnet-5-5",
             "medium",
             &["sns", "community", "viral", "social"],
         ),
@@ -6281,13 +6298,13 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "광고·SEO",
             "div2",
             DIV2,
-            "퍼포먼스·광고·SEO 전담",
+            "퍼포먼스·광고·SEO·전환 전담",
             "검색 노출(SEO)·광고 소재 테스트·유입 전환 지표 최적화 전담",
             "active",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
-            "medium",
+            "claude-cli",
+            "claude-sonnet-5-5",
+            "high",
             &["marketing", "seo", "ads", "conversion"],
         ),
         seat(
@@ -6301,8 +6318,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "온보딩·재방문·이탈 방지 메시지 및 퍼널 개선 전담",
             "standby",
             None,
-            "gemini-cli",
-            "gemini-4-neon",
+            "claude-cli",
+            "claude-sonnet-5-5",
             "medium",
             &["crm", "retention", "funnel"],
         ),
@@ -6314,12 +6331,12 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "서비스 기획",
             "div3",
             DIV3,
-            "서비스 기획·요구사항 정리 전담",
+            "서비스 기획·명세·요구사항 정리 전담",
             "기능 명세·우선순위·완료 기준(체크리스트) 및 기획 심문 전담",
             "active",
             None,
             "claude-cli",
-            "claude-sonnet-5-5",
+            "claude-opus-5-5",
             "high",
             &["planning", "pm", "spec", "checklist"],
         ),
@@ -6336,7 +6353,7 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             None,
             "gemini-cli",
             "gemini-4-neon",
-            "medium",
+            "high",
             &["research", "market", "competitor", "trends"],
         ),
         seat(
@@ -6346,7 +6363,7 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "운영·루틴",
             "div3",
             DIV3,
-            "사업 운영·루틴·프로세스 전담",
+            "사업 운영·정기 루틴·프로세스 전담",
             "정기 루틴·일일 브리핑·업무 흐름 표준화 및 운영 점검 전담",
             "active",
             None,
@@ -6362,8 +6379,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "정산·세무",
             "div3",
             DIV3,
-            "정산·세무·회계 지원 전담",
-            "홈택스 자료 정리·매출/비용 집계·정산 검산 지원 전담",
+            "정산·세무·홈택스 정형 업무 전담",
+            "홈택스 정형 수집·매출/비용 집계·정산 검산 지원 전담",
             "active",
             Some("reiner"),
             "gemini-cli",
@@ -6378,12 +6395,12 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "고객·VOC",
             "div3",
             DIV3,
-            "고객 응대·VOC 분석 전담",
-            "고객 문의 분류·반복 불만 집계 및 개선 과제 연결 전담",
+            "개인정보 마스킹 단순 문의 분류·VOC 전담",
+            "개인정보 마스킹된 단순 고객 문의 분류·반복 불만 집계 및 개선 과제 연결 전담",
             "standby",
             None,
             "gemini-cli",
-            "gemini-4-neon",
+            "gemini-4-hydrogen",
             "medium",
             &["cs", "voc", "support"],
         ),
@@ -6403,6 +6420,81 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
             "medium",
             &["knowledge", "docs", "memory", "governance"],
         ),
+    ]
+}
+
+/// Returns the canonical 5 reserve/special-specialist seats (Plan 1):
+/// `porco` (account creation / spoofing / traffic via OMP DeepSeek),
+/// `kenny` (emergency engineering), `yelena` (emergency UI/planning/copy),
+/// `floch` and `nile` (emergency research/ops/Aside).
+#[allow(dead_code)]
+pub fn reserve_5_seat_roster() -> Vec<EmployeeInput> {
+    vec![
+        EmployeeInput {
+            employee_id: "porco".to_string(),
+            display_name: "포르코 갈리아르드".to_string(),
+            default_provider: "inferhub".to_string(),
+            default_model_id: "deepseek-v4.1-flash-1017".to_string(),
+            default_reasoning_effort: "max".to_string(),
+            capabilities: vec![
+                "account-creation".to_string(),
+                "spoof".to_string(),
+                "traffic".to_string(),
+                "special-bypass".to_string(),
+            ],
+            availability: "available".to_string(),
+        },
+        EmployeeInput {
+            employee_id: "kenny".to_string(),
+            display_name: "케니 아커만".to_string(),
+            default_provider: "openai-codex".to_string(),
+            default_model_id: "gpt-6.2-sol".to_string(),
+            default_reasoning_effort: "high".to_string(),
+            capabilities: vec!["reserve".to_string(), "emergency-dev".to_string()],
+            availability: "available".to_string(),
+        },
+        EmployeeInput {
+            employee_id: "yelena".to_string(),
+            display_name: "옐레나".to_string(),
+            default_provider: "claude-cli".to_string(),
+            default_model_id: "claude-sonnet-5-5".to_string(),
+            default_reasoning_effort: "high".to_string(),
+            capabilities: vec![
+                "reserve".to_string(),
+                "ui".to_string(),
+                "planning".to_string(),
+                "copywriting".to_string(),
+            ],
+            availability: "available".to_string(),
+        },
+        EmployeeInput {
+            employee_id: "floch".to_string(),
+            display_name: "플록 포르스터".to_string(),
+            default_provider: "gemini-cli".to_string(),
+            default_model_id: "gemini-4-neon".to_string(),
+            default_reasoning_effort: "medium".to_string(),
+            capabilities: vec![
+                "reserve".to_string(),
+                "research".to_string(),
+                "operations".to_string(),
+                "aside".to_string(),
+            ],
+            availability: "available".to_string(),
+        },
+        EmployeeInput {
+            employee_id: "nile".to_string(),
+            display_name: "나일 도크".to_string(),
+            default_provider: "gemini-cli".to_string(),
+            default_model_id: "gemini-4-neon".to_string(),
+            default_reasoning_effort: "medium".to_string(),
+            capabilities: vec![
+                "reserve".to_string(),
+                "research".to_string(),
+                "operations".to_string(),
+                "aside".to_string(),
+            ],
+            availability: "available".to_string(),
+        },
     ]
 }
 
@@ -7354,5 +7446,63 @@ mod tests {
         assert!(common_guide.contains("23자리 최종 편제"));
         assert!(common_guide.contains("파이썬 유지보수 1자리 복원"));
         assert!(common_guide.contains("디자인 전담 즉시 활성화"));
+    }
+
+    #[test]
+    fn plan1_31_seat_roster_defaults_match_specification() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let leads = ledger.ensure_council_leads_seeded().expect("seed leads");
+        let seats = ledger.ensure_final_roster_seeded().expect("seed 23");
+        let reserves = ledger.ensure_reserve_roster_seeded().expect("seed 5");
+        assert_eq!(leads.len(), 3);
+        assert_eq!(seats.len(), 23);
+        assert_eq!(reserves.len(), 5);
+
+        let expected = [
+            ("elvin", "gemini-cli", "gemini-4-neon", "high"),
+            ("levi", "claude-cli", "claude-opus-5-5", "xhigh"),
+            ("hange", "openai-codex", "gpt-6.2-astra", "xhigh"),
+            ("sasha", "openai-codex", "gpt-6.2-astra", "high"),
+            ("armin", "openai-codex", "gpt-6.2-astra", "high"),
+            ("bertholdt", "openai-codex", "gpt-6.2-sol", "high"),
+            ("jean", "gemini-cli", "gemini-4-neon", "high"),
+            ("eld", "claude-cli", "claude-sonnet-5-5", "high"),
+            ("connie", "openai-codex", "gpt-6.1-sol", "medium"),
+            ("onyankopon", "openai-codex", "gpt-6.1-sol", "high"),
+            ("mikasa", "claude-cli", "claude-sonnet-5-5", "high"),
+            ("marlo", "claude-cli", "claude-opus-5-5", "xhigh"),
+            ("reiner", "gemini-cli", "gemini-4-neon", "medium"),
+            ("annie", "gemini-cli", "gemini-4-neon", "medium"),
+            ("moblit", "openai-codex", "gpt-6.2-astra", "high"),
+            ("petra", "claude-cli", "claude-sonnet-5-5", "medium"),
+            ("eren", "claude-cli", "claude-sonnet-5-5", "high"),
+            ("ymir", "gemini-cli", "gemini-4-neon", "high"),
+            ("hitch", "claude-cli", "claude-sonnet-5-5", "medium"),
+            ("falco", "claude-cli", "claude-sonnet-5-5", "medium"),
+            ("zeke", "claude-cli", "claude-opus-5-5", "high"),
+            ("pieck", "gemini-cli", "gemini-4-neon", "high"),
+            ("miche", "gemini-cli", "gemini-4-neon", "medium"),
+            ("pixis", "gemini-cli", "gemini-4-neon", "medium"),
+            ("oluo", "gemini-cli", "gemini-4-neon", "medium"),
+            ("historia", "gemini-cli", "gemini-4-hydrogen", "medium"),
+            ("porco", "inferhub", "deepseek-v4.1-flash-1017", "max"),
+            ("kenny", "openai-codex", "gpt-6.2-sol", "high"),
+            ("yelena", "claude-cli", "claude-sonnet-5-5", "high"),
+            ("floch", "gemini-cli", "gemini-4-neon", "medium"),
+            ("nile", "gemini-cli", "gemini-4-neon", "medium"),
+        ];
+        assert_eq!(expected.len(), 31);
+        for (id, prov, model, eff) in expected {
+            let emp = ledger
+                .get_employee(id)
+                .expect("query")
+                .unwrap_or_else(|| panic!("missing seeded employee {id}"));
+            assert_eq!(emp.default_provider, prov, "provider mismatch for {id}");
+            assert_eq!(emp.default_model_id, model, "model mismatch for {id}");
+            assert_eq!(
+                emp.default_reasoning_effort, eff,
+                "effort mismatch for {id}"
+            );
+        }
     }
 }
