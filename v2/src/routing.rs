@@ -1417,6 +1417,56 @@ pub fn resolve_runtime_quota_fallback(
     Some((prov, model, eff, note))
 }
 
+/// Whether 1-shot cross-provider model fallback on worker failure / self-repair exhaustion is
+/// enabled: on by default unless `V2_CROSS_PROVIDER_FALLBACK` is `0`/`false`/`off`/`no`.
+pub fn cross_provider_retry_fallback_enabled_from_env() -> bool {
+    match std::env::var("V2_CROSS_PROVIDER_FALLBACK") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Picks a single cross-provider fallback `(provider_id, model_id, effort, note_ko)` from a
+/// different provider family when a worker attempt failed/blocked or exhausted its self-repair
+/// retries. Unlike `resolve_runtime_quota_fallback`, this does NOT mark the primary provider
+/// quota-exhausted.
+pub fn resolve_retry_cross_provider_fallback(
+    failed_provider: &str,
+    desired_effort: &str,
+    design_tier: DesignTier,
+) -> Option<(String, String, String, String)> {
+    let now = now_seconds();
+    let quota = if cfg!(test) {
+        ProviderRemainingQuota::default()
+    } else {
+        cached_remaining_percents(&LimitSources::from_env(), now)
+    };
+    let (prov, model, eff) = pick_cross_provider_fallback_with_options(
+        failed_provider,
+        desired_effort,
+        design_tier,
+        &quota,
+        quota_min_remaining_pct(),
+        now,
+        &[],
+        !cfg!(test) && codex_keep_running_with_credits(),
+    )?;
+    if normalize_provider_family(&prov) == normalize_provider_family(failed_provider) {
+        return None;
+    }
+    let note = format!(
+        "타사 모델 1회 전환: {} → {} {} ({})",
+        provider_label_ko(failed_provider),
+        provider_label_ko(&prov),
+        model,
+        effort_label_ko(&eff)
+    );
+    Some((prov, model, eff, note))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2059,5 +2109,22 @@ mod tests {
         assert!(!is_policy_refusal_text(
             "### 쉬운 비유로 먼저 이해하기\n요청하신 분석 결과입니다. 일부 기능은 진행할 수 없으나 대안을 정리했습니다.\n\n### 오늘의 1분 원리\n- 흐름: A → B"
         ));
+    }
+
+    #[test]
+    fn retry_cross_provider_fallback_always_switches_to_different_provider_family() {
+        for primary in ["claude-cli", "openai-codex", "gemini-cli", "inferhub"] {
+            let (fb_prov, fb_model, fb_eff, note) =
+                resolve_retry_cross_provider_fallback(primary, "high", DesignTier::None)
+                    .expect("cross-provider fallback available");
+            assert_ne!(
+                normalize_provider_family(&fb_prov),
+                normalize_provider_family(primary),
+                "fallback must switch away from primary family {primary}"
+            );
+            assert!(!fb_model.is_empty());
+            assert!(!fb_eff.is_empty());
+            assert!(note.contains("타사 모델 1회 전환"));
+        }
     }
 }

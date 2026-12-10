@@ -56,6 +56,8 @@ pub const EVENT_COUNCIL_STARTED: &str = "autopilot_council_started";
 pub const EVENT_COUNCIL_FINISHED: &str = "autopilot_council_finished";
 pub const EVENT_DISPATCHED: &str = "autopilot_dispatched";
 pub const EVENT_SELF_REPAIR: &str = "autopilot_self_repair_started";
+pub const EVENT_MODEL_FALLBACK: &str = "autopilot_model_fallback_started";
+pub const EVENT_ASIDE_QUEUED: &str = "autopilot_aside_queued";
 pub const EVENT_CONFLICT_REBASE: &str = "autopilot_conflict_rebase_started";
 pub const EVENT_REROUTED: &str = "autopilot_rerouted";
 pub const EVENT_MASTER_DISPATCHED: &str = "autopilot_master_dispatched";
@@ -94,6 +96,8 @@ pub struct AutopilotStatus {
     pub per_employee: usize,
     pub running: Vec<CurrentJob>,
     pub queued: Vec<String>,
+    /// FIFO sequential queue for tasks operating the live Aside Browser session.
+    pub aside_queue: AsideQueueStatus,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -201,7 +205,7 @@ pub trait AutopilotSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep>;
-    /// Runs at most 1 automated self-repair attempt on the same task when Attempt 1 failed
+    /// Runs an automated self-repair attempt on the same task when a previous attempt failed
     /// automated verification or failed cross-model independent review (with zero test weakenings).
     fn repair_work(
         &self,
@@ -211,6 +215,27 @@ pub trait AutopilotSteps {
         _assignment: Option<&ProjectAssignmentRecord>,
         _previous_run_id: &str,
         _repair_instruction: &str,
+    ) -> CoreResult<Option<WorkStep>> {
+        Ok(None)
+    }
+    /// Returns `true` when this step runner supports 1-shot cross-provider model fallback.
+    fn supports_cross_provider_fallback(&self) -> bool {
+        false
+    }
+    /// Runs at most 1 cross-provider fallback attempt on a different AI provider family when
+    /// the primary provider failed/blocked or exhausted its self-repair retries.
+    #[allow(clippy::too_many_arguments)]
+    fn fallback_work(
+        &self,
+        _ledger: &mut Ledger,
+        _task_id: &str,
+        _employee: &EmployeeRecord,
+        _assignment: Option<&ProjectAssignmentRecord>,
+        _previous_run_id: &str,
+        _fallback_provider: &str,
+        _fallback_model: &str,
+        _fallback_effort: &str,
+        _fallback_instruction: &str,
     ) -> CoreResult<Option<WorkStep>> {
         Ok(None)
     }
@@ -1261,6 +1286,43 @@ impl AutopilotSteps for LiveSteps {
         Ok(Some(step))
     }
 
+    fn supports_cross_provider_fallback(&self) -> bool {
+        true
+    }
+
+    fn fallback_work(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        employee: &EmployeeRecord,
+        assignment: Option<&ProjectAssignmentRecord>,
+        previous_run_id: &str,
+        fallback_provider: &str,
+        fallback_model: &str,
+        fallback_effort: &str,
+        fallback_instruction: &str,
+    ) -> CoreResult<Option<WorkStep>> {
+        let base_briefing = resolve_base_worker_briefing_for_repair(ledger, task_id)?;
+        let clipped_base: String = base_briefing.trim().chars().take(2_100).collect();
+        let clipped_fb: String = fallback_instruction.trim().chars().take(3_700).collect();
+        let combined = if clipped_base.is_empty() {
+            clipped_fb
+        } else {
+            format!("{clipped_base}\n\n{clipped_fb}")
+        };
+        let step = execute_live_worker_attempt_with_override(
+            ledger,
+            task_id,
+            employee,
+            assignment,
+            Some(previous_run_id.to_string()),
+            combined,
+            Some((fallback_provider, fallback_model, fallback_effort)),
+            true,
+        )?;
+        Ok(Some(step))
+    }
+
     fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
         if !effective_auto_merge(ledger) {
             return Err(CoreError::InvalidState(
@@ -1982,14 +2044,42 @@ fn execute_live_worker_attempt(
     parent_run_id: Option<String>,
     instruction: String,
 ) -> CoreResult<WorkStep> {
+    execute_live_worker_attempt_with_override(
+        ledger,
+        task_id,
+        employee,
+        assignment,
+        parent_run_id,
+        instruction,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_live_worker_attempt_with_override(
+    ledger: &mut Ledger,
+    task_id: &str,
+    employee: &EmployeeRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+    parent_run_id: Option<String>,
+    instruction: String,
+    provider_override: Option<(&str, &str, &str)>,
+    allow_cross_provider_fallback_slot: bool,
+) -> CoreResult<WorkStep> {
     let task = ledger
         .get_task(task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
     let route =
         crate::routing::resolve_worker_route_from_ledger(ledger, &task, employee, assignment);
-    let provider_id = route.provider_id.clone();
-    let model_id = route.model_id.clone();
-    let effort = route.effort.clone();
+    let (provider_id, model_id, effort) = match provider_override {
+        Some((prov, model, eff)) => (prov.to_string(), model.to_string(), eff.to_string()),
+        None => (
+            route.provider_id.clone(),
+            route.model_id.clone(),
+            route.effort.clone(),
+        ),
+    };
     let adapter = resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
         .map_err(CoreError::InvalidState)?;
     if !adapter.capability().supports_tools {
@@ -1998,7 +2088,6 @@ fn execute_live_worker_attempt(
             employee.id
         )));
     }
-    let is_first_attempt = parent_run_id.is_none();
     let mut req = WorkerRunRequest::for_task(task_id);
     req.employee_id = Some(employee.id.clone());
     req.parent_run_id = parent_run_id;
@@ -2009,14 +2098,14 @@ fn execute_live_worker_attempt(
     req.cargo_target_dir = Some(std::env::temp_dir().join("v2-worker-cargo-target"));
     req.cleanup_worktree = true;
     req.enqueue_merge_queue = true;
+    req.allow_cross_provider_fallback_slot = allow_cross_provider_fallback_slot;
     let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction)
         .with_quota_fallback(route.design_tier, effort);
     let report = execute_single_worker_run(ledger, &req, &executor)?;
-    let repair_feedback = if is_first_attempt {
-        build_worker_repair_feedback(&report)
-    } else {
-        None
-    };
+    // Always compute actionable repair feedback (not just on attempt 1) so multi-attempt
+    // self-repair loops (`1..=max_repair_attempts`) can actually iterate past attempt 1.
+    // The loop in `run_job_with_config` and the ledger enforce the hard retry cap.
+    let repair_feedback = build_worker_repair_feedback(&report);
     Ok(WorkStep {
         run_id: report.run.id,
         final_state: report.final_state,
@@ -2125,8 +2214,8 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
                     })
                     .unwrap_or_default();
                 let instruction = format!(
-                    "## [1-Shot Cross-Model Review Self-Repair — Attempt 2 of 2]\n\
-                     Your first attempt (Run `{}`) passed build/tests, but was rejected by the independent cross-model reviewer (`{}/{}`).\n\
+                    "## [Cross-Model Review Self-Repair]\n\
+                     Your previous attempt (Run `{}`) passed build/tests, but was rejected by the independent cross-model reviewer (`{}/{}`).\n\
                      - **Reviewer summary**: {}\n\
                      ### Blocking Defects to Fix\n\
                      {findings_block}{diff_section}\n\n\
@@ -2140,7 +2229,7 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
                 return Some(WorkerRepairFeedback {
                     trigger: "independent_review_failed".to_string(),
                     summary: format!(
-                        "타사 교차 검수({}/{}) 불합격 1회 자가 수정: {}",
+                        "타사 교차 검수({}/{}) 불합격 자가 수정: {}",
                         rev.reviewer_provider,
                         rev.reviewer_model,
                         rev.summary_ko.chars().take(180).collect::<String>()
@@ -2159,7 +2248,7 @@ fn stop_for_pre_coding_ask_ceo(
     task_id: &str,
     project_id: &str,
     question_ko: String,
-    skip_decision: &CouncilSkipDecision,
+    tier_decision: &CouncilTierDecision,
 ) -> CoreResult<&'static str> {
     let session = match ledger.record_elvin_pre_coding_ask_user(task_id, &question_ko) {
         Ok(s) => s,
@@ -2177,9 +2266,12 @@ fn stop_for_pre_coding_ask_ceo(
             "mode": "elvin_pre_coding_gate",
             "proceed": false,
             "report_ko": question_ko,
-            "classifier_skip": skip_decision.skip,
-            "classifier_stage": skip_decision.stage,
-            "classifier_reason": skip_decision.reason,
+            "council_tier": tier_decision.tier.as_str(),
+            "council_tier_number": tier_decision.tier_number,
+            "council_tier_label_ko": tier_decision.tier.label_ko(),
+            "classifier_skip": tier_decision.skip,
+            "classifier_stage": tier_decision.stage,
+            "classifier_reason": tier_decision.reason,
         }),
     )?;
     stop(ledger, task_id, project_id, "ask_user", question_ko)
@@ -2206,10 +2298,72 @@ pub fn moa_timeout_seconds_from_env() -> u64 {
         .unwrap_or(300)
 }
 
-/// Unicode character threshold on the CEO's own raw text for Stage 5 of `classify_council_skip`.
+/// Unicode character threshold on the CEO's own raw text for Stage 5 of the 3-tier council classifier.
 pub const CEO_RAW_COUNCIL_CHAR_THRESHOLD: usize = 180;
 
-/// Decision returned by the unified 5-stage council / MoA skip classifier.
+/// 3-tier council routing level (D-042):
+/// - `Tier1Direct`: Skip multi-model council/MoA and proceed straight to execution.
+/// - `Tier2Advisory`: Lightweight MoA advisory briefing (medium/long non-high-risk work or `[자문]`).
+/// - `Tier3FullCouncil`: Full 3-way council review (5 high-risk categories or manual `[회의]`).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilTier {
+    Tier1Direct,
+    Tier2Advisory,
+    Tier3FullCouncil,
+}
+
+impl CouncilTier {
+    pub fn tier_number(self) -> u8 {
+        match self {
+            Self::Tier1Direct => 1,
+            Self::Tier2Advisory => 2,
+            Self::Tier3FullCouncil => 3,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1Direct => "tier1_direct",
+            Self::Tier2Advisory => "tier2_advisory",
+            Self::Tier3FullCouncil => "tier3_full_council",
+        }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Tier1Direct => "1단계 바로 착수",
+            Self::Tier2Advisory => "2단계 가벼운 자문(MoA)",
+            Self::Tier3FullCouncil => "3단계 정식 원탁회의",
+        }
+    }
+}
+
+/// Decision returned by the 3-tier council classifier (`classify_council_tier`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CouncilTierDecision {
+    pub tier: CouncilTier,
+    pub tier_number: u8,
+    pub skip: bool,
+    pub stage: &'static str,
+    pub reason: String,
+}
+
+impl std::fmt::Display for CouncilTierDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tier={}({}) skip={} stage={} ({})",
+            self.tier.as_str(),
+            self.tier_number,
+            self.skip,
+            self.stage,
+            self.reason
+        )
+    }
+}
+
+/// Decision returned by the unified council / MoA skip classifier (compat wrapper over `CouncilTierDecision`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CouncilSkipDecision {
     pub skip: bool,
@@ -2363,50 +2517,70 @@ fn find_high_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)
     None
 }
 
-/// Unified 5-stage classifier deciding whether a task skips multi-model council / MoA advisory:
-/// 1. Manual override tags (`[회의]` takes precedence over `[바로]`).
-/// 2. Video analysis / research tasks (guarded by Stage 4 high-risk check, no char limit).
-/// 3. Simple copy / UI tweaks (guarded by Stage 4 high-risk check and `< 180` CEO raw chars).
-/// 4. Five high-risk categories (payments, security, database, deployment, architecture).
-/// 5. CEO raw text character threshold (`>= 180` runs council/MoA, `< 180` skips).
+/// 3-tier council classifier (D-042) mapping every task deterministically to:
+/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars).
+/// - **Tier 2 (`Tier2Advisory`)**: `[자문]`, or long non-high-risk CEO requests (`>= 180` chars).
+/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`), or 5 high-risk categories (payments, security, database, deployment, architecture).
 ///
 /// Always inspects `title` and `extract_ceo_raw_text(description)` separately so Elvin-expanded
 /// work orders and carried-over context never skew classification.
-pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecision {
+pub fn classify_council_tier(title: &str, description: &str) -> CouncilTierDecision {
     let clean_title = title.trim();
     let ceo_raw = extract_ceo_raw_text(description);
     let title_lower = clean_title.to_ascii_lowercase();
     let raw_lower = ceo_raw.to_ascii_lowercase();
     let raw_char_count = ceo_raw.chars().count();
 
-    // Stage 1: Manual override tags (`[회의]` wins over `[바로]` for safety).
+    let make = |tier: CouncilTier, stage: &'static str, reason: String| CouncilTierDecision {
+        tier,
+        tier_number: tier.tier_number(),
+        skip: tier == CouncilTier::Tier1Direct,
+        stage,
+        reason,
+    };
+
+    // Stage 1: Manual override tags (`[회의]` > `[자문]` > `[바로]` for safety).
     if clean_title.contains("[회의]") {
-        return CouncilSkipDecision {
-            skip: false,
-            stage: "manual_council",
-            reason: "manual [회의] tag in title".to_string(),
-        };
+        return make(
+            CouncilTier::Tier3FullCouncil,
+            "manual_council",
+            "manual [회의] tag in title".to_string(),
+        );
     }
     if ceo_raw.contains("[회의]") {
-        return CouncilSkipDecision {
-            skip: false,
-            stage: "manual_council",
-            reason: "manual [회의] tag in ceo_raw".to_string(),
-        };
+        return make(
+            CouncilTier::Tier3FullCouncil,
+            "manual_council",
+            "manual [회의] tag in ceo_raw".to_string(),
+        );
+    }
+    if clean_title.contains("[자문]") {
+        return make(
+            CouncilTier::Tier2Advisory,
+            "manual_advisory",
+            "manual [자문] tag in title".to_string(),
+        );
+    }
+    if ceo_raw.contains("[자문]") {
+        return make(
+            CouncilTier::Tier2Advisory,
+            "manual_advisory",
+            "manual [자문] tag in ceo_raw".to_string(),
+        );
     }
     if clean_title.contains("[바로]") {
-        return CouncilSkipDecision {
-            skip: true,
-            stage: "manual_direct",
-            reason: "manual [바로] tag in title".to_string(),
-        };
+        return make(
+            CouncilTier::Tier1Direct,
+            "manual_direct",
+            "manual [바로] tag in title".to_string(),
+        );
     }
     if ceo_raw.contains("[바로]") {
-        return CouncilSkipDecision {
-            skip: true,
-            stage: "manual_direct",
-            reason: "manual [바로] tag in ceo_raw".to_string(),
-        };
+        return make(
+            CouncilTier::Tier1Direct,
+            "manual_direct",
+            "manual [바로] tag in ceo_raw".to_string(),
+        );
     }
 
     // Pre-compute Stage 4 high-risk hit so Stages 2 and 3 never auto-skip high-risk work.
@@ -2441,18 +2615,18 @@ pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecis
     ];
     if high_risk_hit.is_none() {
         if let Some(kw) = find_keyword(&title_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
-            return CouncilSkipDecision {
-                skip: true,
-                stage: "video_or_research",
-                reason: format!("video/research keyword `{kw}` in title"),
-            };
+            return make(
+                CouncilTier::Tier1Direct,
+                "video_or_research",
+                format!("video/research keyword `{kw}` in title"),
+            );
         }
         if let Some(kw) = find_keyword(&raw_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
-            return CouncilSkipDecision {
-                skip: true,
-                stage: "video_or_research",
-                reason: format!("video/research keyword `{kw}` in ceo_raw"),
-            };
+            return make(
+                CouncilTier::Tier1Direct,
+                "video_or_research",
+                format!("video/research keyword `{kw}` in ceo_raw"),
+            );
         }
     }
 
@@ -2479,51 +2653,68 @@ pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecis
     ];
     if high_risk_hit.is_none() && raw_char_count < CEO_RAW_COUNCIL_CHAR_THRESHOLD {
         if let Some(kw) = find_keyword(&title_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
-            return CouncilSkipDecision {
-                skip: true,
-                stage: "simple_copy_or_ui",
-                reason: format!("simple copy/ui keyword `{kw}` in title"),
-            };
+            return make(
+                CouncilTier::Tier1Direct,
+                "simple_copy_or_ui",
+                format!("simple copy/ui keyword `{kw}` in title"),
+            );
         }
         if let Some(kw) = find_keyword(&raw_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
-            return CouncilSkipDecision {
-                skip: true,
-                stage: "simple_copy_or_ui",
-                reason: format!("simple copy/ui keyword `{kw}` in ceo_raw"),
-            };
+            return make(
+                CouncilTier::Tier1Direct,
+                "simple_copy_or_ui",
+                format!("simple copy/ui keyword `{kw}` in ceo_raw"),
+            );
         }
     }
 
-    // Stage 4: Five high-risk categories (title checked before ceo_raw).
+    // Stage 4: Five high-risk categories (title checked before ceo_raw) -> Tier 3 Full Council.
     if let Some((source, group, kw)) = high_risk_hit {
-        return CouncilSkipDecision {
-            skip: false,
-            stage: "high_risk",
-            reason: format!("high-risk `{group}` keyword `{kw}` in {source}"),
-        };
+        return make(
+            CouncilTier::Tier3FullCouncil,
+            "high_risk",
+            format!("high-risk `{group}` keyword `{kw}` in {source}"),
+        );
     }
 
-    // Stage 5: CEO raw text Unicode character length threshold.
+    // Stage 5: CEO raw text Unicode character length threshold -> Tier 2 Lightweight Advisory.
     let threshold = CEO_RAW_COUNCIL_CHAR_THRESHOLD;
     if raw_char_count >= threshold {
-        return CouncilSkipDecision {
-            skip: false,
-            stage: "long_ceo_raw",
-            reason: format!("ceo_raw length {raw_char_count} >= {threshold} chars"),
-        };
+        return make(
+            CouncilTier::Tier2Advisory,
+            "long_ceo_raw",
+            format!("ceo_raw length {raw_char_count} >= {threshold} chars"),
+        );
     }
 
+    make(
+        CouncilTier::Tier1Direct,
+        "short_default",
+        format!("ceo_raw length {raw_char_count} < {threshold} chars"),
+    )
+}
+
+/// Unified 5-stage classifier deciding whether a task skips multi-model council / MoA advisory,
+/// delegating to `classify_council_tier` as its single source of truth.
+pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecision {
+    let decision = classify_council_tier(title, description);
     CouncilSkipDecision {
-        skip: true,
-        stage: "short_default",
-        reason: format!("ceo_raw length {raw_char_count} < {threshold} chars"),
+        skip: decision.skip,
+        stage: decision.stage,
+        reason: decision.reason,
     }
 }
 
-/// Returns `true` when a task should run non-blocking parallel MoA advisory, delegating to the
-/// unified 5-stage `classify_council_skip` classifier.
+/// Returns `true` when a task requires Tier 3 Full 3-Way Council review.
+#[allow(dead_code)]
+pub fn should_run_full_council(title: &str, description: &str) -> bool {
+    classify_council_tier(title, description).tier == CouncilTier::Tier3FullCouncil
+}
+
+/// Returns `true` when a task should run non-blocking parallel MoA advisory (Tier 2 or Tier 3),
+/// delegating to the unified 3-tier `classify_council_tier` classifier.
 pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
-    !classify_council_skip(title, description).skip
+    classify_council_tier(title, description).tier != CouncilTier::Tier1Direct
 }
 
 /// Enables direct autonomous execution (worktree isolation + CEO merge approval only):
@@ -2643,6 +2834,52 @@ fn run_job_with_mode(
     )
 }
 
+fn is_non_retryable_safety_failure(reason: Option<&str>) -> bool {
+    let Some(raw) = reason else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    [
+        "weakening",
+        "약화",
+        "out of scope",
+        "outside allowed",
+        "allowed_paths",
+        "허용 경로",
+        "git history",
+        "history rewrite",
+        "secret",
+        "비밀값",
+        "policy_blocked",
+        "cancelled",
+        "취소",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn build_cross_provider_fallback_instruction(
+    primary_provider: &str,
+    primary_model: &str,
+    fallback_note: &str,
+    work: &WorkStep,
+) -> String {
+    let reason = work
+        .failure_reason
+        .as_deref()
+        .unwrap_or("previous attempt did not pass verification");
+    format!(
+        "## [1-Shot Cross-Provider Model Fallback]\n\
+         - **Switch**: {fallback_note}\n\
+         - **Previous primary model**: `{primary_provider}/{primary_model}` (Run `{}`, state: `{}`)\n\
+         - **Previous failure reason**: {reason}\n\n\
+         A different AI provider family failed or stalled on this task. \
+         Start cleanly from the base branch in this fresh worktree, inspect the root cause carefully, \
+         implement the minimal accurate fix so all verification checks pass, and never weaken or delete existing tests.",
+        work.run_id, work.final_state
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_job_with_config(
     ledger: &mut Ledger,
@@ -2656,12 +2893,42 @@ fn run_job_with_config(
     solo_briefing_enabled: bool,
     max_repair_attempts: usize,
 ) -> CoreResult<&'static str> {
+    run_job_with_aside_queue(
+        ledger,
+        job,
+        steps,
+        slots,
+        global_aside_queue(),
+        on_stage,
+        direct_autopilot,
+        moa_advisory_enabled,
+        fast_track_enabled,
+        solo_briefing_enabled,
+        max_repair_attempts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job_with_aside_queue(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    aside_queue: &AsideQueue,
+    on_stage: &dyn Fn(&str, Option<&str>),
+    direct_autopilot: bool,
+    moa_advisory_enabled: bool,
+    fast_track_enabled: bool,
+    solo_briefing_enabled: bool,
+    max_repair_attempts: usize,
+) -> CoreResult<&'static str> {
     let task = ledger
         .get_task(&job.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", job.task_id)))?;
     let task_id = task.id.as_str();
     let project_id = task.project_id.as_str();
     let manual_conflict_run_id = take_conflict_rebase_target(task_id);
+    let uses_aside = task_uses_aside_browser(&task.title, &task.description);
 
     if task.policy_state != "auto_allowed" {
         return stop(
@@ -2683,29 +2950,34 @@ fn run_job_with_config(
         }
     }
 
-    // 1. Council. A task the council already left ready (sent again after a stop) goes on.
-    // - Manual `[회의]` tag (`manual_council`): highest priority, overrides even `job.solo` and
-    //   `direct_autopilot` (runs MoA advisory when enabled, otherwise full 3-way council).
-    // - `job.solo`: explicit CEO solo bypass when no `[회의]` tag is present.
-    // - `auto_fast_track`: Elvin inspects read-only and writes a grounded AI-to-AI work order
-    //   (`solo_briefing`) before dispatching to the assigned employee, skipping 3-way council.
-    // - High-risk / long tasks: full 3-way council with Levi and Hange.
+    // 1. Council (3-Tier Classifier, D-042).
+    // - Tier 1 (`Tier1Direct`): `[바로]`, video/research, simple copy/UI, short default -> fast-track/direct.
+    // - Tier 2 (`Tier2Advisory`): `[자문]` or long (>=180 chars) non-high-risk -> lightweight MoA advisory.
+    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`) or 5 high-risk groups -> full 3-way council.
     if manual_conflict_run_id.is_none() && task.state != "ready" {
-        let skip_decision = classify_council_skip(&task.title, &task.description);
-        let manual_council = skip_decision.stage == "manual_council";
-        let effective_solo = job.solo && !manual_council;
+        let tier_decision = classify_council_tier(&task.title, &task.description);
+        let manual_council = tier_decision.stage == "manual_council";
+        let manual_advisory = tier_decision.stage == "manual_advisory";
+        let effective_solo = job.solo && !manual_council && !manual_advisory;
         let direct_bypass =
             direct_autopilot && !job.plan_only && (!manual_council || moa_advisory_enabled);
-        let auto_fast_track = !effective_solo
+        let tier2_advisory_route = !effective_solo
             && !direct_bypass
             && !job.plan_only
+            && moa_advisory_enabled
+            && tier_decision.tier == CouncilTier::Tier2Advisory;
+        let auto_fast_track = !effective_solo
+            && !direct_bypass
+            && !tier2_advisory_route
+            && !job.plan_only
             && fast_track_enabled
-            && should_fast_track_elvin_solo(&task.title, &task.description);
-        if effective_solo || direct_bypass {
-            let run_moa = direct_bypass
-                && !effective_solo
-                && moa_advisory_enabled
-                && should_run_moa_advisory(&task.title, &task.description);
+            && tier_decision.tier == CouncilTier::Tier1Direct;
+        if effective_solo || direct_bypass || tier2_advisory_route {
+            let run_moa = tier2_advisory_route
+                || (direct_bypass
+                    && !effective_solo
+                    && moa_advisory_enabled
+                    && tier_decision.tier != CouncilTier::Tier1Direct);
             let moa_briefing = if run_moa {
                 on_stage("council", Some("elvin"));
                 record(
@@ -2717,9 +2989,12 @@ fn run_job_with_config(
                     json!({
                         "plan_only": false,
                         "mode": "moa_advisory",
-                        "classifier_skip": skip_decision.skip,
-                        "classifier_stage": skip_decision.stage,
-                        "classifier_reason": skip_decision.reason,
+                        "council_tier": tier_decision.tier.as_str(),
+                        "council_tier_number": tier_decision.tier_number,
+                        "council_tier_label_ko": tier_decision.tier.label_ko(),
+                        "classifier_skip": tier_decision.skip,
+                        "classifier_stage": tier_decision.stage,
+                        "classifier_reason": tier_decision.reason,
                     }),
                 )?;
                 // Non-blocking: any error or timeout gracefully falls back to direct dispatch.
@@ -2759,14 +3034,17 @@ fn run_job_with_config(
                     "session_id": session.id,
                     "decision": "proceed",
                     "mode": mode_label,
-                    "fast_track": direct_bypass,
+                    "fast_track": direct_bypass || tier2_advisory_route,
                     "direct_autopilot": direct_bypass,
                     "moa_advisory": run_moa,
                     "briefing": has_briefing,
                     "proceed": true,
-                    "classifier_skip": skip_decision.skip,
-                    "classifier_stage": skip_decision.stage,
-                    "classifier_reason": skip_decision.reason,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                    "classifier_skip": tier_decision.skip,
+                    "classifier_stage": tier_decision.stage,
+                    "classifier_reason": tier_decision.reason,
                 }),
             )?;
         } else if auto_fast_track {
@@ -2782,9 +3060,12 @@ fn run_job_with_config(
                     json!({
                         "plan_only": false,
                         "mode": "elvin_solo_briefing",
-                        "classifier_skip": skip_decision.skip,
-                        "classifier_stage": skip_decision.stage,
-                        "classifier_reason": skip_decision.reason,
+                        "council_tier": tier_decision.tier.as_str(),
+                        "council_tier_number": tier_decision.tier_number,
+                        "council_tier_label_ko": tier_decision.tier.label_ko(),
+                        "classifier_skip": tier_decision.skip,
+                        "classifier_stage": tier_decision.stage,
+                        "classifier_reason": tier_decision.reason,
                     }),
                 )?;
                 let result = match steps.solo_briefing(ledger, task_id) {
@@ -2811,7 +3092,7 @@ fn run_job_with_config(
                             task_id,
                             project_id,
                             question_ko,
-                            &skip_decision,
+                            &tier_decision,
                         );
                     }
                     ElvinBriefingOutcome::WorkOrder(order) => Some(order),
@@ -2840,12 +3121,29 @@ fn run_job_with_config(
                     "fast_track": true,
                     "briefing": has_briefing,
                     "proceed": true,
-                    "classifier_skip": skip_decision.skip,
-                    "classifier_stage": skip_decision.stage,
-                    "classifier_reason": skip_decision.reason,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                    "classifier_skip": tier_decision.skip,
+                    "classifier_stage": tier_decision.stage,
+                    "classifier_reason": tier_decision.reason,
                 }),
             )?;
         } else if job.plan_only {
+            let aside_guard = match acquire_aside_slot_if_needed(
+                uses_aside,
+                aside_queue,
+                ledger,
+                task_id,
+                project_id,
+                Some("elvin"),
+                "consult",
+                on_stage,
+            )? {
+                AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
+                AsideAcquireOutcome::NotNeeded => None,
+                AsideAcquireOutcome::Acquired(guard) => Some(guard),
+            };
             on_stage("council", Some("elvin"));
             record(
                 ledger,
@@ -2853,17 +3151,24 @@ fn run_job_with_config(
                 project_id,
                 None,
                 EVENT_COUNCIL_STARTED,
-                json!({ "plan_only": true }),
+                json!({
+                    "plan_only": true,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                }),
             )?;
             let consult_opt = match steps.consult(ledger, task_id) {
                 Ok(opt) => opt,
                 Err(err) => {
+                    drop(aside_guard);
                     if is_task_cancelled(task_id) {
                         return Ok(EVENT_STOPPED);
                     }
                     return stop(ledger, task_id, project_id, "council", err.to_string());
                 }
             };
+            drop(aside_guard);
             if is_task_cancelled(task_id) {
                 return Ok(EVENT_STOPPED);
             }
@@ -2895,7 +3200,10 @@ fn run_job_with_config(
                     "session_id": session_id,
                     "decision": decision,
                     "proceed": true,
-                    "plan_only": true
+                    "plan_only": true,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
                 }),
             )?;
             let _ = ledger.complete_consult_task(task_id, &report_ko)?;
@@ -2929,9 +3237,12 @@ fn run_job_with_config(
                 EVENT_COUNCIL_STARTED,
                 json!({
                     "plan_only": false,
-                    "classifier_skip": skip_decision.skip,
-                    "classifier_stage": skip_decision.stage,
-                    "classifier_reason": skip_decision.reason,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                    "classifier_skip": tier_decision.skip,
+                    "classifier_stage": tier_decision.stage,
+                    "classifier_reason": tier_decision.reason,
                 }),
             )?;
             let scout_work_order = if solo_briefing_enabled {
@@ -2955,7 +3266,7 @@ fn run_job_with_config(
                                 task_id,
                                 project_id,
                                 question_ko,
-                                &skip_decision,
+                                &tier_decision,
                             );
                         }
                         ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
@@ -3001,9 +3312,12 @@ fn run_job_with_config(
                     "proceed": step.proceed,
                     "plan_only": false,
                     "grounded_briefing": has_grounded_briefing,
-                    "classifier_skip": skip_decision.skip,
-                    "classifier_stage": skip_decision.stage,
-                    "classifier_reason": skip_decision.reason,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
+                    "classifier_skip": tier_decision.skip,
+                    "classifier_stage": tier_decision.stage,
+                    "classifier_reason": tier_decision.reason,
                 }),
             )?;
             if !step.proceed {
@@ -3115,16 +3429,32 @@ fn run_job_with_config(
             repair_feedback: None,
         })
     } else {
-        // 3. The employee works, once one of their parallel slots is free.
+        // 3. The employee works, once the Aside queue (if needed) and one parallel slot are free.
+        let aside_guard = match acquire_aside_slot_if_needed(
+            uses_aside,
+            aside_queue,
+            ledger,
+            task_id,
+            project_id,
+            Some(&employee.id),
+            "work",
+            on_stage,
+        )? {
+            AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
+            AsideAcquireOutcome::NotNeeded => None,
+            AsideAcquireOutcome::Acquired(guard) => Some(guard),
+        };
         on_stage("waiting", Some(&employee.id));
         let slot = SlotGuard::take(slots, &employee.id);
         if is_task_cancelled(task_id) {
             drop(slot);
+            drop(aside_guard);
             return Ok(EVENT_STOPPED);
         }
         on_stage("work", Some(&employee.id));
         let res = steps.work(ledger, task_id, &employee, route_assignment);
         drop(slot);
+        drop(aside_guard);
         res
     };
     if is_task_cancelled(task_id) {
@@ -3197,10 +3527,25 @@ fn run_job_with_config(
                             "reason": feedback.summary,
                         }),
                     )?;
+                    let repair_aside_guard = match acquire_aside_slot_if_needed(
+                        uses_aside,
+                        aside_queue,
+                        ledger,
+                        task_id,
+                        project_id,
+                        Some(&employee.id),
+                        "self_repair",
+                        on_stage,
+                    )? {
+                        AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
+                        AsideAcquireOutcome::NotNeeded => None,
+                        AsideAcquireOutcome::Acquired(guard) => Some(guard),
+                    };
                     on_stage("waiting", Some(&employee.id));
                     let repair_slot = SlotGuard::take(slots, &employee.id);
                     if is_task_cancelled(task_id) {
                         drop(repair_slot);
+                        drop(repair_aside_guard);
                         return Ok(EVENT_STOPPED);
                     }
                     on_stage("work", Some(&employee.id));
@@ -3217,6 +3562,7 @@ fn run_job_with_config(
                         &numbered_instruction,
                     );
                     drop(repair_slot);
+                    drop(repair_aside_guard);
                     if is_task_cancelled(task_id) {
                         return Ok(EVENT_STOPPED);
                     }
@@ -3237,6 +3583,115 @@ fn run_job_with_config(
                 }
             }
             let self_repaired = self_repair_attempts > 0;
+
+            // 3.6. 1-Shot Cross-Provider Model Fallback (D-042):
+            // If the primary provider still ended `failed` or `blocked` after bounded self-repair
+            // (and not due to safety/policy/weakening/cancellation), switch ONCE to a different
+            // provider family so a single model's blind spot or stall does not block the task.
+            let mut cross_provider_fallback_used = false;
+            let mut fallback_from_provider: Option<String> = None;
+            let mut fallback_to_provider: Option<String> = None;
+            let mut fallback_to_model: Option<String> = None;
+            if !is_task_cancelled(task_id)
+                && crate::routing::cross_provider_retry_fallback_enabled_from_env()
+                && steps.supports_cross_provider_fallback()
+                && matches!(work.final_state.as_str(), "failed" | "blocked")
+                && !is_non_retryable_safety_failure(work.failure_reason.as_deref())
+            {
+                let has_unacked_weakening = ledger
+                    .check_weakening_status(&work.run_id)
+                    .ok()
+                    .is_some_and(|w| w.approval_blocked || !w.findings.is_empty());
+                if !has_unacked_weakening {
+                    if let Some((fb_prov, fb_model, fb_eff, fb_note)) =
+                        crate::routing::resolve_retry_cross_provider_fallback(
+                            &route.provider_id,
+                            &route.effort,
+                            route.design_tier,
+                        )
+                    {
+                        let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+                        record(
+                            ledger,
+                            task_id,
+                            project_id,
+                            prev_run_link.as_deref(),
+                            EVENT_MODEL_FALLBACK,
+                            json!({
+                                "employee_id": employee.id,
+                                "previous_run_id": work.run_id,
+                                "previous_state": work.final_state,
+                                "previous_reason": work.failure_reason,
+                                "from_provider": route.provider_id,
+                                "from_model": route.model_id,
+                                "to_provider": fb_prov,
+                                "to_model": fb_model,
+                                "to_effort": fb_eff,
+                                "note_ko": fb_note,
+                            }),
+                        )?;
+                        let fb_instruction = build_cross_provider_fallback_instruction(
+                            &route.provider_id,
+                            &route.model_id,
+                            &fb_note,
+                            &work,
+                        );
+                        let fb_aside_guard = match acquire_aside_slot_if_needed(
+                            uses_aside,
+                            aside_queue,
+                            ledger,
+                            task_id,
+                            project_id,
+                            Some(&employee.id),
+                            "model_fallback",
+                            on_stage,
+                        )? {
+                            AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
+                            AsideAcquireOutcome::NotNeeded => None,
+                            AsideAcquireOutcome::Acquired(guard) => Some(guard),
+                        };
+                        on_stage("waiting", Some(&employee.id));
+                        let fb_slot = SlotGuard::take(slots, &employee.id);
+                        if is_task_cancelled(task_id) {
+                            drop(fb_slot);
+                            drop(fb_aside_guard);
+                            return Ok(EVENT_STOPPED);
+                        }
+                        on_stage("work", Some(&employee.id));
+                        let fb_outcome = steps.fallback_work(
+                            ledger,
+                            task_id,
+                            &employee,
+                            route_assignment,
+                            &work.run_id,
+                            &fb_prov,
+                            &fb_model,
+                            &fb_eff,
+                            &fb_instruction,
+                        );
+                        drop(fb_slot);
+                        drop(fb_aside_guard);
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        match fb_outcome {
+                            Ok(Some(mut fb_work)) => {
+                                // Strictly 1-shot: never loop further after the cross-provider fallback.
+                                fb_work.repair_feedback = None;
+                                cross_provider_fallback_used = true;
+                                fallback_from_provider = Some(route.provider_id.clone());
+                                fallback_to_provider = Some(fb_prov);
+                                fallback_to_model = Some(fb_model);
+                                work = fb_work;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return stop(ledger, task_id, project_id, "work", err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
 
             // 4. Verified work merges by itself; on a git merge conflict against newer commits on
             //    the base branch, automatically rebase onto latest base, re-verify, supersede the
@@ -3430,6 +3885,10 @@ fn run_job_with_config(
                     "preserved_commit": work.preserved_commit,
                     "self_repaired": self_repaired,
                     "self_repair_attempts": self_repair_attempts,
+                    "cross_provider_fallback_used": cross_provider_fallback_used,
+                    "fallback_from_provider": fallback_from_provider,
+                    "fallback_to_provider": fallback_to_provider,
+                    "fallback_to_model": fallback_to_model,
                     "conflict_rebased": conflict_rebased,
                     "conflict_rebase_attempts": conflict_rebase_attempts,
                     "merge": merge
@@ -3633,6 +4092,245 @@ impl EmployeeSlots for EmployeeLimiter {
             }
         }
         self.freed.notify_all();
+    }
+}
+
+// ---- Aside sequential queue (FIFO) ---------------------------------------------------
+
+/// One active or queued task waiting to operate the single live Aside Browser session (D-042).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AsideQueueEntry {
+    pub task_id: String,
+    pub employee_id: Option<String>,
+    pub stage: String,
+}
+
+/// Read-only snapshot of the Aside Browser sequential queue for `/api/v1/autopilot` and `/api/v1/aside/status`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+pub struct AsideQueueStatus {
+    pub active: Option<AsideQueueEntry>,
+    pub waiting: Vec<AsideQueueEntry>,
+    pub waiting_count: usize,
+}
+
+#[derive(Default)]
+struct AsideQueueState {
+    active: Option<AsideQueueEntry>,
+    waiting: VecDeque<AsideQueueEntry>,
+}
+
+/// Strict FIFO sequential queue ensuring at most ONE task controls the live Aside Browser
+/// desktop session at a time while non-Aside tasks continue executing in parallel.
+pub struct AsideQueue {
+    inner: Mutex<AsideQueueState>,
+    freed: Condvar,
+}
+
+impl Default for AsideQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsideQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(AsideQueueState::default()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Acquires exclusive ownership of the Aside Browser in strict FIFO order.
+    /// Calls `on_wait(queue_position)` (1-based) outside the queue mutex whenever the task
+    /// must wait behind another active Aside task. Returns `None` if cancelled while waiting.
+    pub fn acquire<'a>(
+        &'a self,
+        task_id: &str,
+        employee_id: Option<&str>,
+        stage: &str,
+        on_wait: impl FnOnce(usize),
+    ) -> Option<AsideQueueGuard<'a>> {
+        if is_task_cancelled(task_id) {
+            return None;
+        }
+        let entry = AsideQueueEntry {
+            task_id: task_id.to_string(),
+            employee_id: employee_id.map(str::to_string),
+            stage: stage.to_string(),
+        };
+        let wait_position = {
+            let Ok(mut state) = self.inner.lock() else {
+                return None;
+            };
+            if is_task_cancelled(task_id) {
+                return None;
+            }
+            if state.active.is_none() && state.waiting.is_empty() {
+                state.active = Some(entry);
+                return Some(AsideQueueGuard {
+                    queue: self,
+                    task_id: task_id.to_string(),
+                });
+            }
+            state.waiting.push_back(entry);
+            state.waiting.len()
+        };
+
+        // Run caller hook (stage update / ledger event) without holding the Aside queue lock.
+        on_wait(wait_position);
+
+        let Ok(mut state) = self.inner.lock() else {
+            return None;
+        };
+        loop {
+            if is_task_cancelled(task_id) {
+                state.waiting.retain(|e| e.task_id != task_id);
+                drop(state);
+                self.freed.notify_all();
+                return None;
+            }
+            let is_front = state
+                .waiting
+                .front()
+                .is_some_and(|front| front.task_id == task_id);
+            if state.active.is_none() && is_front {
+                let popped = state.waiting.pop_front();
+                state.active = popped;
+                return Some(AsideQueueGuard {
+                    queue: self,
+                    task_id: task_id.to_string(),
+                });
+            }
+            state = match self.freed.wait(state) {
+                Ok(guard) => guard,
+                Err(_) => return None,
+            };
+        }
+    }
+
+    pub fn wake_all(&self) {
+        let _guard = self.inner.lock();
+        self.freed.notify_all();
+    }
+
+    pub fn snapshot(&self) -> AsideQueueStatus {
+        match self.inner.lock() {
+            Ok(state) => AsideQueueStatus {
+                active: state.active.clone(),
+                waiting_count: state.waiting.len(),
+                waiting: state.waiting.iter().cloned().collect(),
+            },
+            Err(_) => AsideQueueStatus::default(),
+        }
+    }
+}
+
+/// RAII guard releasing the Aside Browser sequential queue even on early return or panic.
+pub struct AsideQueueGuard<'a> {
+    queue: &'a AsideQueue,
+    task_id: String,
+}
+
+impl Drop for AsideQueueGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.queue.inner.lock() {
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|entry| entry.task_id == self.task_id)
+            {
+                state.active = None;
+            } else {
+                state.waiting.retain(|entry| entry.task_id != self.task_id);
+            }
+        }
+        self.queue.freed.notify_all();
+    }
+}
+
+static ASIDE_QUEUE: OnceLock<AsideQueue> = OnceLock::new();
+
+pub fn global_aside_queue() -> &'static AsideQueue {
+    ASIDE_QUEUE.get_or_init(AsideQueue::new)
+}
+
+pub fn aside_queue_status() -> AsideQueueStatus {
+    global_aside_queue().snapshot()
+}
+
+/// Returns `true` when the task's title or CEO raw text requests Aside / live browser automation
+/// and therefore must acquire the FIFO Aside sequential queue before executing.
+/// Inspects only `title` and `extract_ceo_raw_text(description)` so boilerplate guides or prior
+/// conversation snippets never serialize unrelated coding tasks.
+pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
+    let ceo_raw = extract_ceo_raw_text(description);
+    let combined = format!("{}\n{}", title.trim(), ceo_raw).to_ascii_lowercase();
+    [
+        "aside",
+        "어사이드",
+        "ego-browser",
+        "ego lite",
+        "에고라이트",
+        "에고 브라우저",
+        "브라우저",
+        "playwright",
+        "selenium",
+        "puppeteer",
+        "웹 자동화",
+        "웹 로그인",
+        "사이트 로그인",
+        "홈택스",
+        "hometax",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
+enum AsideAcquireOutcome<'a> {
+    NotNeeded,
+    Acquired(AsideQueueGuard<'a>),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_aside_slot_if_needed<'a>(
+    uses_aside: bool,
+    aside_queue: &'a AsideQueue,
+    ledger: &mut Ledger,
+    task_id: &str,
+    project_id: &str,
+    employee_id: Option<&str>,
+    stage: &str,
+    on_stage: &dyn Fn(&str, Option<&str>),
+) -> CoreResult<AsideAcquireOutcome<'a>> {
+    if !uses_aside {
+        return Ok(AsideAcquireOutcome::NotNeeded);
+    }
+    let mut record_err: Option<CoreError> = None;
+    let guard = aside_queue.acquire(task_id, employee_id, stage, |position| {
+        on_stage("aside_waiting", employee_id);
+        if let Err(err) = record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_ASIDE_QUEUED,
+            json!({
+                "employee_id": employee_id,
+                "stage": stage,
+                "queue_position": position,
+            }),
+        ) {
+            record_err = Some(err);
+        }
+    });
+    if let Some(err) = record_err {
+        drop(guard);
+        return Err(err);
+    }
+    match guard {
+        Some(g) => Ok(AsideAcquireOutcome::Acquired(g)),
+        None => Ok(AsideAcquireOutcome::Cancelled),
     }
 }
 
@@ -3891,6 +4589,7 @@ fn cancel_single_task(
         }
         runner.limiter.wake_all();
     }
+    global_aside_queue().wake_all();
 
     let mut closed_runs = 0usize;
     let mut cleaned_worktrees = 0usize;
@@ -4885,6 +5584,7 @@ pub fn enqueue(ledger: &mut Ledger, job: AutopilotJob) -> CoreResult<bool> {
 }
 
 pub fn status() -> AutopilotStatus {
+    let aside_queue = aside_queue_status();
     match RUNNER.get() {
         None => AutopilotStatus {
             enabled: false,
@@ -4892,6 +5592,7 @@ pub fn status() -> AutopilotStatus {
             per_employee: 0,
             running: Vec::new(),
             queued: Vec::new(),
+            aside_queue,
         },
         Some(runner) => {
             let (running, queued) = runner
@@ -4910,6 +5611,7 @@ pub fn status() -> AutopilotStatus {
                 per_employee: runner.limiter.per_employee,
                 running,
                 queued,
+                aside_queue,
             }
         }
     }
@@ -11031,5 +11733,508 @@ mod tests {
         assert!(sw_js.contains("/styles.css?v=20261210cap2"));
         assert!(sw_js.contains("/app.js?v=20261210cap2"));
         assert!(styles_css.contains(".st-fig.is-broken"));
+    }
+
+    #[test]
+    fn three_tier_council_classifier_routes_tier1_tier2_and_tier3_deterministically() {
+        // Tier 1: short default, simple copy, video/research, `[바로]`.
+        let t1_short = classify_council_tier("버튼 색상 변경", "파란색으로 바꿔 줘");
+        assert_eq!(t1_short.tier, CouncilTier::Tier1Direct);
+        assert_eq!(t1_short.tier_number, 1);
+        assert!(t1_short.skip);
+        assert!(!should_run_full_council("버튼 색상 변경", "파란색으로 바꿔 줘"));
+
+        // Tier 2: `[자문]` tag or >= 180 chars without high-risk keywords.
+        let t2_tag = classify_council_tier("[자문] 대시보드 필터 추가", "간단히 검토해 줘");
+        assert_eq!(t2_tag.tier, CouncilTier::Tier2Advisory);
+        assert_eq!(t2_tag.tier_number, 2);
+        assert_eq!(t2_tag.stage, "manual_advisory");
+        assert!(!t2_tag.skip);
+        assert!(should_run_moa_advisory("[자문] 대시보드 필터 추가", "간단히 검토해 줘"));
+        assert!(!should_run_full_council("[자문] 대시보드 필터 추가", "간단히 검토해 줘"));
+
+        let long_normal = "가".repeat(190);
+        let t2_long = classify_council_tier("목록 필터 개선", &long_normal);
+        assert_eq!(t2_long.tier, CouncilTier::Tier2Advisory);
+        assert_eq!(t2_long.tier_number, 2);
+        assert_eq!(t2_long.stage, "long_ceo_raw");
+        assert!(!t2_long.skip);
+
+        // Tier 3: `[회의]` beats `[자문]` and `[바로]`, and high-risk always routes to Tier 3.
+        let t3_precedence = classify_council_tier("[바로] [자문] [회의] 문구 수정", "글자 수정");
+        assert_eq!(t3_precedence.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(t3_precedence.tier_number, 3);
+        assert_eq!(t3_precedence.stage, "manual_council");
+        assert!(should_run_full_council("[바로] [자문] [회의] 문구 수정", "글자 수정"));
+
+        let t3_risk = classify_council_tier("결제 정산 로직 수정", "환불 금액 검증 추가");
+        assert_eq!(t3_risk.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(t3_risk.tier_number, 3);
+        assert_eq!(t3_risk.stage, "high_risk");
+
+        // End-to-end 3-tier routing with `direct_autopilot = false` and `moa_advisory = true`:
+        // Tier 1 skips council & MoA, Tier 2 runs MoA advisory, Tier 3 runs full 3-way council.
+        let (_dir, mut ledger, _default_task) = setup();
+        assign(&mut ledger, "jean", None);
+
+        struct ThreeTierProbeSteps {
+            inner: FakeSteps,
+            moa_calls: RefCell<usize>,
+            council_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for ThreeTierProbeSteps {
+            fn moa_advisory(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+            ) -> CoreResult<Option<String>> {
+                *self.moa_calls.borrow_mut() += 1;
+                Ok(Some("## MoA Advisory\nProceed cleanly".to_string()))
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                *self.council_calls.borrow_mut() += 1;
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                self.inner.work(ledger, task_id, employee, assignment)
+            }
+            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                self.inner.merge(ledger, run_id)
+            }
+        }
+
+        // Tier 1 -> fast-track direct (0 MoA, 0 Council).
+        let tier1_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 여백 보정".to_string(),
+                description: "간격만 4px 늘려 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("t1 task");
+        let probe1 = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last1 = run_job_with_config(
+            &mut ledger,
+            &job(&tier1_task.id, None),
+            &probe1,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("tier1 run");
+        assert_eq!(last1, EVENT_FINISHED);
+        assert_eq!(*probe1.moa_calls.borrow(), 0);
+        assert_eq!(*probe1.council_calls.borrow(), 0);
+        let fin1 = events(&ledger, &tier1_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("t1 council finished")
+            .1;
+        assert_eq!(fin1["council_tier"], "tier1_direct");
+        assert_eq!(fin1["council_tier_number"], 1);
+
+        // Tier 2 -> lightweight MoA advisory (1 MoA, 0 Council).
+        let tier2_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[자문] 검색 필터 개선".to_string(),
+                description: "필터 조건 3종을 추가하고 싶다".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("t2 task");
+        let probe2 = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last2 = run_job_with_config(
+            &mut ledger,
+            &job(&tier2_task.id, None),
+            &probe2,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("tier2 run");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(*probe2.moa_calls.borrow(), 1);
+        assert_eq!(*probe2.council_calls.borrow(), 0);
+        let fin2 = events(&ledger, &tier2_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("t2 council finished")
+            .1;
+        assert_eq!(fin2["mode"], "moa_advisory");
+        assert_eq!(fin2["council_tier"], "tier2_advisory");
+        assert_eq!(fin2["council_tier_number"], 2);
+
+        // Tier 3 -> full 3-way council (0 MoA, 1 Council).
+        let tier3_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 트랜잭션 보강".to_string(),
+                description: "환불 계산 오류 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("t3 task");
+        let probe3 = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last3 = run_job_with_config(
+            &mut ledger,
+            &job(&tier3_task.id, None),
+            &probe3,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("tier3 run");
+        assert_eq!(last3, EVENT_FINISHED);
+        assert_eq!(*probe3.moa_calls.borrow(), 0);
+        assert_eq!(*probe3.council_calls.borrow(), 1);
+        let fin3 = events(&ledger, &tier3_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("t3 council finished")
+            .1;
+        assert_eq!(fin3["council_tier"], "tier3_full_council");
+        assert_eq!(fin3["council_tier_number"], 3);
+    }
+
+    #[test]
+    fn multi_attempt_self_repair_runs_past_attempt_one_and_cross_provider_fallback_runs_at_most_once()
+    {
+        struct MultiRetryFallbackSteps {
+            inner: FakeSteps,
+            succeed_on_repair_attempt: Option<usize>,
+            fallback_succeeds: bool,
+            repair_calls: RefCell<usize>,
+            fallback_calls: RefCell<Vec<(String, String, String)>>,
+        }
+        impl AutopilotSteps for MultiRetryFallbackSteps {
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                Ok(WorkStep {
+                    run_id: format!("run-init-{task_id}"),
+                    final_state: "failed".to_string(),
+                    failure_reason: Some(
+                        "worker verification gate failed: cargo test (exit 101)".to_string(),
+                    ),
+                    preserved_commit: None,
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "verification_failed".to_string(),
+                        summary: "초기 실패".to_string(),
+                        repair_instruction: "fix error 1".to_string(),
+                    }),
+                })
+            }
+            fn repair_work(
+                &self,
+                _ledger: &mut Ledger,
+                task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                let mut count = self.repair_calls.borrow_mut();
+                *count += 1;
+                let attempt = *count;
+                if self.succeed_on_repair_attempt == Some(attempt) {
+                    Ok(Some(WorkStep {
+                        run_id: format!("run-repair-{attempt}-{task_id}"),
+                        final_state: "ready_for_human_merge".to_string(),
+                        failure_reason: None,
+                        preserved_commit: Some("beef999".to_string()),
+                        repair_feedback: None,
+                    }))
+                } else {
+                    Ok(Some(WorkStep {
+                        run_id: format!("run-repair-{attempt}-{task_id}"),
+                        final_state: "failed".to_string(),
+                        failure_reason: Some(format!(
+                            "worker verification gate failed: attempt {attempt} failed"
+                        )),
+                        preserved_commit: None,
+                        repair_feedback: Some(WorkerRepairFeedback {
+                            trigger: "verification_failed".to_string(),
+                            summary: format!("{attempt}차 실패"),
+                            repair_instruction: format!("fix error after attempt {attempt}"),
+                        }),
+                    }))
+                }
+            }
+            fn supports_cross_provider_fallback(&self) -> bool {
+                true
+            }
+            fn fallback_work(
+                &self,
+                _ledger: &mut Ledger,
+                task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                fallback_provider: &str,
+                fallback_model: &str,
+                fallback_effort: &str,
+                _fallback_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                self.fallback_calls.borrow_mut().push((
+                    fallback_provider.to_string(),
+                    fallback_model.to_string(),
+                    fallback_effort.to_string(),
+                ));
+                if self.fallback_succeeds {
+                    Ok(Some(WorkStep {
+                        run_id: format!("run-fallback-ok-{task_id}"),
+                        final_state: "ready_for_human_merge".to_string(),
+                        failure_reason: None,
+                        preserved_commit: Some("fa11bacc".to_string()),
+                        repair_feedback: None,
+                    }))
+                } else {
+                    Ok(Some(WorkStep {
+                        run_id: format!("run-fallback-fail-{task_id}"),
+                        final_state: "failed".to_string(),
+                        failure_reason: Some("fallback also failed".to_string()),
+                        preserved_commit: None,
+                        repair_feedback: Some(WorkerRepairFeedback {
+                            trigger: "verification_failed".to_string(),
+                            summary: "must never loop".to_string(),
+                            repair_instruction: "unused".to_string(),
+                        }),
+                    }))
+                }
+            }
+            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                self.inner.merge(ledger, run_id)
+            }
+        }
+
+        // Case 1: Multi-attempt self-repair succeeds on attempt 3 of 3 (no fallback needed).
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps_multi = MultiRetryFallbackSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            succeed_on_repair_attempt: Some(3),
+            fallback_succeeds: true,
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(Vec::new()),
+        };
+        let last1 = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps_multi,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            3,
+        )
+        .expect("multi repair");
+        assert_eq!(last1, EVENT_FINISHED);
+        assert_eq!(*steps_multi.repair_calls.borrow(), 3);
+        assert!(steps_multi.fallback_calls.borrow().is_empty());
+        let fin1 = last_detail(&ledger, &task_id);
+        assert_eq!(fin1["self_repaired"], true);
+        assert_eq!(fin1["self_repair_attempts"], 3);
+        assert_eq!(fin1["cross_provider_fallback_used"], false);
+        assert_eq!(fin1["merge"]["status"], "merged");
+
+        // Case 2: Self-repair exhausts 2 attempts -> switches ONCE to a different provider family -> succeeds!
+        let task2 = new_task(&mut ledger, "fallback rescue", "auto_allowed");
+        let steps_fb_ok = MultiRetryFallbackSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            succeed_on_repair_attempt: None,
+            fallback_succeeds: true,
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(Vec::new()),
+        };
+        let last2 = run_job_with_config(
+            &mut ledger,
+            &job(&task2, None),
+            &steps_fb_ok,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            2,
+        )
+        .expect("fallback rescue");
+        assert_eq!(last2, EVENT_FINISHED);
+        assert_eq!(*steps_fb_ok.repair_calls.borrow(), 2);
+        assert_eq!(steps_fb_ok.fallback_calls.borrow().len(), 1);
+        let jean = ledger.get_employee("jean").expect("get").expect("jean");
+        assert_ne!(
+            crate::routing::normalize_provider_family(&steps_fb_ok.fallback_calls.borrow()[0].0),
+            crate::routing::normalize_provider_family(&jean.default_provider)
+        );
+        let evs2 = events(&ledger, &task2);
+        assert!(evs2.iter().any(|(k, _)| k == EVENT_MODEL_FALLBACK));
+        let fin2 = last_detail(&ledger, &task2);
+        assert_eq!(fin2["cross_provider_fallback_used"], true);
+        assert_eq!(fin2["merge"]["status"], "merged");
+
+        // Case 3: Fallback also fails -> strictly capped at 1 fallback call (never loops).
+        let task3 = new_task(&mut ledger, "fallback exhausted", "auto_allowed");
+        let steps_fb_fail = MultiRetryFallbackSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            succeed_on_repair_attempt: None,
+            fallback_succeeds: false,
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(Vec::new()),
+        };
+        let last3 = run_job_with_config(
+            &mut ledger,
+            &job(&task3, None),
+            &steps_fb_fail,
+            &Unlimited,
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("fallback fail capped");
+        assert_eq!(last3, EVENT_FINISHED);
+        assert_eq!(*steps_fb_fail.repair_calls.borrow(), 1);
+        assert_eq!(steps_fb_fail.fallback_calls.borrow().len(), 1);
+        let fin3 = last_detail(&ledger, &task3);
+        assert_eq!(fin3["cross_provider_fallback_used"], true);
+        assert_eq!(fin3["final_state"], "failed");
+    }
+
+    #[test]
+    fn aside_sequential_queue_serializes_fifo_and_unblocks_cancelled_waiters() {
+        assert!(task_uses_aside_browser(
+            "홈택스 로그인 확인",
+            "어사이드로 열어서 내역 확인해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "브라우저 점검",
+            "aside exec으로 페이지 캡처해 줘"
+        ));
+        assert!(!task_uses_aside_browser(
+            "Rust 단위 테스트 보강",
+            "[대표님 원문]\ncore.rs 함수 테스트 추가해 줘\n\n[이전 대화 맥락]\n- 직전 요청: 어사이드로 로그인"
+        ));
+
+        // Strict FIFO serialization across 3 concurrent threads.
+        let queue = std::sync::Arc::new(AsideQueue::new());
+        let order = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let g1 = queue
+            .acquire("task-aside-1", Some("jean"), "work", |_| {})
+            .expect("g1 acquired immediately");
+        assert_eq!(
+            queue.snapshot().active.as_ref().map(|e| e.task_id.as_str()),
+            Some("task-aside-1")
+        );
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let q2 = std::sync::Arc::clone(&queue);
+        let o2 = std::sync::Arc::clone(&order);
+        let t2 = std::thread::spawn(move || {
+            let guard = q2
+                .acquire("task-aside-2", Some("sasha"), "work", |pos| {
+                    let _ = tx2.send(pos);
+                })
+                .expect("t2 acquired");
+            o2.lock().unwrap().push("task-aside-2".to_string());
+            drop(guard);
+        });
+        assert_eq!(rx2.recv().expect("t2 queued"), 1);
+
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let q3 = std::sync::Arc::clone(&queue);
+        let o3 = std::sync::Arc::clone(&order);
+        let t3 = std::thread::spawn(move || {
+            let guard = q3
+                .acquire("task-aside-3", Some("armin"), "work", |pos| {
+                    let _ = tx3.send(pos);
+                })
+                .expect("t3 acquired");
+            o3.lock().unwrap().push("task-aside-3".to_string());
+            drop(guard);
+        });
+        assert_eq!(rx3.recv().expect("t3 queued"), 2);
+
+        // 4th waiter will be cancelled while queued and must exit cleanly without blocking.
+        let (tx4, rx4) = std::sync::mpsc::channel();
+        let q4 = std::sync::Arc::clone(&queue);
+        let t4 = std::thread::spawn(move || {
+            q4.acquire("task-aside-cancelled", Some("elvin"), "consult", |pos| {
+                let _ = tx4.send(pos);
+            })
+            .is_some()
+        });
+        assert_eq!(rx4.recv().expect("t4 queued"), 3);
+
+        let snap = queue.snapshot();
+        assert_eq!(snap.waiting_count, 3);
+
+        mark_task_cancelled("task-aside-cancelled");
+        queue.wake_all();
+        assert!(!t4.join().expect("t4 joined"));
+        clear_task_cancelled("task-aside-cancelled");
+
+        // Release task-aside-1 -> task-aside-2 and task-aside-3 proceed in strict FIFO order.
+        drop(g1);
+        t2.join().expect("t2 joined");
+        t3.join().expect("t3 joined");
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["task-aside-2".to_string(), "task-aside-3".to_string()]
+        );
+        let final_snap = queue.snapshot();
+        assert!(final_snap.active.is_none());
+        assert_eq!(final_snap.waiting_count, 0);
     }
 }

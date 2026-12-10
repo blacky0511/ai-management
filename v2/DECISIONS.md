@@ -817,4 +817,31 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    - 연습 서버(포트 8799, 운영 DB 임시 사본) 브라우저 실측: 9개 전체 섹션(화면 탭별 4·상황별 6·안전선 표·AI 3종·PC 스킬 11·프롬프트 5·V2 5단계·습관 5·텔레그램 6), 한글 검색 입력창 유지(`keptFocusAndUnreplaced: true`), 필터 격리, `복사됨 ✓` + 버블, `<details>` 토글, 탭 전환 전부 통과(콘솔 오류 0건, HTTP 오류 0건).
    - 운영 원장(`v2/v2-core.sqlite3`), 운영 서버(8787), 텔레그램 봇, 운영 exe(`v2/bin/v2-core.exe`)는 건드리지 않았으며, `git push`와 운영 배포는 대표 승인 뒤에 한다.
 
+## D-042 V2 지휘소 1단계 엔진 개편 및 23자리 최종 편제·3단계 기술 상태 지침 확정 (2026-12-10, 대표 확정)
+
+상태: **구현 완료 (미배포·미푸시, 코어 검증 대기)**. 대표가 확정한 23자리 최종 편제(1본부 11명 파이썬 유지보수 1자리 복원·자바 미신설, 2본부 브랜드·화면 디자인 전담 즉시 활성화)와 1단계 엔진 개편 4대 과제를 V2 코어에 반영했다. 기존 SQLite 테이블·컬럼 변경과 새 외부 라이브러리 추가는 없다.
+
+1. **3단계 원탁회의 판정기 (`src/autopilot.rs`, `POST /api/v1/council/classify`)**:
+   - `CouncilTier`(`Tier1Direct` · `Tier2Advisory` · `Tier3FullCouncil`)와 `classify_council_tier`를 단일 진실원으로 도입하고, 기존 `classify_council_skip`은 이를 위임해 하위 호환을 유지한다.
+   - 1단계(`tier1_direct`): `[바로]`, 비고위험 영상/리서치, 180자 미만 단순 문구/UI 및 단문 요청.
+   - 2단계(`tier2_advisory`): `[자문]` 또는 180자 이상 비고위험 요청 → 경량 MoA 자문 분기(`tier2_advisory_route`).
+   - 3단계(`tier3_full_council`): `[회의]`(최우선, `[자문]`/`[바로]`·`solo` 상회) 또는 5대 고위험(결제·보안·DB·배포·아키텍처) → 정식 3자 원탁회의.
+   - 모든 `autopilot_council_started` / `autopilot_council_finished` 이벤트에 `council_tier`, `council_tier_number`, `council_tier_label_ko`를 함께 기록한다.
+
+2. **자가 수정 재시도 버그 수정 및 타사 모델 1회 전환(폴백) (`src/autopilot.rs`, `src/routing.rs`, `src/worker.rs`, `src/core.rs`)**:
+   - **재시도 버그 수정**: `execute_live_worker_attempt`가 `parent_run_id.is_none()`일 때만 `repair_feedback`을 생성하던 버그를 제거해, 2차 이상 자가 수정 루프(`1..=max_repair_attempts`)가 실제로 끝까지 동작하도록 수정했다(상한은 `run_job_with_aside_queue`와 원장 `max_repairs`가 강제).
+   - **타사 모델 1회 전환**: 자가 수정 소진 후에도 `failed`/`blocked`이고 보안·약화·허용경로·취소 사유가 아니면, `resolve_retry_cross_provider_fallback`으로 **다른 프로바이더 패밀리**로 최대 1회 전환 실행(`EVENT_MODEL_FALLBACK`, `allow_cross_provider_fallback_slot`, 원장 `blocked` 부모 허용)하며 `V2_CROSS_PROVIDER_FALLBACK=off`로 끌 수 있다.
+
+3. **어사이드(Aside) 순차 대기줄 (`src/autopilot.rs`, `src/server.rs`)**:
+   - 단일 라이브 Aside 브라우저 충돌을 막기 위해 FIFO `AsideQueue` + RAII `AsideQueueGuard`를 도입했다.
+   - `task_uses_aside_browser`는 `title`과 `extract_ceo_raw_text(description)`만 검사해 일반 코딩 과제의 오탐 직렬화를 막고, Aside 작업은 직원 병렬 슬롯(`SlotGuard`)보다 먼저 `AsideQueue`를 획득해 교착과 슬롯 점유 낭비를 방지한다.
+   - 취소 시 `global_aside_queue().wake_all()`로 대기 작업을 즉시 깨우고, `GET /api/v1/autopilot` 및 `GET /api/v1/aside/status`에 실시간 대기줄 스냅샷(`aside_queue` / `queue`)을 노출한다.
+
+4. **확정된 23자리 최종 편제 및 3단계 기술 상태 지침 (`src/core.rs`, `src/cli.rs`, `src/server.rs`, `src/guide.rs`, `ops/worker-guides/_common.md`)**:
+   - `final_23_seat_roster()`·`tech_stack_three_tier_guidelines()`·`organization_roster_overview()`·`Ledger::ensure_final_roster_seeded()` 추가:
+     - 1본부 11명(`div1-python-maint` 현행 파이썬 유지보수·이관 지원 전담 1자리 복원, Java 자리 미신설), 2본부 6명(`div2-brand-ui-design` 즉시 활성화·프론트엔드 전담과 2인 1조), 3본부 6명 = 총 23자리.
+     - 3단계 기술 상태 지침: 1단계 신규·표준(Rust/PostgreSQL/Vite+React+TS+Tailwind), 2단계 현행 유지·점진 이관(국비실·해비실 등 기존 Python 유지), 3단계 신규 금지·레거시(Java·C#·신규 Node/Python 웹서버·MySQL·서버용 SQLite 등).
+   - CLI `employee seed-roster`, API `GET /api/v1/organization/roster`·`POST /api/v1/employees/seed-roster`, `GET /api/v1/guide/overview`(`organization_roster`), `v2/ops/worker-guides/_common.md`(2,000자 상한 준수)에 일괄 반영했다.
+
+
 

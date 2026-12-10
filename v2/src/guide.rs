@@ -124,6 +124,7 @@ pub struct GuideOverview {
     pub telegram_commands: Vec<TelegramCommandGuide>,
     pub habit_tips: Vec<HabitTip>,
     pub omp_guide: Vec<OmpGuideItem>,
+    pub organization_roster: crate::core::OrganizationRosterOverview,
 }
 
 struct SkillMetaKo {
@@ -600,6 +601,7 @@ impl Ledger {
                     copy_label: Some("점검 명령 복사".to_string()),
                 },
             ],
+            organization_roster: crate::core::organization_roster_overview(),
         })
     }
 }
@@ -888,6 +890,12 @@ mod tests {
         assert!(!overview.safety_boundary.human_only.is_empty());
         assert_eq!(overview.ai_tools.len(), 3);
         assert_eq!(overview.omp_guide.len(), 6);
+        assert_eq!(overview.organization_roster.total_seats, 23);
+        assert_eq!(overview.organization_roster.division1_seats, 11);
+        assert!(overview.organization_roster.python_maintenance_restored);
+        assert!(!overview.organization_roster.java_seat_created);
+        assert!(overview.organization_roster.design_specialist_active);
+        assert_eq!(overview.organization_roster.tech_stack_tiers.len(), 3);
         assert_eq!(overview.skills.len(), 2);
         assert_eq!(overview.skills[0].id, "playground");
         assert_eq!(overview.skills[0].category, "core");
