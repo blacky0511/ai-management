@@ -3029,9 +3029,11 @@ fn run_job_with_aside_queue(
         let tier_decision = &final_tier_decision;
         let manual_council = tier_decision.stage == "manual_council";
         let manual_advisory = tier_decision.stage == "manual_advisory";
+        let is_tier3_full_council = tier_decision.tier == CouncilTier::Tier3FullCouncil;
         let effective_solo = job.solo && !manual_council && !manual_advisory;
-        let direct_bypass =
-            direct_autopilot && !job.plan_only && (!manual_council || moa_advisory_enabled);
+        // Tier 3 (manual `[회의]` or 5 high-risk categories) must never be bypassed by
+        // `direct_autopilot` or downgraded into non-blocking MoA advisory under production config.
+        let direct_bypass = direct_autopilot && !job.plan_only && !is_tier3_full_council;
         let tier2_advisory_route = !effective_solo
             && !direct_bypass
             && !job.plan_only
@@ -3048,7 +3050,7 @@ fn run_job_with_aside_queue(
                 || (direct_bypass
                     && !effective_solo
                     && moa_advisory_enabled
-                    && tier_decision.tier != CouncilTier::Tier1Direct);
+                    && tier_decision.tier == CouncilTier::Tier2Advisory);
             let moa_briefing = if run_moa {
                 on_stage("council", Some("elvin"));
                 record(
@@ -3090,11 +3092,12 @@ fn run_job_with_aside_queue(
             };
             let mode_label = if run_moa {
                 "moa_advisory"
-            } else if direct_bypass {
-                "direct_autopilot"
-            } else {
+            } else if effective_solo {
                 "elvin_solo"
+            } else {
+                "direct_autopilot"
             };
+            let used_direct_bypass = direct_bypass && !effective_solo;
             record(
                 ledger,
                 task_id,
@@ -3105,8 +3108,8 @@ fn run_job_with_aside_queue(
                     "session_id": session.id,
                     "decision": "proceed",
                     "mode": mode_label,
-                    "fast_track": direct_bypass || tier2_advisory_route,
-                    "direct_autopilot": direct_bypass,
+                    "fast_track": used_direct_bypass || tier2_advisory_route,
+                    "direct_autopilot": used_direct_bypass,
                     "moa_advisory": run_moa,
                     "briefing": has_briefing,
                     "proceed": true,
@@ -4339,6 +4342,70 @@ pub fn aside_queue_status() -> AsideQueueStatus {
     global_aside_queue().snapshot()
 }
 
+/// Matches explicit mentions of the Aside Browser tool (`aside`, `aside-browser`, `aside.exe`)
+/// while rejecting HTML/CSS `<aside>` layout tokens, code identifiers (`aside_queue`, `aside-panel`),
+/// unrelated English words (`roadside`, `seaside`), and idioms (`set aside`, `aside from`).
+fn contains_aside_tool_mention(text_lower: &str) -> bool {
+    if contains_ascii_token(text_lower, "aside-browser") {
+        return true;
+    }
+    let masked = text_lower
+        .replace("aside from", " ")
+        .replace("set aside", " ")
+        .replace("put aside", " ")
+        .replace("step aside", " ")
+        .replace("stand aside", " ")
+        .replace("brush aside", " ")
+        .replace("cast aside", " ")
+        .replace("lay aside", " ")
+        .replace("sweep aside", " ");
+    let bytes = masked.as_bytes();
+    let is_disallowed_before = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'<' | b'/' | b'.' | b'#')
+    };
+    let is_disallowed_after =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'>' | b'/');
+    const HTML_LAYOUT_AFTER: &[&str] = &[
+        " 태그",
+        " 요소",
+        " 엘리먼트",
+        " 영역",
+        " 사이드바",
+        " 패널",
+        " 레이아웃",
+        " tag",
+        " element",
+        " sidebar",
+        " panel",
+        " layout",
+        ".css",
+        ".scss",
+        ".html",
+        ".tsx",
+        ".jsx",
+    ];
+
+    let token = "aside";
+    let mut offset = 0;
+    while let Some(rel) = masked[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + token.len();
+        let before_ok = start == 0 || !is_disallowed_before(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_disallowed_after(bytes[end]);
+        if before_ok && after_ok {
+            let tail = &masked[end..];
+            let is_html_layout = HTML_LAYOUT_AFTER
+                .iter()
+                .any(|suffix| tail.starts_with(suffix));
+            if !is_html_layout {
+                return true;
+            }
+        }
+        offset = end;
+    }
+    false
+}
+
 /// Returns `true` when the task's title or CEO raw text requests Aside / live browser automation
 /// and therefore must acquire the FIFO Aside sequential queue before executing.
 /// Inspects only `title` and `extract_ceo_raw_text(description)` so boilerplate guides or prior
@@ -4346,25 +4413,58 @@ pub fn aside_queue_status() -> AsideQueueStatus {
 pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
     let ceo_raw = extract_ceo_raw_text(description);
     let combined = format!("{}\n{}", title.trim(), ceo_raw).to_ascii_lowercase();
-    [
-        "aside",
+    if contains_aside_tool_mention(&combined) {
+        return true;
+    }
+    // Mask known project names whose literal Korean name contains "브라우저" (e.g. "햄브라우저")
+    // so coding/maintenance tasks on that project are never serialized on the live Aside queue.
+    let masked_browser = combined.replace("햄브라우저", " ");
+    let scan = masked_browser.as_str();
+
+    const PHRASE_KEYWORDS: &[&str] = &[
         "어사이드",
-        "ego-browser",
-        "ego lite",
         "에고라이트",
         "에고 브라우저",
-        "브라우저",
-        "playwright",
-        "selenium",
-        "puppeteer",
+        "브라우저 자동화",
+        "브라우저 제어",
+        "브라우저 조작",
+        "브라우저 실행",
+        "브라우저 열기",
+        "브라우저 열어",
+        "브라우저로 열",
+        "브라우저에서 열",
+        "브라우저로 접속",
+        "브라우저 접속",
+        "브라우저에서 접속",
+        "브라우저로 로그인",
+        "브라우저 로그인",
+        "브라우저에서 로그인",
+        "브라우저 캡처",
+        "브라우저에서 캡처",
+        "브라우저 스크린샷",
+        "브라우저 qa",
+        "라이브 브라우저",
+        "실브라우저",
         "웹 자동화",
         "웹 로그인",
         "사이트 로그인",
         "홈택스",
+    ];
+    if PHRASE_KEYWORDS.iter().any(|kw| scan.contains(kw)) {
+        return true;
+    }
+
+    const ASCII_TOKEN_KEYWORDS: &[&str] = &[
+        "ego-browser",
+        "ego lite",
+        "playwright",
+        "selenium",
+        "puppeteer",
         "hometax",
-    ]
-    .iter()
-    .any(|kw| combined.contains(kw))
+    ];
+    ASCII_TOKEN_KEYWORDS
+        .iter()
+        .any(|tok| contains_ascii_token(scan, tok))
 }
 
 enum AsideAcquireOutcome<'a> {
@@ -9525,9 +9625,45 @@ mod tests {
     }
 
     #[test]
-    fn direct_autopilot_skips_council_and_briefing_even_for_high_risk_long_tasks() {
+    fn direct_autopilot_skips_council_for_non_tier3_while_gating_tier3_high_risk() {
         let (_dir, mut ledger, _task_id) = setup();
         assign(&mut ledger, "jean", None);
+
+        // 1) Non-high-risk long task (Tier 2) skips council & briefing when direct autopilot is ON and MoA is OFF.
+        let normal_long = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "목록 필터 정렬 확장".to_string(),
+                description: "정렬 기준 확장 요구사항 ".repeat(40),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("normal long task");
+        let steps_normal = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Err("briefing should not be called".to_string()),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_normal = run_job_with_mode(
+            &mut ledger,
+            &job(&normal_long.id, None),
+            &steps_normal,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+        )
+        .expect("direct autopilot run on tier2");
+        assert_eq!(last_normal, EVENT_FINISHED);
+        assert_eq!(*steps_normal.briefing_calls.borrow(), 0);
+        assert_eq!(*steps_normal.council_calls.borrow(), 0);
+        assert_eq!(steps_normal.inner.worked.borrow().len(), 1);
+
+        // 2) Tier 3 high-risk task MUST NOT be bypassed by direct autopilot; formal 3-way council gates it.
         let risky = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -9539,33 +9675,27 @@ mod tests {
                 request_hash: None,
             })
             .expect("risky task");
-        let steps = BriefingSteps {
+        let steps_risky = BriefingSteps {
             inner: FakeSteps::new(FixtureMode::Unresolved),
             briefing: Err("briefing should not be called".to_string()),
             briefing_calls: RefCell::new(0),
             council_calls: RefCell::new(0),
         };
-        let job = AutopilotJob {
-            task_id: risky.id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let last = run_job_with_mode(
+        let last_risky = run_job_with_mode(
             &mut ledger,
-            &job,
-            &steps,
+            &job(&risky.id, None),
+            &steps_risky,
             &Unlimited,
             &|_, _| {},
             true,
             true,
-            true,
+            false,
         )
-        .expect("direct autopilot run");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.briefing_calls.borrow(), 0);
-        assert_eq!(*steps.council_calls.borrow(), 0);
-        assert_eq!(steps.inner.worked.borrow().len(), 1);
+        .expect("direct autopilot must gate tier3 high risk");
+        assert_eq!(last_risky, EVENT_STOPPED);
+        assert_eq!(*steps_risky.briefing_calls.borrow(), 0);
+        assert_eq!(*steps_risky.council_calls.borrow(), 1);
+        assert!(steps_risky.inner.worked.borrow().is_empty());
     }
 
     #[test]
@@ -9663,7 +9793,7 @@ mod tests {
 
     #[test]
     fn direct_autopilot_with_moa_runs_for_dev_skips_simple_and_never_stops_on_moa_error() {
-        // 1) Dev task with failing/timed-out MoA -> still runs worker without stopping!
+        // 1) Tier 2 dev task with failing/timed-out MoA -> still runs worker without stopping!
         let (_dir, mut ledger, _default_task) = setup();
         assign(&mut ledger, "jean", None);
         let dev_task = ledger
@@ -9671,7 +9801,7 @@ mod tests {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "패킷 인증 버그 디버깅 및 수정".to_string(),
+                title: "[자문] 패킷 재시도 버그 디버깅 및 수정".to_string(),
                 description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -9742,6 +9872,46 @@ mod tests {
         assert_eq!(last2, EVENT_FINISHED);
         assert_eq!(*skip_moa.moa_calls.borrow(), 0);
         assert_eq!(skip_moa.inner.worked.borrow().len(), 1);
+
+        // 3) Tier 3 high-risk task under production flags (`direct=true, moa=true`) enters
+        //    formal 3-way council (never downgraded to non-blocking MoA) and blocks on Unresolved.
+        let high_risk_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "패킷 인증 버그 디버깅 및 수정".to_string(),
+                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("high risk task");
+        let tier3_moa = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("must not downgrade tier3 to moa".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last3 = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: high_risk_task.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &tier3_moa,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .expect("tier3 high risk gated by formal council");
+        assert_eq!(last3, EVENT_STOPPED);
+        assert_eq!(*tier3_moa.moa_calls.borrow(), 0);
+        assert!(tier3_moa.inner.worked.borrow().is_empty());
     }
 
     struct MultiRepairSteps {
@@ -10922,26 +11092,26 @@ mod tests {
         let (_dir, mut ledger, short_task_id) = setup();
         assign(&mut ledger, "jean", None);
 
-        // 1) Direct autopilot + MoA on a high-risk task records `high_risk` on started & finished.
-        let risky_task = ledger
+        // 1a) Direct autopilot + MoA on a Tier 2 long request runs `moa_advisory` and records `long_ceo_raw`.
+        let tier2_moa_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 정산 오류 수정".to_string(),
-                description: "환불 계산 보정".to_string(),
+                title: "대시보드 검색 필터 확장".to_string(),
+                description: "가".repeat(190),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
             })
-            .expect("risky task");
+            .expect("tier2 moa task");
         let moa_steps = MoaMockSteps {
             inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("## 1. 방향\n결제 정산 분기 보정".to_string())),
+            moa_result: Ok(Some("## 1. 방향\n검색 필터 분기 보강".to_string())),
             moa_calls: RefCell::new(0),
         };
         let last_moa = run_job_with_config(
             &mut ledger,
-            &job(&risky_task.id, None),
+            &job(&tier2_moa_task.id, None),
             &moa_steps,
             &Unlimited,
             &|_, _| {},
@@ -10954,7 +11124,7 @@ mod tests {
         .expect("moa job");
         assert_eq!(last_moa, EVENT_FINISHED);
         assert_eq!(*moa_steps.moa_calls.borrow(), 1);
-        let moa_evs = events(&ledger, &risky_task.id);
+        let moa_evs = events(&ledger, &tier2_moa_task.id);
         let moa_started = &moa_evs
             .iter()
             .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
@@ -10967,6 +11137,58 @@ mod tests {
             .1;
         for detail in [moa_started, moa_finished] {
             assert_eq!(detail["mode"], "moa_advisory");
+            assert_eq!(detail["council_tier"], "tier2_advisory");
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "long_ceo_raw");
+        }
+
+        // 1b) Direct autopilot + MoA on a Tier 3 high-risk task runs full 3-way council (0 MoA)
+        //     and records `high_risk` on started & finished.
+        let risky_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 오류 수정".to_string(),
+                description: "환불 계산 보정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("risky task");
+        let risky_moa_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("must not bypass tier3".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last_risky = run_job_with_config(
+            &mut ledger,
+            &job(&risky_task.id, None),
+            &risky_moa_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("risky job");
+        assert_eq!(last_risky, EVENT_STOPPED);
+        assert_eq!(*risky_moa_steps.moa_calls.borrow(), 0);
+        assert!(risky_moa_steps.inner.worked.borrow().is_empty());
+        let risky_evs = events(&ledger, &risky_task.id);
+        let risky_started = &risky_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("risky started")
+            .1;
+        let risky_finished = &risky_evs
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("risky finished")
+            .1;
+        for detail in [risky_started, risky_finished] {
+            assert_eq!(detail["council_tier"], "tier3_full_council");
             assert_eq!(detail["classifier_skip"], false);
             assert_eq!(detail["classifier_stage"], "high_risk");
             assert!(detail["classifier_reason"]
@@ -11178,8 +11400,9 @@ mod tests {
                 .contains("title"));
         }
 
-        // 2) `solo: true` + `[바로] [회의]` in CEO raw text with direct autopilot + MoA ON runs MoA.
-        let solo_moa_task = ledger
+        // 2a) `solo: true` + `[바로] [회의]` in CEO raw text with production config (`direct=true, moa=true`)
+        //     MUST run formal 3-way council (never downgraded to non-blocking MoA).
+        let solo_council_prod_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
@@ -11189,16 +11412,16 @@ mod tests {
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
             })
-            .expect("solo moa task");
+            .expect("solo council prod task");
         let moa_steps = MoaMockSteps {
             inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("## 1. 방향\n검토 완료".to_string())),
+            moa_result: Ok(Some("must not bypass tier3".to_string())),
             moa_calls: RefCell::new(0),
         };
         let last2 = run_job_with_config(
             &mut ledger,
             &AutopilotJob {
-                task_id: solo_moa_task.id.clone(),
+                task_id: solo_council_prod_task.id.clone(),
                 assign_to: None,
                 solo: true,
                 plan_only: false,
@@ -11212,11 +11435,11 @@ mod tests {
             false,
             0,
         )
-        .expect("solo moa overridden by [회의]");
-        assert_eq!(last2, EVENT_FINISHED);
-        assert_eq!(*moa_steps.moa_calls.borrow(), 1);
-        assert_eq!(moa_steps.inner.worked.borrow().len(), 1);
-        let evs2 = events(&ledger, &solo_moa_task.id);
+        .expect("solo prod overridden by [회의]");
+        assert_eq!(last2, EVENT_STOPPED);
+        assert_eq!(*moa_steps.moa_calls.borrow(), 0);
+        assert!(moa_steps.inner.worked.borrow().is_empty());
+        let evs2 = events(&ledger, &solo_council_prod_task.id);
         let started2 = &evs2
             .iter()
             .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
@@ -11227,12 +11450,73 @@ mod tests {
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
             .expect("finished2")
             .1;
-        assert_eq!(started2["mode"], "moa_advisory");
-        assert_eq!(finished2["mode"], "moa_advisory");
-        assert_eq!(finished2["moa_advisory"], true);
+        assert_eq!(finished2["proceed"], false);
         for detail in [started2, finished2] {
+            assert_eq!(detail["council_tier"], "tier3_full_council");
             assert_eq!(detail["classifier_skip"], false);
             assert_eq!(detail["classifier_stage"], "manual_council");
+            assert!(detail["classifier_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ceo_raw"));
+        }
+
+        // 2b) `solo: true` + `[자문]` with production config (`direct=true, moa=true`) runs MoA advisory.
+        let solo_advisory_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "버튼 오타 수정".to_string(),
+                description: "[바로] [자문] 글자만 바꿔 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("solo advisory task");
+        let advisory_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("## 1. 방향\n검토 완료".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last2b = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: solo_advisory_task.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &advisory_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("solo prod overridden by [자문]");
+        assert_eq!(last2b, EVENT_FINISHED);
+        assert_eq!(*advisory_steps.moa_calls.borrow(), 1);
+        assert_eq!(advisory_steps.inner.worked.borrow().len(), 1);
+        let evs2b = events(&ledger, &solo_advisory_task.id);
+        let started2b = &evs2b
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
+            .expect("started2b")
+            .1;
+        let finished2b = &evs2b
+            .iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("finished2b")
+            .1;
+        assert_eq!(started2b["mode"], "moa_advisory");
+        assert_eq!(finished2b["mode"], "moa_advisory");
+        assert_eq!(finished2b["moa_advisory"], true);
+        for detail in [started2b, finished2b] {
+            assert_eq!(detail["council_tier"], "tier2_advisory");
+            assert_eq!(detail["classifier_skip"], false);
+            assert_eq!(detail["classifier_stage"], "manual_advisory");
             assert!(detail["classifier_reason"]
                 .as_str()
                 .unwrap_or("")
@@ -12034,6 +12318,153 @@ mod tests {
             .1;
         assert_eq!(fin3["council_tier"], "tier3_full_council");
         assert_eq!(fin3["council_tier_number"], 3);
+
+        // Production config (`direct_autopilot = true, moa_advisory = true, fast_track = true,
+        // solo_briefing = false`): Tier 1 -> direct, Tier 2 -> MoA, Tier 3 -> full 3-way council
+        // (and formal council Unresolved gate blocks execution instead of bypassing to MoA).
+        let prod_t1 = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "카드 여백 미세 조정".to_string(),
+                description: "4px만 늘려 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("prod t1");
+        let prod_probe1 = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        assert_eq!(
+            run_job_with_config(
+                &mut ledger,
+                &job(&prod_t1.id, None),
+                &prod_probe1,
+                &Unlimited,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("prod t1 run"),
+            EVENT_FINISHED
+        );
+        assert_eq!(*prod_probe1.moa_calls.borrow(), 0);
+        assert_eq!(*prod_probe1.council_calls.borrow(), 0);
+        assert_eq!(prod_probe1.inner.worked.borrow().len(), 1);
+
+        let prod_t2 = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[자문] 목록 페이징 개선".to_string(),
+                description: "정렬 조건과 페이징을 깔끔하게 정리해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("prod t2");
+        let prod_probe2 = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        assert_eq!(
+            run_job_with_config(
+                &mut ledger,
+                &job(&prod_t2.id, None),
+                &prod_probe2,
+                &Unlimited,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("prod t2 run"),
+            EVENT_FINISHED
+        );
+        assert_eq!(*prod_probe2.moa_calls.borrow(), 1);
+        assert_eq!(*prod_probe2.council_calls.borrow(), 0);
+        assert_eq!(prod_probe2.inner.worked.borrow().len(), 1);
+
+        let prod_t3_blocked = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "운영 서버 배포 및 권한 변경".to_string(),
+                description: "실서버 반영 전 점검".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("prod t3 blocked");
+        let prod_probe3_blocked = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        assert_eq!(
+            run_job_with_config(
+                &mut ledger,
+                &job(&prod_t3_blocked.id, None),
+                &prod_probe3_blocked,
+                &Unlimited,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("prod t3 blocked run"),
+            EVENT_STOPPED
+        );
+        assert_eq!(*prod_probe3_blocked.moa_calls.borrow(), 0);
+        assert_eq!(*prod_probe3_blocked.council_calls.borrow(), 1);
+        assert!(prod_probe3_blocked.inner.worked.borrow().is_empty());
+
+        let prod_t3_manual_ok = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 문구 수정".to_string(),
+                description: "정식 회의로 합의 후 진행".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("prod t3 manual ok");
+        let prod_probe3_ok = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        assert_eq!(
+            run_job_with_config(
+                &mut ledger,
+                &job(&prod_t3_manual_ok.id, None),
+                &prod_probe3_ok,
+                &Unlimited,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("prod t3 manual ok run"),
+            EVENT_FINISHED
+        );
+        assert_eq!(*prod_probe3_ok.moa_calls.borrow(), 0);
+        assert_eq!(*prod_probe3_ok.council_calls.borrow(), 1);
+        assert_eq!(prod_probe3_ok.inner.worked.borrow().len(), 1);
     }
 
     #[test]
@@ -12254,6 +12685,7 @@ mod tests {
 
     #[test]
     fn aside_sequential_queue_serializes_fifo_and_unblocks_cancelled_waiters() {
+        // True positives: explicit Aside / live browser automation requests.
         assert!(task_uses_aside_browser(
             "홈택스 로그인 확인",
             "어사이드로 열어서 내역 확인해 줘"
@@ -12262,10 +12694,102 @@ mod tests {
             "브라우저 점검",
             "aside exec으로 페이지 캡처해 줘"
         ));
+        assert!(task_uses_aside_browser(
+            "네이버 세션 확인",
+            "aside-browser로 로그인 상태 점검해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "실행 파일 확인",
+            "aside.exe 실행해서 홈택스 접속해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "웹 로그인 테스트",
+            "브라우저로 열어서 화면 캡처해 줘"
+        ));
+        assert!(task_uses_aside_browser(
+            "브라우저 자동화 점검",
+            "playwright로 페이지 열기 확인"
+        ));
+
+        // False positive #1: bare "브라우저" in frontend/cache/UI/햄브라우저 tasks must NOT serialize.
+        for (title, desc) in [
+            ("모바일 브라우저 화면 깨짐 수정", "버튼 줄바꿈 CSS 보정"),
+            ("브라우저 캐시 무효화", "index.html 버전 파라미터 올려 줘"),
+            ("크롬 브라우저 호환성 점검", "Safari/Chrome CSS grid 정렬 수정"),
+            ("햄브라우저 설정 파일 수정", "프로필 경로 파싱 버그 고쳐 줘"),
+            ("햄브라우저 실행 스크립트 오타 수정", "실행 인자 오타만 고쳐 줘"),
+        ] {
+            assert!(
+                !task_uses_aside_browser(title, desc),
+                "unexpected browser false positive: {title} / {desc}"
+            );
+        }
+
+        // False positive #2: bare "aside" substring (HTML/CSS <aside>, identifiers, English words/idioms) must NOT serialize.
+        for (title, desc) in [
+            ("HTML <aside> 사이드바 레이아웃 수정", "</aside> 닫힘 위치 보정"),
+            ("CSS .aside 폭 조정", "#aside 배경색과 여백 정리"),
+            ("aside 태그 스타일 정리", "aside 사이드바 반응형 폭 수정"),
+            ("aside-panel 숨김 처리", "aside.css 미디어 쿼리 추가"),
+            ("aside_queue 단위 테스트 보강", "queue 상태 스냅샷 테스트 추가"),
+            ("Copy cleanup", "Set aside old drafts and keep aside from header"),
+            ("Landing text fix", "Update roadside and seaside banner copy"),
+        ] {
+            assert!(
+                !task_uses_aside_browser(title, desc),
+                "unexpected aside false positive: {title} / {desc}"
+            );
+        }
+
+        // Prior conversation context mentioning Aside must still be ignored.
         assert!(!task_uses_aside_browser(
             "Rust 단위 테스트 보강",
             "[대표님 원문]\ncore.rs 함수 테스트 추가해 줘\n\n[이전 대화 맥락]\n- 직전 요청: 어사이드로 로그인"
         ));
+
+        // End-to-end integration: a non-Aside task mentioning "브라우저 캐시" and "<aside> 태그"
+        // runs immediately to completion even while another task holds the AsideQueue exclusively.
+        {
+            let (_dir, mut ledger, _default_task) = setup();
+            assign(&mut ledger, "jean", None);
+            let ui_task = ledger
+                .create_task(TaskInput {
+                    project_id: "proj".to_string(),
+                    goal_version_id: None,
+                    origin: "web".to_string(),
+                    title: "브라우저 캐시 및 <aside> 태그 여백 수정".to_string(),
+                    description: "햄브라우저 호환성 포함 CSS 간격만 조정해 줘".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                    request_hash: None,
+                })
+                .expect("ui task");
+            let busy_queue = AsideQueue::new();
+            let _active_holder = busy_queue
+                .acquire("other-live-aside-task", Some("sasha"), "work", |_| {})
+                .expect("holder owns aside");
+            let steps = FakeSteps::new(FixtureMode::Agree);
+            let outcome = run_job_with_aside_queue(
+                &mut ledger,
+                &job(&ui_task.id, None),
+                &steps,
+                &Unlimited,
+                &busy_queue,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("non-aside task must not block on busy AsideQueue");
+            assert_eq!(outcome, EVENT_FINISHED);
+            assert!(
+                !events(&ledger, &ui_task.id)
+                    .iter()
+                    .any(|(kind, _)| kind == EVENT_ASIDE_QUEUED),
+                "non-aside task must never emit autopilot_aside_queued"
+            );
+        }
 
         // Strict FIFO serialization across 3 concurrent threads.
         let queue = std::sync::Arc::new(AsideQueue::new());
