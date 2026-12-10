@@ -1,8 +1,7 @@
-# GEMINI.md — Antigravity / 네온(Gemini 4 Neon) 얇은 어댑터
+# GEMINI.md — Antigravity / 네온(Gemini 4 Neon) 프로젝트 어댑터
 
-> 이 프로젝트의 유일한 공통 규칙 원본은 루트 `AGENTS.md` 및 `v2/` 정본 문서다. 충돌 시 항상 `AGENTS.md`가 우선하며, 이 파일에는 Antigravity(네온) 전용 핵심 수칙만 둔다.
+> 이 저장소의 유일한 정본은 루트 `AGENTS.md` 및 `v2/` 문서다. 전역 규칙(`00-eli11-output-style`, `02-anti-sycophancy`)과 중복되는 내용은 반복하지 않고, `ai-management` 프로젝트 전용 경계만 둔다.
 
-1. **객관성·반론 의무 (아첨 금지)**: 설계·구조·선택을 물을 때 대표님 말에 무조건 맞장구치지 않는다. 비효율·복잡화·충돌·위험이 보이면 첫 줄에서 "비추천 / 문제 있음"을 근거와 함께 말하고, 새로운 사실 근거 없이 직전 추천을 뒤집지 않는다. (단, 반론 확인 후 확정된 실행 지시는 그대로 구현한다.)
-2. **정방향 호출 & 단일 총괄**: Antigravity(네온) / V2 엘빈이 유일한 총괄이며, 하위 CLI(`claude`, `codex`, `agy`)는 정식 통로로만 실행한다. OAuth 토큰 추출·우회 프록시·2층 오케스트레이터는 금지다.
-3. **거짓 완료 방지 게이트**: 완료 보고는 실제 실행(`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`) 결과로만 말하고, 처음 요구사항을 1번부터 끝까지 대조한다. 종료 시 임시 프로세스를 남기지 않는다.
-4. **초5 눈높이 보고 & 가정 자백**: 맨 위 쉬운 일상 비유 1~2줄 + 개발 용어마다 괄호 비유 + 3단 보고(① 바뀐 것 ② 확인한 것 ③ AI가 혼자 가정한 것 & 대표님 할 일). `main` 자동 병합, `git push`, `bin/v2-core.exe` 교체, 외부 발송·결제·삭제는 대표 승인 없이 실행하지 않는다.
+1. **정방향 호출 & 단일 총괄**: Antigravity(네온) / V2 엘빈이 유일한 총괄이며, 하위 CLI(`claude`, `codex`, `agy`)는 정식 통로로만 실행한다. OAuth 토큰 추출·우회 프록시·2층 오케스트레이터는 금지한다.
+2. **거짓 완료 방지 게이트**: 코드 수정 완료 보고는 실제 실행(`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`) 결과로만 말하고, 처음 요구사항을 1번부터 끝까지 대조한다. 종료 시 임시 프로세스를 남기지 않는다.
+3. **대표 승인 필수 경계**: `main` 자동 병합, `git push`, `bin/v2-core.exe` 교체, 외부 발송·결제·파일/DB 삭제는 대표 승인 없이 실행하지 않는다.

@@ -10904,7 +10904,8 @@ mod tests {
             "### 쉬운 비유로 먼저 이해하기\n요약 본문입니다.\n\n```text\n{MASTER_CAPTURE_SECTION_HEADER}\n{}\n```\n\n{choices}",
             "로그 라인 내용입니다. ".repeat(90)
         );
-        let clipped = ensure_master_report_tail_images(&open_fence_report, &[tail_img.clone()], 480);
+        let clipped =
+            ensure_master_report_tail_images(&open_fence_report, std::slice::from_ref(&tail_img), 480);
         assert!(
             clipped.chars().count() <= 480,
             "clipped length {} exceeded budget 480",
@@ -10928,8 +10929,11 @@ mod tests {
         let llm_with_localhost = format!(
             "### 쉬운 비유로 먼저 이해하기\n완료했습니다.\n\n![홈택스 최종 출력](http://127.0.0.1:8787/api/v1/attachments/{id1}/final_invoice.png)\n\n{choices}"
         );
-        let deduped =
-            ensure_master_report_tail_images(&llm_with_localhost, &[tail_img.clone()], 2000);
+        let deduped = ensure_master_report_tail_images(
+            &llm_with_localhost,
+            std::slice::from_ref(&tail_img),
+            2000,
+        );
         assert_eq!(
             deduped.matches("final_invoice.png").count(),
             1,

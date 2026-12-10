@@ -2973,6 +2973,17 @@ pub(crate) fn strip_worker_summary_metadata_prefix(raw: &str) -> &str {
             s = s[pos + " summary=".len()..].trim();
         }
     }
+    if let Some((first_line, rest)) = s.split_once('\n') {
+        let lower = first_line.trim().to_ascii_lowercase();
+        let is_exec_banner = lower.contains("worker execution completed")
+            || lower.contains("worker execution finished");
+        if is_exec_banner {
+            let trimmed_rest = rest.trim();
+            if !trimmed_rest.is_empty() {
+                s = trimmed_rest;
+            }
+        }
+    }
     for heading in [
         "### 쉬운 비유로 먼저 이해하기",
         "## 쉬운 비유로 먼저 이해하기",
