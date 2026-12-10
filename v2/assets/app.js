@@ -7128,18 +7128,23 @@
       if (childList.length) {
         const whoList = childList
           .map((c) => {
-            const eid = c.employee_id || c.employeeId || "";
+            const eid = String(c.employee_id || c.employeeId || "").toLowerCase();
             const nm = stName(eid) || c.employee_name || eid || "직원";
+            const role = ST_ROLE_BY_ID[eid] || "";
+            const label = role && eid !== ST_CHIEF ? `${nm}·${role}` : nm;
             const pn = c.project_name || c.projectName || "";
-            return pn ? `${nm}(${pn})` : nm;
+            return pn ? `${label}(${pn})` : label;
           })
           .join(", ");
         dividerChipHtml = `<div class="st-cb-divider"><span>팀원에게 일을 나눠줬어요: ${esc(whoList)}</span></div>`;
       }
     } else if (!turn.consultCompleted && turn.employeeId && turn.employeeId !== ST_CHIEF) {
-      const nm = stName(turn.employeeId);
+      const eid = String(turn.employeeId || "").toLowerCase();
+      const nm = stName(eid);
+      const role = ST_ROLE_BY_ID[eid] || "";
+      const label = role ? `${nm}·${role}` : nm;
       const pn = turn.projectName && turn.projectName !== "엘빈 자동 분류" ? `(${turn.projectName})` : "";
-      dividerChipHtml = `<div class="st-cb-divider"><span>${esc(nm)}${esc(pn)}에게 맡겼어요</span></div>`;
+      dividerChipHtml = `<div class="st-cb-divider"><span>${esc(label)}${esc(pn)}에게 맡겼어요</span></div>`;
     }
 
     // 3) 진행 중일 때만 보이는 실시간 '>' 토글 (대표님 지시: 진행할 때만 표시, 완료 후 기본 접힘!)

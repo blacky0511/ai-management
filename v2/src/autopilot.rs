@@ -1676,13 +1676,16 @@ fn run_elvin_codebase_briefing(
     } else {
         None
     };
+    let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
     let assignment = ledger
         .get_active_assignment(&project.id, Some(task_id))
         .ok()
         .flatten();
-    let assigned_employee = assignment
-        .as_ref()
-        .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
+    let effective_emp_id = queued_assign
+        .as_deref()
+        .or_else(|| assignment.as_ref().map(|a| a.employee_id.as_str()));
+    let assigned_employee =
+        effective_emp_id.and_then(|eid| ledger.get_employee(eid).ok().flatten());
     let elvin_emp = ledger
         .get_employee("elvin")?
         .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
@@ -1749,7 +1752,15 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
         format!("프로젝트 폴더: {}", project.repository_root),
     ];
     if let Some(emp) = assigned_employee {
-        user_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
+        let seat_role = crate::core::final_23_seat_roster()
+            .into_iter()
+            .find(|s| s.employee_id.eq_ignore_ascii_case(&emp.id))
+            .map(|s| format!(" · {}", s.role_short_ko))
+            .unwrap_or_default();
+        user_parts.push(format!(
+            "실행 담당 직원: {} ({}{})",
+            emp.display_name, emp.id, seat_role
+        ));
     }
     if let Some(ws) = worker_settings {
         if !ws.allowed_paths.is_empty() {
@@ -1860,13 +1871,16 @@ fn run_moa_advisory_briefing(ledger: &Ledger, task_id: &str) -> CoreResult<Optio
     } else {
         None
     };
+    let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
     let assignment = ledger
         .get_active_assignment(&project.id, Some(task_id))
         .ok()
         .flatten();
-    let assigned_employee = assignment
-        .as_ref()
-        .and_then(|a| ledger.get_employee(&a.employee_id).ok().flatten());
+    let effective_emp_id = queued_assign
+        .as_deref()
+        .or_else(|| assignment.as_ref().map(|a| a.employee_id.as_str()));
+    let assigned_employee =
+        effective_emp_id.and_then(|eid| ledger.get_employee(eid).ok().flatten());
 
     let elvin_emp = ledger.get_employee("elvin").ok().flatten();
     let levi_emp = ledger.get_employee("levi").ok().flatten();
@@ -1878,7 +1892,15 @@ fn run_moa_advisory_briefing(ledger: &Ledger, task_id: &str) -> CoreResult<Optio
         format!("프로젝트 폴더: {}", project.repository_root),
     ];
     if let Some(emp) = assigned_employee {
-        base_parts.push(format!("실행 담당 직원: {} ({})", emp.display_name, emp.id));
+        let seat_role = crate::core::final_23_seat_roster()
+            .into_iter()
+            .find(|s| s.employee_id.eq_ignore_ascii_case(&emp.id))
+            .map(|s| format!(" · {}", s.role_short_ko))
+            .unwrap_or_default();
+        base_parts.push(format!(
+            "실행 담당 직원: {} ({}{})",
+            emp.display_name, emp.id, seat_role
+        ));
     }
     if let Some(ws) = worker_settings {
         if !ws.allowed_paths.is_empty() {
@@ -4360,9 +4382,8 @@ fn contains_aside_tool_mention(text_lower: &str) -> bool {
         .replace("lay aside", " ")
         .replace("sweep aside", " ");
     let bytes = masked.as_bytes();
-    let is_disallowed_before = |b: u8| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'<' | b'/' | b'.' | b'#')
-    };
+    let is_disallowed_before =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'<' | b'/' | b'.' | b'#');
     let is_disallowed_after =
         |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'>' | b'/');
     const HTML_LAYOUT_AFTER: &[&str] = &[
@@ -12102,10 +12123,10 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210p11"));
-        assert!(index_html.contains("/app.js?v=20261210p11"));
-        assert!(sw_js.contains("/styles.css?v=20261210p11"));
-        assert!(sw_js.contains("/app.js?v=20261210p11"));
+        assert!(index_html.contains("/styles.css?v=20261210p12"));
+        assert!(index_html.contains("/app.js?v=20261210p12"));
+        assert!(sw_js.contains("/styles.css?v=20261210p12"));
+        assert!(sw_js.contains("/app.js?v=20261210p12"));
         assert!(styles_css.contains(".st-fig.is-broken"));
     }
 
@@ -12715,9 +12736,15 @@ mod tests {
         for (title, desc) in [
             ("모바일 브라우저 화면 깨짐 수정", "버튼 줄바꿈 CSS 보정"),
             ("브라우저 캐시 무효화", "index.html 버전 파라미터 올려 줘"),
-            ("크롬 브라우저 호환성 점검", "Safari/Chrome CSS grid 정렬 수정"),
+            (
+                "크롬 브라우저 호환성 점검",
+                "Safari/Chrome CSS grid 정렬 수정",
+            ),
             ("햄브라우저 설정 파일 수정", "프로필 경로 파싱 버그 고쳐 줘"),
-            ("햄브라우저 실행 스크립트 오타 수정", "실행 인자 오타만 고쳐 줘"),
+            (
+                "햄브라우저 실행 스크립트 오타 수정",
+                "실행 인자 오타만 고쳐 줘",
+            ),
         ] {
             assert!(
                 !task_uses_aside_browser(title, desc),
@@ -12727,13 +12754,25 @@ mod tests {
 
         // False positive #2: bare "aside" substring (HTML/CSS <aside>, identifiers, English words/idioms) must NOT serialize.
         for (title, desc) in [
-            ("HTML <aside> 사이드바 레이아웃 수정", "</aside> 닫힘 위치 보정"),
+            (
+                "HTML <aside> 사이드바 레이아웃 수정",
+                "</aside> 닫힘 위치 보정",
+            ),
             ("CSS .aside 폭 조정", "#aside 배경색과 여백 정리"),
             ("aside 태그 스타일 정리", "aside 사이드바 반응형 폭 수정"),
             ("aside-panel 숨김 처리", "aside.css 미디어 쿼리 추가"),
-            ("aside_queue 단위 테스트 보강", "queue 상태 스냅샷 테스트 추가"),
-            ("Copy cleanup", "Set aside old drafts and keep aside from header"),
-            ("Landing text fix", "Update roadside and seaside banner copy"),
+            (
+                "aside_queue 단위 테스트 보강",
+                "queue 상태 스냅샷 테스트 추가",
+            ),
+            (
+                "Copy cleanup",
+                "Set aside old drafts and keep aside from header",
+            ),
+            (
+                "Landing text fix",
+                "Update roadside and seaside banner copy",
+            ),
         ] {
             assert!(
                 !task_uses_aside_browser(title, desc),

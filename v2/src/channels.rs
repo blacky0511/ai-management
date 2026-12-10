@@ -1841,10 +1841,17 @@ impl Ledger {
             })
             .collect();
 
+        let active_employees: Vec<crate::core::EmployeeRecord> = self
+            .list_employees()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.availability != "unavailable" && e.id != "unassigned-dev")
+            .collect();
+        let role_roster_block = format_role_roster_prompt_block(&active_employees);
         let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
         let system_prompt = "\
 당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 자동 분류기입니다.\n\
-대표님의 자연어 메시지를 읽고, 아래 [대표님 영구 업무 분배 수첩]과 [등록된 프로젝트 목록]을 참고해 (1) 어떤 종류의 요청인지(kind)와 (2) 어느 프로젝트(들)에 맡길지 정확히 분류하세요.\n\
+대표님의 자연어 메시지를 읽고, 아래 [대표님 영구 업무 분배 수첩], [23자리 역할별 전문 대원 명부], [등록된 프로젝트 목록]을 참고해 (1) 어떤 종류의 요청인지(kind), (2) 어느 프로젝트 폴더에서 일할지(project_id), (3) **23자리 역할표 중 어떤 전문 대원에게 맡길지(employee_id)**를 정확히 분리해 배정하세요.\n\
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
@@ -1852,16 +1859,22 @@ impl Ledger {
    - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 지시한 요청. 단, 대표님이 \"이전 작업을 main에 합병하고 이어서 다음 코드 수정을 진행해 줘\"처럼 병합과 코드 수정을 같이 지시한 경우, 워커 description에는 워커가 직접 할 수 없는 `git merge` 지시를 빼고 **실제 코드 수정·검증 범위만** 명확히 적으세요.\n\
    - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
    - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
-3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트 규칙이 적혀 있으면 최우선으로 따르세요.\n\
+3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트·직원 규칙이 적혀 있으면 최우선으로 따르세요.\n\
 4. **오케스트레이터 자율 프로젝트 전환 원칙**: 대표님이 부른 도메인/프로젝트 이름이나 [선택된 프로젝트] 화면보다 **실제 수정·검증할 코드와 기술 스택이 존재하는 등록 프로젝트 폴더**가 우선합니다(예: 대표님이 '해비실' 화면에서 '해비실 테스트/Rust 버그 수정'을 지시했더라도 실제 Rust 코드 폴더인 `naver-kit`이 등록돼 있으면 대표님께 허락을 묻지 말고 즉시 `naver-kit`으로 자율 배정). 별도 전환 근거가 없을 때만 [선택된 프로젝트]를 기본값으로 쓰세요.\n\
-5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트로 나눠야 하면 대표님 허락을 묻지 말고 프로젝트별로 별도 task 항목으로 자율 분담하세요.\n\
+4-1. **23자리 역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
+   - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
+   - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
+   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 브라우저·어사이드 자동화면 `reiner`, 안드로이드·모바일이면 `petra`를 고르세요.\n\
+   - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. `kind:\"consult\"`·`\"remember\"`는 `employee_id:\"elvin\"`으로 두세요.\n\
+   - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
+5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트·역할로 나눠야 하면 대표님 허락을 묻지 말고 별도 task 항목으로 자율 분담하세요.\n\
 6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 관련 실제 프로젝트 id에 배정하세요.\n\
 6-1. [프로젝트 전체 관리](workspace 루트)는 Git 저장소가 아니므로 절대로 kind:\"work\"를 배정하지 마세요. 코드 수정 요청이면 폴더·스택·맥락에 맞는 실제 개별 프로젝트를 자율 선택하세요.\n\
-7. 다른 프로젝트 직원에게 일을 넘기거나 재배정하는 것 자체는 대표님께 허락을 구하지 마세요(\"다른 프로젝트에 시켜도 될까요?\" 식의 clarify 절대 금지). 등록된 어떤 프로젝트와도 매칭할 단서가 전혀 없을 때만 최후 수단으로 status를 \"clarify\"로 두고 question_ko에 되물으세요.\n\
+7. 다른 프로젝트나 다른 역할 직원에게 일을 넘기거나 재배정하는 것 자체는 대표님께 허락을 구하지 마세요(\"다른 직원에게 시켜도 될까요?\" 식의 clarify 절대 금지). 등록된 어떤 프로젝트와도 매칭할 단서가 전혀 없을 때만 최후 수단으로 status를 \"clarify\"로 두고 question_ko에 되물으세요.\n\
 7-1. **오배정 절대 금지 원칙**: 지시문이 [보관된(비활성) 프로젝트 목록]의 프로젝트를 가리키거나 등록된 어떤 활성 프로젝트와도 맞지 않으면, 이름이 비슷하다는 이유(예: naver-website → naver-kit)나 [선택된 프로젝트]라는 이유만으로 절대 엉뚱한 프로젝트에 대충 배정하지 마세요. 반드시 status를 \"clarify\"로 두고 보관 해제 또는 대상 프로젝트 확인을 안내하세요.\n\
-8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
+8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, employee_id는 [23자리 역할별 전문 대원 명부]의 정확한 id를 쓰며, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
-{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
+{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
 
         let archived_hint = if archived_projects.is_empty() {
             String::new()
@@ -1895,8 +1908,9 @@ impl Ledger {
             })
             .unwrap_or_default();
         let user_prompt = format!(
-            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}\n\n[대표님 지시문]\n{}",
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[23자리 역할별 전문 대원 명부 (kind:work는 작업 성격에 맞는 전문 대원 id 선택)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}\n\n[대표님 지시문]\n{}",
             elvin_rules_block,
+            role_roster_block,
             project_directory.join("\n"),
             archived_hint,
             selected_hint,
@@ -2003,6 +2017,8 @@ impl Ledger {
                         kind: inferred_kind.to_string(),
                         project_id: proj.id,
                         project_name: proj.name,
+                        employee_id: None,
+                        role_reason: None,
                         title: fallback_title.clone(),
                         description: cleaned.to_string(),
                         routine: None,
@@ -2014,6 +2030,8 @@ impl Ledger {
                     kind: inferred_kind.to_string(),
                     project_id: proj.id.clone(),
                     project_name: proj.name.clone(),
+                    employee_id: None,
+                    role_reason: None,
                     title: fallback_title,
                     description: cleaned.to_string(),
                     routine: None,
@@ -2025,6 +2043,8 @@ impl Ledger {
                         kind: "consult".to_string(),
                         project_id: default_proj.id,
                         project_name: default_proj.name,
+                        employee_id: Some("elvin".to_string()),
+                        role_reason: Some("총괄 상담·점검".to_string()),
                         title: fallback_title,
                         description: cleaned.to_string(),
                         routine: None,
@@ -2071,14 +2091,24 @@ impl Ledger {
         if dry_run {
             let items: Vec<ElvinAutoDispatchTaskItem> = planned_items
                 .into_iter()
-                .map(|it| ElvinAutoDispatchTaskItem {
-                    id: String::new(),
-                    kind: it.kind,
-                    project_id: it.project_id,
-                    project_name: it.project_name,
-                    title: it.title,
-                    description: it.description,
-                    autopilot: "dry_run".to_string(),
+                .map(|it| {
+                    let resolved_emp = resolve_role_employee_id(
+                        it.employee_id.as_deref(),
+                        it.kind == "consult",
+                        None,
+                        &active_employees,
+                    );
+                    ElvinAutoDispatchTaskItem {
+                        id: String::new(),
+                        kind: it.kind,
+                        project_id: it.project_id,
+                        project_name: it.project_name,
+                        employee_id: resolved_emp,
+                        role_reason: it.role_reason,
+                        title: it.title,
+                        description: it.description,
+                        autopilot: "dry_run".to_string(),
+                    }
                 })
                 .collect();
             let labels: Vec<String> = items
@@ -2267,6 +2297,8 @@ impl Ledger {
                             kind: "routine".to_string(),
                             project_id: item.project_id,
                             project_name: item.project_name,
+                            employee_id: Some("elvin".to_string()),
+                            role_reason: Some("루틴 등록".to_string()),
                             title: item.title,
                             description: full_desc,
                             autopilot: "done".to_string(),
@@ -2355,6 +2387,8 @@ impl Ledger {
                             kind: "remember".to_string(),
                             project_id: item.project_id,
                             project_name: item.project_name,
+                            employee_id: Some("elvin".to_string()),
+                            role_reason: Some("기억·규칙 저장".to_string()),
                             title: item.title,
                             description: full_desc,
                             autopilot: "done".to_string(),
@@ -2399,16 +2433,18 @@ impl Ledger {
             if parent_id_ref.is_some() {
                 let _ = self.set_task_acked(&task.id, true);
             }
+            let resolved_emp = resolve_role_employee_id(
+                item.employee_id.as_deref(),
+                is_consult,
+                clean_assign.as_deref(),
+                &active_employees,
+            );
             let queued = run_autopilot
                 && autopilot::enqueue(
                     self,
                     autopilot::AutopilotJob {
                         task_id: task.id.clone(),
-                        assign_to: if is_consult {
-                            Some("elvin".to_string())
-                        } else {
-                            clean_assign.clone()
-                        },
+                        assign_to: resolved_emp.clone(),
                         solo: false,
                         plan_only: is_consult,
                     },
@@ -2422,6 +2458,8 @@ impl Ledger {
                 },
                 project_id: item.project_id,
                 project_name: item.project_name,
+                employee_id: resolved_emp,
+                role_reason: item.role_reason,
                 title: item.title,
                 description: final_desc,
                 autopilot: if queued {
@@ -2460,6 +2498,13 @@ impl Ledger {
             .map(|t| {
                 if t.kind == "consult" {
                     format!("[기획·상담/{}] {}", t.project_name, t.title)
+                } else if let Some(ref eid) = t.employee_id {
+                    let role_tag = seat_short_label(eid);
+                    if role_tag.is_empty() {
+                        format!("[{}/{}] {}", eid, t.project_name, t.title)
+                    } else {
+                        format!("[{}/{}] {}", role_tag, t.project_name, t.title)
+                    }
                 } else {
                     format!("[{}] {}", t.project_name, t.title)
                 }
@@ -5308,6 +5353,10 @@ pub struct ElvinAutoDispatchTaskItem {
     pub kind: String,
     pub project_id: String,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_reason: Option<String>,
     pub title: String,
     pub description: String,
     pub autopilot: String,
@@ -5356,6 +5405,8 @@ struct PlannedAutoDispatchItem {
     kind: String,
     project_id: String,
     project_name: String,
+    employee_id: Option<String>,
+    role_reason: Option<String>,
     title: String,
     description: String,
     routine: Option<RawAutoDispatchRoutine>,
@@ -5374,6 +5425,10 @@ struct RawAutoDispatchTask {
     kind: String,
     #[serde(default)]
     project_id: String,
+    #[serde(default)]
+    employee_id: Option<String>,
+    #[serde(default)]
+    role_reason: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -5583,10 +5638,20 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
         } else {
             description
         };
+        let employee_id = item
+            .employee_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let role_reason = item
+            .role_reason
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .filter(|s| !s.is_empty());
         tasks.push(PlannedAutoDispatchItem {
             kind,
             project_id: proj.id.clone(),
             project_name: proj.name.clone(),
+            employee_id,
+            role_reason,
             title: final_title,
             description: final_desc,
             routine: item.routine,
@@ -5697,6 +5762,8 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
             kind: kind.to_string(),
             project_id: proj.id,
             project_name: proj.name,
+            employee_id: None,
+            role_reason: None,
             title: title.clone(),
             description: text.trim().to_string(),
             routine: None,
@@ -5707,6 +5774,116 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
         tasks,
         question_ko: None,
     }
+}
+
+fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) -> String {
+    let active_ids: std::collections::HashSet<String> = employees
+        .iter()
+        .filter(|e| e.availability != "unavailable")
+        .map(|e| e.id.to_ascii_lowercase())
+        .collect();
+    let roster = crate::core::final_23_seat_roster();
+    let mut lines = Vec::new();
+    for seat in &roster {
+        if !active_ids.is_empty() && !active_ids.contains(&seat.employee_id.to_ascii_lowercase()) {
+            continue;
+        }
+        lines.push(format!(
+            "- id: \"{}\" | 이름: \"{}\" | 역할: \"{}\" ({}) | 전문: {} | 요약: {}",
+            seat.employee_id,
+            seat.character_name_ko,
+            seat.role_short_ko,
+            seat.role_title_ko,
+            seat.capabilities.join(", "),
+            seat.summary_ko
+        ));
+    }
+    if lines.is_empty() {
+        for seat in &roster {
+            lines.push(format!(
+                "- id: \"{}\" | 이름: \"{}\" | 역할: \"{}\" ({}) | 전문: {}",
+                seat.employee_id,
+                seat.character_name_ko,
+                seat.role_short_ko,
+                seat.role_title_ko,
+                seat.capabilities.join(", ")
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn seat_short_label(employee_id: &str) -> String {
+    let target = employee_id.trim().to_ascii_lowercase();
+    if let Some(seat) = crate::core::final_23_seat_roster()
+        .into_iter()
+        .find(|s| s.employee_id.eq_ignore_ascii_case(&target))
+    {
+        let short_name = if seat.employee_id == "pixis" {
+            "픽시스"
+        } else {
+            seat.character_name_ko
+                .split_whitespace()
+                .next()
+                .unwrap_or(&seat.character_name_ko)
+        };
+        return format!("{} · {}", short_name, seat.role_short_ko);
+    }
+    String::new()
+}
+
+fn resolve_role_employee_id(
+    planned_emp: Option<&str>,
+    is_consult: bool,
+    explicit_ceo_assign: Option<&str>,
+    active_employees: &[crate::core::EmployeeRecord],
+) -> Option<String> {
+    if is_consult {
+        return Some("elvin".to_string());
+    }
+    if let Some(ceo_emp) = explicit_ceo_assign.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ceo_emp.to_string());
+    }
+    let raw = planned_emp.map(str::trim).filter(|s| !s.is_empty())?;
+    let low = raw.to_ascii_lowercase();
+    if low == "elvin" || low == "unassigned-dev" {
+        return None;
+    }
+    if let Some(emp) = active_employees
+        .iter()
+        .find(|e| e.availability != "unavailable" && e.id.eq_ignore_ascii_case(&low))
+    {
+        return Some(emp.id.clone());
+    }
+    // Fallback: match by Korean character name or first word (e.g., "미카사" -> "mikasa")
+    if let Some(emp) = active_employees.iter().find(|e| {
+        if e.availability == "unavailable" || e.id == "elvin" || e.id == "unassigned-dev" {
+            return false;
+        }
+        let disp = e.display_name.trim();
+        disp == raw || disp.split_whitespace().next() == Some(raw)
+    }) {
+        return Some(emp.id.clone());
+    }
+    // Fallback: match against 23-seat roster character name when ledger has that employee active
+    for seat in crate::core::final_23_seat_roster() {
+        let first = seat
+            .character_name_ko
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if seat.character_name_ko == raw
+            || first == raw
+            || (seat.employee_id == "pixis" && raw == "픽시스")
+        {
+            if let Some(emp) = active_employees.iter().find(|e| {
+                e.availability != "unavailable" && e.id.eq_ignore_ascii_case(&seat.employee_id)
+            }) {
+                return Some(emp.id.clone());
+            }
+        }
+    }
+    None
 }
 
 fn derive_master_order_title(raw: &str, count: usize) -> String {
@@ -6796,5 +6973,87 @@ mod tests {
             "tail capture image was truncated from notification: {body}"
         );
         assert!(!body.contains("[[V2_NEXT_CHOICES:"));
+    }
+
+    #[test]
+    fn auto_dispatch_parser_extracts_role_employee_id_and_reason_across_same_project() {
+        let projects = vec![ProjectRecord {
+            id: "ai-management".into(),
+            name: "조사병단 에이전트".into(),
+            summary: "V2 지휘소".into(),
+            repository_root: "C:/workspace/ai-management".into(),
+            base_branch: "main".into(),
+            development_branch: "main".into(),
+            active_goal_version_id: None,
+            created_at: "2026-12-10T00:00:00Z".into(),
+            archived_at: None,
+        }];
+        let raw = r#"{"status":"dispatch","tasks":[
+            {"kind":"work","project_id":"ai-management","employee_id":"sasha","role_reason":"Rust 코어 라우팅","title":"엘빈 역할 배정 백엔드 연결","description":"channels.rs 수정"},
+            {"kind":"work","project_id":"ai-management","employee_id":"mikasa","role_reason":"프론트 UI 표시","title":"채팅방 역할 배지 표시","description":"app.js 수정"}
+        ]}"#;
+        let plan = parse_auto_dispatch_plan(raw, &projects);
+        assert_eq!(plan.tasks.len(), 2);
+        assert_eq!(plan.tasks[0].project_id, "ai-management");
+        assert_eq!(plan.tasks[0].employee_id.as_deref(), Some("sasha"));
+        assert_eq!(
+            plan.tasks[0].role_reason.as_deref(),
+            Some("Rust 코어 라우팅")
+        );
+        assert_eq!(plan.tasks[1].project_id, "ai-management");
+        assert_eq!(plan.tasks[1].employee_id.as_deref(), Some("mikasa"));
+        assert_eq!(plan.tasks[1].role_reason.as_deref(), Some("프론트 UI 표시"));
+    }
+
+    #[test]
+    fn role_employee_resolver_validates_active_roster_rejects_elvin_for_work_and_honors_ceo_override(
+    ) {
+        let emp = |id: &str, name: &str, availability: &str| crate::core::EmployeeRecord {
+            id: id.into(),
+            display_name: name.into(),
+            default_provider: "gemini-cli".into(),
+            default_model_id: "gemini-4-neon".into(),
+            default_reasoning_effort: "high".into(),
+            capabilities: vec![],
+            availability: availability.into(),
+        };
+        let active = vec![
+            emp("elvin", "엘빈 스미스", "available"),
+            emp("sasha", "사샤 브라우스", "available"),
+            emp("mikasa", "미카사 아커만", "available"),
+            emp("pixis", "도트 픽시스", "available"),
+            emp("ghost", "비활성 직원", "unavailable"),
+        ];
+
+        assert_eq!(
+            resolve_role_employee_id(Some("mikasa"), false, None, &active).as_deref(),
+            Some("mikasa")
+        );
+        assert_eq!(
+            resolve_role_employee_id(Some("픽시스"), false, None, &active).as_deref(),
+            Some("pixis")
+        );
+        assert_eq!(
+            resolve_role_employee_id(Some("elvin"), false, None, &active),
+            None
+        );
+        assert_eq!(
+            resolve_role_employee_id(Some("ghost"), false, None, &active),
+            None
+        );
+        assert_eq!(
+            resolve_role_employee_id(Some("unknown"), false, None, &active),
+            None
+        );
+        // CEO explicit assign always wins over LLM pick for work
+        assert_eq!(
+            resolve_role_employee_id(Some("mikasa"), false, Some("sasha"), &active).as_deref(),
+            Some("sasha")
+        );
+        // Consult always routes to elvin
+        assert_eq!(
+            resolve_role_employee_id(Some("mikasa"), true, Some("sasha"), &active).as_deref(),
+            Some("elvin")
+        );
     }
 }
