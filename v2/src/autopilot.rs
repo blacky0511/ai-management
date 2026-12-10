@@ -892,6 +892,57 @@ pub struct LiveSteps;
 /// Verifies everything needed to run a coding task before the Council starts:
 /// repository path, git repository, base branch, assigned employee, file-editing model capability,
 /// and project verification settings (preventing the v2/Cargo.toml fallback trap).
+/// Detects requests asking an isolated coding worker to commit uncommitted files in the main
+/// repository folder or merge/push branches directly into `main`. Workers run inside isolated Git
+/// worktrees cloned from `HEAD` and cannot see dirty files in the main folder or merge into `main`;
+/// catching this in preflight prevents wasting an hour-long timeout.
+pub fn detect_main_repo_git_ops_request(title: &str, description: &str) -> Option<&'static str> {
+    let ceo_raw = extract_ceo_raw_text(description);
+    let combined = format!("{}\n{}", title.trim(), ceo_raw.trim()).to_ascii_lowercase();
+
+    // 1) Explicit dirty main-folder commit request ("본 폴더 ... 미저장 ... 커밋").
+    let mentions_main_folder = combined.contains("본 폴더")
+        || combined.contains("본폴더")
+        || combined.contains("본 저장소")
+        || combined.contains("미저장 수정본")
+        || combined.contains("미커밋");
+    let asks_git_commit = combined.contains("커밋") || combined.contains("git commit");
+    if mentions_main_folder && asks_git_commit {
+        return Some(
+            "본 폴더의 미저장 파일을 커밋하거나 브랜치를 합병하는 작업은 격리된 워커 방에서는 권한상 실행할 수 없어 시작 전에 멈췄습니다. 본 폴더 커밋·합병은 안티그래비티(총괄)에서 먼저 처리한 뒤, 코드 수정만 워커에게 맡겨 주세요.",
+        );
+    }
+
+    // 2) Explicit request to merge or push directly to `main` (not coding about merge logic).
+    let mentions_main_branch = combined.contains("main 브랜치")
+        || combined.contains("메인 브랜치")
+        || combined.contains("본선에 합병")
+        || combined.contains("본선 합병")
+        || combined.contains("main에 합병")
+        || combined.contains("main 합병")
+        || combined.contains("main 병합")
+        || combined.contains("git merge")
+        || combined.contains("git push");
+    let asks_merge_or_push = combined.contains("합병")
+        || combined.contains("병합")
+        || combined.contains("머지")
+        || combined.contains("푸시")
+        || combined.contains("push")
+        || combined.contains("merge");
+    let is_code_feature_request = combined.contains("로직 구현")
+        || combined.contains("기능 추가")
+        || combined.contains("테스트 추가")
+        || combined.contains("오류 수정")
+        || combined.contains("버그 수정");
+    if mentions_main_branch && asks_merge_or_push && !is_code_feature_request {
+        return Some(
+            "main 브랜치 합병·푸시 작업은 격리된 워커 방에서 수행할 수 없어 시작 전에 멈췄습니다. 브랜치 합병과 푸시는 안티그래비티(총괄)에서 직접 진행해 주세요.",
+        );
+    }
+
+    None
+}
+
 pub fn check_task_preflight(
     ledger: &Ledger,
     task_id: &str,
@@ -902,6 +953,9 @@ pub fn check_task_preflight(
             "과제({task_id})를 원장에서 찾을 수 없습니다."
         )));
     };
+    if let Some(reason) = detect_main_repo_git_ops_request(&task.title, &task.description) {
+        return Ok(Some(reason.to_string()));
+    }
     let Some(project) = ledger.get_project(&task.project_id)? else {
         return Ok(Some(format!(
             "프로젝트({})를 원장에서 찾을 수 없습니다.",
@@ -12416,5 +12470,34 @@ mod tests {
             1,
             "[회의] in plan_only must route to full 3-way council instead of Elvin solo"
         );
+    }
+
+    #[test]
+    fn main_repo_git_ops_preflight_blocks_dirty_commit_and_merge_without_false_positives() {
+        // Exact Sasha 1-hour incident prompt must be blocked immediately in preflight.
+        assert!(detect_main_repo_git_ops_request(
+            "V2 지휘소 1단계 개편 미사용 경고 5건 정리 및 검증",
+            "[대표님 원문]\n본 폴더에 남아 있는 미저장 수정본 7개를 먼저 안전하게 저장(커밋)한 뒤, 사샤가 완료한 1단계 엔진 개편본을 합병하고, 남은 미사용 경고 5개까지 정리해서 전체 테스트·문법 검증을 통과시켜 줘."
+        )
+        .is_some());
+
+        // Direct main merge/push request is blocked.
+        assert!(detect_main_repo_git_ops_request(
+            "main 브랜치 합병",
+            "대기 중인 브랜치를 main에 합병하고 푸시해 줘"
+        )
+        .is_some());
+
+        // Normal coding tasks mentioning merge/commit logic or carrying old context must NOT be blocked.
+        assert!(detect_main_repo_git_ops_request(
+            "합병 충돌 자동 리베이스 로직 구현",
+            "main 브랜치 합병 실패 시 재시도 로직 구현해 줘"
+        )
+        .is_none());
+        assert!(detect_main_repo_git_ops_request(
+            "미사용 경고 5건 정리",
+            "[대표님 원문]\nautopilot.rs와 core.rs의 미사용 경고 5건을 정리해 줘\n\n[이전 대화 맥락]\n본 폴더에 미저장 수정본 7개를 커밋하고 합병"
+        )
+        .is_none());
     }
 }

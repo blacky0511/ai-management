@@ -21,6 +21,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -191,18 +193,97 @@ impl CliProcessRunner for OsCliRunner {
                 ProviderError::ProviderError
             }
         })?;
-        collect_child(child, timeout)
+        collect_child(child, timeout, working_dir)
     }
 }
 
-fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult, ProviderError> {
+/// Default worker idle-timeout (15 minutes): stops a hung CLI early when it produces zero
+/// stdout/stderr bytes AND zero worktree file changes, without cutting off long active runs.
+pub const DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS: u64 = 900;
+const IDLE_TIMEOUT_MARKER_PREFIX: &str = "[v2-idle-timeout:";
+
+fn resolve_worker_idle_timeout_from_str(
+    raw: Option<&str>,
+    total_timeout: Duration,
+) -> Option<Duration> {
+    let secs = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v)
+            if matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            ) =>
+        {
+            return None;
+        }
+        Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0)?,
+        None => DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
+    };
+    let idle = Duration::from_secs(secs);
+    // Only engage idle timeout when the overall wall-clock budget exceeds it (e.g. 3600s worker runs).
+    if total_timeout > idle {
+        Some(idle)
+    } else {
+        None
+    }
+}
+
+fn resolve_worker_idle_timeout(total_timeout: Duration) -> Option<Duration> {
+    let raw = std::env::var("V2_WORKER_IDLE_TIMEOUT_SECONDS").ok();
+    resolve_worker_idle_timeout_from_str(raw.as_deref(), total_timeout)
+}
+
+fn worktree_activity_fingerprint(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn format_cli_timeout_message(display_name: &str, timeout_secs: u64, stderr: &str) -> String {
+    if let Some(pos) = stderr.rfind(IDLE_TIMEOUT_MARKER_PREFIX) {
+        let rest = &stderr[pos + IDLE_TIMEOUT_MARKER_PREFIX.len()..];
+        if let Some(end) = rest.find("s]") {
+            if let Ok(idle_secs) = rest[..end].parse::<u64>() {
+                return format!(
+                    "{display_name} idle timeout after {idle_secs}s (no output or file changes)"
+                );
+            }
+        }
+    }
+    format!("{display_name} timed out after {timeout_secs}s")
+}
+
+fn collect_child(
+    mut child: Child,
+    timeout: Duration,
+    working_dir: Option<&Path>,
+) -> Result<CliCommandResult, ProviderError> {
+    let started = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_handle = thread::spawn(move || read_pipe(stdout_pipe));
-    let stderr_handle = thread::spawn(move || read_pipe(stderr_pipe));
+    let out_act = Arc::clone(&last_activity_ms);
+    let err_act = Arc::clone(&last_activity_ms);
+    let stdout_handle =
+        thread::spawn(move || read_pipe_tracking_activity(stdout_pipe, started, out_act));
+    let stderr_handle =
+        thread::spawn(move || read_pipe_tracking_activity(stderr_pipe, started, err_act));
 
-    let started = Instant::now();
+    let idle_timeout = resolve_worker_idle_timeout(timeout);
+    let mut last_wt_probe = Instant::now();
+    let mut last_wt_fingerprint = idle_timeout
+        .and(working_dir)
+        .and_then(worktree_activity_fingerprint);
+
     let mut timed_out = false;
+    let mut idle_timed_out_secs: Option<u64> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -213,10 +294,32 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult
                     let _ = stderr_handle.join();
                     return Err(ProviderError::ProviderError);
                 }
-                if started.elapsed() >= timeout {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
                     timed_out = true;
                     crate::autopilot::kill_child_tree(&mut child);
                     break None;
+                }
+                if let Some(idle_limit) = idle_timeout {
+                    if let Some(dir) = working_dir {
+                        if last_wt_probe.elapsed() >= Duration::from_secs(15) {
+                            last_wt_probe = Instant::now();
+                            let current_fp = worktree_activity_fingerprint(dir);
+                            if current_fp.is_some() && current_fp != last_wt_fingerprint {
+                                last_wt_fingerprint = current_fp;
+                                last_activity_ms
+                                    .store(elapsed.as_millis() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                    let idle_elapsed_ms = (elapsed.as_millis() as u64).saturating_sub(last_ms);
+                    if idle_elapsed_ms >= idle_limit.as_millis() as u64 {
+                        timed_out = true;
+                        idle_timed_out_secs = Some(idle_limit.as_secs());
+                        crate::autopilot::kill_child_tree(&mut child);
+                        break None;
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -228,7 +331,13 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult
     };
 
     let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let mut stderr = stderr_handle.join().unwrap_or_default();
+    if let Some(idle_secs) = idle_timed_out_secs {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("{IDLE_TIMEOUT_MARKER_PREFIX}{idle_secs}s]"));
+    }
     Ok(CliCommandResult {
         exit_success: status.map(|s| s.success()).unwrap_or(false),
         exit_code: status.and_then(|s| s.code()),
@@ -238,12 +347,26 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CliCommandResult
     })
 }
 
-fn read_pipe<R: Read>(pipe: Option<R>) -> String {
+fn read_pipe_tracking_activity<R: Read>(
+    pipe: Option<R>,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
     };
     let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            Err(_) => break,
+        }
+    }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -952,7 +1075,8 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         };
 
         if result.timed_out {
-            let msg = format!("Gemini API key (OMP) timed out after {}s", timeout_secs);
+            let msg =
+                format_cli_timeout_message("Gemini API key (OMP)", timeout_secs, &result.stderr);
             let mut resp = failed_response(
                 self.provider_id(),
                 requested_model_id,
@@ -1643,10 +1767,10 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
         };
 
         if result.timed_out {
-            let msg = format!(
-                "{} timed out after {}s",
+            let msg = format_cli_timeout_message(
                 self.config.kind.display_name(),
-                timeout_secs
+                timeout_secs,
+                &result.stderr,
             );
             let mut resp = failed_response(
                 self.provider_id(),
@@ -2960,5 +3084,35 @@ mod tests {
         assert!(swapped.contains("Model discipline (DeepSeek):"));
         assert!(swapped.contains("Packet/HTTP-impersonation discipline:"));
         assert!(swapped.contains("Return a brief summary of edits."));
+    }
+
+    #[test]
+    fn worker_idle_timeout_engages_for_long_runs_and_formats_clearly() {
+        assert_eq!(
+            resolve_worker_idle_timeout_from_str(None, Duration::from_secs(3600)),
+            Some(Duration::from_secs(DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS))
+        );
+        // Short council calls never trip the 15-min idle timeout.
+        assert_eq!(
+            resolve_worker_idle_timeout_from_str(None, Duration::from_secs(300)),
+            None
+        );
+        // Explicit off disables idle timeout.
+        assert_eq!(
+            resolve_worker_idle_timeout_from_str(Some("off"), Duration::from_secs(3600)),
+            None
+        );
+        assert_eq!(
+            resolve_worker_idle_timeout_from_str(Some("600"), Duration::from_secs(3600)),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            format_cli_timeout_message("Gemini CLI", 3600, "stderr\n[v2-idle-timeout:900s]"),
+            "Gemini CLI idle timeout after 900s (no output or file changes)"
+        );
+        assert_eq!(
+            format_cli_timeout_message("Gemini CLI", 3600, "normal stderr"),
+            "Gemini CLI timed out after 3600s"
+        );
     }
 }
