@@ -9361,4 +9361,98 @@ mod tests {
         );
         assert_eq!(r_bad.status, 400);
     }
+
+    #[test]
+    fn routine_api_and_embedded_modal_guard_against_ghost_employees_and_aside_mismatch() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "tok-routine-guards";
+        for (id, name, prov, avail) in [
+            ("div1-legacy-ghost", "구형 유령", "gemini-cli", "available"),
+            ("falco", "팔코", "gemini-cli", "standby"),
+            ("codex-only", "코덱스 직원", "openai-codex", "available"),
+            ("archived-staff", "숨김 직원", "gemini-cli", "available"),
+            ("reiner", "라이너", "gemini-cli", "available"),
+        ] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.into(),
+                    display_name: name.into(),
+                    default_provider: prov.into(),
+                    default_model_id: "test-model".into(),
+                    default_reasoning_effort: "medium".into(),
+                    capabilities: vec![],
+                    availability: avail.into(),
+                })
+                .expect("seed emp");
+        }
+        ledger
+            .archive_employee("archived-staff", "ceo")
+            .expect("archive");
+
+        // Ghost, standby, and archived employees are rejected on POST /api/v1/routines.
+        for bad_emp in ["div1-legacy-ghost", "falco", "archived-staff"] {
+            let body = serde_json::to_vec(&json!({
+                "title": "점검 루틴",
+                "employee_id": bad_emp,
+                "prompt": "점검",
+                "schedule_time": "09:00",
+                "schedule_days": "daily",
+                "execution_mode": "read_only"
+            }))
+            .unwrap();
+            let resp = route_request(
+                &mut ledger,
+                &make_req("POST", "/api/v1/routines", Some(token), &body),
+                token,
+            );
+            assert_eq!(resp.status, 400, "expected 400 for {bad_emp}");
+        }
+
+        // Aside mode rejects unsupported provider (`openai-codex`) and accepts `gemini-cli`.
+        let bad_aside = serde_json::to_vec(&json!({
+            "title": "셀클럽 구인글",
+            "employee_id": "codex-only",
+            "prompt": "셀클럽 확인",
+            "schedule_time": "09:00",
+            "schedule_days": "daily",
+            "execution_mode": "aside"
+        }))
+        .unwrap();
+        let bad_aside_resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/routines", Some(token), &bad_aside),
+            token,
+        );
+        assert_eq!(bad_aside_resp.status, 400);
+
+        let ok_aside = serde_json::to_vec(&json!({
+            "title": "셀클럽 구인글",
+            "employee_id": "reiner",
+            "prompt": "셀클럽 확인",
+            "schedule_time": "09:00",
+            "schedule_days": "daily",
+            "execution_mode": "aside"
+        }))
+        .unwrap();
+        let ok_aside_resp = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/routines", Some(token), &ok_aside),
+            token,
+        );
+        assert_eq!(ok_aside_resp.status, 201);
+
+        // Embedded frontend assets include ghost-employee filtering, Aside provider sync, and matching cache versions.
+        let routines_js = include_str!("../assets/routines.js");
+        assert!(routines_js.contains("isGhostOrHiddenEmployee"));
+        assert!(routines_js.contains("providerSupportsAside"));
+        assert!(routines_js.contains("syncRoutineEmployeeSelect"));
+        assert!(routines_js.contains("rtAsideEmpHint"));
+
+        let index_html = include_str!("../assets/index.html");
+        let sw_js = include_str!("../assets/sw.js");
+        assert!(index_html.contains("/routines.js?v=20261210rt3"));
+        assert!(sw_js.contains("/routines.js?v=20261210rt3"));
+        assert!(index_html.contains("/routines.css?v=20261210auto2"));
+        assert!(sw_js.contains("/routines.css?v=20261210auto2"));
+    }
 }
