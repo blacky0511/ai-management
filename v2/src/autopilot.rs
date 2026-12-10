@@ -2465,6 +2465,8 @@ fn find_high_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)
                 "권한",
                 "토큰",
                 "비밀번호",
+                "캡차",
+                "captcha",
                 "security",
                 "password",
             ],
@@ -2506,12 +2508,21 @@ fn find_high_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)
         },
     ];
 
+    // Mask known project names whose literal Korean/English names contain a high-risk keyword
+    // (e.g. "셀프배포" contains "배포") so minor copy tweaks on that project don't false-positive
+    // into deployment high-risk while actual deployment words ("셀프배포 운영 배포") still match.
+    let masked = text_lower
+        .replace("셀프배포", " ")
+        .replace("selfpost-py", " ")
+        .replace("selfpost_py", " ");
+    let scan_text = masked.as_str();
+
     for group in HIGH_RISK_GROUPS {
-        if let Some(kw) = find_keyword(text_lower, group.substrings) {
+        if let Some(kw) = find_keyword(scan_text, group.substrings) {
             return Some((group.name, kw));
         }
         for tok in group.ascii_tokens {
-            if contains_ascii_token(text_lower, tok) {
+            if contains_ascii_token(scan_text, tok) {
                 return Some((group.name, tok));
             }
         }
@@ -2959,8 +2970,9 @@ fn run_job_with_aside_queue(
     // - Tier 1 (`Tier1Direct`): `[바로]`, video/research, simple copy/UI, short default -> fast-track/direct.
     // - Tier 2 (`Tier2Advisory`): `[자문]` or long (>=180 chars) non-high-risk -> lightweight MoA advisory.
     // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`) or 5 high-risk groups -> full 3-way council.
+    let final_tier_decision = classify_council_tier(&task.title, &task.description);
     if manual_conflict_run_id.is_none() && task.state != "ready" {
-        let tier_decision = classify_council_tier(&task.title, &task.description);
+        let tier_decision = &final_tier_decision;
         let manual_council = tier_decision.stage == "manual_council";
         let manual_advisory = tier_decision.stage == "manual_advisory";
         let effective_solo = job.solo && !manual_council && !manual_advisory;
@@ -3097,7 +3109,7 @@ fn run_job_with_aside_queue(
                             task_id,
                             project_id,
                             question_ko,
-                            &tier_decision,
+                            tier_decision,
                         );
                     }
                     ElvinBriefingOutcome::WorkOrder(order) => Some(order),
@@ -3163,14 +3175,18 @@ fn run_job_with_aside_queue(
                     "council_tier_label_ko": tier_decision.tier.label_ko(),
                 }),
             )?;
-            let consult_opt = match steps.consult(ledger, task_id) {
-                Ok(opt) => opt,
-                Err(err) => {
-                    drop(aside_guard);
-                    if is_task_cancelled(task_id) {
-                        return Ok(EVENT_STOPPED);
+            let consult_opt = if manual_council {
+                None
+            } else {
+                match steps.consult(ledger, task_id) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        drop(aside_guard);
+                        if is_task_cancelled(task_id) {
+                            return Ok(EVENT_STOPPED);
+                        }
+                        return stop(ledger, task_id, project_id, "council", err.to_string());
                     }
-                    return stop(ledger, task_id, project_id, "council", err.to_string());
                 }
             };
             drop(aside_guard);
@@ -3224,6 +3240,9 @@ fn run_job_with_aside_queue(
                     "plan_only": true,
                     "session_id": session_id,
                     "decision": decision,
+                    "council_tier": tier_decision.tier.as_str(),
+                    "council_tier_number": tier_decision.tier_number,
+                    "council_tier_label_ko": tier_decision.tier.label_ko(),
                     "report_ko": report_ko
                 }),
             )?;
@@ -3271,7 +3290,7 @@ fn run_job_with_aside_queue(
                                 task_id,
                                 project_id,
                                 question_ko,
-                                &tier_decision,
+                                tier_decision,
                             );
                         }
                         ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
@@ -3896,6 +3915,9 @@ fn run_job_with_aside_queue(
                     "fallback_to_model": fallback_to_model,
                     "conflict_rebased": conflict_rebased,
                     "conflict_rebase_attempts": conflict_rebase_attempts,
+                    "council_tier": final_tier_decision.tier.as_str(),
+                    "council_tier_number": final_tier_decision.tier_number,
+                    "council_tier_label_ko": final_tier_decision.tier.label_ko(),
                     "merge": merge
                 }),
             )?;
@@ -11742,10 +11764,10 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210cap2"));
-        assert!(index_html.contains("/app.js?v=20261210cap2"));
-        assert!(sw_js.contains("/styles.css?v=20261210cap2"));
-        assert!(sw_js.contains("/app.js?v=20261210cap2"));
+        assert!(index_html.contains("/styles.css?v=20261210p2"));
+        assert!(index_html.contains("/app.js?v=20261210p2"));
+        assert!(sw_js.contains("/styles.css?v=20261210p2"));
+        assert!(sw_js.contains("/app.js?v=20261210p2"));
         assert!(styles_css.contains(".st-fig.is-broken"));
     }
 
@@ -12262,5 +12284,137 @@ mod tests {
         let final_snap = queue.snapshot();
         assert!(final_snap.active.is_none());
         assert_eq!(final_snap.waiting_count, 0);
+    }
+
+    #[test]
+    fn selfpost_project_name_is_masked_from_deployment_high_risk_and_manual_council_overrides_bypass(
+    ) {
+        // 1) "셀프배포" project name must not false-positive as deployment high-risk.
+        let copy_tweak = classify_council_tier("셀프배포 버튼 문구 수정", "오타만 고쳐 줘");
+        assert_eq!(copy_tweak.tier, CouncilTier::Tier1Direct);
+        assert_eq!(copy_tweak.stage, "simple_copy_or_ui");
+
+        // Actual deployment wording on 셀프배포 still hits Tier 3 deployment high-risk.
+        let real_deploy = classify_council_tier("셀프배포 운영 배포 진행", "실서버 반영");
+        assert_eq!(real_deploy.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(real_deploy.stage, "high_risk");
+
+        // 2) Manual `[회의]` in standard execution mode (direct_autopilot=false) runs full 3-way council even with fast_track=true.
+        let (_dir, mut ledger, _t0) = setup();
+        assign(&mut ledger, "jean", None);
+        let manual_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 신규 엔진 구조 결정".to_string(),
+                description: "3사 동일 안건 정식 회의 열어 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("manual council task");
+
+        struct CountingConsultSteps {
+            inner: FakeSteps,
+            consult_calls: RefCell<usize>,
+            council_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for CountingConsultSteps {
+            fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+                *self.consult_calls.borrow_mut() += 1;
+                Ok(Some("elvin solo consult".to_string()))
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                *self.council_calls.borrow_mut() += 1;
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                self.inner.work(ledger, task_id, employee, assignment)
+            }
+            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                self.inner.merge(ledger, run_id)
+            }
+        }
+
+        let steps = CountingConsultSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job_exec = AutopilotJob {
+            task_id: manual_task.id.clone(),
+            assign_to: None,
+            solo: true,
+            plan_only: false,
+        };
+        let ev = run_job_with_config(
+            &mut ledger,
+            &job_exec,
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("manual council exec");
+        assert_eq!(ev, EVENT_FINISHED);
+        assert_eq!(
+            *steps.council_calls.borrow(),
+            1,
+            "[회의] must run full 3-way council overriding solo and fast_track"
+        );
+
+        // 3) Manual `[회의]` in `plan_only` consult mode skips Elvin solo and runs full 3-way council.
+        let manual_consult = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 사업 확장 방향 자문".to_string(),
+                description: "3사 독립 의견 비교해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("manual council consult task");
+        let steps2 = CountingConsultSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let job_plan = AutopilotJob {
+            task_id: manual_consult.id.clone(),
+            assign_to: None,
+            solo: false,
+            plan_only: true,
+        };
+        let ev2 = run_job_with_config(
+            &mut ledger,
+            &job_plan,
+            &steps2,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            false,
+            true,
+            1,
+        )
+        .expect("manual council plan_only");
+        assert_eq!(ev2, EVENT_FINISHED);
+        assert_eq!(*steps2.consult_calls.borrow(), 0);
+        assert_eq!(
+            *steps2.council_calls.borrow(),
+            1,
+            "[회의] in plan_only must route to full 3-way council instead of Elvin solo"
+        );
     }
 }

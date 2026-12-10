@@ -5049,6 +5049,23 @@ fn dispatch_api(
             }
         }
         // Project page (D-035): rename, move folder, worker guide.
+        ("PUT", ["api", "v1", "projects", project_id, "tech-tier"]) => {
+            #[derive(Deserialize)]
+            struct TechTierBody {
+                tier_code: String,
+            }
+            let parsed: TechTierBody = serde_json::from_slice(body)?;
+            let tiers = ledger.set_project_tech_tier(project_id, &parsed.tier_code)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "project_id": project_id,
+                    "tier_code": parsed.tier_code.trim(),
+                    "project_tech_tiers": tiers,
+                }),
+            ))
+        }
         ("POST", ["api", "v1", "projects", project_id, "update"]) => {
             #[derive(Deserialize)]
             struct Body {
@@ -5406,7 +5423,9 @@ fn dispatch_api(
         }
         ("GET", ["api", "v1", "organization", "roster"]) => Ok(HttpResponse::json(
             200,
-            &json!(crate::core::organization_roster_overview()),
+            &json!(crate::core::organization_roster_overview_for_ledger(
+                ledger
+            )?),
         )),
         ("GET", ["api", "v1", "providers", "catalog"]) => {
             Ok(HttpResponse::json(200, &json!(provider_catalog())))
@@ -9258,5 +9277,64 @@ mod tests {
         let auto_json: Value = serde_json::from_slice(&r_auto.body).expect("auto json");
         assert!(auto_json["aside_queue"].is_object());
         assert_eq!(auto_json["aside_queue"]["waiting_count"], 0);
+
+        // 5) PUT /api/v1/projects/{id}/tech-tier persists per-project 3-tier tag in roster overview.
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("adspower-packet".to_string()),
+                name: "국비실".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "v2/adspower-packet".to_string(),
+                summary: "국비실".to_string(),
+                objective: "유지보수".to_string(),
+                scope: vec![],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec![],
+            })
+            .expect("init project");
+        let r_roster2 = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/organization/roster", Some(token), &[]),
+            token,
+        );
+        let roster2: Value = serde_json::from_slice(&r_roster2.body).unwrap();
+        assert_eq!(
+            roster2["project_tech_tiers"]["adspower-packet"],
+            "active_maintenance_migration"
+        );
+
+        let put_body = serde_json::to_vec(&json!({ "tier_code": "standard_new" })).unwrap();
+        let r_put = route_request(
+            &mut ledger,
+            &make_req(
+                "PUT",
+                "/api/v1/projects/adspower-packet/tech-tier",
+                Some(token),
+                &put_body,
+            ),
+            token,
+        );
+        assert_eq!(r_put.status, 200);
+        let put_json: Value = serde_json::from_slice(&r_put.body).unwrap();
+        assert_eq!(put_json["tier_code"], "standard_new");
+        assert_eq!(
+            put_json["project_tech_tiers"]["adspower-packet"],
+            "standard_new"
+        );
+
+        let bad_body = serde_json::to_vec(&json!({ "tier_code": "invalid_tier" })).unwrap();
+        let r_bad = route_request(
+            &mut ledger,
+            &make_req(
+                "PUT",
+                "/api/v1/projects/adspower-packet/tech-tier",
+                Some(token),
+                &bad_body,
+            ),
+            token,
+        );
+        assert_eq!(r_bad.status, 400);
     }
 }

@@ -416,15 +416,28 @@
       .join("\n\n");
   }
 
-  function pjListHtml(projects, owner, nameOf) {
+  const TECH_TIER_META = {
+    standard_new: { label: "표준 스택", full: "1단계 · 신규·표준 스택 (Rust/PG/React)", cls: "tier-std" },
+    active_maintenance_migration: { label: "파이썬 유지", full: "2단계 · 현행 파이썬 유지·점진 이관", cls: "tier-py" },
+    prohibited_legacy: { label: "레거시 전환", full: "3단계 · 신규 금지·표준 전환 대상", cls: "tier-leg" },
+  };
+  function techTierChipHtml(code) {
+    const meta = TECH_TIER_META[code] || TECH_TIER_META.standard_new;
+    return `<span class="pj-tier-chip ${meta.cls}" title="${esc(meta.full)}">${esc(meta.label)}</span>`;
+  }
+
+  function pjListHtml(projects, owner, nameOf, techTiers) {
     if (!projects.length) {
       return `<p class="card-meta">아직 등록된 프로젝트가 없습니다. 왼쪽에서 첫 프로젝트를 등록해 주세요.</p>`;
     }
+    const tiers = techTiers || pj.techTiers || {};
     return projects.map((p) => {
       const own = owner[p.id];
+      const tierCode = tiers[p.id] || ((p.id === "adspower-packet" || p.id === "adspower-global") ? "active_maintenance_migration" : "standard_new");
       return `<section class="pj-item" data-pj="${esc(p.id)}">
         <button class="pj-head" type="button" data-pj-toggle="${esc(p.id)}" aria-haspopup="dialog">
           <span class="pj-name">${esc(p.name)}</span>
+          ${techTierChipHtml(tierCode)}
           <span class="pj-owner">${own ? `담당 ${esc(nameOf[own] || own)}` : `<em>담당 없음</em>`}</span>
           <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
           <span class="pj-caret" aria-hidden="true">›</span>
@@ -538,10 +551,11 @@
   async function renderProjects() {
     const dash = state.dashboard || (await api("/api/v1/dashboard"));
     const projects = dash.projects || [];
-    const [emps, assignments, archived] = await Promise.all([
+    const [emps, assignments, archived, orgOverview] = await Promise.all([
       api("/api/v1/employees").catch(() => []),
       api("/api/v1/assignments").catch(() => []),
       api("/api/v1/projects/archived").catch(() => []),
+      api("/api/v1/organization/roster").catch(() => null),
     ]);
     const nameOf = {};
     (emps || []).forEach((e) => (nameOf[e.id] = stShortName(e)));
@@ -552,13 +566,14 @@
     pj.emps = emps || [];
     pj.owner = owner;
     pj.nameOf = nameOf;
+    pj.techTiers = (orgOverview && orgOverview.project_tech_tiers) || {};
 
     const existingList = document.getElementById("pjListHost");
     const existingModal = document.getElementById("pjModal");
     if (existingList && existingModal) {
       const countEl = document.getElementById("pjCount");
       if (countEl) countEl.textContent = `${projects.length}개`;
-      existingList.innerHTML = pjListHtml(projects, owner, nameOf);
+      existingList.innerHTML = pjListHtml(projects, owner, nameOf, pj.techTiers);
       const archHost = document.getElementById("pjArchivedHost");
       if (archHost) archHost.innerHTML = pjArchivedHtml(archived);
       if (pj.open && projects.some((p) => p.id === pj.open)) await pjOpen(pj.open, true);
@@ -595,7 +610,7 @@
             <h2>작전 기록 관리하기 <small id="pjCount">${projects.length}개</small></h2>
           </div>
           <p class="card-meta" style="margin:0 0 0.6rem;">프로젝트를 누르면 담당 대원과 목표·지침서를 바꿀 수 있습니다.</p>
-          <div class="pj-list" id="pjListHost">${pjListHtml(projects, owner, nameOf)}</div>
+          <div class="pj-list" id="pjListHost">${pjListHtml(projects, owner, nameOf, pj.techTiers)}</div>
           <div id="pjArchivedHost">${pjArchivedHtml(archived)}</div>
         </article>
       </div>
@@ -656,12 +671,16 @@
         if (eid) assignedCount[eid] = (assignedCount[eid] || 0) + 1;
       });
       const ownerEmp = pj.emps.find((e) => e.id === curOwner) || null;
-      pj.cache[projectId] = { project: p, goal: g, guide, parts, ownerId: curOwner };
+      const curTechTier =
+        (pj.techTiers && pj.techTiers[projectId]) ||
+        ((projectId === "adspower-packet" || projectId === "adspower-global") ? "active_maintenance_migration" : "standard_new");
+      pj.cache[projectId] = { project: p, goal: g, guide, parts, ownerId: curOwner, techTier: curTechTier };
 
       dlg.innerHTML = `
         <header class="st-modal-head">
           <div class="st-modal-title">
             <span class="st-chip st-chip-${curOwner ? "info" : "wait"}">${curOwner ? `담당: ${esc(ownerEmp ? ownerEmp.display_name : (pj.nameOf[curOwner] || curOwner))}` : "담당 없음"}</span>
+            ${techTierChipHtml(curTechTier)}
             <h1 id="pjModalTitle">${esc(p.name)}</h1>
             <p>${esc(p.repository_root)} · 기준 브랜치: ${esc(p.base_branch)}</p>
           </div>
@@ -681,7 +700,15 @@
                   }).join("")}
                 </select>
               </div>
-              <small class="card-meta">이 프로젝트 일을 맡을 직원을 선택하고 저장하세요. '담당 없음'을 고르면 배정이 해제됩니다.</small>
+              <div class="pj-owner-row" style="margin-top:0.45rem;">
+                <label for="pjTechTierSelect">기술 상태</label>
+                <select id="pjTechTierSelect" name="tech_tier">
+                  <option value="standard_new" ${curTechTier === "standard_new" ? "selected" : ""}>1단계 · 신규·표준 스택 (Rust / PostgreSQL / React)</option>
+                  <option value="active_maintenance_migration" ${curTechTier === "active_maintenance_migration" ? "selected" : ""}>2단계 · 현행 파이썬 유지·점진 이관</option>
+                  <option value="prohibited_legacy" ${curTechTier === "prohibited_legacy" ? "selected" : ""}>3단계 · 신규 금지·표준 전환 대상</option>
+                </select>
+              </div>
+              <small class="card-meta">담당 직원과 3단계 기술 상태 꼬리표를 바꾸고 저장하세요. '담당 없음'을 고르면 배정이 해제됩니다.</small>
             </div>
             <div class="pj-grid">
               <div class="form-field">
@@ -747,6 +774,16 @@
       }
     }
 
+    const nextTechTier = val("tech_tier");
+    if (nextTechTier && nextTechTier !== (before.techTier || "")) {
+      const resTier = await api(`/api/v1/projects/${enc}/tech-tier`, {
+        method: "PUT",
+        body: JSON.stringify({ tier_code: nextTechTier }),
+      });
+      if (resTier && resTier.project_tech_tiers) pj.techTiers = resTier.project_tech_tiers;
+      done.push("기술 상태");
+    }
+
     if (val("name") !== before.project.name || val("repository_root") !== before.project.repository_root) {
       await api(`/api/v1/projects/${enc}/update`, {
         method: "POST",
@@ -792,7 +829,16 @@
     await renderProjects();
   }
 
-  const rosterState = { emps: [], assignments: [], ownerOf: {}, nameOf: {} };
+  const rosterState = {
+    emps: [],
+    assignments: [],
+    ownerOf: {},
+    nameOf: {},
+    orgOverview: null,
+    subTab: "active", // "active" | "seats23" | "tech3"
+    divTab: "div1", // "div1" | "div2" | "div3"
+    tierTab: "standard_new", // "standard_new" | "active_maintenance_migration" | "prohibited_legacy"
+  };
   const ROSTER_AVAIL_KO = { available: "일할 수 있음", busy: "작업 중", paused: "쉬는 중" };
   let supportsDisplayTransitionCache;
 
@@ -1004,11 +1050,113 @@
     </details>`;
   }
 
+  function rosterSeats23Html(overview, emps) {
+    if (!overview || !Array.isArray(overview.seats)) {
+      return `<p class="card-meta">23자리 표준 편제 정보를 불러오지 못했습니다.</p>`;
+    }
+    const existingIds = new Set((emps || []).map((e) => e.id));
+    const seededCount = overview.seats.filter((s) => existingIds.has(s.employee_id)).length;
+    const divTabs = [
+      { id: "div1", label: `1본부 개발 (${overview.division1_seats})` },
+      { id: "div2", label: `2본부 디자인·마케팅 (${overview.division2_seats})` },
+      { id: "div3", label: `3본부 기획·운영 (${overview.division3_seats})` },
+    ];
+    const activeDiv = rosterState.divTab || "div1";
+    const visibleSeats = overview.seats.filter((s) => s.division_id === activeDiv);
+    const byId = {};
+    overview.seats.forEach((s) => { byId[s.employee_id] = s.role_title_ko; });
+
+    return `
+      <div class="org-subbar">
+        <div class="org-seg-tabs" role="tablist" aria-label="본부 선택">
+          ${divTabs.map((d) => `<button type="button" role="tab" class="org-seg-btn${activeDiv === d.id ? " is-on" : ""}" data-roster-div="${d.id}" aria-selected="${activeDiv === d.id}">${esc(d.label)}</button>`).join("")}
+        </div>
+        <div class="org-subbar-meta">
+          <span class="org-meta-pill">DB 반영 ${seededCount}/${overview.total_seats}자리</span>
+          ${overview.python_maintenance_restored ? `<span class="org-meta-pill is-ok">파이썬 유지 1자리 복원</span>` : ""}
+          ${overview.design_specialist_active ? `<span class="org-meta-pill is-ok">디자인 전담 활성</span>` : ""}
+          <button type="button" class="btn btn-sm btn-brass" id="seedFinalRosterBtn">${seededCount >= overview.total_seats ? "23자리 동기화 확인" : "23자리 명부 DB 반영"}</button>
+        </div>
+      </div>
+      <div class="org-seat-list">
+        ${visibleSeats.map((s) => {
+          const inDb = existingIds.has(s.employee_id);
+          const isStandby = s.activation_status !== "active";
+          const pairLabel = s.paired_with ? (byId[s.paired_with] || s.paired_with) : "";
+          return `<div class="org-seat-row${isStandby ? " is-standby" : ""}">
+            <div class="org-seat-main">
+              <div class="org-seat-top">
+                <strong class="org-seat-title">${esc(s.role_title_ko)}</strong>
+                <span class="org-seat-badge ${isStandby ? "is-standby" : "is-active"}">${isStandby ? "대기" : "즉시 활성"}</span>
+                ${inDb ? `<span class="org-seat-badge is-db">DB 등록됨</span>` : `<span class="org-seat-badge is-unseeded">미등록</span>`}
+                ${pairLabel ? `<span class="org-seat-pair">2인 1조 · ${esc(pairLabel)}</span>` : ""}
+              </div>
+              <p class="org-seat-desc">${esc(s.summary_ko)}</p>
+            </div>
+            <div class="org-seat-meta">
+              <span class="org-seat-ai">${esc(stAiName(s.default_provider, s.default_model_id))}</span>
+              <span class="org-seat-id">${esc(s.employee_id)}</span>
+            </div>
+          </div>`;
+        }).join("")}
+      </div>`;
+  }
+
+  function rosterTechTiersHtml(overview, projects) {
+    if (!overview || !Array.isArray(overview.tech_stack_tiers)) {
+      return `<p class="card-meta">3단계 기술 상태 지침을 불러오지 못했습니다.</p>`;
+    }
+    const activeTierCode = rosterState.tierTab || "standard_new";
+    const tiers = overview.tech_stack_tiers;
+    const selected = tiers.find((t) => t.code === activeTierCode) || tiers[0];
+    const projTiers = overview.project_tech_tiers || {};
+    const matchedProjects = (projects || []).filter((p) => {
+      const code = projTiers[p.id] || ((p.id === "adspower-packet" || p.id === "adspower-global") ? "active_maintenance_migration" : "standard_new");
+      return code === selected.code;
+    });
+
+    return `
+      <div class="org-subbar">
+        <div class="org-seg-tabs" role="tablist" aria-label="기술 상태 단계">
+          ${tiers.map((t) => `<button type="button" role="tab" class="org-seg-btn${selected.code === t.code ? " is-on" : ""}" data-roster-tier="${esc(t.code)}" aria-selected="${selected.code === t.code}">${esc(t.label_ko)}</button>`).join("")}
+        </div>
+      </div>
+      <div class="org-tier-panel">
+        <p class="org-tier-policy">${esc(selected.policy_ko)}</p>
+        <div class="org-tier-cols">
+          <div class="org-tier-col">
+            <h4>기준 기술 스택</h4>
+            <ul>${(selected.stacks || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+          </div>
+          <div class="org-tier-col">
+            <h4>적용 예시</h4>
+            <ul>${(selected.examples || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+          </div>
+          <div class="org-tier-col">
+            <h4>현재 분류된 프로젝트 (${matchedProjects.length}개)</h4>
+            ${matchedProjects.length
+              ? `<ul>${matchedProjects.map((p) => `<li><b>${esc(p.name)}</b> <small>(${esc(p.id)})</small></li>`).join("")}</ul>`
+              : `<p class="card-meta">해당 단계로 분류된 프로젝트가 없습니다. '프로젝트' 탭에서 개별 변경할 수 있습니다.</p>`}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, overview) {
+    const tab = rosterState.subTab || "active";
+    if (tab === "seats23") return rosterSeats23Html(overview, emps);
+    if (tab === "tech3") return rosterTechTiersHtml(overview, projects);
+    return `
+      <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(emps, projects, ownerOf)}</div>
+      <div id="rosterArchivedWrap">${rosterArchivedHtml(archivedEmps)}</div>`;
+  }
+
   async function renderRoster() {
-    const [emps, assignments, archivedEmps] = await Promise.all([
+    const [emps, assignments, archivedEmps, orgOverview] = await Promise.all([
       api("/api/v1/employees"),
       api("/api/v1/assignments"),
       api("/api/v1/employees/archived").catch(() => []),
+      api("/api/v1/organization/roster").catch(() => null),
     ]);
     const projects = (state.dashboard && state.dashboard.projects) || [];
     // 프로젝트 하나의 담당은 한 명: 가장 최근에 맡긴 프로젝트 배정이 담당이다 (목록은 최신 순, 프로젝트·마을 화면과 같은 기준).
@@ -1023,21 +1171,26 @@
     rosterState.assignments = assignments;
     rosterState.ownerOf = ownerOf;
     rosterState.nameOf = nameOf;
+    rosterState.orgOverview = orgOverview;
 
-    const existingGrid = document.getElementById("rosterEmpGrid");
+    const existingBody = document.getElementById("rosterSubBody");
     const existingModal = document.getElementById("rosterEmpModal");
-    if (existingGrid && existingModal) {
+    if (existingBody && existingModal) {
       const countEl = document.getElementById("rosterCount");
       if (countEl) countEl.textContent = `${emps.length}명`;
-      existingGrid.innerHTML = rosterCardsHtml(emps, projects, ownerOf);
-      const archWrap = document.getElementById("rosterArchivedWrap");
-      if (archWrap) archWrap.innerHTML = rosterArchivedHtml(archivedEmps);
+      document.querySelectorAll("[data-roster-tab]").forEach((el) => {
+        const on = el.dataset.rosterTab === (rosterState.subTab || "active");
+        el.classList.toggle("is-on", on);
+        el.setAttribute("aria-selected", String(on));
+      });
+      existingBody.innerHTML = rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, orgOverview);
       if (state.rosterOpen && existingModal.open) {
         openRosterEmpModal(state.rosterOpen, true);
       }
       return;
     }
 
+    const activeTab = rosterState.subTab || "active";
     els.viewHost.innerHTML = `
         <article class="card roster-card">
           <div class="row-header" style="margin-bottom:0.3rem;">
@@ -1047,7 +1200,12 @@
               <button class="btn btn-sm btn-brass" type="button" id="seedCouncilLeadsBtn">팀장 3명 등록</button>
             </div>
           </div>
-          <p class="card-meta">대원을 누르면 상세 창에서 쓰는 AI와 상태를 바꿀 수 있습니다. 담당 프로젝트 배정은 '프로젝트' 탭에서 관리합니다.</p>
+          <p class="card-meta">대원을 누르면 쓰는 AI와 상태를 바꿀 수 있습니다. 23자리 표준 편제와 3단계 기술 지침도 탭으로 바로 전환해 확인하세요.</p>
+          <div class="org-top-tabs" role="tablist" aria-label="병단 명부 보기 전환">
+            <button type="button" role="tab" class="org-top-tab${activeTab === "active" ? " is-on" : ""}" data-roster-tab="active" aria-selected="${activeTab === "active"}">현역 병단 (${emps.length}명)</button>
+            <button type="button" role="tab" class="org-top-tab${activeTab === "seats23" ? " is-on" : ""}" data-roster-tab="seats23" aria-selected="${activeTab === "seats23"}">23자리 표준 편제</button>
+            <button type="button" role="tab" class="org-top-tab${activeTab === "tech3" ? " is-on" : ""}" data-roster-tab="tech3" aria-selected="${activeTab === "tech3"}">3단계 기술 지침</button>
+          </div>
           <div id="newEmpBox" class="new-emp-box" hidden>
             <h3>새 직원 등록</h3>
           <form id="createEmployeeForm">
@@ -1076,8 +1234,7 @@
             <button class="btn btn-brass" type="submit">직원 등록</button>
           </form>
           </div>
-          <div class="emp-grid" id="rosterEmpGrid">${rosterCardsHtml(emps, projects, ownerOf)}</div>
-          <div id="rosterArchivedWrap">${rosterArchivedHtml(archivedEmps)}</div>
+          <div id="rosterSubBody">${rosterSubBodyHtml(emps, projects, ownerOf, archivedEmps, orgOverview)}</div>
         </article>
         <dialog class="st-modal roster-emp-modal" id="rosterEmpModal" closedby="any" aria-labelledby="rosterEmpModalTitle"></dialog>
     `;
@@ -2101,6 +2258,39 @@
         await api("/api/v1/employees/seed-council", { method: "POST", body: "{}" });
         showToast("팀장 3명(엘빈·리바이·한지) 명부 등록 완료!");
         await renderRoster();
+        return;
+      }
+      if (btn.id === "seedFinalRosterBtn") {
+        btn.disabled = true;
+        try {
+          const seeded = await api("/api/v1/employees/seed-roster", { method: "POST", body: "{}" });
+          showToast(`확정 23자리 편제 DB 반영 완료 (${Array.isArray(seeded) ? seeded.length : 23}자리)`);
+          await renderRoster();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (btn.dataset.rosterTab) {
+        rosterState.subTab = btn.dataset.rosterTab;
+        await renderRoster();
+        return;
+      }
+      if (btn.dataset.rosterDiv) {
+        rosterState.divTab = btn.dataset.rosterDiv;
+        const bodyEl = document.getElementById("rosterSubBody");
+        if (bodyEl) {
+          bodyEl.innerHTML = rosterSeats23Html(rosterState.orgOverview, rosterState.emps);
+        }
+        return;
+      }
+      if (btn.dataset.rosterTier) {
+        rosterState.tierTab = btn.dataset.rosterTier;
+        const bodyEl = document.getElementById("rosterSubBody");
+        if (bodyEl) {
+          const projects = (state.dashboard && state.dashboard.projects) || [];
+          bodyEl.innerHTML = rosterTechTiersHtml(rosterState.orgOverview, projects);
+        }
         return;
       }
       if (btn.dataset.empArchive) {
@@ -3417,11 +3607,27 @@
     (ap.running || []).forEach((r) => (running[r.task_id] = r));
     const queued = new Set(ap.queued || []);
     const last = {};
-    (ap.recent || []).forEach((r) => (last[r.task_id] = r));
+    const tierByTask = {};
+    (ap.recent || []).forEach((r) => {
+      last[r.task_id] = r;
+      const rd = (r && r.detail) || {};
+      if (rd.council_tier) {
+        tierByTask[r.task_id] = {
+          tier: String(rd.council_tier),
+          number: Number(rd.council_tier_number || 0),
+          label: String(rd.council_tier_label_ko || ""),
+        };
+      }
+    });
     jobs.forEach((j) => {
       const r = running[j.id];
       const l = last[j.id];
       const d = (l && l.detail) || {};
+      if (tierByTask[j.id]) {
+        j.councilTier = tierByTask[j.id].tier;
+        j.councilTierNumber = tierByTask[j.id].number;
+        j.councilTierLabel = tierByTask[j.id].label;
+      }
       if (l && d.employee_id && !j.runId) j.employeeId = d.employee_id;
       if (l && l.event_type === "autopilot_dispatched" && l.at) j.dispatchedAt = l.at;
       if (r) {
@@ -5479,9 +5685,38 @@
     const autoMergeOn = st.autoMerge !== false;
     stApplyShowProjects();
     const egoOpen = Boolean(typeof stEgoViewer !== "undefined" && stEgoViewer.open);
+    const aq = (st.autopilot && st.autopilot.aside_queue) || null;
+    const aqActive = aq && aq.active ? aq.active : null;
+    const aqWait = aq ? Number(aq.waiting_count || 0) : 0;
+    const aqBusy = Boolean(aqActive || aqWait > 0);
+    const aqOpen = Boolean(st.asideBoardOpen);
+    const aqLabel = aqActive
+      ? (aqWait > 0 ? `어사이드 <b>1실행 · ${aqWait}대기</b>` : `어사이드 <b>실행 중</b>`)
+      : `어사이드 <b>여유</b>`;
+    const aqRowsHtml = () => {
+      const activeHtml = aqActive
+        ? `<div class="st-aq-row is-active"><span class="st-aq-tag">실행 중</span><b>${esc(stName(aqActive.employee_id || ST_CHIEF))}</b><span>${esc(aqActive.stage || "work")}</span><small>${esc(String(aqActive.task_id || "").slice(0, 8))}</small></div>`
+        : `<div class="st-aq-empty">지금 실행 중인 어사이드 작업이 없습니다.</div>`;
+      const waitList = aq && Array.isArray(aq.waiting) ? aq.waiting : [];
+      const waitHtml = waitList.length
+        ? waitList.map((w, idx) => `<div class="st-aq-row"><span class="st-aq-tag is-wait">대기 ${idx + 1}</span><b>${esc(stName(w.employee_id || ST_CHIEF))}</b><span>${esc(w.stage || "work")}</span><small>${esc(String(w.task_id || "").slice(0, 8))}</small></div>`).join("")
+        : "";
+      return `<div class="st-aq-pop" role="region" aria-label="어사이드 순차 대기줄 상태">
+        <div class="st-aq-head">
+          <strong>어사이드 순차 대기줄</strong>
+          <button type="button" class="st-aq-open" data-st="ego-stage-toggle">${egoOpen ? "마을로 돌아가기" : "브라우저 보기"}</button>
+          <button type="button" class="st-aq-x" data-st="aside-queue-toggle" aria-label="닫기">×</button>
+        </div>
+        <div class="st-aq-body">${activeHtml}${waitHtml}</div>
+      </div>`;
+    };
     st.dom.sw.innerHTML = `
       <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 프로젝트명 표시 켜기/끄기">프로젝트명 <b>${showProj ? "ON" : "OFF"}</b></button>
+      <span class="st-aq-wrap">
+        <button type="button" class="st-pill st-pill-aside${aqBusy ? " is-busy" : ""}" data-st="aside-queue-toggle" aria-expanded="${aqOpen}" title="어사이드 브라우저 순차 대기줄 실시간 전광판 (차단 없음)">${aqLabel}</button>
+        ${aqOpen ? aqRowsHtml() : ""}
+      </span>
       <span class="st-switch-tabs" role="tablist" aria-label="무대 전환">
         <button type="button" class="st-pill" role="tab" data-st="ego-stage-toggle" aria-selected="${egoOpen}" title="브라우저 화면으로 전환 (다시 누르면 마을로 복귀)">브라우저</button>
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${!egoOpen && st.scene === "village"}">마을 <b>${total - c.out}</b></button>
@@ -6961,6 +7196,13 @@
       !turn.isMaster && turn.projectName && turn.projectName !== "엘빈 자동 분류"
         ? `총괄 · ${turn.projectName}`
         : "총괄";
+    const councilTierChip = (() => {
+      if (!turn.councilTier) return "";
+      const t = turn.councilTier;
+      const cls = t === "tier3_full_council" ? "is-t3" : t === "tier2_advisory" ? "is-t2" : "is-t1";
+      const lbl = t === "tier3_full_council" ? "3단계 정식 회의" : t === "tier2_advisory" ? "2단계 경량 자문" : "1단계 직행";
+      return `<span class="st-cb-tier ${cls}" title="${esc(turn.councilTierLabel || lbl)}">${esc(lbl)}</span>`;
+    })();
     const statusChip = stBucket(turn) === "approval"
       ? `<span class="st-cb-stat is-${stIsRealStuck(turn) ? "stuck" : "need"}">${esc(stStateText(turn))}</span>`
       : acked
@@ -6974,6 +7216,7 @@
             ${stFaceAvatar(ST_CHIEF, 24, "st-cb-av")}
             <b>${esc(stName(ST_CHIEF))}</b>
             <span class="st-cb-role">${esc(senderProj)}</span>
+            ${councilTierChip}
             ${statusChip}
           </div>
           <div class="st-cb-body">${summaryHtml}${inlineConsultBodyHtml}${tailCapturesHtml}</div>
@@ -12869,6 +13112,9 @@
     if (act === "scene") {
       if (stEgoViewer.open) stEgoHideViewer();
       stSetScene(t.dataset.scene);
+    } else if (act === "aside-queue-toggle") {
+      st.asideBoardOpen = !st.asideBoardOpen;
+      stRenderHud();
     } else if (act === "ego-stage-toggle") {
       if (stEgoViewer.open) {
         stEgoHideViewer();

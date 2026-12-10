@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -5129,6 +5130,47 @@ impl Ledger {
         Ok(out)
     }
 
+    /// Returns the effective 3-tier technology stack code for every active project, merging
+    /// CEO-configured overrides in `runtime_settings` over the D-042 defaults.
+    pub fn get_project_tech_tiers(&self) -> CoreResult<BTreeMap<String, String>> {
+        let mut stored: BTreeMap<String, String> = self
+            .get_runtime_setting(RUNTIME_KEY_PROJECT_TECH_TIERS)?
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, v)| is_valid_project_tech_tier(v))
+            .collect();
+        for project in self.list_projects()? {
+            stored
+                .entry(project.id.clone())
+                .or_insert_with(|| default_project_tech_tier(&project.id).to_string());
+        }
+        Ok(stored)
+    }
+
+    /// Persists the 3-tier technology stack tag (`standard_new` | `active_maintenance_migration` |
+    /// `prohibited_legacy`) for a single project in `runtime_settings` without altering SQLite schema.
+    pub fn set_project_tech_tier(
+        &mut self,
+        project_id: &str,
+        tier_code: &str,
+    ) -> CoreResult<BTreeMap<String, String>> {
+        let code = tier_code.trim();
+        if !is_valid_project_tech_tier(code) {
+            return Err(CoreError::InvalidState(format!(
+                "invalid tech tier code `{code}` (expected standard_new, active_maintenance_migration, or prohibited_legacy)"
+            )));
+        }
+        if self.get_project(project_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("project {project_id}")));
+        }
+        let mut map = self.get_project_tech_tiers()?;
+        map.insert(project_id.to_string(), code.to_string());
+        let encoded = serde_json::to_string(&map)?;
+        self.set_runtime_setting(RUNTIME_KEY_PROJECT_TECH_TIERS, &encoded)?;
+        Ok(map)
+    }
+
     pub fn list_employees(&self) -> CoreResult<Vec<EmployeeRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT id, display_name, default_provider, default_model_id, default_reasoning_effort, capabilities_json, availability FROM employees WHERE archived_at IS NULL ORDER BY created_at, id",
@@ -5907,6 +5949,27 @@ pub struct TechStackTierSpec {
     pub examples: Vec<String>,
 }
 
+/// Runtime setting key storing per-project 3-tier technology stack codes (D-042).
+pub const RUNTIME_KEY_PROJECT_TECH_TIERS: &str = "project_tech_tiers_json";
+
+/// Returns whether `code` is one of the 3 valid D-042 technology stack tier codes.
+pub fn is_valid_project_tech_tier(code: &str) -> bool {
+    matches!(
+        code,
+        "standard_new" | "active_maintenance_migration" | "prohibited_legacy"
+    )
+}
+
+/// Default 3-tier technology stack code for a project per the CEO's D-042 confirmation:
+/// stable Python operations (`adspower-packet`, `adspower-global`) stay in Tier 2 maintenance;
+/// new/standard and confirmed migration targets are Tier 1 standard.
+pub fn default_project_tech_tier(project_id: &str) -> &'static str {
+    match project_id {
+        "adspower-packet" | "adspower-global" => "active_maintenance_migration",
+        _ => "standard_new",
+    }
+}
+
 /// Read-only overview of the finalized 23-seat roster and 3-tier tech stack policy.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OrganizationRosterOverview {
@@ -5919,6 +5982,7 @@ pub struct OrganizationRosterOverview {
     pub design_specialist_active: bool,
     pub seats: Vec<OrganizationSeatSpec>,
     pub tech_stack_tiers: Vec<TechStackTierSpec>,
+    pub project_tech_tiers: BTreeMap<String, String>,
 }
 
 /// Returns the finalized 23 practical seats across 3 divisions:
@@ -6369,7 +6433,17 @@ pub fn organization_roster_overview() -> OrganizationRosterOverview {
         design_specialist_active,
         seats,
         tech_stack_tiers: tech_stack_three_tier_guidelines(),
+        project_tech_tiers: BTreeMap::new(),
     }
+}
+
+/// Builds the finalized 23-seat roster overview enriched with each live project's 3-tier tech tag.
+pub fn organization_roster_overview_for_ledger(
+    ledger: &Ledger,
+) -> CoreResult<OrganizationRosterOverview> {
+    let mut overview = organization_roster_overview();
+    overview.project_tech_tiers = ledger.get_project_tech_tiers()?;
+    Ok(overview)
 }
 
 #[cfg(test)]
