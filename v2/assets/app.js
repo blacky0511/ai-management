@@ -6752,6 +6752,7 @@
         view.children.forEach((c) => {
           if (c && c.consult_report) masterImgSources.push(c.consult_report);
           if (c && c.worker_summary) masterImgSources.push(c.worker_summary);
+          if (c && c.failure_reason) masterImgSources.push(c.failure_reason);
         });
       }
       tailCaptureImages = stExtractMarkdownImages(masterImgSources.join("\n"));
@@ -6801,6 +6802,20 @@
       const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다.";
       const sub = fd.workerSummary ? stCleanSummaryInline(fd.workerSummary) : "";
       summaryHtml = `<p class="st-cb-lead is-warn">${esc(head)}</p>${sub && sub !== head ? `<p class="st-cb-sub">${esc(sub)}</p>` : ""}`;
+      const runArts = cachedRun && Array.isArray(cachedRun.artifacts) ? cachedRun.artifacts : [];
+      const lastRunArt = runArts.length ? runArts[runArts.length - 1] : null;
+      const runPayload = lastRunArt ? stParse(lastRunArt.fixture_payload_json) : null;
+      const stuckImgSources = [
+        cachedRun && cachedRun.worker_summary,
+        runPayload && runPayload.summary,
+        cachedRun && cachedRun.failure_reason,
+        turn.failureReason,
+        turn.autoStop && turn.autoStop.reason,
+        turn.consultReport,
+      ].filter(Boolean);
+      if (stuckImgSources.length) {
+        tailCaptureImages = stExtractMarkdownImages(stuckImgSources.join("\n"));
+      }
       detailLabel = "오류 원인 · 실행 로그 · 원탁 기록 보기";
       detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
     } else {
@@ -6823,8 +6838,14 @@
       const runArts = cachedRun && Array.isArray(cachedRun.artifacts) ? cachedRun.artifacts : [];
       const lastRunArt = runArts.length ? runArts[runArts.length - 1] : null;
       const runPayload = lastRunArt ? stParse(lastRunArt.fixture_payload_json) : null;
-      if (runPayload && runPayload.summary) {
-        tailCaptureImages = stExtractMarkdownImages(runPayload.summary);
+      const runImgSources = [
+        cachedRun && cachedRun.worker_summary,
+        runPayload && runPayload.summary,
+        cachedRun && cachedRun.failure_reason,
+        turn.consultReport,
+      ].filter(Boolean);
+      if (runImgSources.length) {
+        tailCaptureImages = stExtractMarkdownImages(runImgSources.join("\n"));
       }
       detailLabel = "바뀐 파일 · 검증 · 원탁 기록 보기";
       detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
@@ -6866,11 +6887,23 @@
       isConsultTurn && hasConsultRest && activePanel === "detail"
         ? `<div class="st-cb-full-flow st-md" id="stChatFoldBody-${esc(turn.id)}">${stRenderPlainChatBodyHtml(consultRestMd)}</div>`
         : "";
-    // 종합 보고서·접힌 보고서 말미의 캡처 사진은 상세 탭을 열지 않아도 말풍선 끝에 바로 표시한다.
-    const showTailCapturesInBubble =
-      tailCaptureImages.length > 0 && !(isConsultTurn && inlineConsultBodyHtml);
-    const tailCapturesHtml = showTailCapturesInBubble
-      ? stRenderCaptureGalleryHtml(tailCaptureImages, "작업 결과 캡처")
+    // 종합 보고서·접힌 보고서·도입부/접이식 안에 가려진 캡처 사진은 상세 탭을 열지 않아도 말풍선 끝에 바로 표시한다.
+    let visibleTailCaptureImages = tailCaptureImages;
+    if (isConsultTurn && inlineConsultBodyHtml && tailCaptureImages.length > 0) {
+      const visibleInlineHtml = inlineConsultBodyHtml.replace(
+        /<details class="st-tech-drawer">[\s\S]*?<\/details>/g,
+        ""
+      );
+      visibleTailCaptureImages = tailCaptureImages.filter((img) => {
+        const safeUrl = esc(img.url);
+        return (
+          !visibleInlineHtml.includes(`data-att-src="${safeUrl}"`) &&
+          !visibleInlineHtml.includes(`src="${safeUrl}"`)
+        );
+      });
+    }
+    const tailCapturesHtml = visibleTailCaptureImages.length > 0
+      ? stRenderCaptureGalleryHtml(visibleTailCaptureImages, "작업 결과 캡처")
       : "";
     const detailTabLabel = turn.isMaster
       ? `상세 보고서 (${Number((cachedMaster && cachedMaster.total_count) ?? (turn.childJobs && turn.childJobs.length) ?? 0)}건)`
@@ -7030,7 +7063,9 @@
           t.stageLabel,
           t.consultCompleted,
           mv ? `${mv.succeeded_count}:${mv.failed_count}:${mv.needs_merge_count}:${mv.done_count}:${(mv.report_ko || "").length}` : "",
-          rv && rv.receipt ? rv.receipt.line1_what : "",
+          rv
+            ? `${rv.receipt ? rv.receipt.line1_what : ""}:${(rv.worker_summary || "").length}:${Array.isArray(rv.artifacts) ? rv.artifacts.length : 0}:${(rv.failure_reason || "").length}`
+            : "",
         ];
       }) : [],
       st.chatExpandedFolds ? Array.from(st.chatExpandedFolds) : [],
@@ -7371,7 +7406,7 @@
     test_command: "테스트 명령",
     test_exit_code: "테스트 종료 코드",
   };
-  const ST_IMG_RE = /\.(png|jpe?g|gif|webp|avif|svg)([?#][^\s]*)?$/i;
+  const ST_IMG_RE = /\.(png|jpe?g|gif|webp|bmp|avif)([?#][^\s]*)?$/i;
 
   // 받침에 따라 조사를 고른다: stJosa("엘빈", "이", "가") → "엘빈이", stJosa("리바이", "이", "가") → "리바이가"
   function stJosa(word, withFinal, withoutFinal) {
@@ -7402,38 +7437,63 @@
 
   // 글 속의 주소는 누를 수 있게, 그림 주소·마크다운 이미지는 그림으로 바로 보여 준다.
   function stRich(text) {
-    const s = String(text ?? "");
-    const re = /(!\[([^\]]*)\]\(([^)\n]+)\)|data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`)\]]+|https?:\/\/[^\s<>"'`)\]]+)/gi;
+    const tokens = [];
+    const stash = (html) => {
+      const id = `\u0000RICHTOK${tokens.length}\u0000`;
+      tokens.push(html);
+      return id;
+    };
+    let s = String(text ?? "");
+    s = stReplaceMdLinksOrImages(s, (full, isImg, label, target) => {
+      if (isImg) {
+        const imgUrl = stIsRenderableImageUrl(target, true);
+        if (imgUrl) return stash(stRenderImageFigureHtml(label, imgUrl, "is-inline"));
+        return full;
+      }
+      const imgUrl = stIsRenderableImageUrl(target, false);
+      if (imgUrl) return stash(stRenderImageFigureHtml(label, imgUrl, "is-inline"));
+      const attPath = stNormalizeAttachmentUrl(target);
+      if (attPath && ST_ATT_PATH_RE.test(attPath) && !attPath.includes("..")) {
+        return stash(`<a href="${esc(attPath)}" target="_blank" rel="noopener" data-att="1">${esc(label)}</a>`);
+      }
+      if (/^https?:\/\/[^/\s]+/i.test(target.trim())) {
+        return stash(`<a href="${esc(target.trim())}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+      }
+      return full;
+    });
+    const re = /(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`\]\u0000]+|https?:\/\/[^\s<>"'`\]\u0000]+)/gi;
     let out = "";
     let last = 0;
     let m;
     while ((m = re.exec(s))) {
       out += esc(s.slice(last, m.index));
-      const full = m[0];
-      if (m[3]) {
-        const imgUrl = stIsRenderableImageUrl(m[3], true);
-        if (imgUrl) {
-          out += stRenderImageFigureHtml(m[2] || "", imgUrl, "is-inline");
-        } else {
-          out += esc(full);
+      let full = m[0];
+      let trail = "";
+      if (!full.startsWith("data:image/")) {
+        while (/[.,);:\]!?'"”’]$/.test(full)) {
+          const ch = full.slice(-1);
+          if (ch === ")" && (full.match(/\(/g) || []).length >= (full.match(/\)/g) || []).length) break;
+          trail = ch + trail;
+          full = full.slice(0, -1);
         }
-      } else if (full.startsWith("data:image/")) {
-        out += `<span class="st-fig"><img src="${esc(full)}" alt="첨부 그림"></span>`;
-      } else if (full.startsWith("/api/v1/attachments/")) {
-        const imgUrl = stIsRenderableImageUrl(full, false);
-        if (imgUrl) {
-          out += stRenderImageFigureHtml("", imgUrl, "is-inline");
-        } else {
-          out += `<a href="${esc(full)}" target="_blank" rel="noopener" data-att="1">${esc(full.split("/").pop() || full)}</a>`;
-        }
-      } else if (ST_IMG_RE.test(full)) {
-        out += `<a class="st-fig" href="${esc(full)}" target="_blank" rel="noopener" title="새 창에서 크게 보기"><img src="${esc(full)}" alt="첨부 그림" loading="lazy"></a>`;
-      } else {
-        out += `<a href="${esc(full)}" target="_blank" rel="noopener">${esc(full)}</a>`;
       }
-      last = m.index + full.length;
+      const imgUrl = stIsRenderableImageUrl(full, false);
+      if (imgUrl) {
+        out += stRenderImageFigureHtml("", imgUrl, "is-inline") + esc(trail);
+      } else {
+        const attPath = stNormalizeAttachmentUrl(full);
+        if (attPath && ST_ATT_PATH_RE.test(attPath) && !attPath.includes("..")) {
+          out += `<a href="${esc(attPath)}" target="_blank" rel="noopener" data-att="1">${esc(attPath.split("/").pop() || attPath)}</a>${esc(trail)}`;
+        } else if (/^https?:\/\/[^/\s]+/i.test(full)) {
+          out += `<a href="${esc(full)}" target="_blank" rel="noopener noreferrer">${esc(full)}</a>${esc(trail)}`;
+        } else {
+          out += esc(m[0]);
+        }
+      }
+      last = m.index + m[0].length;
     }
-    return out + esc(s.slice(last));
+    const merged = out + esc(s.slice(last));
+    return merged.replace(/\u0000RICHTOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
   }
 
   // 어떤 모양의 자료든 읽을 수 있게 풀어서 보여 준다 (글·목록·표·그림).
@@ -7555,9 +7615,9 @@
 
   // ---------- 첨부 파일 (캡쳐 사진 · 문서) ----------
   const ST_ATT_MAX = 25 * 1024 * 1024; // 서버 attachments.rs 의 한도와 같다
-  const ST_ATT_IMG = /\.(png|jpe?g|gif|webp|bmp)$/i;
+  const ST_ATT_IMG = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
   // 지시문에 적히는 첨부 한 줄: "- 이름 : /api/v1/attachments/<id>/<이름> (PC 저장 위치: 경로)"
-  const ST_ATT_LINE = /^- (.+?) : (\/api\/v1\/attachments\/[0-9a-f]{32}\/\S+?)(?: \(PC 저장 위치: (.*)\))?$/;
+  const ST_ATT_LINE = /^[-*•]\s+(.+?)\s+:\s+((?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)?\/api\/v1\/attachments\/[0-9a-f]{32}\/.+?)(?:\s+\(PC 저장 위치: (.*)\))?$/i;
 
   function stSizeText(n) {
     if (n >= 1048576) return `${(n / 1048576).toFixed(1)}MB`;
@@ -7628,8 +7688,11 @@
     const lines = [];
     String(desc || "").split("\n").forEach((line) => {
       const m = ST_ATT_LINE.exec(line.trim());
-      if (m) atts.push({ name: m[1], url: m[2] });
-      else if (
+      if (m) {
+        const rawAttUrl = (m[2] || "").trim();
+        const normUrl = stIsRenderableImageUrl(rawAttUrl, false) || stNormalizeAttachmentUrl(rawAttUrl) || rawAttUrl;
+        atts.push({ name: m[1], url: normUrl });
+      } else if (
         !/^\[첨부 \d+개\]$/.test(line.trim()) &&
         !/^\[이전 작업 ID:\s*[0-9a-f-]+\]$/i.test(line.trim())
       ) {
@@ -7637,8 +7700,9 @@
       }
     });
     const text = lines.join("\n").trim();
-    const pics = atts.filter((a) => ST_ATT_IMG.test(a.name));
-    const docs = atts.filter((a) => !ST_ATT_IMG.test(a.name));
+    const isAttPic = (a) => ST_ATT_IMG.test(a.name) || Boolean(stIsRenderableImageUrl(a.url, false));
+    const pics = atts.filter(isAttPic);
+    const docs = atts.filter((a) => !isAttPic(a));
 
     let textHtml = "";
     if (text) {
@@ -7686,7 +7750,8 @@
 
   // 첨부 그림을 불러온다. 인증 토큰을 쓰는 접속이면 토큰을 붙여 받아서 보여 준다.
   async function stAttBlobUrl(url) {
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${state.token}` } });
+    const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+    const res = await fetch(url, { headers, credentials: "same-origin" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return URL.createObjectURL(await res.blob());
   }
@@ -7695,8 +7760,14 @@
     root.querySelectorAll("img[data-att-src]").forEach((img) => {
       const url = img.dataset.attSrc;
       img.removeAttribute("data-att-src");
+      const markBroken = () => {
+        img.alt = "그림을 불러오지 못했습니다 (눌러서 열기)";
+        const fig = img.closest(".st-fig");
+        if (fig) fig.classList.add("is-broken");
+      };
+      img.addEventListener("error", markBroken, { once: true });
       if (!state.token) img.src = url;
-      else stAttBlobUrl(url).then((u) => { img.src = u; }).catch(() => { img.alt = "그림을 불러오지 못했습니다"; });
+      else stAttBlobUrl(url).then((u) => { img.src = u; }).catch(markBroken);
     });
   }
 
@@ -9331,27 +9402,126 @@
     return `<button type="button" class="st-md-file" data-st="copy-path" data-path="${esc(fullCopyPath)}" title="${esc(fullCopyPath)} (클릭하여 경로 복사)">${esc(display)}</button>`;
   }
 
-  const ST_ATT_PATH_RE = /^\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`)\]]+$/i;
+  const ST_ATT_PATH_RE = /^\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`\]]+$/i;
+
+  function stNormalizeAttachmentUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    if (s.startsWith("/api/v1/attachments/")) return s;
+    const m = s.match(/^https?:\/\/([^/\s]+)(\/api\/v1\/attachments\/.+)$/i);
+    if (!m) return "";
+    const hostPort = m[1];
+    const path = m[2];
+    const host = hostPort.startsWith("[")
+      ? hostPort.slice(1).split("]")[0].toLowerCase()
+      : hostPort.split(":")[0].toLowerCase();
+    const sameOrigin =
+      typeof location !== "undefined" && location && location.origin
+        ? s.toLowerCase().startsWith(`${location.origin.toLowerCase()}/api/v1/attachments/`)
+        : false;
+    if (sameOrigin || host === "127.0.0.1" || host === "localhost" || host === "::1") {
+      return path;
+    }
+    return "";
+  }
+
+  function stStripOptionalMdTitle(raw) {
+    const s = String(raw || "").trim();
+    if (s.length >= 3) {
+      const last = s.slice(-1);
+      if (last === '"' || last === "'") {
+        const openIdx = s.lastIndexOf(last, s.length - 2);
+        if (openIdx > 0 && /\s/.test(s[openIdx - 1])) {
+          return s.slice(0, openIdx).trimEnd();
+        }
+      }
+    }
+    return s;
+  }
+
+  function stReplaceMdLinksOrImages(text, replacer) {
+    const s = String(text || "");
+    let out = "";
+    let i = 0;
+    let last = 0;
+    while (i < s.length) {
+      const isImg = s[i] === "!" && s[i + 1] === "[";
+      const isLink = s[i] === "[";
+      if (isImg || isLink) {
+        const labelStart = isImg ? i + 2 : i + 1;
+        const labelEnd = s.indexOf("]", labelStart);
+        if (labelEnd !== -1 && s[labelEnd + 1] === "(") {
+          const urlStart = labelEnd + 2;
+          let depth = 1;
+          let j = urlStart;
+          while (j < s.length && s[j] !== "\n") {
+            if (s[j] === "(") depth += 1;
+            else if (s[j] === ")") {
+              depth -= 1;
+              if (depth === 0) break;
+            }
+            j += 1;
+          }
+          if (depth === 0) {
+            const full = s.slice(i, j + 1);
+            const label = s.slice(labelStart, labelEnd);
+            const target = s.slice(urlStart, j);
+            const rep = replacer(full, isImg, label, target);
+            if (rep !== null && rep !== undefined && rep !== full) {
+              out += s.slice(last, i) + rep;
+              last = j + 1;
+            }
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+      i += 1;
+    }
+    return out + s.slice(last);
+  }
 
   function stIsRenderableImageUrl(rawUrl, fromImageSyntax) {
     let url = String(rawUrl || "").trim();
     if (!url) return "";
+    let wasAngle = false;
     if (url.startsWith("<") && url.endsWith(">") && url.length >= 2) {
       url = url.slice(1, -1).trim();
+      wasAngle = true;
     }
-    if (fromImageSyntax) {
-      const wsIdx = url.search(/\s/);
-      if (wsIdx > 0) url = url.slice(0, wsIdx);
-    } else {
+    if (fromImageSyntax && !wasAngle) {
+      url = stStripOptionalMdTitle(url);
+      if (url.startsWith("<") && url.endsWith(">") && url.length >= 2) {
+        url = url.slice(1, -1).trim();
+        wasAngle = true;
+      }
+    }
+    if (!fromImageSyntax && !wasAngle) {
       while (/[.,);:\]!?'"”’]$/.test(url)) {
         const ch = url.slice(-1);
         if (ch === ")" && (url.match(/\(/g) || []).length >= (url.match(/\)/g) || []).length) break;
         url = url.slice(0, -1);
       }
     }
+    if (!url) return "";
+    if (url.includes(" ")) {
+      const isAttLike = url.startsWith("/api/v1/attachments/") || Boolean(stNormalizeAttachmentUrl(url));
+      if (wasAngle || (isAttLike && ST_IMG_RE.test(url))) {
+        url = url.replace(/ /g, "%20");
+      } else if (fromImageSyntax) {
+        const wsIdx = url.search(/\s/);
+        if (wsIdx > 0) url = url.slice(0, wsIdx);
+      } else {
+        return "";
+      }
+    }
     if (!url || /[\s<>"']/.test(url)) return "";
-    if (ST_ATT_PATH_RE.test(url) && !url.includes("..")) {
-      return ST_IMG_RE.test(url) || ST_ATT_IMG.test(url.split(/[?#]/)[0]) ? url : "";
+    const attPath = stNormalizeAttachmentUrl(url);
+    if (attPath) {
+      if (ST_ATT_PATH_RE.test(attPath) && !attPath.includes("..") && !attPath.includes("\\")) {
+        return ST_IMG_RE.test(attPath) || ST_ATT_IMG.test(attPath.split(/[?#]/)[0]) ? attPath : "";
+      }
+      return "";
     }
     if (/^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=]+$/i.test(url)) {
       return url;
@@ -9381,15 +9551,29 @@
   function stTryParseStandaloneImageLine(trimLine) {
     const t = String(trimLine || "").trim();
     if (!t) return null;
-    const mdImg = t.match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
-    if (mdImg) {
-      const url = stIsRenderableImageUrl(mdImg[2], true);
-      if (url) return { alt: (mdImg[1] || "").trim(), url };
-    }
+    // 1) V2 attachment line `- name.png : /api/v1/attachments/<32hex>/name.png (PC 저장 위치: ...)`
     const attM = ST_ATT_LINE.exec(t);
     if (attM) {
       const url = stIsRenderableImageUrl(attM[2], false);
       if (url) return { alt: (attM[1] || "").trim(), url };
+    }
+    // 2) Standalone or bulleted Markdown image `![alt](url)` / `- ![alt](url)` (supports balanced parens & `<...>`)
+    const unbullet = t.replace(/^[-*•]\s+/, "");
+    if (unbullet.startsWith("![")) {
+      let matched = null;
+      const rem = stReplaceMdLinksOrImages(unbullet, (full, isImg, label, target) => {
+        if (!isImg || matched) return full;
+        const url = stIsRenderableImageUrl(target, true);
+        if (!url) return full;
+        matched = { alt: (label || "").trim(), url };
+        return "";
+      });
+      if (matched && !rem.trim()) return matched;
+    }
+    // 3) Standalone bare attachment/image URL on its own line
+    if (!/\s/.test(unbullet)) {
+      const bareUrl = stIsRenderableImageUrl(unbullet, false);
+      if (bareUrl) return { alt: "", url: bareUrl };
     }
     return null;
   }
@@ -9412,27 +9596,22 @@
         continue;
       }
       if (inCode || !t) continue;
-      // 1) ![alt](url)
-      const imgRe = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
-      let m;
-      while ((m = imgRe.exec(line))) {
-        const u = stIsRenderableImageUrl(m[2], true);
-        if (u) pushImg(m[1], u);
-      }
+      // 1) ![alt](url) and [label](url) with balanced parentheses & `<...>` support
+      stReplaceMdLinksOrImages(line, (full, isImg, label, target) => {
+        const u = stIsRenderableImageUrl(target, isImg);
+        if (u) pushImg(label, u);
+        return full;
+      });
       // 2) V2 attachment line `- name.png : /api/v1/attachments/<32hex>/name.png`
       const attM = ST_ATT_LINE.exec(t);
       if (attM) {
         const u = stIsRenderableImageUrl(attM[2], false);
         if (u) pushImg(attM[1], u);
       }
-      // 3) [label](/api/v1/attachments/<32hex>/img.png) or bare attachment image path
-      const linkRe = /(?<!!)\[([^\]]+)\]\((\/api\/v1\/attachments\/[0-9a-f]{32}\/[^)\s]+)\)/gi;
-      while ((m = linkRe.exec(line))) {
-        const u = stIsRenderableImageUrl(m[2], false);
-        if (u) pushImg(m[1], u);
-      }
-      const bareAttRe = /\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`)\]]+/gi;
-      while ((m = bareAttRe.exec(line))) {
+      // 3) Bare attachment paths, localhost attachment URLs, bare https image URLs, and data:image URLs
+      const bareRe = /(?:https?:\/\/|\/api\/v1\/attachments\/|data:image\/)[^\s<>"'`\]]+/gi;
+      let m;
+      while ((m = bareRe.exec(line))) {
         const u = stIsRenderableImageUrl(m[0], false);
         if (u) pushImg("", u);
       }
@@ -9456,31 +9635,37 @@
       return id;
     };
     let raw = String(line || "");
-    // 0) Markdown images: ![alt](url) -> renderable figure (supports /api/v1/attachments/..., https://..., data:image/...)
-    raw = raw.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt, target) => {
-      const url = stIsRenderableImageUrl(target, true);
-      if (!url) return full;
-      return stash(stRenderImageFigureHtml(alt, url, "is-inline"));
-    });
-    // 1) Markdown links: [label](file:///...) -> clean file badge, [label](/api/v1/attachments/...) -> attachment/image, [label](https://...) -> safe external link
-    raw = raw.replace(/\[([^\]]+)\]\(((?:file|https?):\/\/[^)\s]+|\/api\/v1\/attachments\/[0-9a-f]{32}\/[^)\s]+)\)/gi, (_, label, url) => {
-      if (/^file:\/\//i.test(url)) {
-        return stash(stFormatFileLinkBadge(label, url));
+    // 0 & 1) Markdown images `![alt](url)` and links `[label](url)` with balanced parentheses & `<...>` support
+    raw = stReplaceMdLinksOrImages(raw, (full, isImg, label, target) => {
+      if (isImg) {
+        const url = stIsRenderableImageUrl(target, true);
+        if (!url) return full;
+        return stash(stRenderImageFigureHtml(label, url, "is-inline"));
       }
-      if (url.startsWith("/api/v1/attachments/")) {
-        const imgUrl = stIsRenderableImageUrl(url, false);
-        if (imgUrl) return stash(stRenderImageFigureHtml(label, imgUrl, "is-inline"));
+      const trimmedTarget = target.trim();
+      if (/^file:\/\//i.test(trimmedTarget)) {
+        return stash(stFormatFileLinkBadge(label, trimmedTarget));
+      }
+      const imgUrl = stIsRenderableImageUrl(trimmedTarget, false);
+      if (imgUrl) {
+        return stash(stRenderImageFigureHtml(label, imgUrl, "is-inline"));
+      }
+      const attPath = stNormalizeAttachmentUrl(trimmedTarget);
+      if (attPath && ST_ATT_PATH_RE.test(attPath) && !attPath.includes("..")) {
         return stash(
-          `<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener" data-att="1">${esc(label)}</a>`
+          `<a class="st-md-link" href="${esc(attPath)}" target="_blank" rel="noopener" data-att="1">${esc(label)}</a>`
         );
       }
-      return stash(
-        `<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`
-      );
+      if (/^https?:\/\/[^/\s]+/i.test(trimmedTarget)) {
+        return stash(
+          `<a class="st-md-link" href="${esc(trimmedTarget)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`
+        );
+      }
+      return full;
     });
     // 2) Inline code `...`
     raw = raw.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="st-md-ic">${esc(code)}</code>`));
-    // 2.5) Bare http(s) URLs -> clickable link (opens in Ego Lite on local PC)
+    // 2.5) Bare http(s) URLs -> inline capture figure if image/local attachment image, otherwise clickable link
     raw = raw.replace(/(https?:\/\/[^\s<>"'`\u0000]+)/g, (match) => {
       let url = match;
       let trail = "";
@@ -9493,14 +9678,33 @@
         url = url.slice(0, -1);
       }
       if (!/^https?:\/\/[^/\s]+/i.test(url)) return match;
+      const imgUrl = stIsRenderableImageUrl(url, false);
+      if (imgUrl) {
+        return `${stash(stRenderImageFigureHtml("", imgUrl, "is-inline"))}${trail}`;
+      }
+      const attPath = stNormalizeAttachmentUrl(url);
+      if (attPath && ST_ATT_PATH_RE.test(attPath) && !attPath.includes("..")) {
+        const name = attPath.split("/").pop() || attPath;
+        return `${stash(`<a class="st-md-link" href="${esc(attPath)}" target="_blank" rel="noopener" data-att="1">${esc(name)}</a>`)}${trail}`;
+      }
       return `${stash(`<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`)}${trail}`;
     });
     // 2.6) Bare /api/v1/attachments/<32hex>/<name> paths -> inline capture image or attachment link
-    raw = raw.replace(/\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`)\]\u0000]+/gi, (match) => {
-      const imgUrl = stIsRenderableImageUrl(match, false);
-      if (imgUrl) return stash(stRenderImageFigureHtml("", imgUrl, "is-inline"));
-      const name = match.split("/").pop() || match;
-      return stash(`<a class="st-md-link" href="${esc(match)}" target="_blank" rel="noopener" data-att="1">${esc(name)}</a>`);
+    raw = raw.replace(/\/api\/v1\/attachments\/[0-9a-f]{32}\/[^\s<>"'`\]\u0000]+/gi, (match) => {
+      let url = match;
+      let trail = "";
+      while (/[.,);:\]!?'"”’]$/.test(url)) {
+        const ch = url.slice(-1);
+        if (ch === ")" && (url.match(/\(/g) || []).length >= (url.match(/\)/g) || []).length) {
+          break;
+        }
+        trail = ch + trail;
+        url = url.slice(0, -1);
+      }
+      const imgUrl = stIsRenderableImageUrl(url, false);
+      if (imgUrl) return `${stash(stRenderImageFigureHtml("", imgUrl, "is-inline"))}${trail}`;
+      const name = url.split("/").pop() || url;
+      return `${stash(`<a class="st-md-link" href="${esc(url)}" target="_blank" rel="noopener" data-att="1">${esc(name)}</a>`)}${trail}`;
     });
     // 3) Explicit <br> line breaks inside tables/paragraphs
     raw = raw.replace(/<br\s*\/?>/gi, () => stash("<br>"));
@@ -9781,23 +9985,31 @@
         devLines.push(line);
         continue;
       }
-      if (inDevSection && !inCode && /^#{1,4}\s+(?:지금 바로 하실 일|오늘의 1분 원리|작업 결과 캡처|출력 화면 캡처)/i.test(trim)) {
+      if (
+        inDevSection &&
+        !inCode &&
+        /^#{1,4}\s+(?:지금 바로 하실 일|오늘의 1분 원리|작업 결과 캡처|출력 화면 캡처|.*(?:캡처|스크린샷|출력\s*화면|증빙\s*사진|결과\s*사진|첨부\s*이미지))/i.test(trim)
+      ) {
         inDevSection = false;
+      }
+      if (inDevSection && !inCode && stTryParseStandaloneImageLine(trim)) {
+        mainLines.push(line);
+        continue;
       }
       if (inDevSection || inCode) {
         (inDevSection ? devLines : mainLines).push(line);
         continue;
       }
 
-      // -1) 캡처 사진 마크다운(![alt](url))과 V2 첨부 줄은 괄호 필터링에서 원문 그대로 보호한다.
+      // -1) 캡처 사진 마크다운(![alt](url)), 이미지 링크, V2 첨부 줄은 괄호 필터링에서 원문 그대로 보호한다.
       const imgHolders = [];
       let cleaned = line;
-      if (ST_ATT_LINE.test(trim)) {
+      if (stTryParseStandaloneImageLine(trim)) {
         mainLines.push(line);
         continue;
       }
-      cleaned = cleaned.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, _alt, target) => {
-        if (!stIsRenderableImageUrl(target, true)) return full;
+      cleaned = stReplaceMdLinksOrImages(cleaned, (full, isImg, _label, target) => {
+        if (!stIsRenderableImageUrl(target, isImg)) return full;
         const tok = `§MDIMG_${imgHolders.length}§`;
         imgHolders.push(full);
         return tok;
@@ -10015,10 +10227,26 @@
         out.push(`<blockquote class="st-md-quote">${q.join("<br>")}</blockquote>`);
         continue;
       }
+      // 5.5) Standalone capture image block(s): must run BEFORE unordered-list check so V2 `- name.png : /api/v1/attachments/...` & `- ![alt](url)` render as galleries instead of raw `<li>` items.
+      if (stTryParseStandaloneImageLine(trim)) {
+        const figs = [];
+        while (i < lines.length) {
+          const parsedImg = stTryParseStandaloneImageLine(lines[i].trim());
+          if (!parsedImg) break;
+          figs.push(stRenderImageFigureHtml(parsedImg.alt, parsedImg.url));
+          i += 1;
+        }
+        out.push(`<div class="st-pics st-md-pics">${figs.join("")}</div>`);
+        continue;
+      }
       // 6) Unordered list
       if (/^[-*•]\s+/.test(trim)) {
         const items = [];
-        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        while (
+          i < lines.length &&
+          /^[-*•]\s+/.test(lines[i].trim()) &&
+          !stTryParseStandaloneImageLine(lines[i].trim())
+        ) {
           items.push(`<li>${stMdInline(lines[i].trim().replace(/^[-*•]\s+/, ""))}</li>`);
           i += 1;
         }
@@ -10035,18 +10263,6 @@
           i += 1;
         }
         out.push(`<ol class="st-md-ol"${startAttr}>${items.join("")}</ol>`);
-        continue;
-      }
-      // 7.5) Standalone capture image block(s) ![alt](url) or V2 attachment image line
-      if (stTryParseStandaloneImageLine(trim)) {
-        const figs = [];
-        while (i < lines.length) {
-          const parsedImg = stTryParseStandaloneImageLine(lines[i].trim());
-          if (!parsedImg) break;
-          figs.push(stRenderImageFigureHtml(parsedImg.alt, parsedImg.url));
-          i += 1;
-        }
-        out.push(`<div class="st-pics st-md-pics">${figs.join("")}</div>`);
         continue;
       }
       // 8) Paragraph
@@ -10899,6 +11115,12 @@
     const consultHtml = c.consult_report && !receiptHtml
       ? `<div class="st-md">${stMarkdownHtml(stParseConsultReportAndChoices(c.consult_report).markdown || c.consult_report, { withJump: false })}</div>`
       : "";
+    const childCaptureImgs = !consultHtml
+      ? stExtractMarkdownImages([c.worker_summary, c.failure_reason].filter(Boolean).join("\n"))
+      : [];
+    const childCapturesHtml = childCaptureImgs.length
+      ? stRenderCaptureGalleryHtml(childCaptureImgs, "작업 결과 캡처")
+      : "";
 
     const more = [];
     if (Array.isArray(c.changed_files) && c.changed_files.length) {
@@ -10927,7 +11149,8 @@
       ${receiptHtml}
       ${gateHtml}
       ${consultHtml}
-      ${!errHtml && !receiptHtml && !consultHtml ? `<p class="st-hint">${c.status === "running" || c.status === "queued" ? `${esc(empShort)}이(가) 전장에서 작업 중입니다.` : "표시할 세부 결과가 아직 없습니다."}</p>` : ""}
+      ${childCapturesHtml}
+      ${!errHtml && !receiptHtml && !consultHtml && !childCapturesHtml ? `<p class="st-hint">${c.status === "running" || c.status === "queued" ? `${esc(empShort)}이(가) 전장에서 작업 중입니다.` : "표시할 세부 결과가 아직 없습니다."}</p>` : ""}
       ${stFold("세부 기록 보기 <i>바뀐 파일 · 검증 · 엘빈의 분담 지시문</i>", more.join(""))}
     </div>`;
   }
@@ -11315,8 +11538,17 @@
         }
         const receiptHtml = stReceiptHtml(detail);
         html += receiptHtml;
-        if (payload && payload.summary) {
-          more.push(`<h4>직원이 적은 말 (참고용)</h4><p class="st-say">${stRich(payload.summary)}</p>`);
+        const workerMemo = detail.worker_summary || (payload && payload.summary) || "";
+        const modalCaptureImgs = stExtractMarkdownImages(
+          [detail.worker_summary, payload && payload.summary, detail.failure_reason]
+            .filter(Boolean)
+            .join("\n")
+        );
+        if (modalCaptureImgs.length) {
+          html += stRenderCaptureGalleryHtml(modalCaptureImgs, "작업 결과 캡처");
+        }
+        if (workerMemo) {
+          more.push(`<h4>직원이 적은 말 (참고용)</h4><p class="st-say">${stRich(workerMemo)}</p>`);
         }
         const facts = [];
         const files = (payload && payload.changed_files) || [];

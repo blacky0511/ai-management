@@ -9534,11 +9534,29 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 }
 .st-cb-pics {
   margin-top: 0;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
   gap: 0.5rem;
 }
 .st-cb-pics .st-fig img {
   max-height: 280px;
+}
+.st-fig.is-broken .st-fig-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  border: 1px dashed rgba(90, 62, 40, 0.35);
+  background: rgba(243, 234, 216, 0.65);
+  color: var(--ink-muted);
+  font-size: 0.78rem;
+  word-break: keep-all;
+}
+.st-fig.is-broken img {
+  max-width: 100%;
+  min-height: auto;
+  border: 0;
+  background: transparent;
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-captures {
   border-top-color: rgba(212, 174, 96, 0.28);
@@ -9548,6 +9566,11 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-fig-cap {
   color: #a9b6ae;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-fig.is-broken .st-fig-link {
+  border-color: rgba(212, 174, 96, 0.38);
+  background: rgba(16, 23, 20, 0.75);
+  color: #c8d2cc;
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-md-pics .st-fig img,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-pics .st-fig img {
@@ -9563,6 +9586,11 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-fig-cap {
     color: #a9b6ae;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-fig.is-broken .st-fig-link {
+    border-color: rgba(212, 174, 96, 0.38);
+    background: rgba(16, 23, 20, 0.75);
+    color: #c8d2cc;
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-md-pics .st-fig img,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-pics .st-fig img {

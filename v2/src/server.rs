@@ -5587,6 +5587,17 @@ fn dispatch_api(
             let elvin_suggestions = ledger.get_task_elvin_suggestions(&run.task_id)?;
             let receipt = ledger.build_run_receipt(run_id)?;
             let failure_reason = ledger.latest_run_failure_reason(run_id);
+            let raw_worker_summary =
+                crate::autopilot::latest_worker_summary_for_run(ledger, &run.task_id, run_id, None);
+            let worker_summary = {
+                let clean = crate::worker::strip_worker_summary_metadata_prefix(&raw_worker_summary)
+                    .trim();
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(clean.to_string())
+                }
+            };
             let live_worktree = inspect_live_worktree_progress(&run);
             Ok(HttpResponse::json(
                 200,
@@ -5602,6 +5613,7 @@ fn dispatch_api(
                     "elvin_suggestions": elvin_suggestions,
                     "receipt": receipt,
                     "failure_reason": failure_reason,
+                    "worker_summary": worker_summary,
                     "live_worktree": live_worktree
                 }),
             ))
@@ -9025,5 +9037,127 @@ mod tests {
                 .contains("비동기스트림OK-456"),
             "unexpected async output: {final_body}"
         );
+    }
+
+    #[test]
+    fn run_detail_route_exposes_worker_summary_for_artifact_and_no_change_runs() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "tok-run-detail-capture";
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("tax-proj".to_string()),
+                name: "홈택스".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "tax".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("proj");
+        ledger
+            .seed_employee(crate::core::EmployeeInput {
+                employee_id: "sasha".to_string(),
+                display_name: "사샤".to_string(),
+                default_provider: "fixture".to_string(),
+                default_model_id: "fixture-v1".to_string(),
+                default_reasoning_effort: "medium".to_string(),
+                capabilities: vec![],
+                availability: "available".to_string(),
+            })
+            .expect("emp");
+
+        // 1) Run with `worker_summary_recorded` (even without `summary` in artifact fixture_payload_json).
+        let task1 = ledger
+            .create_task(crate::core::TaskInput {
+                project_id: "tax-proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "홈택스 출력 캡처".to_string(),
+                description: "캡처 확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task1");
+        let run1 = ledger
+            .create_run(crate::core::RunInput {
+                task_id: task1.id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run1");
+        let img1 = "/api/v1/attachments/0123456789abcdef0123456789abcdef/invoice_1.png";
+        ledger
+            .record_worker_summary(
+                &task1.id,
+                &run1.id,
+                &format!(
+                    "codex worker execution completed on isolated worktree (exit_code=0)\n\n발행 완료.\n![출력 화면]({img1})"
+                ),
+            )
+            .expect("record summary");
+        let resp1 = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{}", run1.id), Some(token), &[]),
+            token,
+        );
+        assert_eq!(resp1.status, 200);
+        let body1: Value = serde_json::from_slice(&resp1.body).expect("json1");
+        let ws1 = body1["worker_summary"]
+            .as_str()
+            .expect("worker_summary present");
+        assert!(ws1.contains(img1), "worker_summary missing image: {ws1}");
+        assert!(
+            !ws1.contains("codex worker execution completed"),
+            "metadata prefix should be stripped: {ws1}"
+        );
+
+        // 2) No-change completed run (`run_completed_no_changes`, artifact = None, no `worker_summary_recorded`).
+        let task2 = ledger
+            .create_task(crate::core::TaskInput {
+                project_id: "tax-proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "사전 점검 무변경".to_string(),
+                description: "점검".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task2");
+        let run2 = ledger
+            .create_run(crate::core::RunInput {
+                task_id: task2.id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run2");
+        let img2 = "/api/v1/attachments/fedcba9876543210fedcba9876543210/check_2.png";
+        ledger
+            .complete_run_verified_no_changes(
+                &run2.id,
+                json!([{ "command": "ok", "passed": true, "exit_code": 0 }]),
+                &format!("무변경 점검 완료.\n![점검 캡처]({img2})"),
+            )
+            .expect("complete no changes");
+        let resp2 = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{}", run2.id), Some(token), &[]),
+            token,
+        );
+        assert_eq!(resp2.status, 200);
+        let body2: Value = serde_json::from_slice(&resp2.body).expect("json2");
+        let ws2 = body2["worker_summary"]
+            .as_str()
+            .expect("no-change worker_summary present");
+        assert!(ws2.contains(img2), "no-change worker_summary missing image: {ws2}");
     }
 }
