@@ -913,6 +913,11 @@
     miche: "정산·세무",
     historia: "고객·VOC",
     oluo: "지식·문서",
+    kenny: "예비 대원",
+    porco: "예비 대원",
+    yelena: "예비 대원",
+    floch: "예비 대원",
+    nile: "예비 대원",
   };
 
   function rosterCardsHtml(emps, projects, ownerOf) {
@@ -2536,8 +2541,8 @@
   // 위아래 줄이 겹쳐 이름표를 가리지 않게 좌우로 엇갈려 놓았다.
   // 대원별 자리. 중앙 원탁에는 지휘부 3인(한지·엘빈·리바이)이 앉고, 나머지 대원은 벤치·성문·공방·계단에 개성 있게 배치 (2026-12-03).
   const ST_TABLE_CHAIRS = new Set(["elvin", "levi", "hange"]);
-  const ST_NO_SLEEP = new Set(["elvin", "levi", "hange", "mikasa", "miche", "annie", "petra", "eld", "moblit"]);
-  const ST_SLEEPY = new Set(["sasha", "connie", "jean", "reiner"]);
+  const ST_NO_SLEEP = new Set(["elvin", "levi", "hange", "mikasa", "miche", "annie", "petra", "eld", "moblit", "marlo", "zeke", "yelena", "nile"]);
+  const ST_SLEEPY = new Set(["sasha", "connie", "jean", "reiner", "pieck", "hitch", "kenny"]);
   const ST_CHAT_LINES = {
     levi: [
       "홍차 식기 전에 끝내라.",
@@ -2740,6 +2745,102 @@
       "큰 소리는 좀 부담스럽네… 차분히 하자.",
       "필요한 보급품 있으면 언제든 말해 줘.",
     ],
+    pieck: [
+      "오하이요~ 시장 동향부터 천천히 훑어볼까.",
+      "오래 버티며 지켜보면 빈틈은 꼭 보이거든.",
+      "잠깐만 엎드려 쉬어도 되지? 정보는 다 정리했어.",
+      "경쟁사 움직임이 묘하게 바뀌었네… 흥미로워.",
+      "급하게 쫓아가기보다 흐름을 읽는 게 먼저야.",
+      "차력처럼 끈질기게 파고들면 답은 꼭 나와.",
+    ],
+    onyankopon: [
+      "비행선 정비하듯 서버도 한 번씩 점검해야지!",
+      "항로 이상 무! 언제든 이륙할 준비 됐습니다.",
+      "새로운 기술은 쓸 줄 아는 사람이 많아져야 빛나지.",
+      "터널이랑 백업까지 깔끔하게 돌아가고 있군.",
+      "엔진 소리가 좋네. 오늘 운영도 순항이야!",
+      "어려운 장비일수록 기본 원리부터 차근차근 보자고.",
+    ],
+    zeke: [
+      "몇 수 앞을 내다보면 최적의 수가 보이지.",
+      "감정은 빼고 구조와 로드맵부터 냉정하게 짜 보자.",
+      "완벽한 계획이란 변수를 미리 품은 계획을 말하지.",
+      "안경 좀 닦고… 다음 단계 명세서를 정리해 볼까.",
+      "흥미로운 과제군. 판 전체를 다시 그려 보지.",
+      "불필요한 낭비는 없애고 핵심만 정확히 찌른다.",
+    ],
+    pixis: [
+      "허허, 오늘도 술 한 잔 전에 루틴부터 끝내세!",
+      "성벽 안이 평온해야 바깥 원정도 힘이 나는 법이지.",
+      "유연하게 생각하세나. 길은 언제나 하나가 아니야.",
+      "정기 브리핑 시각이 다가오는군. 빠짐없이 챙기세.",
+      "좋은 전략은 결국 사람을 편하게 만드는 것이지.",
+      "허허, 젊은 친구들이 아주 활기차서 보기 좋구먼!",
+    ],
+    hitch: [
+      "요즘 스레드랑 커뮤니티에서 이 얘기로 난리던데?",
+      "아~ 굳이 힘들게 일해야 해? 요령껏 터뜨려야지!",
+      "사람들 반응이 제일 빠른 시간대를 내가 딱 알거든.",
+      "소문 퍼지는 속도는 내가 누구보다 빠르지!",
+      "애니는 아직도 말수가 없네… 내가 대신 떠들어 줄게.",
+      "트렌드 놓치면 손해야. 지금 바로 훅 뽑아 볼까?",
+    ],
+    marlo: [
+      "규정 위반과 허점은 단 하나도 용납 못 합니다!",
+      "보안 점검은 귀찮아도 매번 원칙대로 해야 합니다.",
+      "비밀값이 로그에 새지 않았는지 끝까지 확인했습니다.",
+      "올바른 기준을 지키는 게 결국 모두를 지키는 길입니다.",
+      "바가지머리라고 놀리지 마세요! 단정해서 좋은 겁니다!",
+      "감사 체크리스트, 1번부터 끝까지 다시 대조하겠습니다.",
+    ],
+    falco: [
+      "제가 끝까지 책임지고 잘 전달해 드리겠습니다!",
+      "작은 불만 하나도 놓치지 않고 꼼꼼히 챙겨 둘게요.",
+      "한 번 온 분들이 다시 찾아오게 만드는 게 제 목표예요.",
+      "아직 배울 게 많지만 성실함만큼은 자신 있습니다!",
+      "어려운 일 있으면 저도 바로 달려가서 도울게요!",
+      "오늘도 무사히 끝내서 다행이에요. 다음 것도 힘낼게요!",
+    ],
+    kenny: [
+      "헤헤, 뭐에 취해서 사는지는 각자 나름이지.",
+      "야 꼬맹이, 모자 각도 좀 보라고. 기가 막히지 않냐?",
+      "재밌는 판이 벌어지면 언제든 날 불러라.",
+      "이 바닥에선 눈치 빠른 놈이 끝까지 살아남는 법이야.",
+      "예비 대원이라고 방심하면 큰코다친다, 헤헤.",
+      "새 역할이 열리면 제일 폼 나는 걸로 하나 챙겨야지.",
+    ],
+    porco: [
+      "흥, 라이너보단 내가 훨씬 빠르고 깔끔하게 끝내지.",
+      "대기만 하긴 좀이 쑤시는데… 빨리 출격시켜 줘!",
+      "내 돌파 속도 못 따라올 걸? 언제든 불러만 줘.",
+      "턱 거인의 기동력이 어떤 건지 제대로 보여 주지.",
+      "새 임무 생기면 제일 먼저 나한테 맡기라고!",
+      "어이, 빈자리 나면 내가 바로 앞장선다.",
+    ],
+    yelena: [
+      "위대한 계획의 조각들이 차분히 맞춰지고 있군요.",
+      "조용히 지켜보고 있습니다. 때가 오면 움직이죠.",
+      "세부 수치 하나까지 흐트러짐 없이 준비해 두었습니다.",
+      "지크 님의 로드맵… 아니, 대표님의 비전이 훌륭하군요.",
+      "필요한 순간이 오면 가장 정확한 자리에 서겠습니다.",
+      "흥미로운 움직임이네요. 모두 기록해 두겠습니다.",
+    ],
+    floch: [
+      "끝까지 해낼 각오가 없으면 시작도 하지 마라!",
+      "우리가 지켜야 할 기준은 절대 타협하지 않는다.",
+      "예비 전력도 언제든 실전에 투입될 수 있게 준비해 둬야지.",
+      "약한 소리 할 시간 없다. 결과로 증명하는 거다!",
+      "새 전선이 열리면 내가 앞장서서 밀어붙이겠다.",
+      "전원 긴장 늦추지 마라. 언제든 출격이다!",
+    ],
+    nile: [
+      "질서와 원칙이 서야 조직이 오래가는 법이지.",
+      "가족들 생각해서라도 무리한 도박은 피해야 해.",
+      "필요한 자리가 생기면 언제든 묵직하게 맡아 주지.",
+      "조사병단 방식도 막상 같이 해 보니 나쁘지 않군.",
+      "규율과 안전 점검, 예비 대원일 때도 소홀히 않겠다.",
+      "차분하게 상황을 정리하면 못 풀 문제는 없어.",
+    ],
   };
   const ST_DEPLOY_LINES = {
     sasha: ["고기 먹고 힘내서 출정합니다!!", "감자 힘으로 다녀오겠습니다!!", "사냥감 잡듯 깔끔히 끝내고 올게요!"],
@@ -2760,6 +2861,18 @@
     moblit: ["기록 도구 챙겨서 출정합니다!", "현장 안전부터 확인하고 올게요!", "빠짐없이 기록해 돌아오겠습니다!"],
     ymir: ["금방 해치우고 돌아오지!", "흥, 귀찮게 굴면 봐주지 않아.", "얼른 끝내고 돌아올게."],
     historia: ["모두를 위해 다녀오겠습니다!", "당당하게 해내고 돌아올게요!", "걱정 마세요! 다녀오겠습니다!"],
+    pieck: ["정보부터 정확히 훑고 올게. 출격~", "차분하게 끝까지 추적해서 돌아올게!", "내 판단대로 움직여 볼게. 다녀올게!"],
+    onyankopon: ["엔진 점화 완료! 바로 이륙합니다!", "현장 인프라까지 깔끔히 챙기고 돌아오지!", "순항 고도로 돌파하고 오겠습니다!"],
+    zeke: ["계산대로 끝내고 오지. 출격한다.", "완벽한 수로 정리하고 돌아오겠다.", "판세를 뒤집고 돌아오지. 다녀온다."],
+    pixis: ["허허, 노병의 솜씨를 한 번 보여 주세! 출격!", "깔끔히 매듭짓고 한잔하러 돌아오겠네!", "작전대로 유연하게 돌파하고 오지!"],
+    hitch: ["어머, 나까지 출동이야? 금방 끝내고 올게!", "화끈하게 터뜨리고 돌아올 테니 기다려!", "귀찮지만 완벽하게 해치우고 올게~"],
+    marlo: ["원칙대로 한 치의 오차 없이 완수하겠습니다!", "보안 허점은 전부 막고 돌아오겠습니다! 출정!", "정의롭게 깔끔히 처리하고 복귀하겠습니다!"],
+    falco: ["저도 해낼 수 있습니다! 다녀오겠습니다!", "끝까지 포기하지 않고 완수해서 돌아올게요!", "믿고 맡겨 주셔서 감사합니다! 출격합니다!"],
+    kenny: ["헤헤, 간만에 몸 좀 풀어 볼까! 출격이다!", "모자 꽉 눌러쓰고 싹 쓸고 오지!", "재밌겠는데? 금방 정리하고 돌아온다!"],
+    porco: ["기다렸다고! 제일 빠르게 해치우고 온다!", "내 속도 똑똑히 봐 둬! 출격!!", "한 번에 물어뜯듯 깔끔히 끝내고 오지!"],
+    yelena: ["계획대로 한 치의 오차 없이 수행하겠습니다.", "차분히 임무를 완수하고 복귀하겠습니다.", "준비된 시나리오대로 진행하죠. 출격합니다."],
+    floch: ["반드시 완수하고 돌아온다! 출격!!", "타협 없이 끝장을 보고 복귀하겠다!", "우리가 해낼 차례다! 전진!!"],
+    nile: ["원칙대로 침착하게 정리하고 돌아오지.", "안전하게 임무를 완수하고 복귀하겠다.", "질서 있게 마무리 짓고 돌아오겠다. 출격!"],
   };
   // 원탁 회의(엘빈·리바이·한지): 개시 선언은 작업당 1회만, 이후엔 캐릭터별 다채로운 회의 티키타카
   const ST_COUNCIL_OPEN_LINES = [
@@ -2849,6 +2962,17 @@
     // 단독 감성/정찰 한마디
     { id: "miche-solo-1", a: "miche", toA: "", lineA: "…킁. 바람 냄새 이상 무. 성벽 밖은 조용하군.", b: "", toB: "", lineB: "", pop: "감지", dist: 0 },
     { id: "armin-solo-1", a: "armin", toA: "", lineA: "저 바다 너머엔 정말 무엇이 기다리고 있을까…", b: "", toB: "", lineB: "", pop: "바다", dist: 0 },
+    // 신규 합류 대원 티키타카
+    { id: "hitch-annie-1", a: "hitch", toA: "애니", lineA: "애니! 요즘 밖에 어떤 게 유행인지 알아?", b: "annie", toB: "히치", lineB: "…안 궁금해, 히치. 시끄럽게 굴지 마.", pop: "수다", dist: 160 },
+    { id: "hitch-marlo-1", a: "hitch", toA: "마를로", lineA: "마를로, 그 바가지머리 오늘따라 더 반듯한데?", b: "marlo", toB: "히치", lineB: "놀리지 마라 히치! 감사 보고서 쓸 시간이다!", pop: "감사", dist: 190 },
+    { id: "pieck-porco-1", a: "pieck", toA: "포르코", lineA: "오하이요, 포코. 오늘도 기운 넘치네~", b: "porco", toB: "피크", lineB: "포코라고 부르지 말랬지! 그보다 새 임무 안 왔어?", pop: "정찰", dist: 210 },
+    { id: "onyankopon-hange-1", a: "onyankopon", toA: "한지", lineA: "한지! 새 서버 엔진 구조 한 번 보실래요?", b: "hange", toB: "오냥코폰", lineB: "오!! 당장 보여 줘 오냥코폰! 눈이 번쩍 뜨이네!!", pop: "정비", dist: 380 },
+    { id: "pixis-elvin-1", a: "pixis", toA: "엘빈", lineA: "엘빈 단장, 오늘 루틴 일정은 다 깔끔하더군.", b: "elvin", toB: "픽시스", lineB: "감사합니다 사령관님. 운영 안정에 큰 힘이 됩니다.", pop: "순시", dist: 300 },
+    { id: "zeke-levi-1", a: "zeke", toA: "리바이", lineA: "리바이 병장, 이번 로드맵은 꽤 합리적이지 않나?", b: "levi", toB: "지크", lineB: "흥, 수염 난 놈 계획은 끝까지 지켜봐야 안다.", pop: "전략", dist: 340 },
+    { id: "falco-reiner-1", a: "falco", toA: "라이너", lineA: "라이너 선배, 브라우저 자동화 저도 배워 보고 싶어요!", b: "reiner", toB: "팔코", lineB: "좋아 팔코. 차근차근 알려 줄 테니 무리하지 마.", pop: "전달", dist: 240 },
+    { id: "kenny-levi-1", a: "kenny", toA: "리바이", lineA: "야 리바이! 아직도 키는 그대로냐, 헤헤!", b: "levi", toB: "케니", lineB: "…입 닥치고 모자나 벗어라, 케니.", pop: "도발", dist: 360 },
+    { id: "zeke-yelena-1", a: "yelena", toA: "지크", lineA: "지크 님, 다음 단계 시나리오도 완벽히 정리했습니다.", b: "zeke", toB: "옐레나", lineB: "좋군, 옐레나. 하지만 최종 결정은 대표님 몫이야.", pop: "기획", dist: 240 },
+    { id: "nile-elvin-1", a: "nile", toA: "엘빈", lineA: "엘빈, 병단 규모가 31명까지 커졌군. 제법 든든해.", b: "elvin", toB: "나일", lineB: "그래 나일. 이제 어떤 대형 작전도 감당할 수 있지.", pop: "원칙", dist: 320 },
   ];
   const ST_GUARD_SEND_LINES = {
     miche: ["성문 이상 무! 무사히 다녀와라!", "…킁. 전방 이상 없다. 출격하라!", "포기하지만 마라. 무사 귀환을 빈다."],
@@ -2877,7 +3001,7 @@
     "잘 해냈다. 복귀해서 대표님 승인을 기다려라.",
     "훌륭하군. 자리로 돌아가 확인을 대기하라.",
   ];
-  const ST_PATROL = new Set(["miche", "jean", "eren", "connie", "armin"]); // 순찰 당번만 가끔 1명씩 천천히 산책한다
+  const ST_PATROL = new Set(["miche", "jean", "eren", "connie", "armin", "onyankopon", "marlo", "porco", "floch"]); // 순찰 당번만 가끔 1명씩 천천히 산책한다
   const ST_BENCH_SITTERS = new Set(["mikasa", "sasha"]);
   // 평소에는 기본 자세(a초)를 차분히 유지하고, 가끔 짧게(b초) 포인트 동작만 보여 주어 소품이 깜빡거리지 않게 한다.
   const ST_HABIT_SPEC = {
@@ -2900,27 +3024,51 @@
     reiner: { a: 8.2, b: 1.8, anim: "calm" },
     bertholdt: { a: 8.6, b: 1.8, anim: "calm" },
     connie: { a: 7.2, b: 2.1, anim: "calm" },
+    pieck: { a: 8.8, b: 2.0, anim: "calm" },
+    onyankopon: { a: 7.4, b: 1.9, anim: "calm" },
+    zeke: { a: 8.6, b: 1.9, anim: "calm" },
+    pixis: { a: 8.2, b: 2.2, anim: "calm" },
+    hitch: { a: 7.0, b: 2.0, anim: "calm" },
+    marlo: { a: 8.0, b: 1.8, anim: "calm" },
+    falco: { a: 7.4, b: 2.0, anim: "calm" },
+    kenny: { a: 8.5, b: 1.8, anim: "calm" },
+    porco: { a: 7.2, b: 1.9, anim: "calm" },
+    yelena: { a: 9.0, b: 1.8, anim: "calm" },
+    floch: { a: 7.8, b: 1.8, anim: "calm" },
+    nile: { a: 8.6, b: 1.9, anim: "calm" },
   };
   const ST_QUIRK_LABELS = {
     sasha: "보급",
     levi: "정리",
     hange: "연구",
     elvin: "작전",
-    moblit: "기록",
-    miche: "감지",
-    historia: "정원",
-    mikasa: "점검",
-    armin: "지도",
-    eren: "출정",
-    jean: "순찰",
-    petra: "보급",
-    oluo: "실수",
-    eld: "지형",
-    ymir: "관찰",
-    annie: "훈련",
-    reiner: "보급",
-    bertholdt: "정리",
-    connie: "망원경",
+    moblit: "디자인",
+    miche: "정산",
+    historia: "응대",
+    mikasa: "화면",
+    armin: "패킷",
+    eren: "광고",
+    jean: "이관",
+    petra: "카피",
+    oluo: "문서",
+    eld: "검증",
+    ymir: "영상",
+    annie: "수집",
+    reiner: "어사이드",
+    bertholdt: "DB",
+    connie: "파이썬",
+    pieck: "정찰",
+    onyankopon: "정비",
+    zeke: "기획",
+    pixis: "순시",
+    hitch: "수다",
+    marlo: "감사",
+    falco: "전달",
+    kenny: "대기",
+    porco: "준비",
+    yelena: "관찰",
+    floch: "경계",
+    nile: "원칙",
   };
   const ST_WAR_FRONT = { x: 50.0, y: 69.2, n: 6 }; // 중앙 전략 원탁 정면 브리핑·보고 위치
   // 산책 길목을 막거나 책상·화롯불·말뚝에 겹치지 않는 실제 건물 앞·벤치·계단 생활 위치
@@ -2951,6 +3099,12 @@
     hitch: { x: 18.8, y: 60.4, n: 14 }, // 서쪽 광장 (애니 근처 · SNS·바이럴)
     marlo: { x: 20.6, y: 76.2, n: 10 }, // 남서쪽 외곽 경비 자리 (보안·감사)
     falco: { x: 45.2, y: 79.4, n: 6 }, // 남쪽 수문 돌다리 왼쪽 (에렌 옆 · CRM·리텐션)
+    // 예비 대원 5인 (향후 새 역할 즉시 투입 대기 · 광장 외곽 여유 자리)
+    kenny: { x: 70.6, y: 55.2, n: 16 }, // 동북쪽 건물 그늘 (예비 대원)
+    porco: { x: 84.2, y: 66.8, n: 11 }, // 동쪽 공방 바깥 마당 (피크 근처 · 예비 대원)
+    yelena: { x: 31.6, y: 42.6, n: 7 }, // 북서쪽 처마 옆 (지크 근처 · 예비 대원)
+    floch: { x: 60.4, y: 81.2, n: 12 }, // 남동쪽 돌다리 오른쪽 (예비 대원)
+    nile: { x: 24.4, y: 47.6, n: 14 }, // 북서쪽 마차 위쪽 돌바닥 (예비 대원)
   };
   // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
   const ST_HOMES = [
@@ -2976,7 +3130,7 @@
   const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"];
   // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
   // CAST-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
-  const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "falco", "hange", "historia", "hitch", "jean", "levi", "marlo", "miche", "mikasa", "moblit", "oluo", "onyankopon", "petra", "pieck", "pixis", "reiner", "sasha", "ymir", "zeke"];
+  const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "falco", "floch", "hange", "historia", "hitch", "jean", "kenny", "levi", "marlo", "miche", "mikasa", "moblit", "nile", "oluo", "onyankopon", "petra", "pieck", "pixis", "porco", "reiner", "sasha", "yelena", "ymir", "zeke"];
   const ST_CAST_POSES = {
     "annie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "armin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
@@ -2986,22 +3140,27 @@
     "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "falco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "floch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "hitch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "kenny": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "marlo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "nile": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "onyankopon": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "pieck": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "pixis": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "porco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "yelena": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "zeke": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
   };
@@ -7739,6 +7898,11 @@
     hitch: "히치",
     marlo: "마를로",
     falco: "팔코",
+    kenny: "케니",
+    porco: "포르코",
+    yelena: "옐레나",
+    floch: "플록",
+    nile: "나일",
   };
   function stName(empId) {
     const emp = stEmp(empId);
