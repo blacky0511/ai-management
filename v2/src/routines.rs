@@ -198,16 +198,33 @@ fn routine_execution_mode_key(routine_id: &str) -> String {
     format!("{ROUTINE_EXEC_MODE_PREFIX}{routine_id}")
 }
 
+/// Returns true for legacy division ghost IDs (e.g. `div1-*`, `div4-*`, `div10-*`)
+/// or placeholder/empty IDs (`unassigned-dev`) that must never be offered, assigned,
+/// or executed in automation routines.
+pub fn is_legacy_ghost_employee_id(raw_id: &str) -> bool {
+    let id = raw_id.trim().to_ascii_lowercase();
+    if id.is_empty() || id == "unassigned-dev" {
+        return true;
+    }
+    if let Some(rest) = id.strip_prefix("div") {
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 {
+            let after_digits = &rest[digit_len..];
+            if after_digits.is_empty()
+                || after_digits.starts_with('-')
+                || after_digits.starts_with('_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true for legacy org-seat ghost IDs, placeholder IDs, or non-active/paused/standby
 /// employees that must not be offered or newly assigned in automation routines.
 pub fn is_ghost_or_inactive_routine_employee(employee: &crate::core::EmployeeRecord) -> bool {
-    let id = employee.id.trim().to_ascii_lowercase();
-    if id.is_empty()
-        || id == "unassigned-dev"
-        || id.starts_with("div1-")
-        || id.starts_with("div2-")
-        || id.starts_with("div3-")
-    {
+    if is_legacy_ghost_employee_id(&employee.id) {
         return true;
     }
     matches!(
@@ -710,18 +727,23 @@ impl Ledger {
             }
             None => existing.title,
         };
+        let employee_changed = input
+            .employee_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|emp| !emp.eq_ignore_ascii_case(&existing.employee_id));
         let employee_id = match input.employee_id {
             Some(v) => {
                 let emp = v.trim().to_string();
                 let emp_rec = self
                     .get_employee(&emp)?
                     .ok_or_else(|| CoreError::NotFound(format!("employee {emp}")))?;
-                if !emp.eq_ignore_ascii_case(&existing.employee_id) {
+                if employee_changed {
                     self.validate_selectable_routine_employee(&emp_rec)?;
                 }
                 emp
             }
-            None => existing.employee_id,
+            None => existing.employee_id.clone(),
         };
         let project_id = match input.project_id {
             Some(opt) => {
@@ -761,6 +783,7 @@ impl Ledger {
         };
         let notify_telegram = input.notify_telegram.unwrap_or(existing.notify_telegram);
         let enabled = input.enabled.unwrap_or(existing.enabled);
+        let re_enabling = !existing.enabled && enabled;
         let next_execution_mode = match input.execution_mode {
             Some(v) => Some(normalize_routine_execution_mode(&v)?),
             None => None,
@@ -768,7 +791,21 @@ impl Ledger {
         let effective_mode = next_execution_mode
             .as_deref()
             .unwrap_or(existing.execution_mode.as_str());
-        if effective_mode == ROUTINE_EXEC_MODE_ASIDE {
+        let switching_to_aside = existing.execution_mode != ROUTINE_EXEC_MODE_ASIDE
+            && effective_mode == ROUTINE_EXEC_MODE_ASIDE;
+
+        if re_enabling {
+            let emp_rec = self
+                .get_employee(&employee_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("employee {employee_id}")))?;
+            self.validate_selectable_routine_employee(&emp_rec)?;
+        }
+        // Allow pausing (`enabled == false`) or editing paused legacy/downgraded Aside routines
+        // without changing employee/mode, while still enforcing Aside provider validation when
+        // enabled, re-enabling, changing employee, or switching into Aside mode.
+        if effective_mode == ROUTINE_EXEC_MODE_ASIDE
+            && (enabled || employee_changed || switching_to_aside)
+        {
             let emp_rec = self
                 .get_employee(&employee_id)?
                 .ok_or_else(|| CoreError::NotFound(format!("employee {employee_id}")))?;
@@ -994,8 +1031,78 @@ impl Ledger {
         Ok(changed > 0)
     }
 
-    /// Executes a routine strictly in read-only analysis & reporting mode, persists the report,
-    /// and optionally delivers it to Telegram + Elvin shared chat.
+    #[allow(clippy::too_many_arguments)]
+    fn persist_routine_run(
+        &mut self,
+        routine: &RoutineRecord,
+        trigger_kind: &str,
+        status: &str,
+        raw_report: &str,
+        provider_id: &str,
+        model_id: &str,
+        started_at: &str,
+    ) -> CoreResult<RoutineRunRecord> {
+        let safe_report = redact_multiline_reply_pub(raw_report, 3500);
+        let finished_at = now_micros_string();
+        let run_id = Uuid::new_v4().to_string();
+        let kind_norm = if trigger_kind == "schedule" {
+            "schedule"
+        } else {
+            "manual"
+        };
+
+        self.conn().execute(
+            "INSERT INTO routine_runs (
+                id, routine_id, employee_id, project_id, trigger_kind, status,
+                report_text, provider_id, model_id, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                run_id,
+                routine.id,
+                routine.employee_id,
+                routine.project_id,
+                kind_norm,
+                status,
+                safe_report,
+                provider_id,
+                model_id,
+                started_at,
+                finished_at,
+            ],
+        )?;
+        self.conn().execute(
+            "UPDATE routines
+             SET last_run_at = ?1, last_status = ?2, last_report = ?3, updated_at = ?1
+             WHERE id = ?4",
+            params![finished_at, status, safe_report, routine.id],
+        )?;
+
+        if status == "failed" && !cfg!(test) {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let _ = self.sweep_routine_alerts_from_env(now_secs);
+        }
+
+        Ok(RoutineRunRecord {
+            id: run_id,
+            routine_id: routine.id.clone(),
+            routine_title: routine.title.clone(),
+            employee_id: routine.employee_id.clone(),
+            project_id: routine.project_id.clone(),
+            trigger_kind: kind_norm.to_string(),
+            status: status.to_string(),
+            report_text: safe_report,
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            started_at: started_at.to_string(),
+            finished_at,
+        })
+    }
+
+    /// Executes a routine (read-only analysis/reporting or Aside browser mode), persists the report,
+    /// and triggers failure alerts cleanly when execution-time employee/provider checks block a run.
     pub fn execute_routine(
         &mut self,
         routine_id: &str,
@@ -1004,10 +1111,71 @@ impl Ledger {
         let routine = self
             .get_routine(routine_id)?
             .ok_or_else(|| CoreError::NotFound(format!("routine {routine_id}")))?;
-        let employee = self
-            .get_employee(&routine.employee_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("employee {}", routine.employee_id)))?;
         let started_at = now_micros_string();
+        let is_scheduled = trigger_kind == "schedule";
+        let employee = match self.get_employee(&routine.employee_id)? {
+            Some(emp) => emp,
+            None => {
+                let err_msg = format!(
+                    "루틴 담당 직원('{}')을 찾을 수 없어 실행을 차단했습니다. 활성 직원으로 변경해 주세요.",
+                    routine.employee_id
+                );
+                let failed_run = self.persist_routine_run(
+                    &routine,
+                    trigger_kind,
+                    "failed",
+                    &err_msg,
+                    "",
+                    "",
+                    &started_at,
+                )?;
+                if is_scheduled {
+                    return Ok(failed_run);
+                }
+                return Err(CoreError::NotFound(format!(
+                    "employee {}",
+                    routine.employee_id
+                )));
+            }
+        };
+
+        // Re-validate archived/ghost/inactive status at execution time so retired or hidden
+        // employees can never keep running scheduled or manual routines.
+        if let Err(err) = self.validate_selectable_routine_employee(&employee) {
+            let failed_run = self.persist_routine_run(
+                &routine,
+                trigger_kind,
+                "failed",
+                &format!("루틴 실행이 차단되었습니다: {err}"),
+                &employee.default_provider,
+                &employee.default_model_id,
+                &started_at,
+            )?;
+            if is_scheduled {
+                return Ok(failed_run);
+            }
+            return Err(err);
+        }
+
+        let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
+        if is_aside_mode {
+            if let Err(err) = validate_aside_routine_employee(&employee) {
+                let failed_run = self.persist_routine_run(
+                    &routine,
+                    trigger_kind,
+                    "failed",
+                    &format!("루틴 실행이 차단되었습니다: {err}"),
+                    &employee.default_provider,
+                    &employee.default_model_id,
+                    &started_at,
+                )?;
+                if is_scheduled {
+                    return Ok(failed_run);
+                }
+                return Err(err);
+            }
+        }
+
         let now_kst = kst_now_parts();
 
         let provider_id = employee.default_provider.clone();
@@ -1020,11 +1188,6 @@ impl Ledger {
             .as_deref()
             .and_then(|pid| self.get_project(pid).ok().flatten().map(|p| p.name))
             .unwrap_or_else(|| "지휘소 전체".to_string());
-
-        let is_aside_mode = routine.execution_mode == ROUTINE_EXEC_MODE_ASIDE;
-        if is_aside_mode {
-            validate_aside_routine_employee(&employee)?;
-        }
         let system_prompt = if is_aside_mode {
             build_routine_aside_system_prompt(&employee.display_name, &employee.id)
         } else {
@@ -1139,63 +1302,15 @@ impl Ledger {
             };
         drop(aside_guard);
 
-        let safe_report = redact_multiline_reply_pub(&raw_report, 3500);
-        let finished_at = now_micros_string();
-        let run_id = Uuid::new_v4().to_string();
-        let kind_norm = if trigger_kind == "schedule" {
-            "schedule"
-        } else {
-            "manual"
-        };
-
-        self.conn().execute(
-            "INSERT INTO routine_runs (
-                id, routine_id, employee_id, project_id, trigger_kind, status,
-                report_text, provider_id, model_id, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                run_id,
-                routine.id,
-                routine.employee_id,
-                routine.project_id,
-                kind_norm,
-                status,
-                safe_report,
-                provider_id,
-                model_id,
-                started_at,
-                finished_at,
-            ],
-        )?;
-        self.conn().execute(
-            "UPDATE routines
-             SET last_run_at = ?1, last_status = ?2, last_report = ?3, updated_at = ?1
-             WHERE id = ?4",
-            params![finished_at, status, safe_report, routine.id],
-        )?;
-
-        if status == "failed" && !cfg!(test) {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let _ = self.sweep_routine_alerts_from_env(now_secs);
-        }
-
-        Ok(RoutineRunRecord {
-            id: run_id,
-            routine_id: routine.id,
-            routine_title: routine.title,
-            employee_id: routine.employee_id,
-            project_id: routine.project_id,
-            trigger_kind: kind_norm.to_string(),
-            status: status.to_string(),
-            report_text: safe_report,
-            provider_id,
-            model_id,
-            started_at,
-            finished_at,
-        })
+        self.persist_routine_run(
+            &routine,
+            trigger_kind,
+            status,
+            &raw_report,
+            &provider_id,
+            &model_id,
+            &started_at,
+        )
     }
 
     fn build_routine_readonly_context(
@@ -2448,5 +2563,224 @@ mod tests {
             .expect("updating non-employee fields on legacy routine must succeed");
         assert!(!paused.enabled);
         assert_eq!(paused.schedule_time, "10:00");
+
+        // Re-enabling a routine whose employee is archived must be rejected.
+        assert!(matches!(
+            ledger.update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_division_ghost_ids_beyond_div3_are_blocked_and_execution_rechecks_ghost_or_archived()
+    {
+        for ghost_id in [
+            "",
+            "unassigned-dev",
+            "div1-legacy-1",
+            "div2-legacy-2",
+            "div3-legacy-3",
+            "div4-ops",
+            "div9-ghost",
+            "div12-seat",
+            "DIV7-UPPER",
+            "div4_underscore",
+            "div4",
+        ] {
+            assert!(
+                is_legacy_ghost_employee_id(ghost_id),
+                "expected legacy ghost id to be blocked: {ghost_id}"
+            );
+        }
+        for valid_id in ["sasha", "elvin", "reiner", "connie", "divine"] {
+            assert!(
+                !is_legacy_ghost_employee_id(valid_id),
+                "valid employee id must not be treated as legacy ghost: {valid_id}"
+            );
+        }
+
+        let mut ledger = setup_ledger();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "div4-legacy-ops".into(),
+                display_name: "옛 4본부 유령".into(),
+                default_provider: "gemini-cli".into(),
+                default_model_id: "gemini-4-neon".into(),
+                default_reasoning_effort: "medium".into(),
+                capabilities: vec![],
+                availability: "available".into(),
+            })
+            .expect("seed div4 ghost");
+
+        let err = ledger
+            .create_routine(RoutineCreateInput {
+                title: "4본부 유령 차단".into(),
+                employee_id: "div4-legacy-ops".into(),
+                project_id: None,
+                prompt: "점검".into(),
+                schedule_time: "09:00".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: false,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
+                created_by: "ceo".into(),
+            })
+            .expect_err("div4 ghost must be rejected on create");
+        assert!(matches!(err, CoreError::InvalidState(_)));
+
+        // Create a valid active routine, then archive its employee before scheduled execution.
+        let rt = ledger
+            .create_routine(RoutineCreateInput {
+                title: "퇴사 재검사 루틴".into(),
+                employee_id: "connie".into(),
+                project_id: None,
+                prompt: "현황 점검".into(),
+                schedule_time: "00:01".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: false,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_READ_ONLY.into(),
+                created_by: "ceo".into(),
+            })
+            .expect("create routine");
+
+        ledger
+            .archive_employee("connie", "ceo")
+            .expect("archive connie after routine creation");
+
+        let now_kst = kst_now_parts();
+        let expected_slot = format!("{} 00:01", now_kst.date_str);
+        assert!(ledger
+            .claim_routine_slot(&rt.id, &expected_slot)
+            .expect("claim slot"));
+
+        // Scheduled execution must block archived employee and persist a clear failed run
+        // so today_automations reports "failed" rather than looping into "delayed".
+        let sched_run = ledger
+            .execute_routine(&rt.id, "schedule")
+            .expect("scheduled execution records failure cleanly");
+        assert_eq!(sched_run.status, "failed");
+        assert!(sched_run.report_text.contains("숨김(삭제) 처리된 직원"));
+
+        let board = ledger
+            .today_automations(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            )
+            .expect("today board");
+        let item = board
+            .items
+            .iter()
+            .find(|i| i.routine_id == rt.id)
+            .expect("routine on today board");
+        assert_eq!(item.status, "failed");
+        assert_eq!(board.delayed_count, 0);
+        assert_eq!(board.failed_count, 1);
+
+        // Manual execution also blocks archived employee with InvalidState.
+        let manual_err = ledger
+            .execute_routine(&rt.id, "manual")
+            .expect_err("manual execution must reject archived employee");
+        assert!(matches!(manual_err, CoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn downgraded_aside_routine_can_be_paused_and_records_failed_status_on_schedule() {
+        let mut ledger = setup_ledger();
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "aside-emp".into(),
+                display_name: "어사이드 대원".into(),
+                default_provider: "gemini-cli".into(),
+                default_model_id: "gemini-4-neon".into(),
+                default_reasoning_effort: "medium".into(),
+                capabilities: vec![],
+                availability: "available".into(),
+            })
+            .expect("seed aside emp");
+
+        let rt = ledger
+            .create_routine(RoutineCreateInput {
+                title: "어사이드 자동화".into(),
+                employee_id: "aside-emp".into(),
+                project_id: None,
+                prompt: "웹 점검".into(),
+                schedule_time: "00:01".into(),
+                schedule_days: "daily".into(),
+                notify_telegram: false,
+                enabled: true,
+                execution_mode: ROUTINE_EXEC_MODE_ASIDE.into(),
+                created_by: "ceo".into(),
+            })
+            .expect("create aside routine");
+
+        // Later the employee's provider changes to an unsupported provider (openai-codex).
+        ledger
+            .conn()
+            .execute(
+                "UPDATE employees SET default_provider = 'openai-codex' WHERE id = 'aside-emp'",
+                [],
+            )
+            .expect("downgrade provider");
+
+        // Scheduled execution after slot claim records a clear failed run instead of delaying.
+        let now_kst = kst_now_parts();
+        let expected_slot = format!("{} 00:01", now_kst.date_str);
+        assert!(ledger
+            .claim_routine_slot(&rt.id, &expected_slot)
+            .expect("claim slot"));
+        let sched_run = ledger
+            .execute_routine(&rt.id, "schedule")
+            .expect("scheduled execution must persist failure");
+        assert_eq!(sched_run.status, "failed");
+        assert!(sched_run.report_text.contains("Aside 브라우저 실행 루틴"));
+
+        let board = ledger
+            .today_automations(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            )
+            .expect("today board");
+        let item = board
+            .items
+            .iter()
+            .find(|i| i.routine_id == rt.id)
+            .expect("aside routine on today board");
+        assert_eq!(item.status, "failed");
+        assert_eq!(board.delayed_count, 0);
+
+        // Pausing the unsupported Aside routine (toggling enabled -> false) must succeed!
+        let paused = ledger
+            .update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("pausing downgraded aside routine must succeed");
+        assert!(!paused.enabled);
+
+        // Re-enabling while still on an unsupported provider must fail.
+        let reenable_err = ledger
+            .update_routine(
+                &rt.id,
+                RoutineUpdateInput {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect_err("re-enabling unsupported aside routine must fail");
+        assert!(matches!(reenable_err, CoreError::InvalidState(_)));
     }
 }

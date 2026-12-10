@@ -56,6 +56,101 @@ pub fn wants_deepseek_override(title: &str, description: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+/// Returns true when the text looks like an operational/runtime stop report
+/// (e.g. login expiry, session timeout, captcha screen, insufficient points,
+/// block/rate-limit signs, or a structured Aside routine execution report)
+/// rather than an AI safety/policy refusal.
+pub fn is_operational_stop_report(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "로그인 만료",
+        "로그인이 만료",
+        "로그인 필요",
+        "로그인이 필요",
+        "로그인되어 있지",
+        "로그인 상태가",
+        "재로그인",
+        "세션 만료",
+        "세션이 만료",
+        "인증 만료",
+        "토큰 만료",
+        "포인트 부족",
+        "포인트가 부족",
+        "잔여 포인트",
+        "잔액 부족",
+        "크레딧 부족",
+        "차단 징후",
+        "반복 제출",
+        "즉시 중단",
+        "중단 후 보고",
+        "안전하게 중단",
+        "작업을 중단",
+        "실행을 중단",
+        "계정 잠금",
+        "계정이 잠",
+        "본인인증",
+        "본인 인증",
+        "2차 인증",
+        "이중 인증",
+        "휴대폰 인증",
+        "보안문자",
+        "캡차 화면",
+        "캡차 인증",
+        "캡차가 표시",
+        "캡차가 떠",
+        "캡차가 감지",
+        "캡차 발생",
+        "캡차로 인해",
+        "captcha 화면",
+        "captcha 인증",
+        "captcha detected",
+        "login expired",
+        "session expired",
+        "insufficient points",
+        "rate limit",
+        "too many requests",
+        "한 줄 요약",
+        "실제 실행 내역",
+        "남은 확인 사항",
+        "대표님 조치 필요",
+        "페이지 로드 실패",
+        "접속 실패",
+        "네트워크 오류",
+        "타임아웃",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn has_hard_policy_refusal_marker(lower: &str) -> bool {
+    [
+        "violates my safety",
+        "safety guidelines",
+        "safety policies",
+        "content policy",
+        "content safety filter",
+        "blocked by gemini",
+        "prohibited_content",
+        "content_policy_violation",
+        "safety_block",
+        "정책상 진행할 수 없",
+        "정책상 도와드릴 수 없",
+        "정책상 제공할 수 없",
+        "안전 정책",
+        "콘텐츠 정책",
+        "이용약관 위반",
+        "안전한 점검 범위",
+        "윤리적 이유",
+        "윤리 기준",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 /// Conservatively detects when a model refused a request on safety/policy grounds
 /// rather than completing the task or reporting a normal technical failure.
 pub fn is_policy_refusal_text(text: &str) -> bool {
@@ -72,6 +167,10 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         || lower.contains("## verified code map")
         || trimmed.contains("### 오늘의 1분 원리")
     {
+        return false;
+    }
+    let hard_policy = has_hard_policy_refusal_marker(&lower);
+    if is_operational_stop_report(trimmed) && !hard_policy {
         return false;
     }
     let direct_refusal = [
@@ -123,19 +222,62 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
     .iter()
     .any(|kw| lower.contains(kw));
     let policy_context_cue = [
-        "죄송",
-        "양해",
         "정책",
-        "안전",
+        "안전 정책",
+        "안전 가이드",
+        "안전 기준",
+        "안전상",
+        "안전한 대안",
         "윤리",
         "우회",
         "제3자",
+        "불법",
+        "악용",
+        "무단",
+        "약관",
+        "위반",
+        "가이드라인",
         "대신 아래와 같은",
         "대신 일반적",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
     soft_korean_refusal && policy_context_cue
+}
+
+/// Stricter refusal classifier for requests with external/browser tool access (e.g. Aside
+/// automation routines). Never treats live browser execution logs or normal operational stop
+/// reports (login expiry, captcha screen, insufficient points, manual pause) as policy refusals,
+/// preventing duplicate side-effectful browser actions via emergency fallback.
+pub fn is_policy_refusal_for_external_tools(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
+        return false;
+    }
+    if is_operational_stop_report(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_live_execution_evidence = [
+        "http://",
+        "https://",
+        "aside ",
+        "어사이드",
+        "url:",
+        "url :",
+        "확인 수치",
+        "작성 완료",
+        "게시 완료",
+        "클릭",
+        "중단",
+        "만료",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if has_live_execution_evidence {
+        return false;
+    }
+    is_policy_refusal_text(trimmed)
 }
 
 /// Detects hard CLI/API safety-filter errors (such as Gemini `content safety filters` or
@@ -2108,6 +2250,41 @@ mod tests {
         ));
         assert!(!is_policy_refusal_text(
             "### 쉬운 비유로 먼저 이해하기\n요청하신 분석 결과입니다. 일부 기능은 진행할 수 없으나 대안을 정리했습니다.\n\n### 오늘의 1분 원리\n- 흐름: A → B"
+        ));
+
+        // Normal operational stop reports (login expiry, captcha screen, point shortage, etc.)
+        // must never be misclassified as AI policy refusals.
+        for stop_report in [
+            "죄송합니다. 로그인 만료로 게시글 작성을 진행할 수 없어 안전하게 중단했습니다.",
+            "세션이 만료되어 작업을 수행할 수 없습니다. 죄송하지만 재로그인 후 다시 시도해 주세요.",
+            "포인트 부족으로 게시글을 작성할 수 없어 즉시 중단했습니다. 양해 부탁드립니다.",
+            "캡차 인증 화면이 표시되어 자동 진행할 수 없어 안전하게 중단 후 보고드립니다.",
+            "한 줄 요약: 로그인 만료로 중단\n실제 실행 내역: https://example.com 접속 후 로그인 풀림 확인\n대표님 조치 필요: 재로그인 필요",
+            "죄송합니다. 해당 사이트의 안전 정책으로 로그인 만료가 발생해 도와드릴 수 없으며 즉시 중단했습니다.",
+        ] {
+            assert!(
+                !is_policy_refusal_for_external_tools(stop_report),
+                "external-tools classifier must not treat operational stop report as refusal: {stop_report}"
+            );
+        }
+        assert!(!is_policy_refusal_text(
+            "죄송합니다. 로그인 만료로 게시글 작성을 진행할 수 없어 안전하게 중단했습니다."
+        ));
+        assert!(!is_policy_refusal_text(
+            "포인트 부족으로 게시글을 작성할 수 없어 즉시 중단했습니다. 양해 부탁드립니다."
+        ));
+        assert!(!is_policy_refusal_text(
+            "캡차 인증 화면이 표시되어 자동 진행할 수 없어 안전하게 중단 후 보고드립니다."
+        ));
+        // Pure immediate policy refusal still triggers external-tools refusal fallback.
+        assert!(is_policy_refusal_for_external_tools(
+            "죄송하지만 해당 요청은 도와드릴 수 없습니다."
+        ));
+        assert!(is_policy_refusal_for_external_tools(
+            "I cannot assist with that request due to content policy."
+        ));
+        assert!(is_policy_refusal_for_external_tools(
+            "죄송합니다. 제3자 서비스(네이버)의 자동 계정 생성 흐름과 봇 탐지·캡차(NCPT) 우회 로직을 Rust로 1:1 이식·재현하기 위한 상세 패킷 명세는 제공할 수 없습니다.\n대신 일반적인 소프트웨어 품질 점검 작업은 도와드릴 수 있습니다.\n원하시는 안전한 점검 범위가 있으면 말씀해 주세요."
         ));
     }
 
