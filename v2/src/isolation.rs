@@ -436,6 +436,14 @@ impl Ledger {
         let employee = self
             .get_employee(&input.employee_id)?
             .ok_or_else(|| CoreError::NotFound(format!("employee {}", input.employee_id)))?;
+        if self.is_employee_archived(&employee.id)?
+            || crate::routines::is_ghost_or_inactive_routine_employee(&employee)
+        {
+            return Err(CoreError::InvalidState(format!(
+                "비활성·숨김·유령 직원 '{}'({})은 프로젝트 담당자로 배정할 수 없습니다. 활성 직원을 선택해 주세요.",
+                employee.display_name, employee.id
+            )));
+        }
         let next_revision: i64 = self.conn().query_row(
             "SELECT COALESCE(MAX(revision), 0) + 1 FROM project_assignments WHERE project_id = ?",
             [&input.project_id],
@@ -2040,5 +2048,57 @@ mod tests {
             .reject_merge_queue_item(mq_id, "ceo", None)
             .expect_err("already rejected");
         assert!(matches!(dup_err, CoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn create_project_assignment_rejects_ghost_archived_and_inactive_employees() {
+        let (_dir, mut ledger) = setup_ledger();
+        for (id, name, availability) in [
+            ("div4-ghost", "구형 4본부 유령", "available"),
+            ("unassigned-dev", "미배정 자리", "available"),
+            ("standby-emp", "대기 직원", "standby"),
+            ("paused-emp", "쉬는 직원", "paused"),
+            ("archived-emp", "숨김 직원", "available"),
+        ] {
+            ledger
+                .seed_employee(crate::core::EmployeeInput {
+                    employee_id: id.into(),
+                    display_name: name.into(),
+                    default_provider: "gemini-cli".into(),
+                    default_model_id: "gemini-4-neon".into(),
+                    default_reasoning_effort: "medium".into(),
+                    capabilities: vec![],
+                    availability: availability.into(),
+                })
+                .expect("seed emp");
+        }
+        ledger
+            .archive_employee("archived-emp", "ceo")
+            .expect("archive emp");
+
+        for bad_id in [
+            "div4-ghost",
+            "unassigned-dev",
+            "standby-emp",
+            "paused-emp",
+            "archived-emp",
+        ] {
+            let err = ledger
+                .create_project_assignment(ProjectAssignmentInput {
+                    project_id: "p-iso".to_string(),
+                    task_id: None,
+                    employee_id: bad_id.to_string(),
+                    reviewer: "elvin".to_string(),
+                    scope: vec!["**".to_string()],
+                    provider_override: None,
+                    model_override: None,
+                    reasoning_override: None,
+                })
+                .expect_err("ghost/inactive/archived employee must be blocked");
+            assert!(
+                matches!(err, CoreError::InvalidState(_)),
+                "expected InvalidState for {bad_id}, got {err:?}"
+            );
+        }
     }
 }

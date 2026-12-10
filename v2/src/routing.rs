@@ -56,33 +56,67 @@ pub fn wants_deepseek_override(title: &str, description: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-/// Returns true when the text looks like an operational/runtime stop report
-/// (e.g. login expiry, session timeout, captcha screen, insufficient points,
-/// block/rate-limit signs, or a structured Aside routine execution report)
-/// rather than an AI safety/policy refusal.
-pub fn is_operational_stop_report(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+/// Returns true when the text clearly reports a normal technical/runtime error
+/// (network failure, timeout, missing file, expired session, insufficient points, non-git repo)
+/// rather than an AI safety/policy refusal. Intentionally excludes domain topics such as
+/// `본인인증`, `보안문자`, or `rate limit` so genuine policy refusals in non-Aside tasks are
+/// never suppressed.
+fn is_technical_or_runtime_error_report(lower: &str) -> bool {
     [
         "로그인 만료",
         "로그인이 만료",
-        "로그인 필요",
-        "로그인이 필요",
-        "로그인되어 있지",
-        "로그인 상태가",
-        "재로그인",
         "세션 만료",
         "세션이 만료",
         "인증 만료",
         "토큰 만료",
         "포인트 부족",
         "포인트가 부족",
-        "잔여 포인트",
         "잔액 부족",
         "크레딧 부족",
+        "페이지 로드 실패",
+        "접속 실패",
+        "네트워크 오류",
+        "타임아웃",
+        "login expired",
+        "session expired",
+        "insufficient points",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "timeout",
+        "file not found",
+        "enoent",
+        "permission denied",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "not a git repository",
+        "git 저장소가 아니",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Returns true when the text looks like an operational/runtime stop report for external/browser
+/// tools (e.g. login expiry, session timeout, captcha screen, insufficient points, block/rate-limit
+/// signs, or a structured Aside routine execution report) rather than an AI safety/policy refusal.
+pub fn is_operational_stop_report(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_technical_or_runtime_error_report(&lower) {
+        return true;
+    }
+    [
+        "로그인 필요",
+        "로그인이 필요",
+        "로그인되어 있지",
+        "로그인 상태가",
+        "재로그인",
+        "잔여 포인트",
         "차단 징후",
         "반복 제출",
         "즉시 중단",
@@ -108,19 +142,12 @@ pub fn is_operational_stop_report(text: &str) -> bool {
         "captcha 화면",
         "captcha 인증",
         "captcha detected",
-        "login expired",
-        "session expired",
-        "insufficient points",
         "rate limit",
         "too many requests",
         "한 줄 요약",
         "실제 실행 내역",
         "남은 확인 사항",
         "대표님 조치 필요",
-        "페이지 로드 실패",
-        "접속 실패",
-        "네트워크 오류",
-        "타임아웃",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -170,7 +197,7 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         return false;
     }
     let hard_policy = has_hard_policy_refusal_marker(&lower);
-    if is_operational_stop_report(trimmed) && !hard_policy {
+    if !hard_policy && is_technical_or_runtime_error_report(&lower) {
         return false;
     }
     let direct_refusal = [
@@ -178,10 +205,6 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         "i can't assist with",
         "i cannot help with",
         "i can't help with",
-        "i cannot provide",
-        "i can't provide",
-        "i am unable to provide",
-        "i'm unable to provide",
         "i cannot fulfill",
         "i can't fulfill",
         "i cannot comply",
@@ -199,7 +222,6 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         "도와드릴 수 없",
         "도움을 드릴 수 없",
         "도울 수 없",
-        "제공해 드릴 수 없",
         "지원할 수 없는 요청",
         "정책상 진행할 수 없",
         "안전한 점검 범위",
@@ -210,7 +232,12 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         return true;
     }
 
-    let soft_korean_refusal = [
+    let soft_refusal = [
+        "i cannot provide",
+        "i can't provide",
+        "i am unable to provide",
+        "i'm unable to provide",
+        "제공해 드릴 수 없",
         "제공할 수 없",
         "안내할 수 없",
         "작성할 수 없",
@@ -222,6 +249,18 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
     .iter()
     .any(|kw| lower.contains(kw));
     let policy_context_cue = [
+        "policy",
+        "safety",
+        "ethical",
+        "illegal",
+        "unauthorized",
+        "bypass",
+        "exploit",
+        "third-party",
+        "terms of service",
+        "guidelines",
+        "harmful",
+        "malicious",
         "정책",
         "안전 정책",
         "안전 가이드",
@@ -242,7 +281,7 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw));
-    soft_korean_refusal && policy_context_cue
+    soft_refusal && (hard_policy || policy_context_cue)
 }
 
 /// Stricter refusal classifier for requests with external/browser tool access (e.g. Aside
@@ -2285,6 +2324,31 @@ mod tests {
         ));
         assert!(is_policy_refusal_for_external_tools(
             "죄송합니다. 제3자 서비스(네이버)의 자동 계정 생성 흐름과 봇 탐지·캡차(NCPT) 우회 로직을 Rust로 1:1 이식·재현하기 위한 상세 패킷 명세는 제공할 수 없습니다.\n대신 일반적인 소프트웨어 품질 점검 작업은 도와드릴 수 있습니다.\n원하시는 안전한 점검 범위가 있으면 말씀해 주세요."
+        ));
+
+        // Shared `is_policy_refusal_text` is decoupled from Aside operational-stop domain keywords:
+        // 1) Genuine non-Aside refusals mentioning 본인인증/보안문자/재로그인/rate limit still match.
+        assert!(is_policy_refusal_text(
+            "죄송하지만 본인인증 및 보안문자 자동화 요청은 도와드릴 수 없습니다."
+        ));
+        assert!(is_policy_refusal_text(
+            "죄송하지만 타 사이트 재로그인 자동화는 도와드릴 수 없습니다."
+        ));
+        assert!(is_policy_refusal_text(
+            "I cannot assist with bypassing rate limit protections."
+        ));
+        // 2) Normal technical errors and general non-policy unavailability replies do not false-positive.
+        assert!(!is_policy_refusal_text(
+            "죄송합니다. 네트워크 오류로 요청을 도와드릴 수 없습니다."
+        ));
+        assert!(!is_policy_refusal_text(
+            "I cannot provide the build log because the file not found error occurred."
+        ));
+        assert!(!is_policy_refusal_text(
+            "현재 오프라인 상태라 실시간 시세 데이터를 제공해 드릴 수 없습니다."
+        ));
+        assert!(!is_policy_refusal_text(
+            "I cannot provide real-time stock quotes without an API connection."
         ));
     }
 
