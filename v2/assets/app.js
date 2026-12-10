@@ -886,19 +886,50 @@
     return availability === "available" ? "done" : availability === "busy" ? "need" : "wait";
   }
 
+  const ST_ROLE_BY_ID = {
+    elvin: "원탁 총괄",
+    levi: "원탁 검수",
+    hange: "원탁 중재",
+    sasha: "Rust 코어",
+    armin: "Rust 패킷",
+    jean: "Rust 이관",
+    connie: "파이썬 유지",
+    mikasa: "프론트엔드",
+    bertholdt: "DB·PG",
+    reiner: "브라우저·어사이드",
+    eld: "QA·테스트",
+    onyankopon: "배포·운영",
+    marlo: "보안·감사",
+    annie: "데이터 수집",
+    moblit: "브랜드·디자인",
+    petra: "UX 카피",
+    ymir: "영상·쇼츠",
+    hitch: "SNS·바이럴",
+    eren: "광고·SEO",
+    falco: "CRM·리텐션",
+    zeke: "서비스 기획",
+    pieck: "시장 리서치",
+    pixis: "운영·루틴",
+    miche: "정산·세무",
+    historia: "고객·VOC",
+    oluo: "지식·문서",
+  };
+
   function rosterCardsHtml(emps, projects, ownerOf) {
     return emps.map((e) => {
       const isLead = ["elvin", "levi", "hange"].includes(e.id);
       const mine = projects.filter((p) => ownerOf[p.id] === e.id);
+      const roleShort = ST_ROLE_BY_ID[String(e.id || "").toLowerCase()] || "";
       return `<button type="button" class="emp-card ${isLead ? "emp-lead" : ""}" data-roster-emp="${esc(e.id)}" aria-haspopup="dialog">
         ${stAvatar(e.id, 84, 63, "emp-avatar-hd")}
         <div class="emp-summary-info">
           <div class="emp-summary-title">
             ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
             <span>${esc(e.display_name)}</span>
+            ${roleShort && !isLead ? `<span class="org-seat-badge is-active">${esc(roleShort)}</span>` : ""}
           </div>
           <div class="emp-summary-line">쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))}</div>
-          <div class="emp-summary-line">담당: ${esc(mine.map((p) => p.name).join(", ") || "아직 없음")}</div>
+          <div class="emp-summary-line">담당: ${esc(mine.map((p) => p.name).join(", ") || "역할 기반 대기")}</div>
           <div class="emp-summary-line">지금 하는 일 <b>${e.active_run_count}건</b> · 지금까지 ${e.total_run_count}건</div>
         </div>
         <div class="emp-summary-right">
@@ -1067,7 +1098,7 @@
     const activeDiv = rosterState.divTab || "div1";
     const visibleSeats = overview.seats.filter((s) => s.division_id === activeDiv);
     const byId = {};
-    overview.seats.forEach((s) => { byId[s.employee_id] = s.role_title_ko; });
+    overview.seats.forEach((s) => { byId[s.employee_id] = s.character_name_ko || s.role_title_ko; });
 
     return `
       <div class="org-subbar">
@@ -1086,15 +1117,17 @@
           const inDb = existingIds.has(s.employee_id);
           const isStandby = s.activation_status !== "active";
           const pairLabel = s.paired_with ? (byId[s.paired_with] || s.paired_with) : "";
+          const charName = s.character_name_ko || s.employee_id;
           return `<div class="org-seat-row${isStandby ? " is-standby" : ""}">
+            ${stAvatar(s.employee_id, 44, 33, "st-row-av")}
             <div class="org-seat-main">
               <div class="org-seat-top">
-                <strong class="org-seat-title">${esc(s.role_title_ko)}</strong>
-                <span class="org-seat-badge ${isStandby ? "is-standby" : "is-active"}">${isStandby ? "대기" : "즉시 활성"}</span>
-                ${inDb ? `<span class="org-seat-badge is-db">DB 등록됨</span>` : `<span class="org-seat-badge is-unseeded">미등록</span>`}
+                <strong class="org-seat-title">${esc(charName)}</strong>
+                <span class="org-seat-badge is-active">${esc(s.role_short_ko || s.role_title_ko)}</span>
+                <span class="org-seat-badge ${isStandby ? "is-standby" : "is-db"}">${isStandby ? "대기" : (inDb ? "활성 · DB 등록" : "미등록")}</span>
                 ${pairLabel ? `<span class="org-seat-pair">2인 1조 · ${esc(pairLabel)}</span>` : ""}
               </div>
-              <p class="org-seat-desc">${esc(s.summary_ko)}</p>
+              <p class="org-seat-desc"><b>${esc(s.role_title_ko)}</b> — ${esc(s.summary_ko)}</p>
             </div>
             <div class="org-seat-meta">
               <span class="org-seat-ai">${esc(stAiName(s.default_provider, s.default_model_id))}</span>
@@ -2910,6 +2943,14 @@
     sasha: { x: 61.4, y: 73.6, n: 18 }, // 오른쪽 나무 벤치 (만화고기)
     connie: { x: 66.8, y: 78.6, n: 12 }, // 남동쪽 광장 (사샤 단짝 거리)
     armin: { x: 74.8, y: 64.2, n: 13 }, // 동쪽 연구 공방 책상 앞
+    // 신규 합류 7인 (23자리 역할 편제 완성 · 기존 19명과 겹치지 않는 돌바닥·광장·처마 자리)
+    pieck: { x: 78.8, y: 73.2, n: 12 }, // 남동쪽 공방 앞 돌바닥 (시장 리서치)
+    onyankopon: { x: 62.6, y: 40.4, n: 2 }, // 성문 북동쪽 비행선 관측 구역 (배포·운영)
+    zeke: { x: 37.8, y: 40.4, n: 2 }, // 성문 북서쪽 전략 구역 (서비스 기획)
+    pixis: { x: 50.0, y: 40.2, n: 1 }, // 성문 정면 사령관 자리 (사업 운영·루틴)
+    hitch: { x: 18.8, y: 60.4, n: 14 }, // 서쪽 광장 (애니 근처 · SNS·바이럴)
+    marlo: { x: 20.6, y: 76.2, n: 10 }, // 남서쪽 외곽 경비 자리 (보안·감사)
+    falco: { x: 45.2, y: 79.4, n: 6 }, // 남쪽 수문 돌다리 왼쪽 (에렌 옆 · CRM·리텐션)
   };
   // 위 목록에 없는 직원이 생기면 차례로 쓰는 빈자리
   const ST_HOMES = [
@@ -2935,7 +2976,7 @@
   const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"];
   // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
   // CAST-ATLAS:BEGIN (자동 생성 구간 — 직접 고치지 말 것)
-  const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "hange", "historia", "jean", "levi", "miche", "mikasa", "moblit", "oluo", "petra", "reiner", "sasha", "ymir"];
+  const ST_CAST = ["annie", "armin", "bertholdt", "connie", "eld", "elvin", "eren", "falco", "hange", "historia", "hitch", "jean", "levi", "marlo", "miche", "mikasa", "moblit", "oluo", "onyankopon", "petra", "pieck", "pixis", "reiner", "sasha", "ymir", "zeke"];
   const ST_CAST_POSES = {
     "annie": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "armin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
@@ -2944,18 +2985,25 @@
     "eld": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "falco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "hitch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "marlo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "onyankopon": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "pieck": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "pixis": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
     "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
+    "zeke": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
   };
   // CAST-ATLAS:END
   // 거인 그림 수(titans.webp 가로 칸 수). 0이면 임시 실루엣을 쓴다.
@@ -4034,10 +4082,13 @@
     const isApproval = !isWorking && !!(a.flagJob || a.stuckJob);
     const dotCls = isWorking ? "dot-work" : isApproval ? "dot-wait" : "dot-idle";
     const proj = stEmpProjects(a.id, a.job);
+    const roleShort = ST_ROLE_BY_ID[String(a.id || "").toLowerCase()] || "";
+    const subPrimary = roleShort || proj.primary;
+    const subExtra = roleShort ? 0 : proj.extraCount;
     const sig = [
       name,
-      proj.primary,
-      proj.extraCount,
+      subPrimary,
+      subExtra,
       proj.fullText,
       a.loc,
       dotCls,
@@ -4049,8 +4100,8 @@
     if (sig === a.sig) return;
     a.sig = sig;
     const dotHtml = `<i class="actor-dot ${dotCls}" aria-hidden="true"></i>`;
-    const projSubHtml = proj.primary
-      ? `<span class="actor-tag-sub"><span class="actor-proj">${esc(proj.primary)}</span>${proj.extraCount ? `<span class="actor-proj-more">+${proj.extraCount}</span>` : ""}</span>`
+    const projSubHtml = subPrimary
+      ? `<span class="actor-tag-sub"><span class="actor-proj">${esc(subPrimary)}</span>${subExtra ? `<span class="actor-proj-more">+${subExtra}</span>` : ""}</span>`
       : "";
     if (inBattle && a.job) {
       const pct = Math.floor(a.job.progress);
@@ -4058,7 +4109,7 @@
     } else {
       a.tagEl.innerHTML = `<span class="actor-tag-main">${dotHtml}<b>${esc(name)}</b></span>${projSubHtml}`;
     }
-    a.tagEl.classList.toggle("has-project", !!proj.primary);
+    a.tagEl.classList.toggle("has-project", !!subPrimary);
     let mark = `<span class="mk mk-zz">Zz</span>`;
     // 이 표시를 누르면 상태창에 그 일의 내용이 열린다.
     if (!inBattle && a.flagJob) mark = `<span class="mk mk-done" title="눌러서 결과 보기">✓ 완료</span>`;
@@ -4066,7 +4117,8 @@
     a.markEl.innerHTML = mark;
     a.el.classList.toggle("flagged", !inBattle && isApproval);
     a.el.classList.toggle("in-battle", inBattle);
-    const projSuffix = proj.fullText ? ` (${proj.fullText})` : "";
+    const roleAndProj = [roleShort, proj.fullText].filter(Boolean).join(" · ");
+    const projSuffix = roleAndProj ? ` (${roleAndProj})` : "";
     const label = inBattle && a.job
       ? `${name}${projSuffix} 출격 중 ${Math.floor(a.job.progress)}%: ${a.job.title}`
       : isApproval
@@ -5730,7 +5782,7 @@
     };
     st.dom.sw.innerHTML = `
       <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
-      <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 프로젝트명 표시 켜기/끄기">프로젝트명 <b>${showProj ? "ON" : "OFF"}</b></button>
+      <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 역할명 표시 켜기/끄기">역할명 <b>${showProj ? "ON" : "OFF"}</b></button>
       <span class="st-aq-wrap">
         <button type="button" class="st-pill st-pill-aside${aqBusy ? " is-busy" : ""}" data-st="aside-queue-toggle" aria-expanded="${aqOpen}" title="어사이드 브라우저 순차 대기줄 실시간 전광판 (차단 없음)">${aqLabel}</button>
         ${aqOpen ? aqRowsHtml() : ""}
@@ -7676,7 +7728,18 @@
     if (!(code >= 0xac00 && code <= 0xd7a3)) return s + withoutFinal;
     return s + ((code - 0xac00) % 28 ? withFinal : withoutFinal);
   }
-  const ST_DISPLAY_NAMES = { elvin: "엘빈", levi: "리바이", hange: "한지" };
+  const ST_DISPLAY_NAMES = {
+    elvin: "엘빈",
+    levi: "리바이",
+    hange: "한지",
+    pieck: "피크",
+    onyankopon: "오냥코폰",
+    zeke: "지크",
+    pixis: "픽시스",
+    hitch: "히치",
+    marlo: "마를로",
+    falco: "팔코",
+  };
   function stName(empId) {
     const emp = stEmp(empId);
     return emp ? stShortName(emp) : ST_DISPLAY_NAMES[empId] || String(empId || "담당자");

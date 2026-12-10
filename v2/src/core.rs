@@ -5113,7 +5113,7 @@ impl Ledger {
             } else {
                 let record = self.seed_employee(EmployeeInput {
                     employee_id: seat.employee_id,
-                    display_name: seat.role_title_ko,
+                    display_name: seat.character_name_ko,
                     default_provider: seat.default_provider,
                     default_model_id: seat.default_model_id,
                     default_reasoning_effort: seat.default_reasoning_effort,
@@ -5926,6 +5926,8 @@ fn join_project_guide_sections(keep: &[String], remember: &[String], avoid: &[St
 pub struct OrganizationSeatSpec {
     pub seat_no: usize,
     pub employee_id: String,
+    pub character_name_ko: String,
+    pub role_short_ko: String,
     pub division_id: String,
     pub division_name_ko: String,
     pub role_title_ko: String,
@@ -5994,6 +5996,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
     fn seat(
         seat_no: usize,
         employee_id: &str,
+        character_name_ko: &str,
+        role_short_ko: &str,
         division_id: &str,
         division_name_ko: &str,
         role_title_ko: &str,
@@ -6008,6 +6012,8 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         OrganizationSeatSpec {
             seat_no,
             employee_id: employee_id.to_string(),
+            character_name_ko: character_name_ko.to_string(),
+            role_short_ko: role_short_ko.to_string(),
             division_id: division_id.to_string(),
             division_name_ko: division_name_ko.to_string(),
             role_title_ko: role_title_ko.to_string(),
@@ -6029,69 +6035,79 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         // ---- Division 1: 11 seats (Python maintenance restored, no Java seat) ----
         seat(
             1,
-            "div1-rust-core",
+            "sasha",
+            "사샤 브라우스",
+            "Rust 코어",
             "div1",
             DIV1,
             "Rust 코어·백엔드 전담",
             "V2 코어·axum/tokio/sqlx 신규 표준 백엔드와 CLI 개발 전담",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "high",
             &["rust", "backend", "axum", "tokio", "sqlx"],
         ),
         seat(
             2,
-            "div1-rust-packet",
+            "armin",
+            "아르민 알레르토",
+            "Rust 패킷",
             "div1",
             DIV1,
             "Rust 패킷·자동화 엔진 전담",
             "TLS/HTTP2 패킷 1:1 재현·네이버키트·고성능 자동화 엔진 전담",
             "active",
             None,
-            "openai-codex",
-            "gpt-6.2-sol",
+            "gemini-cli",
+            "gemini-4-neon",
             "high",
             &["rust", "packet", "http2", "tls", "automation"],
         ),
         seat(
             3,
-            "div1-rust-migration",
+            "jean",
+            "장 키르슈타인",
+            "Rust 이관",
             "div1",
             DIV1,
             "Rust 이관·리팩터링 전담",
-            "셀프마케팅연구소 등 전환 확정 프로젝트의 표준 Rust 스택 단계 이관 전담",
+            "셀프배포·셀프마케팅연구소 등 전환 확정 프로젝트의 표준 Rust 스택 단계 이관 전담",
             "active",
-            Some("div1-python-maint"),
-            "openai-codex",
-            "gpt-6.2-sol",
+            Some("connie"),
+            "gemini-cli",
+            "gemini-4-neon",
             "high",
             &["rust", "migration", "refactoring"],
         ),
         seat(
             4,
-            "div1-python-maint",
+            "connie",
+            "코니 스프링거",
+            "파이썬 유지",
             "div1",
             DIV1,
             "현행 파이썬 유지보수·이관 지원 전담",
             "국비실·해비실 등 안정 운영 중인 기존 Python 서비스 유지보수 및 추후 이관 지원(복원 1자리)",
             "active",
-            Some("div1-rust-migration"),
-            "claude-cli",
-            "claude-sonnet-5-5",
+            Some("jean"),
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["python", "maintenance", "migration-support"],
         ),
         seat(
             5,
-            "div1-frontend-react",
+            "mikasa",
+            "미카사 아커만",
+            "프론트엔드",
             "div1",
             DIV1,
             "프론트엔드 화면 개발 전담",
-            "Vite·React·TypeScript·Tailwind 구현 및 2본부 디자인 전담과 2인 1조 협업",
+            "Vite·React·TypeScript·Tailwind 구현 및 2본부 디자인 전담(모블릿)과 2인 1조 협업",
             "active",
-            Some("div2-brand-ui-design"),
+            Some("moblit"),
             "gemini-cli",
             "gemini-4-neon",
             "high",
@@ -6099,25 +6115,29 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             6,
-            "div1-db-postgres",
+            "bertholdt",
+            "베르톨트 후버",
+            "DB·PG",
             "div1",
             DIV1,
             "데이터베이스·마이그레이션 전담",
             "PostgreSQL 스키마·순번 마이그레이션 및 V2 SQLite 원장 무결성 관리",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "high",
             &["postgresql", "sqlite", "schema", "migration"],
         ),
         seat(
             7,
-            "div1-browser-aside",
+            "reiner",
+            "라이너 브라운",
+            "브라우저·어사이드",
             "div1",
             DIV1,
             "브라우저·어사이드 자동화 전담",
-            "Aside 2.0 순차 대기줄 기반 로그인·웹 조작·화면 QA 자동화 전담",
+            "Aside 2.0 순차 대기줄 기반 로그인·웹 조작·홈택스·햄브라우저 자동화 전담",
             "active",
             None,
             "gemini-cli",
@@ -6127,35 +6147,41 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             8,
-            "div1-qa-test",
+            "eld",
+            "엘드 진",
+            "QA·테스트",
             "div1",
             DIV1,
             "테스트·자동 검증 QA 전담",
             "단위·통합·회귀 테스트 보강 및 테스트 약화 방지 검증 전담",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["qa", "testing", "regression", "verification"],
         ),
         seat(
             9,
-            "div1-devops-ops",
+            "onyankopon",
+            "오냥코폰",
+            "배포·운영",
             "div1",
             DIV1,
             "배포·운영·모니터링 전담",
             "Windows 서버·터널·백업·장애 복구 및 릴리스 절차 점검 전담",
             "active",
             None,
-            "openai-codex",
-            "gpt-6.2-sol",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["ops", "windows", "backup", "monitoring"],
         ),
         seat(
             10,
-            "div1-security-review",
+            "marlo",
+            "마를로 프로이덴베르크",
+            "보안·감사",
             "div1",
             DIV1,
             "보안·비밀값·코드 감사 전담",
@@ -6169,28 +6195,32 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             11,
-            "div1-data-pipeline",
+            "annie",
+            "애니 레온하트",
+            "데이터 수집",
             "div1",
             DIV1,
             "데이터 수집·ETL 파이프라인 전담",
             "외부 데이터 수집·정제·저장 자동화 파이프라인 구축 및 안정화 전담",
             "active",
             None,
-            "openai-codex",
-            "gpt-6.2-sol",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["data", "etl", "scraping", "pipeline"],
         ),
         // ---- Division 2: 6 seats (Brand/UI Design specialist immediately activated) ----
         seat(
             12,
-            "div2-brand-ui-design",
+            "moblit",
+            "모블릿 베르너",
+            "브랜드·디자인",
             "div2",
             DIV2,
             "브랜드·화면 디자인 전담",
-            "공식 홈페이지·셀프마케팅연구소 시안·디자인 토큰·레이아웃 총괄(즉시 활성화, 프론트엔드와 2인 1조)",
+            "공식 홈페이지·셀프마케팅연구소 시안·디자인 토큰·레이아웃 총괄(즉시 활성화, 미카사와 2인 1조)",
             "active",
-            Some("div1-frontend-react"),
+            Some("mikasa"),
             "openai-codex",
             "gpt-6.2-astra",
             "xhigh",
@@ -6198,21 +6228,25 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             13,
-            "div2-ux-copy",
+            "petra",
+            "페트라 랄",
+            "UX 카피",
             "div2",
             DIV2,
             "UX 카피·상세페이지 기획 전담",
             "랜딩·전환 문구·비개발자 안내 문구 및 화면 마이크로카피 전담",
             "active",
-            Some("div2-brand-ui-design"),
-            "claude-cli",
-            "claude-sonnet-5-5",
+            Some("moblit"),
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["copywriting", "ux-writing", "landing"],
         ),
         seat(
             14,
-            "div2-content-video",
+            "ymir",
+            "유미르",
+            "영상·쇼츠",
             "div2",
             DIV2,
             "영상·쇼츠·콘텐츠 분석 전담",
@@ -6226,7 +6260,9 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             15,
-            "div2-sns-community",
+            "hitch",
+            "히치 도리스",
+            "SNS·바이럴",
             "div2",
             DIV2,
             "SNS·커뮤니티·바이럴 운영 전담",
@@ -6240,36 +6276,42 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             16,
-            "div2-perf-marketing",
+            "eren",
+            "에렌 예거",
+            "광고·SEO",
             "div2",
             DIV2,
             "퍼포먼스·광고·SEO 전담",
             "검색 노출(SEO)·광고 소재 테스트·유입 전환 지표 최적화 전담",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["marketing", "seo", "ads", "conversion"],
         ),
         seat(
             17,
-            "div2-growth-crm",
+            "falco",
+            "팔코 그라이스",
+            "CRM·리텐션",
             "div2",
             DIV2,
             "CRM·리텐션·고객 여정 전담",
             "온보딩·재방문·이탈 방지 메시지 및 퍼널 개선 전담",
             "standby",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["crm", "retention", "funnel"],
         ),
         // ---- Division 3: 6 seats ----
         seat(
             18,
-            "div3-product-pm",
+            "zeke",
+            "지크 예거",
+            "서비스 기획",
             "div3",
             DIV3,
             "서비스 기획·요구사항 정리 전담",
@@ -6283,7 +6325,9 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             19,
-            "div3-market-research",
+            "pieck",
+            "피크 핑거",
+            "시장 리서치",
             "div3",
             DIV3,
             "시장·경쟁사·트렌드 리서치 전담",
@@ -6297,57 +6341,65 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
         ),
         seat(
             20,
-            "div3-biz-ops",
+            "pixis",
+            "도트 픽시스",
+            "운영·루틴",
             "div3",
             DIV3,
             "사업 운영·루틴·프로세스 전담",
             "정기 루틴·일일 브리핑·업무 흐름 표준화 및 운영 점검 전담",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["operations", "routines", "workflow"],
         ),
         seat(
             21,
-            "div3-finance-tax",
+            "miche",
+            "미케 자카리아스",
+            "정산·세무",
             "div3",
             DIV3,
             "정산·세무·회계 지원 전담",
             "홈택스 자료 정리·매출/비용 집계·정산 검산 지원 전담",
             "active",
-            Some("div1-browser-aside"),
-            "openai-codex",
-            "gpt-6.2-sol",
+            Some("reiner"),
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["finance", "tax", "hometax", "settlement"],
         ),
         seat(
             22,
-            "div3-cs-support",
+            "historia",
+            "히스토리아 레이스",
+            "고객·VOC",
             "div3",
             DIV3,
             "고객 응대·VOC 분석 전담",
             "고객 문의 분류·반복 불만 집계 및 개선 과제 연결 전담",
             "standby",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["cs", "voc", "support"],
         ),
         seat(
             23,
-            "div3-knowledge-ledger",
+            "oluo",
+            "오르오 보자드",
+            "지식·문서",
             "div3",
             DIV3,
             "사내 지식·기억·문서 정본 전담",
             "프로젝트 지침·결정록(DECISIONS)·반복 실수 예방 규칙 정리 전담",
             "active",
             None,
-            "claude-cli",
-            "claude-sonnet-5-5",
+            "gemini-cli",
+            "gemini-4-neon",
             "medium",
             &["knowledge", "docs", "memory", "governance"],
         ),
@@ -6414,13 +6466,13 @@ pub fn organization_roster_overview() -> OrganizationRosterOverview {
     let division3_seats = seats.iter().filter(|s| s.division_id == "div3").count();
     let python_maintenance_restored = seats
         .iter()
-        .any(|s| s.employee_id == "div1-python-maint" && s.division_id == "div1");
+        .any(|s| s.division_id == "div1" && s.capabilities.iter().any(|c| c == "python"));
     let java_seat_created = seats
         .iter()
         .any(|s| s.employee_id.contains("java") || s.role_title_ko.contains("자바"));
     let design_specialist_active = seats.iter().any(|s| {
-        s.employee_id == "div2-brand-ui-design"
-            && s.division_id == "div2"
+        s.division_id == "div2"
+            && s.capabilities.iter().any(|c| c == "design")
             && s.activation_status == "active"
     });
     OrganizationRosterOverview {
@@ -7235,11 +7287,11 @@ mod tests {
         assert!(overview.design_specialist_active);
         assert_eq!(overview.seats.len(), 23);
 
-        // Division 1 includes restored Python maintenance/migration seat and zero Java seats.
+        // Division 1 includes restored Python maintenance/migration seat (connie) and zero Java seats.
         let py_seat = overview
             .seats
             .iter()
-            .find(|s| s.employee_id == "div1-python-maint")
+            .find(|s| s.employee_id == "connie")
             .expect("python maintenance seat restored");
         assert_eq!(py_seat.division_id, "div1");
         assert_eq!(py_seat.activation_status, "active");
@@ -7248,18 +7300,15 @@ mod tests {
             .iter()
             .any(|s| s.employee_id.contains("java") || s.role_title_ko.contains("자바")));
 
-        // Division 2 design specialist is immediately active and paired with frontend.
+        // Division 2 design specialist (moblit) is immediately active and paired with frontend (mikasa).
         let design_seat = overview
             .seats
             .iter()
-            .find(|s| s.employee_id == "div2-brand-ui-design")
+            .find(|s| s.employee_id == "moblit")
             .expect("division 2 design seat");
         assert_eq!(design_seat.division_id, "div2");
         assert_eq!(design_seat.activation_status, "active");
-        assert_eq!(
-            design_seat.paired_with.as_deref(),
-            Some("div1-frontend-react")
-        );
+        assert_eq!(design_seat.paired_with.as_deref(), Some("mikasa"));
 
         // 3-tier tech stack guidelines cover standard, active maintenance/migration, and legacy/prohibited.
         assert_eq!(overview.tech_stack_tiers.len(), 3);
@@ -7279,7 +7328,7 @@ mod tests {
         assert_eq!(seeded.len(), 23);
         ledger
             .update_employee_defaults(EmployeeUpdateInput {
-                employee_id: "div1-python-maint".to_string(),
+                employee_id: "connie".to_string(),
                 display_name: None,
                 default_provider: Some("openai-codex".to_string()),
                 default_model_id: Some("gpt-6.2-sol".to_string()),
@@ -7290,10 +7339,7 @@ mod tests {
             .expect("customize python seat");
         let reseeded = ledger.ensure_final_roster_seeded().expect("reseed");
         assert_eq!(reseeded.len(), 23);
-        let kept = ledger
-            .get_employee("div1-python-maint")
-            .expect("get")
-            .expect("exists");
+        let kept = ledger.get_employee("connie").expect("get").expect("exists");
         assert_eq!(kept.default_provider, "openai-codex");
         assert_eq!(kept.default_model_id, "gpt-6.2-sol");
 
