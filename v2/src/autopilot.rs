@@ -892,13 +892,191 @@ pub struct LiveSteps;
 /// Verifies everything needed to run a coding task before the Council starts:
 /// repository path, git repository, base branch, assigned employee, file-editing model capability,
 /// and project verification settings (preventing the v2/Cargo.toml fallback trap).
+/// Removes Korean/English exclusion clauses (e.g., `"본선 합병과 원격 백업은 빼고 ..."`,
+/// `"main 합병은 하지 말고 ..."`, `"skip main merge, ..."`) while preserving any separate
+/// positive git-ops clause in the same prompt (e.g., `"원격 푸시는 빼고 main에 합병해 줘"`).
+fn strip_excluded_git_ops_clauses(text: &str) -> String {
+    const EN_EXCLUSION_PREFIXES: &[&str] = &[
+        "without ",
+        "skipping ",
+        "skip ",
+        "excluding ",
+        "except ",
+        "don't ",
+        "do not ",
+        "never ",
+        "avoid ",
+    ];
+    const KO_EXCLUSION_MARKERS: &[&str] = &[
+        "빼고",
+        "제외하고",
+        "제외한",
+        "제외해",
+        "제외하며",
+        "제외합니다",
+        "제외됨",
+        "에서 제외",
+        "은 제외",
+        "는 제외",
+        "도 제외",
+        "합병 제외",
+        "병합 제외",
+        "푸시 제외",
+        "커밋 제외",
+        "하지 말고",
+        "하지 않고",
+        "하지 않",
+        "하지 마",
+        "하지마",
+        "말고",
+        "안 하고",
+        "안하고",
+        "안 해도",
+        "안해도",
+        "안 해",
+        "안해",
+        "없이",
+        "생략하고",
+        "생략해",
+        "스킵하고",
+        "스킵해",
+        "건너뛰고",
+        "보류하고",
+        "보류해",
+        "미루고",
+        "나중에 하고",
+        "나중에 해",
+        "나중에 할",
+        "나중에 진행",
+        "나중에 처리",
+        "나중에 따로",
+        "수행하지 않",
+        "진행하지 않",
+        "실행하지 않",
+        "포함하지 않",
+        "직접 할게",
+        "직접 진행할게",
+        "직접 할테니",
+        "직접 처리할게",
+        "안티그래비티에서",
+        "총괄에서",
+    ];
+    const KO_POSITIVE_CLAUSE_BREAKS: &[&str] = &[
+        "한 뒤",
+        "한 후",
+        "해 주고",
+        "해주고",
+        "해 준 뒤",
+        "해준 뒤",
+        "해 줘",
+        "해줘",
+        "해 주세요",
+        "해주세요",
+        "하세요",
+        "한 다음",
+        "하고,",
+        "하고 ",
+        "해서,",
+        "해서 ",
+        "하여,",
+        "하여 ",
+        "끝내고",
+        "마무리하고",
+        "완료하고",
+        "처리하고",
+        "진행하고",
+    ];
+
+    let mut kept_sentences = Vec::new();
+    for raw_sentence in text.split(['\n', '.', '!', '?', ';']) {
+        // 1) Strip English prefix-style exclusion clauses up to the next comma or sentence end.
+        let mut en_cleaned = String::with_capacity(raw_sentence.len());
+        let mut cursor = 0usize;
+        while cursor < raw_sentence.len() {
+            let tail = &raw_sentence[cursor..];
+            let next_match = EN_EXCLUSION_PREFIXES
+                .iter()
+                .filter_map(|prefix| {
+                    let mut search_from = 0usize;
+                    while let Some(rel) = tail[search_from..].find(prefix) {
+                        let abs_in_tail = search_from + rel;
+                        let abs_in_sent = cursor + abs_in_tail;
+                        let boundary_ok = abs_in_sent == 0
+                            || !raw_sentence.as_bytes()[abs_in_sent - 1].is_ascii_alphanumeric();
+                        if boundary_ok {
+                            return Some(abs_in_tail);
+                        }
+                        search_from = abs_in_tail + 1;
+                    }
+                    None
+                })
+                .min();
+            match next_match {
+                Some(rel_start) => {
+                    en_cleaned.push_str(&tail[..rel_start]);
+                    let after_start = &tail[rel_start..];
+                    if let Some(comma_rel) = after_start.find(',') {
+                        cursor += rel_start + comma_rel;
+                    } else {
+                        cursor = raw_sentence.len();
+                    }
+                }
+                None => {
+                    en_cleaned.push_str(tail);
+                    break;
+                }
+            }
+        }
+
+        // 2) Strip Korean postfix-style exclusion clauses bounded on the left by any preceding
+        //    completed positive action clause so positive git ops in the same sentence survive.
+        let mut ko_cleaned = String::with_capacity(en_cleaned.len());
+        let mut slice = en_cleaned.as_str();
+        while !slice.is_empty() {
+            let mut best: Option<(usize, usize)> = None;
+            for marker in KO_EXCLUSION_MARKERS {
+                if let Some(pos) = slice.find(marker) {
+                    let candidate = (pos, marker.len());
+                    match best {
+                        None => best = Some(candidate),
+                        Some((best_pos, best_len)) => {
+                            if pos < best_pos || (pos == best_pos && marker.len() > best_len) {
+                                best = Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((marker_pos, marker_len)) = best else {
+                ko_cleaned.push_str(slice);
+                break;
+            };
+            let prefix = &slice[..marker_pos];
+            let clause_start = KO_POSITIVE_CLAUSE_BREAKS
+                .iter()
+                .filter_map(|brk| prefix.rfind(brk).map(|idx| idx + brk.len()))
+                .max()
+                .unwrap_or(0);
+            ko_cleaned.push_str(&prefix[..clause_start]);
+            slice = &slice[marker_pos + marker_len..];
+        }
+
+        if !ko_cleaned.trim().is_empty() {
+            kept_sentences.push(ko_cleaned);
+        }
+    }
+    kept_sentences.join("\n")
+}
+
 /// Detects requests asking an isolated coding worker to commit uncommitted files in the main
 /// repository folder or merge/push branches directly into `main`. Workers run inside isolated Git
 /// worktrees cloned from `HEAD` and cannot see dirty files in the main folder or merge into `main`;
 /// catching this in preflight prevents wasting an hour-long timeout.
 pub fn detect_main_repo_git_ops_request(title: &str, description: &str) -> Option<&'static str> {
     let ceo_raw = extract_ceo_raw_text(description);
-    let combined = format!("{}\n{}", title.trim(), ceo_raw.trim()).to_ascii_lowercase();
+    let combined = strip_excluded_git_ops_clauses(
+        &format!("{}\n{}", title.trim(), ceo_raw.trim()).to_ascii_lowercase(),
+    );
 
     // 1) Explicit dirty main-folder commit request ("본 폴더 ... 미저장 ... 커밋").
     let mentions_main_folder = combined.contains("본 폴더")
@@ -13246,6 +13424,84 @@ mod tests {
             "[대표님 원문]\nautopilot.rs와 core.rs의 미사용 경고 5건을 정리해 줘\n\n[이전 대화 맥락]\n본 폴더에 미저장 수정본 7개를 커밋하고 합병"
         )
         .is_none());
+
+        // Exact screenshot regression: explicitly excluding main merge/backup must NOT be blocked.
+        assert!(detect_main_repo_git_ops_request(
+            "외부 접속 통로 로그 순환 결함 4건 보완 및 테스트 수정",
+            "[대표님 원문]\n[대표님 답변·추가 지시]\n본선 합병과 원격 백업, 통로 재시작은 빼고 외부 접속 통로 로그 순환 결함 4건(테스트 수정, 파일 잠금 예외 처리, 파일명 매칭 축소, 구식 옵션 정리) 보완과 테스트 전체 통과만 워커에서 먼저 진행해 줘."
+        )
+        .is_none());
+
+        // Additional Korean/English exclusion phrasings must NOT be blocked.
+        for (title, desc) in [
+            (
+                "로그 순환 보완",
+                "main 브랜치 합병은 제외하고 코드 수정과 테스트 통과만 먼저 진행해 줘",
+            ),
+            (
+                "로그 순환 보완",
+                "main에 합병하지 말고 워커에서 결함 4건만 보완해 줘",
+            ),
+            ("로그 순환 보완", "본선 합병 없이 테스트 수정만 진행해 줘"),
+            (
+                "로그 순환 보완",
+                "본선 합병은 나중에 하고 먼저 코드만 고쳐 줘",
+            ),
+            (
+                "로그 순환 보완",
+                "결함 4건 보완하세요. main 브랜치 합병과 git push는 수행하지 않습니다.",
+            ),
+            (
+                "로그 순환 보완",
+                "본 폴더의 미저장 수정본 커밋은 빼고 코드만 정리해 줘",
+            ),
+            (
+                "Fix log rotation",
+                "skip main merge and git push; only fix the tests",
+            ),
+            (
+                "Fix log rotation",
+                "Do not run git merge or git push, just fix the tests",
+            ),
+        ] {
+            assert!(
+                detect_main_repo_git_ops_request(title, desc).is_none(),
+                "excluded git-ops prompt should not be blocked: {desc}"
+            );
+        }
+
+        // Mixed prompts that exclude one item while STILL asking for main merge or dirty main-folder commit MUST remain blocked.
+        for (title, desc) in [
+            (
+                "로그 순환 보완 및 합병",
+                "발견된 결함 4가지를 보완해서 시험 전부 통과 확인하고, 본선 합병과 원격 백업, 외부 접속 통로 재시작까지 마무리해 줘.",
+            ),
+            (
+                "브랜치 합병",
+                "테스트 수정은 빼고 대기 중인 브랜치를 main 브랜치에 합병하고 푸시해 줘",
+            ),
+            (
+                "브랜치 합병",
+                "원격 푸시는 빼고 대기 중인 브랜치를 main 브랜치에 합병해 줘",
+            ),
+            (
+                "브랜치 합병",
+                "대기 중인 브랜치를 main 브랜치에 합병하고, 원격 푸시는 빼고 끝내 줘",
+            ),
+            (
+                "미저장 커밋",
+                "본선 합병은 빼고 본 폴더에 남아 있는 미저장 수정본을 커밋해 줘",
+            ),
+            (
+                "Merge branch",
+                "without git push, run git merge on main",
+            ),
+        ] {
+            assert!(
+                detect_main_repo_git_ops_request(title, desc).is_some(),
+                "positive git-ops prompt must still be blocked: {desc}"
+            );
+        }
     }
 
     #[test]
