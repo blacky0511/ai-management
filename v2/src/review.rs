@@ -107,6 +107,7 @@ pub fn model_family(provider_id: &str, model_id: &str) -> String {
     let model = model_id.trim().to_ascii_lowercase();
     let named = [
         ("claude", "anthropic"),
+        ("fable", "anthropic"),
         ("opus", "anthropic"),
         ("sonnet", "anthropic"),
         ("haiku", "anthropic"),
