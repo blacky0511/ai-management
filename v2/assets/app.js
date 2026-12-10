@@ -436,8 +436,7 @@
       const tierCode = tiers[p.id] || ((p.id === "adspower-packet" || p.id === "adspower-global") ? "active_maintenance_migration" : "standard_new");
       return `<section class="pj-item" data-pj="${esc(p.id)}">
         <button class="pj-head" type="button" data-pj-toggle="${esc(p.id)}" aria-haspopup="dialog">
-          <span class="pj-name">${esc(p.name)}</span>
-          ${techTierChipHtml(tierCode)}
+          <span class="pj-name-wrap"><span class="pj-name">${esc(p.name)}</span>${techTierChipHtml(tierCode)}</span>
           <span class="pj-owner">${own ? `담당 ${esc(nameOf[own] || own)}` : `<em>담당 없음</em>`}</span>
           <span class="pj-path" title="${esc(p.repository_root)}">${esc(p.repository_root)}</span>
           <span class="pj-caret" aria-hidden="true">›</span>

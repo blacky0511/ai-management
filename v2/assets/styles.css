@@ -9600,6 +9600,13 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 }
 
 /* ---------- Phase 2 UI: 23-Seat Roster Tabs, 3-Tier Tech Chips, Aside Queue Board & Council Tier Pill ---------- */
+.pj-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
+}
 .pj-tier-chip {
   display: inline-flex;
   align-items: center;

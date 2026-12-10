@@ -11764,10 +11764,10 @@ mod tests {
         assert!(app_js.contains("visibleTailCaptureImages"));
         assert!(app_js.contains("stuckImgSources"));
         assert!(app_js.contains("cachedRun && cachedRun.worker_summary"));
-        assert!(index_html.contains("/styles.css?v=20261210p2"));
-        assert!(index_html.contains("/app.js?v=20261210p2"));
-        assert!(sw_js.contains("/styles.css?v=20261210p2"));
-        assert!(sw_js.contains("/app.js?v=20261210p2"));
+        assert!(index_html.contains("/styles.css?v=20261210p3"));
+        assert!(index_html.contains("/app.js?v=20261210p3"));
+        assert!(sw_js.contains("/styles.css?v=20261210p3"));
+        assert!(sw_js.contains("/app.js?v=20261210p3"));
         assert!(styles_css.contains(".st-fig.is-broken"));
     }
 
