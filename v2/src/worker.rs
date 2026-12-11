@@ -394,7 +394,7 @@ and mark unmeasured layers `UNKNOWN` rather than `PASS`).";
 
 const WORKER_ASIDE_BROWSER_RULE: &str = " \
 Browser automation discipline: when opening, testing, or automating live websites, use `aside` \
-(Aside Browser 2.0 via `aside exec` or Playwright-compatible `aside repl` so saved logins, cookies, and Aside Vault \
+(Aside Browser 2.0 — prefer 1-shot delegation to Aside's built-in browser agent via `aside exec --permission full-access --speed fast --effort medium` instead of step-by-step clicks; use Playwright-compatible `aside repl` only when direct DOM/screenshot inspection is strictly needed so saved logins, cookies, and Aside Vault \
 credentials on this server PC are reused across runs, and the CEO can watch/assist live in the HQ Browser tab) \
 over launching ephemeral Chromium/Playwright profiles or Ego Lite. Site IDs/passwords provided directly by the CEO in \
 this private HQ chat are authorized for Aside login and saving; still never commit or print `.env` or API keys.";
