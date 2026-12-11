@@ -1897,7 +1897,8 @@ impl Ledger {
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
-   - \"consult\": 질문, 상담, 의견 묻기, 상태·파일·현황 점검, 체크리스트 작성 요청, 계획·아키텍처 설계, `selfcheck`/스크립트/파워셸 전후 비교·모의 실행 결과 확인, 단순 `main 병합/합병·대기열 확인`(코딩 워커는 `git merge` 권한이 없음), \"뭐부터 해야 해?\", \"어떻게 하는 게 좋을까?\", \"확인해 줘\" 등 **코드/파일을 고치지 않고 엘빈이 점검·정리해 보고해야 하는 요청** (코딩 직원은 터미널 명령과 `git merge`를 실행할 수 없으므로 단순 실행·점검·병합 확인 요청은 반드시 consult로 분류).\n\
+   - \"consult\": 순수 질문, 상담, 의견 묻기, 체크리스트·설계·계획서 작성, 단순 파일 읽기·현황 확인, `main 병합/합병·대기열 확인` 등 **직접 실행하지 않고 엘빈이 말로 정리해 보고해야 하는 요청**.\n\
+   - \"oneshot\": **1회 직접 실행** — 프로젝트 원본 코드를 수정·커밋·합병하지 않고, 지금 서버 PC에서 **패킷 1회 실행·소규모 계정/로그인 테스트·스크립트/바이너리 1회 실행·어사이드(Aside) 실무 실행(계산서 발행·셀클럽 업로드·웹 조회)**을 바로 돌려 **실제 로그와 성공/실패 결과표만 보고**하는 요청(예: \"패킷 1회성으로 돌려봐\", \"계정 3개 로그인 테스트해 봐\", \"이 스크립트 한 번 실행해서 결과 알려줘\", \"계산서 발행해 줘\"). 반드시 작업 성격에 맞는 전문 대원(`armin` 패킷 / `porco`·`connie` 트래픽·스푸핑·계정·파이썬 / `miche` 홈택스·세무 / `reiner` 일반 어사이드 / `sasha` Rust / `elvin` 일반 점검)을 `employee_id`에 채우세요.\n\
    - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 지시한 요청. 단, 대표님이 \"이전 작업을 main에 합병하고 이어서 다음 코드 수정을 진행해 줘\"처럼 병합과 코드 수정을 같이 지시한 경우, 워커 description에는 워커가 직접 할 수 없는 `git merge` 지시를 빼고 **실제 코드 수정·검증 범위만** 명확히 적으세요.\n\
    - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
    - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
@@ -1907,7 +1908,7 @@ impl Ledger {
    - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
    - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
    - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 일반 브라우저·어사이드 자동화/셀클럽/햄브라우저는 `reiner`, 홈택스 세금계산서 발행·매입 조회·정산·세무 업무는 `miche`, UX 카피·상세페이지 문구면 `petra`, 계정 생성·대량 가입·다계정·스푸핑·지문 위장·트래픽 특수 자동화면 `porco`를 고르세요.\n\
-   - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. 일반 상담·기획 `kind:\"consult\"`와 `\"remember\"`는 `employee_id:\"elvin\"`으로 두되, 코드 수정 없이 어사이드(Aside) 브라우저로 실무를 직접 실행하는 `kind:\"consult\"`는 홈택스·세금계산서·정산·세무면 `\"miche\"`, 그 외 일반 브라우저 실무면 `\"reiner\"`를 `employee_id`에 채우세요.\n\
+   - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. 일반 상담·기획 `kind:\"consult\"`와 `\"remember\"`는 `employee_id:\"elvin\"`으로 두세요. `kind:\"oneshot\"`과 어사이드 실무 실행에는 반드시 해당 전문 대원(`armin` 패킷 / `porco`·`connie` 트래픽·스푸핑·계정·파이썬 / `miche` 홈택스·세무 / `reiner` 일반 브라우저 / `sasha` Rust / 일반 점검은 `elvin`)을 `employee_id`에 채우세요.\n\
    - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
 5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트·역할로 나눠야 하면 대표님 허락을 묻지 말고 별도 task 항목으로 자율 분담하세요.\n\
 6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 관련 실제 프로젝트 id에 배정하세요.\n\
@@ -1916,7 +1917,7 @@ impl Ledger {
 7-1. **오배정 절대 금지 원칙**: 지시문이 [보관된(비활성) 프로젝트 목록]의 프로젝트를 가리키거나 등록된 어떤 활성 프로젝트와도 맞지 않으면, 이름이 비슷하다는 이유(예: naver-website → naver-kit)나 [선택된 프로젝트]라는 이유만으로 절대 엉뚱한 프로젝트에 대충 배정하지 마세요. 반드시 status를 \"clarify\"로 두고 보관 해제 또는 대상 프로젝트 확인을 안내하세요.\n\
 8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, employee_id는 [23자리 역할별 전문 대원 명부]의 정확한 id를 쓰며, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
-{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
+{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"oneshot\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
 
         let archived_hint = if archived_projects.is_empty() {
             String::new()
@@ -2461,7 +2462,25 @@ impl Ledger {
             }
 
             let is_consult = resolved.kind == "consult";
-            let final_desc = if is_consult {
+            let is_oneshot = resolved.kind == "oneshot";
+            let is_plan_only = is_consult || is_oneshot;
+            let final_desc = if is_oneshot {
+                let file_ctx =
+                    collect_direct_chat_file_context(&projects, Some(&item.project_id), cleaned)
+                        .map(|c| {
+                            let clipped: String = c.chars().take(1500).collect();
+                            format!("\n\n{clipped}")
+                        })
+                        .unwrap_or_default();
+                if full_desc.contains("1회 직접 실행 전용") {
+                    format!("{full_desc}{file_ctx}")
+                } else {
+                    format!(
+                        "{}\n\n{full_desc}{file_ctx}",
+                        crate::autopilot::ONESHOT_EXECUTION_HEADER
+                    )
+                }
+            } else if is_consult {
                 const CONSULT_HEADER: &str = "[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고, 대표님 눈높이의 쉬운 한국어로 질문 답변·체크리스트·단계별 실행 계획·위험 요소를 정리해 보고하세요]";
                 let file_ctx =
                     collect_direct_chat_file_context(&projects, Some(&item.project_id), cleaned)
@@ -2503,7 +2522,7 @@ impl Ledger {
                         task_id: task.id.clone(),
                         assign_to: resolved_emp.clone(),
                         solo: false,
-                        plan_only: is_consult,
+                        plan_only: is_plan_only,
                     },
                     resolved.role_reason.as_deref(),
                 )?;
@@ -2552,6 +2571,14 @@ impl Ledger {
             .map(|t| {
                 if t.kind == "consult" {
                     format!("[기획·상담/{}] {}", t.project_name, t.title)
+                } else if t.kind == "oneshot" {
+                    let who = t
+                        .employee_id
+                        .as_deref()
+                        .map(seat_short_label)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "1회 실행".to_string());
+                    format!("[1회 실행·{}/{}] {}", who, t.project_name, t.title)
                 } else if let Some(ref eid) = t.employee_id {
                     let role_tag = seat_short_label(eid);
                     if role_tag.is_empty() {
@@ -5591,6 +5618,8 @@ fn normalize_auto_dispatch_kind(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "consult" | "plan" | "plan_only" | "question" | "checklist" | "advice" | "상담"
         | "기획" | "질문" | "조언" | "체크리스트" => "consult",
+        "oneshot" | "one_shot" | "one-shot" | "run" | "exec" | "execute" | "1회실행"
+        | "1회 실행" | "직접실행" | "직접 실행" => "oneshot",
         "routine" | "루틴" | "정기" | "자동화" => "routine",
         "remember" | "memory" | "rule" | "기억" | "규칙" | "메모" => "remember",
         _ => "work",
@@ -6007,10 +6036,11 @@ impl Ledger {
         }
 
         let is_consult = kind == "consult";
-        let is_aside_consult = is_consult
-            && (crate::autopilot::task_uses_aside_browser(&item.title, &full_desc)
-                || item.project_id.eq_ignore_ascii_case("hometax-vault"));
-        let mut resolved_emp = if is_aside_consult {
+        let is_oneshot = kind == "oneshot";
+        let uses_aside = crate::autopilot::task_uses_aside_browser(&item.title, &full_desc)
+            || item.project_id.eq_ignore_ascii_case("hometax-vault");
+        let is_aside_direct = (is_consult || is_oneshot) && uses_aside;
+        let mut resolved_emp = if is_aside_direct {
             resolve_consult_aside_employee_id(
                 &item.project_id,
                 &item.title,
@@ -6019,6 +6049,14 @@ impl Ledger {
                 clean_assign,
                 active_employees,
             )
+        } else if is_oneshot {
+            resolve_role_employee_id(
+                item.employee_id.as_deref(),
+                false,
+                clean_assign,
+                active_employees,
+            )
+            .or_else(|| Some("elvin".to_string()))
         } else {
             resolve_role_employee_id(
                 item.employee_id.as_deref(),
@@ -6029,6 +6067,7 @@ impl Ledger {
         };
         let mut role_reason = item.role_reason.clone();
         if !is_consult
+            && !is_aside_direct
             && clean_assign.is_none()
             && crate::autopilot::is_special_automation_bypass_fields(
                 self,
@@ -6057,7 +6096,9 @@ impl Ledger {
             }
         }
         ResolvedAutoDispatchItemPlan {
-            kind: if is_consult {
+            kind: if is_oneshot {
+                "oneshot".to_string()
+            } else if is_consult {
                 "consult".to_string()
             } else {
                 "work".to_string()
@@ -7839,6 +7880,10 @@ mod tests {
             ("메모", "remember"),
             ("작업", "work"),
             ("WORK", "work"),
+            ("oneshot", "oneshot"),
+            ("run", "oneshot"),
+            ("1회실행", "oneshot"),
+            ("직접 실행", "oneshot"),
         ];
         for (raw, expected) in cases {
             assert_eq!(

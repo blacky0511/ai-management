@@ -4576,7 +4576,10 @@ fn dispatch_api(
                     );
                 }
             }
+            let is_oneshot_desc =
+                crate::autopilot::task_is_oneshot_execution(&task.title, &task.description);
             let is_consult_desc = task.description.contains("기획·상담·체크리스트 전용");
+            let is_plan_only_desc = is_consult_desc || is_oneshot_desc;
             let queued = parsed.autopilot
                 && autopilot::enqueue(
                     ledger,
@@ -4587,7 +4590,7 @@ fn dispatch_api(
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| is_consult_desc.then(|| "elvin".to_string())),
                         solo: parsed.solo,
-                        plan_only: is_consult_desc,
+                        plan_only: is_plan_only_desc,
                     },
                 )?;
             let mut out = json!(task);

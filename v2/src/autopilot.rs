@@ -1389,6 +1389,7 @@ impl AutopilotSteps for LiveSteps {
         let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
         let uses_aside = task_uses_aside_browser(&task.title, &task.description)
             || project.id.eq_ignore_ascii_case("hometax-vault");
+        let is_oneshot = task_is_oneshot_execution(&task.title, &task.description);
         let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
         let executor_id = resolve_consult_executor_id(
             ledger,
@@ -1426,7 +1427,12 @@ impl AutopilotSteps for LiveSteps {
                 &task.description,
                 guide.as_ref().map(|g| g.guide_text.as_str()),
             ));
-        let actor_intro = if executor_emp.id.eq_ignore_ascii_case("elvin") {
+        let actor_intro = if is_oneshot {
+            format!(
+                "당신은 조사병단 V2 지휘소의 담당 대원 '{}'({})이며, 지금 **`1회 직접 실행(One-Shot Execution)` 모드**로 호출되었습니다. 계획서·체크리스트·실행 카드 안내로 대표님께 떠넘기지 말고, 지금 이 서버 PC의 터미널/도구(Bash·Python·Rust 실행파일·패킷 도구·어사이드)로 요청된 1회성 작업을 직접 실행한 뒤 실제 출력·성공/실패 결과표를 쉬운 한국어로 보고하세요.",
+                executor_emp.display_name, executor_emp.id
+            )
+        } else if executor_emp.id.eq_ignore_ascii_case("elvin") {
             "당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.".to_string()
         } else {
             format!(
@@ -1434,10 +1440,16 @@ impl AutopilotSteps for LiveSteps {
                 executor_emp.display_name, executor_emp.id
             )
         };
+        let oneshot_clause = if is_oneshot {
+            "0. **1회 직접 실행 최우선 원칙 (계획서·수동 실행 떠넘기기 금지)**: 이 요청은 상담이 아니라 **지금 당장 1회 직접 돌려 결과를 확인하는 실행 요청**입니다. 기존 프로젝트의 실행 파일·스크립트·패킷 명령을 직접 실행하거나, 1회성 패킷/점검 스크립트가 필요하면 `%TEMP%` 폴더에 임시 스크립트를 작성해 실행한 뒤 삭제하세요. **절대 '대표님이 아래 버튼을 눌러 직접 실행하세요' 식으로 미루지 마세요.** 단, ① 프로젝트 원본 코드 수정·git 커밋/푸시, ② 파일/DB 삭제, ③ 결제·대규모 외부 발송은 하지 말고, 실행이 조건 부족·로그인 만료·외부 차단으로 막히면 추측하지 말고 실제 에러 출력과 막힌 지점을 그대로 보고하세요.\n"
+        } else {
+            ""
+        };
         let system_prompt = format!("\
 {actor_intro}\n\
 \n\
 ## 반드시 지켜야 할 작성 규칙 (CTO 오케스트레이터 출력 스타일 — 명확한 한국어 + 실전 이론 학습)\n\
+{oneshot_clause}\
 1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), API 토큰 파일은 열거나 출력하지 마세요(단, 대표님이 이 1인 전용 채팅방에 직접 입력해 준 사이트 아이디·비밀번호는 거절하지 말고 `aside (어사이드 브라우저)` 로그인·저장에 그대로 사용하세요).\n\
 2. **맨 위 `### 쉬운 비유로 먼저 이해하기` (비유 2~3줄 + 핵심 3줄)**: 결론을 첫 문장에 두고, 개발 용어를 최소화한 가게·주방·건축 비유로 큰 그림부터 설명하세요. 조사 생략·번역투 명사 나열(\"처리 완료됨\")은 금지하고 자연스러운 한국어 문장으로 쓰세요. 바로 아래에는 대표님이 3초 만에 결정할 수 있도록 **영어 함수명·변수명·파일명·커밋 해시를 전혀 넣지 않은 순수 쉬운 한국어**로 `- **핵심:**`, `- **추천:**`, `- **주의:**` 순서로 2~3줄을 붙여 주세요. 특히 `추천`과 `주의(비추천)` 바로 아래에는 들여쓴 하위 불릿(`  - 이유: ...`) 1~2줄로 **왜 추천인지·왜 비추천인지** 쉬운 한글로 꼭 적어 주세요.\n\
 3. **본문 전체도 100% 쉬운 일상 한국어 (코드·파일명 본문 혼입 금지)**: 대표님은 비개발자입니다. `---` 위쪽 요약뿐만 아니라 **보고서 본문 전체(1·2·3번 포함)**에서도 영어 함수명(`should_run_moa_advisory`, `run_job_with_config`), 변수·설정키(`V2_DIRECT_AUTOPILOT`, `solo: true`, `stage`, `reason`), 파일 경로·줄번호(`autopilot.rs:L2370-L2516`, `app.js:L8759`), 깃 커밋 해시(`11b23c3`)를 본문 문장 안에 절대 섞지 마세요. 모두 **\"자동 분류기\"**, **\"참모 회의 스위치\"**, **\"단독 실행 설정\"**, **\"서버 설정 파일\"**, **\"최신 합병본\"**처럼 비개발자가 1초 만에 이해하는 일상 한국어로 바꿔 말하세요. 영어 전문 용어도 본문에 여러 개 섞지 말고 꼭 필요한 개념 딱 1개만 `정식 영문 용어 = 쉬운 1줄 비유`로 설명하세요. 실제 확인한 파일 경로·줄번호·함수명 같은 개발자용 근거를 남겨야 할 때는 본문에 끼워 넣지 말고 맨 끝 `### 참고: 개발자용 확인 위치` 섹션에만 짧게 모아 두세요(화면에서 자동으로 접어 둡니다).\n\
@@ -1463,6 +1475,7 @@ impl AutopilotSteps for LiveSteps {
             .description
             .trim()
             .strip_prefix("[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고, 대표님 눈높이의 쉬운 한국어로 질문 답변·체크리스트·단계별 실행 계획·위험 요소를 정리해 보고하세요]")
+            .or_else(|| task.description.trim().strip_prefix(ONESHOT_EXECUTION_HEADER))
             .map(str::trim)
             .unwrap_or(task.description.trim());
 
@@ -1524,7 +1537,7 @@ impl AutopilotSteps for LiveSteps {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 60)
             .unwrap_or(1800);
-        let timeout_seconds = if uses_aside {
+        let timeout_seconds = if uses_aside || is_oneshot {
             base_timeout_seconds.max(1800)
         } else {
             base_timeout_seconds
@@ -1543,7 +1556,8 @@ impl AutopilotSteps for LiveSteps {
             execution_mode: ExecutionMode::CouncilReview,
             metadata: json!({
                 "actor": executor_emp.id,
-                "channel": "consult_report",
+                "channel": if is_oneshot { "oneshot_exec" } else { "consult_report" },
+                "oneshot": is_oneshot,
                 "uses_aside": uses_aside,
                 READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
                 ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
@@ -6270,11 +6284,40 @@ fn can_run_aside_consult(ledger: &Ledger, employee_id: &str) -> bool {
         && crate::routines::provider_supports_aside_routine(&emp.default_provider)
 }
 
-/// Resolves which employee executes a `plan_only` / consult task.
-/// - Non-Aside consultations and planning always stay with `elvin`.
-/// - Live Aside browser operational tasks route to the domain specialist (`miche` for Hometax/tax,
-///   explicitly assigned specialist, project owner, or `reiner` for general browser tasks), falling
-///   back to `elvin` only when no active Aside-capable specialist exists in the ledger.
+/// Prefix injected onto `oneshot` tasks so the execution engine runs commands/packets/scripts
+/// directly on this host and reports actual outputs instead of stopping at a checklist/plan.
+pub const ONESHOT_EXECUTION_HEADER: &str = "[1회 직접 실행 전용 — 계획서·체크리스트·실행 카드 안내로 끝내지 말고, 지금 서버 PC에서 패킷·스크립트·CLI·점검 명령을 1회 직접 실행해 실제 로그와 성공/실패 결과표를 보고하세요 (원본 코드 수정·커밋·합병 금지)]";
+
+/// Returns `true` when the task is a one-shot direct local execution request (packet test,
+/// script/binary invocation, ad-hoc check without modifying/committing repo code).
+pub fn task_is_oneshot_execution(title: &str, description: &str) -> bool {
+    if description.contains("1회 직접 실행 전용") {
+        return true;
+    }
+    let combined = format!("{}\n{}", title.trim(), extract_ceo_raw_text(description));
+    combined.contains("[1회실행]") || combined.contains("[1회 실행]")
+}
+
+fn can_run_oneshot_cli(ledger: &Ledger, employee_id: &str) -> bool {
+    let trimmed = employee_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("elvin") {
+        return false;
+    }
+    let Ok(Some(emp)) = ledger.get_employee(trimmed) else {
+        return false;
+    };
+    !crate::routines::is_ghost_or_inactive_routine_employee(&emp)
+        && !emp.default_provider.eq_ignore_ascii_case("fixture")
+}
+
+/// Resolves which employee executes a `plan_only` / consult / oneshot task.
+/// - Plain consultations and planning (`!uses_aside && !is_oneshot`) always stay with `elvin`.
+/// - Live Aside browser tasks route to an Aside-capable specialist (`miche` for Hometax/tax,
+///   explicitly assigned Aside specialist, or `reiner`).
+/// - One-shot direct CLI/packet/script executions (`is_oneshot && !uses_aside`) route to the
+///   matching domain specialist (`armin` for packet, `porco`/`connie` for traffic/spoof/account/python,
+///   explicit specialist, or role fallback) because all 4 CLI providers unlock Bash/tools under
+///   `ALLOW_EXTERNAL_TOOLS_METADATA_KEY`.
 fn resolve_consult_executor_id(
     ledger: &Ledger,
     task: &TaskRecord,
@@ -6282,26 +6325,55 @@ fn resolve_consult_executor_id(
     explicit_assign: Option<&str>,
     uses_aside: bool,
 ) -> String {
-    if !uses_aside {
+    let is_oneshot = task_is_oneshot_execution(&task.title, &task.description);
+    if !uses_aside && !is_oneshot {
         return "elvin".to_string();
     }
+    if uses_aside {
+        if let Some(assign) = explicit_assign.map(str::trim).filter(|s| !s.is_empty()) {
+            if can_run_aside_consult(ledger, assign) {
+                return assign.to_string();
+            }
+        }
+        if task_is_finance_tax_work(&project.id, &task.title, &task.description)
+            && can_run_aside_consult(ledger, "miche")
+        {
+            return "miche".to_string();
+        }
+        if let Ok(Some(assign)) = ledger.get_active_assignment(&project.id, None) {
+            if can_run_aside_consult(ledger, &assign.employee_id) {
+                return assign.employee_id;
+            }
+        }
+        if can_run_aside_consult(ledger, "reiner") {
+            return "reiner".to_string();
+        }
+        return "elvin".to_string();
+    }
+
+    // One-shot direct local execution (packet / script / CLI test, non-Aside):
     if let Some(assign) = explicit_assign.map(str::trim).filter(|s| !s.is_empty()) {
-        if can_run_aside_consult(ledger, assign) {
+        if can_run_oneshot_cli(ledger, assign) {
             return assign.to_string();
         }
     }
-    if task_is_finance_tax_work(&project.id, &task.title, &task.description)
-        && can_run_aside_consult(ledger, "miche")
-    {
-        return "miche".to_string();
-    }
-    if let Ok(Some(assign)) = ledger.get_active_assignment(&project.id, None) {
-        if can_run_aside_consult(ledger, &assign.employee_id) {
-            return assign.employee_id;
+    if is_special_automation_bypass_fields(ledger, &project.id, &task.title, &task.description) {
+        if let Ok(Some(bypass_id)) = resolve_special_bypass_assignee_for_fields(
+            ledger,
+            &project.id,
+            &task.title,
+            &task.description,
+            None,
+        ) {
+            if can_run_oneshot_cli(ledger, &bypass_id) {
+                return bypass_id;
+            }
         }
     }
-    if can_run_aside_consult(ledger, "reiner") {
-        return "reiner".to_string();
+    if let Some(role_emp) = resolve_role_fallback_employee(ledger, task, Some(project)) {
+        if can_run_oneshot_cli(ledger, &role_emp) {
+            return role_emp;
+        }
     }
     "elvin".to_string()
 }
@@ -6401,12 +6473,18 @@ fn resolve_role_fallback_employee(
             return Some(id);
         }
     }
-    if combined.contains("배포") || combined.contains("터널") || combined.contains("백업") {
+    let masked_deploy = combined.replace("셀프배포", " ").replace("셀프 배포", " ");
+    if masked_deploy.contains("배포") || combined.contains("터널") || combined.contains("백업")
+    {
         if let Some(id) = pick_active("onyankopon") {
             return Some(id);
         }
     }
-    if combined.contains("테스트") || combined.contains("회귀") || combined.contains("qa") {
+    if combined.contains("단위 테스트")
+        || combined.contains("통합 테스트")
+        || combined.contains("회귀")
+        || combined.contains("qa")
+    {
         if let Some(id) = pick_active("eld") {
             return Some(id);
         }
@@ -18202,5 +18280,94 @@ mod tests {
         let ids: Vec<&str> = candidates.iter().map(|p| p.id.as_str()).collect();
         assert!(ids.contains(&"naver-kit"));
         assert!(ids.contains(&"adspower-global"));
+    }
+
+    #[test]
+    fn oneshot_execution_routes_packet_to_armin_and_traffic_to_porco_or_connie() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        ledger.ensure_council_leads_seeded().unwrap();
+        ledger.ensure_final_roster_seeded().unwrap();
+        ledger.ensure_reserve_roster_seeded().unwrap();
+
+        let mk_proj = |ledger: &mut Ledger, id: &str, name: &str| {
+            ledger
+                .init_project(ProjectInput {
+                    project_id: Some(id.to_string()),
+                    name: name.to_string(),
+                    repository_root: ".".to_string(),
+                    base_branch: "main".to_string(),
+                    development_branch: format!("v2/{id}"),
+                    summary: name.to_string(),
+                    objective: name.to_string(),
+                    scope: vec!["**".to_string()],
+                    prohibited_scope: vec![],
+                    constraints: vec![],
+                    acceptance: vec!["ok".to_string()],
+                })
+                .unwrap()
+        };
+        let kit_proj = mk_proj(&mut ledger, "naver-kit", "네이버키트");
+        let selfpost_proj = mk_proj(&mut ledger, "selfpost-py", "셀프배포");
+
+        let pkt_oneshot = ledger
+            .create_task(TaskInput {
+                project_id: kit_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "패킷 1회 로그인 점검".to_string(),
+                description: format!(
+                    "{ONESHOT_EXECUTION_HEADER}\n\n[대표님 원문]\n테스트 계정 1개 패킷 로그인 1회성으로 돌려봐"
+                ),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert!(task_is_oneshot_execution(
+            &pkt_oneshot.title,
+            &pkt_oneshot.description
+        ));
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &pkt_oneshot, &kit_proj, None, false),
+            "armin"
+        );
+
+        let acct_oneshot = ledger
+            .create_task(TaskInput {
+                project_id: selfpost_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "셀프배포 미확인 계정 3개 1회 로그인 테스트".to_string(),
+                description: format!(
+                    "{ONESHOT_EXECUTION_HEADER}\n\n[대표님 원문]\n미확인 계정 3개 정상 복귀 로그인 1회 실행해 봐"
+                ),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &acct_oneshot, &selfpost_proj, None, false),
+            "connie"
+        );
+
+        // Plain consultation without ONESHOT_EXECUTION_HEADER stays on elvin.
+        let plain_consult = ledger
+            .create_task(TaskInput {
+                project_id: selfpost_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "계정 상태 분류 구조 질문".to_string(),
+                description: "[기획·상담·체크리스트 전용 — 코드나 파일을 수정하지 말고, 대표님 눈높이의 쉬운 한국어로 질문 답변·체크리스트·단계별 실행 계획·위험 요소를 정리해 보고하세요]\n\n구조만 설명해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert!(!task_is_oneshot_execution(
+            &plain_consult.title,
+            &plain_consult.description
+        ));
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &plain_consult, &selfpost_proj, None, false),
+            "elvin"
+        );
     }
 }
