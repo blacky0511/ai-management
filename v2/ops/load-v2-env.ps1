@@ -185,9 +185,14 @@ $extraPaths = @(
   (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\Scripts"),
   "C:\Program Files\GitHub CLI"
 )
-$asideDir = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Aside\CLI\versions") -Filter "aside.exe" -File -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-if ($asideDir) {
-  $extraPaths += $asideDir.DirectoryName
+$asideCurrentDir = Join-Path $env:LOCALAPPDATA "Aside\CLI\current"
+if (Test-Path (Join-Path $asideCurrentDir "aside.exe")) {
+  $extraPaths += $asideCurrentDir
+} else {
+  $asideDir = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Aside\CLI\versions") -Filter "aside.exe" -File -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($asideDir) {
+    $extraPaths += $asideDir.DirectoryName
+  }
 }
 $ffmpegWinGet = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*") -Filter "ffmpeg.exe" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($ffmpegWinGet) {
@@ -202,6 +207,11 @@ foreach ($p in $extraPaths) {
 $py312Dir = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312"
 if (Test-Path (Join-Path $py312Dir "python.exe")) {
   $env:PATH = "$py312Dir;$env:PATH"
+}
+# Always prefer Aside\CLI\current ahead of any legacy Aside\CLI\versions\* entry in User PATH
+$asideCurrentDir = Join-Path $env:LOCALAPPDATA "Aside\CLI\current"
+if (Test-Path (Join-Path $asideCurrentDir "aside.exe")) {
+  $env:PATH = "$asideCurrentDir;$env:PATH"
 }
 
 # Default owner private chat allowlist (paired with @ErwinScoutOfficeBot)

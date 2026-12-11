@@ -27,7 +27,7 @@ use uuid::Uuid;
 const KST_OFFSET_SECS: i64 = 9 * 3600;
 const SCHEDULER_POLL_SECS: u64 = 20;
 const ROUTINE_TIMEOUT_SECS: u64 = 120;
-const ROUTINE_ASIDE_TIMEOUT_SECS: u64 = 300;
+const ROUTINE_ASIDE_TIMEOUT_SECS: u64 = 480;
 pub const ROUTINE_DELAY_GRACE_SECS: i64 = 300;
 const ROUTINE_RUN_GRACE_SECS: i64 = 60;
 const ROUTINE_EXEC_MODE_PREFIX: &str = "routine_execution_mode:";
@@ -272,13 +272,14 @@ fn build_routine_aside_system_prompt(display_name: &str, employee_id: &str) -> S
          지금은 정기 자동화 루틴(**Aside 브라우저 실행 모드**)을 실행 중입니다.\n\
          규칙:\n\
          1. Aside 브라우저 CLI(`aside`)를 사용해 요청된 웹 확인·점검·게시 작업을 순서대로 실행하고, 매 단계의 실제 결과(URL·로그인 상태·포인트·작성/게시 여부)를 확인하세요.\n\
-         2. 로그인 만료·캡차·포인트 부족 등 차단 징후가 보이면 반복 제출하지 말고 즉시 중단 후 보고하세요.\n\
-         3. 로컬 코드 저장소 파일 수정, git 커밋/푸시, 요청 범위 밖의 결제·삭제·외부 발송은 절대 수행하지 마세요.\n\
-         4. 작업 결과를 비개발자 대표님이 30초 안에 판단할 수 있게 쉬운 한국어로 보고하세요:\n\
+         2. 로그인 만료·캡차·포인트 부족 등 차단 징후가 보이면 반복 제출하지 말고 즉시 중단 후 보고하세요. 같은 로그인·접속 시도가 2회 이상 실패해도 반복 탐색으로 시간을 소진하지 말고 즉시 중단 후 원인을 보고하세요.\n\
+         3. 요청에 지정된 Windows Credential Manager 자격증명만 메모리로 읽어 로그인에 사용할 수 있으며, 비밀번호·토큰·쿠키·API 키 등 민감값은 절대 출력·로그·보고서에 남기지 마세요.\n\
+         4. 로컬 코드 저장소 파일 수정, git 커밋/푸시, 요청 범위 밖의 결제·삭제·외부 발송은 절대 수행하지 마세요.\n\
+         5. 작업 결과를 비개발자 대표님이 30초 안에 판단할 수 있게 쉬운 한국어로 보고하세요:\n\
             - 한 줄 요약 (성공/막힘 여부)\n\
             - 실제 실행 내역 및 확인 수치 (3~5줄)\n\
             - 남은 확인 사항 / 대표님 조치 필요 여부 (없으면 '특이사항 없음')\n\
-         5. 확인하지 못한 내용은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
+         6. 확인하지 못한 내용은 추측하지 말고, `<｜DSML｜...>`, `<tool_call>`, `<think>` 같은 내부 태그는 절대 출력하지 마세요.",
         display_name, employee_id
     )
 }
