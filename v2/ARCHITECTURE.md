@@ -81,7 +81,7 @@ parser를 사용한다. Core가 fixture와 실제 Provider를 자동으로 섞�
 ## 8. 보안 경계
 
 - 로컬 읽기와 테스트는 `auto_allowed`다.
-- 외부 발송, push, 배포, main 병합과 시스템 변경은 승인 상태를 요구한다.
+- 외부 발송, push, 배포와 시스템 변경은 승인 상태를 요구한다.
 - command와 worker는 project, task, run, goal_version, actor, requested_scope context를 가진다.
 - 로그와 redacted artifact는 필요한 검증 정보만 보존한다.
 

@@ -60,7 +60,7 @@ resolved model snapshot과 artifact를 소유한다.
 업무 실행 여부와 별도로 다음 정책 상태를 둔다.
 
 - `auto_allowed`: 로컬 읽기, 개발 브랜치 수정, 로컬 테스트처럼 자동 진행 가능한 범위
-- `approval_pending`: 삭제, 외부 발송, push, 배포, main 병합, 시스템 변경처럼 승인이 필요한 범위
+- `approval_pending`: 삭제, 외부 발송, push, 배포, 시스템 변경처럼 승인이 필요한 범위
 - `ask_user`: 목표가 모호하거나 Council이 수렴하지 않았거나 필요한 정보가 부족한 상태
 - `blocked`: Probe 실패, 인증 누락, Worktree 충돌, 반복 실패 한도 초과로 진행할 수 없는 상태
 
@@ -95,13 +95,12 @@ Elvin 결정이 담당 직원, reviewer, scope, acceptance check, model snapshot
 - 승인·인증·정보 부족이면 `blocked`
 - 기준 브랜치에 합병되고 receipt가 남으면 `merged`
 
-기준 브랜치 합병은 자동이 기본이다(D-034, `V2_AUTO_MERGE=on`). 기계 검증과 독립 검수를 통과한 Run은 대표의 상시 승인(`ceo-standing-approval`)으로 합병된다. 다음 경우에는 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다(D-046, `V2_AUTO_MERGE_HOLD_MODE=critical_only`).
+기준 브랜치 합병은 자동이 기본이다(D-034, `V2_AUTO_MERGE=on`). 기계 검증과 독립 검수를 통과한 Run은 대표의 상시 승인(`ceo-standing-approval`)으로 합병된다. 다음 경우에만 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다(D-047, `V2_AUTO_MERGE_HOLD_MODE=off`).
 
 - 자동 리베이스로 풀리지 않는 충돌, 합병 후 게이트 재검증 실패
 - 독립 검수 미통과(반려 한도 소진, 사람 확인 필요, 검수 못 함)와 기존 테스트·검사 약화(D-031)
-- 변경분의 치명적 흔적: 비밀값 파일·실토큰, `DROP`/`TRUNCATE` SQL, 변경분 판독 불완전
 
-`V2_AUTO_MERGE=off`면 전부 대표 승인으로, `V2_AUTO_MERGE_HOLD_MODE=strict`면 변경분 흔적 5종 전부와 보안·아키텍처 과제를 대표 확인으로 돌린다. 원격 push는 자동으로 하지 않는다. 처음 계약(Core MVP)의 "main 자동 병합 금지"는 D-033·D-034에서 바뀌었다.
+변경분 흔적(비밀값 파일, 위험 SQL, 결제·배포 설정 등)은 검사·기록만 하고 합병을 멈추지 않는다. `V2_AUTO_MERGE=off`면 전부 대표 승인으로, `V2_AUTO_MERGE_HOLD_MODE=critical_only`면 비밀값 파일·`DROP`/`TRUNCATE`·판독 불완전도 보류(D-046), `strict`면 변경분 흔적 5종 전부와 보안·아키텍처 과제를 대표 확인으로 돌린다. 원격 push는 자동으로 하지 않는다. 처음 계약(Core MVP)의 "main 자동 병합 금지"는 D-033·D-034에서 바뀌었다.
 
 ## 8. 완료와 복구
 

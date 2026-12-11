@@ -7,7 +7,7 @@
 ## 2. 승인 정책 4상태
 
 - `auto_allowed`: 로컬 읽기, 개발 브랜치 수정, 로컬 테스트
-- `approval_pending`: 삭제, 외부 발송, push, 배포, main 병합, 시스템 변경
+- `approval_pending`: 삭제, 외부 발송, push, 배포, 시스템 변경
 - `ask_user`: 목표가 모호하거나 Council 미수렴 또는 정보 부족
 - `blocked`: Probe 실패, 인증 누락, Worktree 충돌, 반복 실패 한도 초과
 
@@ -20,7 +20,7 @@ Elvin Gateway만 사용자에게 승인 또는 추가 질문을 보낼 수 있�
 | V2 범위 안의 파일 읽기, 개발 브랜치 수정, 결정론적 테스트, 로컬 SQLite 상태 조회 | `auto_allowed` | 필요 없음 |
 | 이미 승인된 Goal 안의 테스트 실행, redacted 결과 기록, 개발 브랜치의 검수용 artifact 생성 | `auto_allowed` | 필요 없음 |
 | 목표·acceptance·prohibited scope가 바뀌는 요청, Council material disagreement, 정보 부족 | `ask_user` | 반드시 질문 |
-| 파일·DB·계정 삭제, 외부 메시지·Telegram 발송, 결제, 권한 변경, push, 배포, main 병합 | `approval_pending` | 반드시 승인 |
+| 파일·DB·계정 삭제, 외부 메시지·Telegram 발송, 결제, 권한 변경, push, 배포 | `approval_pending` | 반드시 승인 |
 | 인증 누락, 모델 미검증, endpoint 오류, 반복 실패, Worktree 충돌 | `blocked` | 원인 해소 전 실행 금지 |
 
 `auto_allowed`는 active Goal Version과 requested scope 안에서만 유효하다. 질문이나 승인이
@@ -41,7 +41,7 @@ Model Probe는 provider request를 수행할 수 있지만 실제 업무 배정,
 - API 키, OAuth token, 인증 토큰, 쿠키, 비밀번호, JWT를 코드·문서·로그·Git에 기록 (단, 1인 전용 로컬 지휘소 채팅창에 대표님이 직접 입력하는 사이트 로그인 아이디·비밀번호는 어사이드 브라우저 반복 로그인·저장 용도로 허용)
 - raw HTTP header와 raw Authorization header 저장
 - raw chain-of-thought와 모델 응답 원문 장기 저장
-- 승인 없는 외부 발송, 삭제, DB 이전, 결제, 배포, push, main 병합
+- 승인 없는 외부 발송, 삭제, DB 이전, 결제, 배포, push
 - Worktree 또는 지정 scope 밖의 파일 수정
 - unverified model ID 호출
 - 실패한 Probe를 성공으로 표시

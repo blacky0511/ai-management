@@ -196,8 +196,12 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ALLOW_FAST_ZERO_CHANGES)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_DISTINGUISH_ZERO_TESTS)) {
   $env:V2_DISTINGUISH_ZERO_TESTS = "on"
 }
-# Stage 3/4 (D-045 / D-046): Mechanical diff-based guardrails + Option 1 critical-only auto-merge hold
-# + Stage 4 blueprint system & same-repo parallel safeguards.
+# Stage 3/4 (D-045 / D-046): Mechanical diff-based guardrails + Stage 4 blueprint system & same-repo
+# parallel safeguards. Auto-merge hold mode is `off` since 2026-12-11 (D-047, CEO: "merge everything
+# that does not conflict"): diff guardrail findings and security/architecture tasks no longer hold the
+# automatic merge (findings are still scanned and recorded). Conflicts, a failing post-merge gate,
+# a non-passing independent review and D-031 test weakening still hold. `critical_only` / `strict`
+# restore the earlier holds.
 if ([string]::IsNullOrWhiteSpace($env:V2_DIFF_GUARDRAILS)) {
   $env:V2_DIFF_GUARDRAILS = "on"
 }
@@ -205,7 +209,7 @@ if ([string]::IsNullOrWhiteSpace($env:V2_SECURITY_ARCH_POST_REVIEW_GATE)) {
   $env:V2_SECURITY_ARCH_POST_REVIEW_GATE = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE_HOLD_MODE)) {
-  $env:V2_AUTO_MERGE_HOLD_MODE = "critical_only"
+  $env:V2_AUTO_MERGE_HOLD_MODE = "off"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_STAGE4_BLUEPRINT)) {
   $env:V2_STAGE4_BLUEPRINT = "on"

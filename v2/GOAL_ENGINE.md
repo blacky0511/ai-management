@@ -66,7 +66,7 @@ Goal Engine은 다음을 계산한다.
 - 모델·도구·외부 호출의 허용 범위
 - blocked의 재개 조건
 
-Goal Engine은 승인 없는 외부 발송, DB 이전, 삭제, push, 배포, main 병합, 권한 변경을 수행하지 않는다. 정책 상태는 `auto_allowed`, `approval_pending`, `ask_user`, `blocked` 중 하나로 기록한다.
+Goal Engine은 승인 없는 외부 발송, DB 이전, 삭제, push, 배포, 권한 변경을 수행하지 않는다. 정책 상태는 `auto_allowed`, `approval_pending`, `ask_user`, `blocked` 중 하나로 기록한다.
 
 ## 5. 보존과 검증
 

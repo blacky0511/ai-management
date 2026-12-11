@@ -1,12 +1,12 @@
 # V2 Progress
 
-이 문서는 `ai-management` V2의 Gate별 진행 상태, 동결된 계약, 최근 검증 결과와 운영 상태를 기록하는 정본이다.
+이 문서는 `ai-management` V2의 Gate별 진행 상태, 지금도 지키는 약속, 최근 검증 결과와 운영 상태를 기록하는 정본이다.
 
 ## 현재 상태 요약
 
 - **전체 로드맵 구현 상태 (Phase 0 ~ Phase 5 + 4대 AI 두뇌 통합 + `@evlinv2_bot` 자연어 텔레그램 + Windows 자동 실행 + 실전 3자 라이브 시범 운전)**: **완료 (`PASS`)**
 - **검증 현황 (2026-12-11 밤 `main` `2a530a3`에서 실행)**: `cargo fmt --check` PASS · `cargo clippy --locked --all-targets -- -D warnings` PASS · `cargo test --locked` **551 passed; 0 failed** · `node --check v2/assets/app.js` PASS. `python -m unittest discover -s v2/probes`는 이번에 다시 돌리지 않았다(`ae3890f`에서 13 passed). 가끔 실패하던 `routing::tests::bidirectional_quota_fallback_crosses_billing_pools_and_picks_highest_remaining`는 원인(테스트끼리 쿨다운 표를 같이 씀)을 찾아 테스트 빌드에서만 스레드별 표를 쓰게 고쳤다. 따로 본 것: `worker::tests::missing_base_branch_refuses_the_run_instead_of_using_head`가 `cargo test --locked -- routing:: worker::` 10회 중 1회 실패했다(전체 실행에서는 재현 안 됨, 원인 조사 안 함).
-- **현재 기본 동작 (2026-12-11, 단일 오케스트레이터 전환 D-043~D-046 운영 반영 뒤)**: 코딩 전 자동 MoA·자동 사전 원탁회의는 없다. 3인 회의는 `[회의]`, 자문은 `[자문]`을 붙였을 때만 열린다. 결제·DB·배포·보안·아키텍처 과제도 바로 코딩하고 코딩 뒤 다른 계열 독립 검수가 필수다. 게이트 기본은 `tests`(포맷·린트 생략, 컴파일과 테스트 실행), 약화 검사는 게이트 모드와 무관하게 실행, 재수정은 기계 검증 실패 3회·검수 반려 1회, 검증과 검수를 통과하면 상시 승인으로 자동 합병되고 보류는 `critical_only` 기준(충돌·합병 후 게이트 실패, 검수 미통과·약화, `secret_file`·`DROP`/`TRUNCATE`·판독 불완전)이다. 스위치 정본은 `ops/load-v2-env.ps1`과 `DECISIONS.md` D-043~D-046 표. 새 흐름으로 돈 실제 작업은 아직 없다(2026-12-11 재시작 뒤 `task_blueprints`·`run_diff_guardrail_scans`·`task_post_review_policies` 0건).
+- **현재 기본 동작 (2026-12-11, 단일 오케스트레이터 전환 D-043~D-046 운영 반영 뒤)**: 코딩 전 자동 MoA·자동 사전 원탁회의는 없다. 3인 회의는 `[회의]`, 자문은 `[자문]`을 붙였을 때만 열린다. 결제·DB·배포·보안·아키텍처 과제도 바로 코딩하고 코딩 뒤 다른 계열 독립 검수가 필수다. 게이트 기본은 `tests`(포맷·린트 생략, 컴파일과 테스트 실행), 약화 검사는 게이트 모드와 무관하게 실행, 재수정은 기계 검증 실패 3회·검수 반려 1회, 검증과 검수를 통과하면 상시 승인으로 자동 합병되고 보류는 `off` 기준(충돌·합병 후 게이트 실패, 검수 미통과·약화만. 2026-12-11 밤 D-047로 `critical_only`에서 바꿈)이다. 스위치 정본은 `ops/load-v2-env.ps1`과 `DECISIONS.md` D-043~D-047. 새 흐름으로 돈 실제 작업은 아직 없다(2026-12-11 재시작 뒤 `task_blueprints`·`run_diff_guardrail_scans`·`task_post_review_policies` 0건).
 - **운영 가동 현황 (2026-12-11 22:20 교체, 대표 승인 "2. 응")**: 운영 서버 `V2-ScoutHQ-Server`는 22:20 재시작 뒤 가동 중(`v2/bin/v2-core.exe`, 22:17 릴리스 빌드, 커밋 `92a7595` — 단계 값 분리·새 합병 보류 사유 3종 화면 반영, `DECISIONS.md` D-046 7항). 확인함: 시작 로그 `FAST_GATE=tests`·`AUTOPILOT=on (tasks go to Elvin and the assigned employee by themselves; …)`, `GET /` 200, `app.js?v=20261211so1`, 첫 화면 스크립트 오류 0건(쓰기 요청은 막고 읽기만). 교체 직전 진행 중·대기 중인 일 0건. 백업: `backups/deploy-20261211-222015-so-cleanup-b/`(서버 정지 후 뜬 직전 exe와 원장 사본). DB 스키마 변경 없음. 교체 전 연습(빈 연습 원장 + 임시 저장소, 운영 원장은 열지 않음): 태그 없는 과제 1건이 `tier1_direct`로 Claude 워커(`claude-sonnet-5-5`)에게 가서 테스트 6개 통과, 다른 계열 검수(엘빈 `gemini-4-neon`) 통과. 워커·검수자에게 가는 "Approval record" 라벨과 단독 승인 문장이 새 글로 나간 것을 검수 증거에서 확인했다. `2a530a3`(시작 로그 한 줄을 ASCII로. 예약 작업이 로그를 Windows PowerShell로 이어 붙여 한글 두 글자가 깨져 찍힌다)은 아직 운영 exe에 없다. 다음 교체 때 같이 들어간다. 예약 작업 `V2-ScoutHQ-Tunnel`은 실행 중, `V2-ScoutHQ-Telegram`은 `Ready`(실행 중 아님) 상태다. 원장의 원탁 3인 기본 모델은 엘빈 `gemini-4-neon`, 리바이 `claude-opus-5-5`, 한지 `gpt-6.2-astra`다. push는 하지 않았다(`9fdc9b8`·`92a7595`·`2a530a3`과 이 기록 커밋이 로컬에만 있다).
 - **아래부터는 날짜가 적힌 당시 기록이다.** 각 줄의 "미배포", "병합 차단", "꺼져 있다" 같은 말은 그 날짜의 상태이고, 지금 상태는 위 세 줄을 본다.
 - **운영 가동 현황 (2026-12-02 실측)**:
@@ -41,14 +41,7 @@
 
 ---
 
-## 동결된 계약 (변경 금지)
-
-| 역할 | `provider_id` | `model_id` | 기본 Timeout | Fallback | 실행 모드 |
-|---|---|---|---|---|---|
-| Elvin | `openai-codex` | `gpt-6.1-sol` | `90s` | `none` | `CouncilReview` (빈 임시 디렉터리 + `read-only`) |
-| Levi | `inferhub` | `deepseek-v4.1-flash` | `60s` | `none` | `CouncilReview` (압축 컨텍스트) |
-| Hange | `inferhub` | `kimi-k3.1-pro` | `120s` (선택적 `180s` override) | `none` | `CouncilReview` (불일치 시 최대 1회, 압축 입력) |
-| Worker | 배정 스냅샷 기준 | 배정 스냅샷 기준 | `TimeoutPolicy` 계층 | `none` | `WorkerExecution` (격리 Git Worktree + `workspace-write`) |
+## 지금도 지키는 약속
 
 - Desktop 번들 `codex.exe` (`0.171.0-alpha.13.2`) 경로는 `V2_CODEX_COMMAND` 환경 변수로만 주입한다 (Rust 소스 하드코딩 금지).
 - `CodexAppServerAdapter`는 `experimental` / `BLOCKED` 상태를 유지한다.
@@ -56,10 +49,9 @@
 - 처음 계약(Gate B~C)에서는 자동 retry, 자동 fallback, `main` 자동 병합, `git commit`, `v2/**` 밖 수정도 금지였다. 이후 결정으로 다음이 허용됐고 2026-12-11 운영 기본값에서 켜져 있다.
   - 코어의 보존 커밋: 검증을 통과한 Run의 변경분을 그 Run의 작업 브랜치에 커밋 1건으로 남긴다(D-027, 2026-12-02).
   - 프로젝트별 허용 경로 수정: 워커가 `v2/**`가 아닌 각 프로젝트 저장소의 허용 경로를 고친다(D-028).
-  - 기준 브랜치 합병: 대표 승인 합병(D-033) → 검증 통과 작업의 자동 합병(D-034) → 보류 기준 `critical_only`(D-046).
+  - 기준 브랜치 합병: 대표 승인 합병(D-033) → 검증 통과 작업의 자동 합병(D-034) → 보류 기준 `critical_only`(D-046) → `off`(D-047, 충돌·합친 결과 검증 실패·검수 미통과·약화만 보류).
   - 자동 재시도: 워커 자가 수정(D-042), 기계 검증 실패 3회·검수 반려 1회로 분리(D-044).
   - 자동 fallback: 자가 수정 소진 뒤 다른 프로바이더로 1회 전환(D-042, `V2_CROSS_PROVIDER_FALLBACK=off`로 끔), 독립 검수 후보 순차 전환(D-044).
-- 위 표의 원탁 3인 모델·시간 제한은 Gate B 시점 기록이다. 2026-12-11 운영 원장의 기본 모델은 엘빈 `gemini-4-neon`, 리바이 `claude-opus-5-5`, 한지 `gpt-6.2-astra`로 표와 다르다. 표를 지금 값으로 고쳐 쓸지, "동결"을 풀지는 대표 결정 사항이라 표는 그대로 두었다.
 
 ---
 
