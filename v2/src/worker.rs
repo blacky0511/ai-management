@@ -49,6 +49,8 @@ pub struct WorkerRunRequest {
     /// Grants 1 bounded extra child-run slot in the ledger when running the single
     /// cross-provider fallback attempt after primary self-repair retries fail.
     pub allow_cross_provider_fallback_slot: bool,
+    /// Optional explicit ceiling on automated self-repair child runs for this task (D-044).
+    pub max_repairs_override: Option<usize>,
 }
 
 impl WorkerRunRequest {
@@ -71,6 +73,7 @@ impl WorkerRunRequest {
             include_common_guide: true,
             include_reinjection: crate::reinject::reinject_enabled_from_env(),
             allow_cross_provider_fallback_slot: false,
+            max_repairs_override: None,
         }
     }
 }
@@ -1008,6 +1011,9 @@ pub struct VerificationCommandResult {
     /// (`Some(0)` when a test runner exited with 0 tests executed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub executed_tests: Option<usize>,
+    /// Individual executed test case names captured from full stdout/stderr before tail clipping (D-044).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_test_names: Vec<String>,
 }
 
 const VERIFICATION_OUTPUT_TAIL_MAX_LINES: usize = 40;
@@ -1612,34 +1618,38 @@ impl VerificationGate for ProjectCommandGate {
                 .current_dir(worktree_path)
                 .stdin(std::process::Stdio::null());
             prepare_verification_command_env(&mut cmd);
-            let (code, passed, output_hash, output_tail, executed_tests) = match cmd.output() {
-                Ok(output) => {
-                    let code = i64::from(output.status.code().unwrap_or(1));
-                    let passed = output.status.success();
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let combined = format!("{stdout}\n{stderr}");
-                    let executed = parse_executed_test_count(&label, is_test_cmd, &combined);
-                    (
-                        code,
-                        passed,
-                        sha256_hex(&combined),
-                        verification_output_tail_streams(&stdout, &stderr, passed),
-                        executed,
-                    )
-                }
-                // A command that cannot start is a failed check, not an error of the core.
-                Err(err) => {
-                    let message = format!("spawn failed: {err}");
-                    (
-                        127,
-                        false,
-                        sha256_hex(&message),
-                        verification_output_tail(&message),
-                        None,
-                    )
-                }
-            };
+            let (code, passed, output_hash, output_tail, executed_tests, executed_test_names) =
+                match cmd.output() {
+                    Ok(output) => {
+                        let code = i64::from(output.status.code().unwrap_or(1));
+                        let passed = output.status.success();
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let combined = format!("{stdout}\n{stderr}");
+                        let executed = parse_executed_test_count(&label, is_test_cmd, &combined);
+                        let names = parse_executed_test_names(&combined, 200);
+                        (
+                            code,
+                            passed,
+                            sha256_hex(&combined),
+                            verification_output_tail_streams(&stdout, &stderr, passed),
+                            executed,
+                            names,
+                        )
+                    }
+                    // A command that cannot start is a failed check, not an error of the core.
+                    Err(err) => {
+                        let message = format!("spawn failed: {err}");
+                        (
+                            127,
+                            false,
+                            sha256_hex(&message),
+                            verification_output_tail(&message),
+                            None,
+                            Vec::new(),
+                        )
+                    }
+                };
             summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
             checks.push(VerificationCommandResult {
                 command: label,
@@ -1649,6 +1659,7 @@ impl VerificationGate for ProjectCommandGate {
                 output_tail,
                 is_test_command: is_test_cmd,
                 executed_tests,
+                executed_test_names,
             });
             if !passed {
                 all_passed = false;
@@ -1740,6 +1751,7 @@ impl VerificationGate for FastNoGateVerificationGate {
                 output_tail: None,
                 is_test_command: false,
                 executed_tests: None,
+                executed_test_names: Vec::new(),
             }],
             all_passed: true,
             summary: "V2_FAST_NO_GATE: verification gate bypassed by CEO policy".to_string(),
@@ -1804,6 +1816,15 @@ pub fn distinguish_zero_tests_from_env() -> bool {
         .ok()
         .map(|v| parse_env_bool_default_true(&v))
         .unwrap_or(true)
+}
+
+/// Reads `V2_DISABLE_REVIEW_IN_FAST_GATE` (default `false` / `off`, D-044).
+/// By default independent review is decoupled from `FastGateMode` and obeys `V2_INDEPENDENT_REVIEW` alone.
+pub fn disable_review_in_fast_gate_from_env() -> bool {
+    std::env::var("V2_DISABLE_REVIEW_IN_FAST_GATE")
+        .ok()
+        .map(|v| parse_env_bool_default_false(&v))
+        .unwrap_or(false)
 }
 
 fn program_stem_lower(program: &str) -> String {
@@ -2058,7 +2079,7 @@ fn count_before_keyword(line: &str, keyword: &str) -> Option<usize> {
 /// Parses the number of actually executed test cases from a verification command's full
 /// stdout+stderr across Rust (`cargo test` / `nextest`), Python (`pytest` / `unittest`),
 /// JS/TS (`vitest` / `jest` / `mocha` / `node --test`), Go (`go test`), and Maven/Gradle.
-fn parse_executed_test_count(
+pub(crate) fn parse_executed_test_count(
     command_label: &str,
     is_test_cmd: bool,
     raw_output: &str,
@@ -2318,6 +2339,126 @@ fn effective_executed_tests_for_check(check: &VerificationCommandResult) -> usiz
     0
 }
 
+/// Extracts executed individual test case names from multi-language test runner output
+/// (`cargo test`, `cargo nextest`, `pytest -v`, Python `unittest -v`, `vitest`/`jest`,
+/// `node --test`, `go test -v`), preserving order and redacting secrets (D-044).
+pub(crate) fn parse_executed_test_names(raw_output: &str, max_names: usize) -> Vec<String> {
+    if max_names == 0 {
+        return Vec::new();
+    }
+    let clean = strip_ansi_codes(raw_output);
+    let mut names: Vec<String> = Vec::new();
+    let mut push_name = |candidate: &str| -> bool {
+        if names.len() >= max_names {
+            return false;
+        }
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            if let Some(redacted) = redact_secrets_in_text(trimmed) {
+                let bounded = clip_chars(&redacted, 180);
+                if !bounded.is_empty() && !names.iter().any(|existing| existing == &bounded) {
+                    names.push(bounded);
+                }
+            }
+        }
+        names.len() < max_names
+    };
+
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // 1. Rust `cargo test`: `test foo::bar ... ok` / `test foo::bar ... FAILED` (ignore `... ignored`)
+        if let Some(rest) = t.strip_prefix("test ") {
+            if let Some(name) = rest
+                .strip_suffix(" ... ok")
+                .or_else(|| rest.strip_suffix(" ... FAILED"))
+                .or_else(|| rest.strip_suffix(" - should panic ... ok"))
+                .or_else(|| rest.strip_suffix(" - should panic ... FAILED"))
+            {
+                if !push_name(name) {
+                    break;
+                }
+                continue;
+            }
+        }
+        // 1b. `cargo nextest`: `PASS [ 0.01s] crate::bin foo::bar` / `FAIL [ 0.02s] crate foo::bar`
+        if (t.starts_with("PASS [") || t.starts_with("FAIL [")) && t.contains(']') {
+            if let Some((_, after_bracket)) = t.split_once(']') {
+                if !push_name(after_bracket.trim()) {
+                    break;
+                }
+                continue;
+            }
+        }
+        // 2. Python `pytest -v`: `tests/test_a.py::test_b PASSED [ 50%]` or `FAILED`
+        if t.contains("::") && (t.contains(" PASSED") || t.contains(" FAILED")) {
+            let token = t.split_whitespace().next().unwrap_or("");
+            if token.contains("::") {
+                if !push_name(token) {
+                    break;
+                }
+                continue;
+            }
+        }
+        // 2b. Python `unittest -v`: `test_foo (tests.test_mod.MyTest) ... ok` / `FAIL` / `ERROR`
+        if t.starts_with("test_") && t.contains(" (") && t.contains(") ... ") {
+            if let Some((head, status)) = t.rsplit_once(" ... ") {
+                let status_trim = status.trim();
+                if matches!(status_trim, "ok" | "FAIL" | "ERROR") {
+                    if !push_name(head) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        // 3. Go `go test -v`: `--- PASS: TestFoo (0.00s)` / `--- FAIL: TestFoo (0.01s)`
+        if let Some(rest) = t
+            .strip_prefix("--- PASS: ")
+            .or_else(|| t.strip_prefix("--- FAIL: "))
+        {
+            let name = rest.split_whitespace().next().unwrap_or(rest);
+            if !push_name(name) {
+                break;
+            }
+            continue;
+        }
+        // 4. Node `--test` / TAP / Vitest / Jest: `✔ test name (1.2ms)`, `✓ test name`, `✕ test name`, `ok 1 - name`
+        if let Some(rest) = t
+            .strip_prefix("✔ ")
+            .or_else(|| t.strip_prefix("✓ "))
+            .or_else(|| t.strip_prefix("✕ "))
+            .or_else(|| t.strip_prefix("× "))
+        {
+            let cleaned = rest
+                .rsplit_once(" (")
+                .filter(|(_, tail)| tail.ends_with("ms)") || tail.ends_with("s)"))
+                .map(|(head, _)| head)
+                .unwrap_or(rest);
+            if !push_name(cleaned) {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("ok ").or_else(|| t.strip_prefix("not ok ")) {
+            if let Some((num, tail)) = rest.split_once(" - ") {
+                if num.trim().chars().all(|c| c.is_ascii_digit())
+                    && !tail.contains("# SKIP")
+                    && !tail.contains("# TODO")
+                {
+                    if !push_name(tail) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+    names
+}
+
 fn summarize_gate_verification_status(
     checks: &[VerificationCommandResult],
     all_checks_passed: bool,
@@ -2391,6 +2532,7 @@ impl VerificationGate for SkippedVerificationGate {
                 output_tail: None,
                 is_test_command: false,
                 executed_tests: None,
+                executed_test_names: Vec::new(),
             }],
             all_passed: true,
             summary: "verification_skipped_in_unit_fixture: exit=0".to_string(),
@@ -2446,17 +2588,24 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
     policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
     let fast_mode = policy.mode;
+    // Stage 2 (D-044): independent review is decoupled from `FastGateMode` and obeys
+    // `V2_INDEPENDENT_REVIEW` (`reviewers` + `request.independent_review`) unless the legacy
+    // coupling switch `V2_DISABLE_REVIEW_IN_FAST_GATE=on` is explicitly set.
+    let effective_reviewers = if fast_mode.is_fast() && disable_review_in_fast_gate_from_env() {
+        None
+    } else {
+        reviewers
+    };
     if fast_mode == FastGateMode::NoGate {
         return execute_run_with_gate_review_and_policy(
             ledger,
             request,
             executor,
             &FastNoGateVerificationGate,
-            None,
+            effective_reviewers,
             policy,
         );
     }
-    let effective_reviewers = if fast_mode.is_fast() { None } else { reviewers };
     if !request.run_cargo_checks {
         return execute_run_with_gate_review_and_policy(
             ledger,
@@ -2492,7 +2641,7 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
                         request,
                         executor,
                         &FastNoGateVerificationGate,
-                        None,
+                        effective_reviewers,
                         policy,
                     );
                 }
@@ -2501,7 +2650,7 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
                     request,
                     executor,
                     &ProjectCommandGate { commands: minimal },
-                    None,
+                    effective_reviewers,
                     policy,
                 );
             }
@@ -2653,8 +2802,11 @@ fn execute_run_with_gate_review_and_policy(
     let worktree_isolated =
         verify_worktree_isolation(&repo_root, &worktree_path, &branch_name, &base_commit)?;
 
-    let max_repairs = crate::core::max_worker_self_repair_runs_from_env()
-        .saturating_add(usize::from(request.allow_cross_provider_fallback_slot));
+    let base_max_repairs = request
+        .max_repairs_override
+        .unwrap_or_else(crate::core::total_worker_repair_cap_from_env);
+    let max_repairs =
+        base_max_repairs.saturating_add(usize::from(request.allow_cross_provider_fallback_slot));
     let (run, assignment_snapshot) = ledger.create_worker_run_with_max_repairs(
         WorkerRunInput {
             task_id: task.id.clone(),
@@ -4564,6 +4716,7 @@ fn run_v2_cargo_steps(
         let output_hash = sha256_hex(&combined);
         let is_test_cmd = args.first().copied() == Some("test");
         let executed_tests = parse_executed_test_count(label, is_test_cmd, &combined);
+        let executed_test_names = parse_executed_test_names(&combined, 200);
         summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
         results.push(VerificationCommandResult {
             command: label.to_string(),
@@ -4573,6 +4726,7 @@ fn run_v2_cargo_steps(
             output_tail: verification_output_tail_streams(&stdout, &stderr, passed),
             is_test_command: is_test_cmd,
             executed_tests,
+            executed_test_names,
         });
         if !passed {
             all_passed = false;
@@ -4793,6 +4947,7 @@ mod tests {
                     output_tail: Some("running 3 tests\ntest result: ok. 3 passed".to_string()),
                     is_test_command: true,
                     executed_tests: None,
+                    executed_test_names: Vec::new(),
                 }],
                 all_passed: true,
                 summary: "test_gate: exit=0".to_string(),
@@ -4813,6 +4968,7 @@ mod tests {
                     output_tail: None,
                     is_test_command: true,
                     executed_tests: None,
+                    executed_test_names: Vec::new(),
                 }],
                 all_passed: false,
                 summary: "test_gate: exit=101".to_string(),
@@ -6549,6 +6705,7 @@ mod tests {
                     output_tail: None,
                     is_test_command: false,
                     executed_tests: None,
+                    executed_test_names: Vec::new(),
                 }],
                 all_passed: present,
                 summary: format!("needs_ignored_file: present={present}"),
@@ -6638,6 +6795,7 @@ mod tests {
                     output_tail: None,
                     is_test_command: false,
                     executed_tests: None,
+                    executed_test_names: Vec::new(),
                 }],
                 all_passed: true,
                 summary: "tree_changing_gate: exit=0".to_string(),
@@ -8493,6 +8651,7 @@ mod tests {
                     }),
                     is_test_command: true,
                     executed_tests: None,
+                    executed_test_names: Vec::new(),
                 }],
                 all_passed: self.passed,
                 summary: if self.passed {
@@ -8670,6 +8829,7 @@ mod tests {
                         }),
                         is_test_command: true,
                         executed_tests: None,
+                        executed_test_names: Vec::new(),
                     }],
                     all_passed: passed,
                     summary: if passed {
@@ -9598,5 +9758,411 @@ mod tests {
         assert_eq!(rep_fail.final_state, "failed");
         assert_eq!(rep_fail.verification_status, VERIFICATION_STATUS_FAILED);
         assert!(rep_fail.preserved_commit.is_none());
+    }
+
+    #[test]
+    fn stage2_review_runs_in_fast_gate_modes_skips_same_family_elvin_and_falls_back_across_candidates(
+    ) {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(repo.join("src/lib.py"), "def calc():\n    return 1\n").expect("seed lib.py");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "seed src"]).expect("commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_tests_mode) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        // Also seed a Gemini worker (`jean`) and an OpenAI reviewer (`hange`) to test cross-family & fallback.
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "jean".to_string(),
+                display_name: "Jean".to_string(),
+                default_provider: "gemini-cli".to_string(),
+                default_model_id: "gemini-4-neon".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["coding".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed jean");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "hange".to_string(),
+                display_name: "Hange".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.2-astra".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["council".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("seed hange");
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["src".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+
+        let worker = PathWriterWorker {
+            files: vec![("src/lib.py", "def calc():\n    return 2\n")],
+        };
+
+        // 1) Decoupled from `FastGateMode::Tests` + Gemini worker (`jean`) MUST NOT be reviewed by
+        //    Elvin (`gemini-4-neon`, same `google` family) -> picks `levi` (`anthropic`)!
+        let reviewers = ScriptedReviewers::passing();
+        let mut req_gemini = WorkerRunRequest::for_task(&task_tests_mode);
+        req_gemini.employee_id = Some("jean".to_string());
+        req_gemini.enqueue_merge_queue = true;
+        let rep_tests = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &req_gemini,
+            &worker,
+            Some(&reviewers),
+            GateRuntimePolicy {
+                mode: FastGateMode::Tests,
+                weakening_scan_enabled: true,
+                allow_fast_zero_changes: false,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("tests mode reviewed run");
+        let rev1 = rep_tests
+            .independent_review
+            .expect("review ran in Tests mode");
+        assert_eq!(rev1.status, REVIEW_PASS);
+        assert_eq!(
+            rev1.reviewer, "levi",
+            "Gemini worker must never be solo-reviewed by Elvin (same google family)"
+        );
+        assert!(rev1
+            .notes
+            .iter()
+            .any(|n| n.contains("elvin: same model family as the author (google)")));
+
+        // 2) Also decoupled in `FastGateMode::CompileOnly`, AND sequential candidate fallback:
+        //    Candidate 1 (`levi`) times out (`Script::Fail`) -> falls over to Candidate 2 (`hange`) -> PASS!
+        let t_fallback = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("stage2-cand-fallback".to_string()),
+                title: "후보 폴백 확인".to_string(),
+                description: "확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task fallback");
+        ledger
+            .run_council(&t_fallback.id, FixtureMode::Agree)
+            .expect("council");
+        let fallback_reviewers = ScriptedReviewers::sequence(
+            vec![
+                Script::Fail,
+                Script::Answer(json!({
+                    "verdict": "pass",
+                    "summary_ko": "첫 검수자 호출 실패 후 다음 교차 계열 후보가 검수를 완료했습니다.",
+                    "findings": []
+                })),
+            ],
+            Script::Fail,
+        );
+        let mut req_fb = WorkerRunRequest::for_task(&t_fallback.id);
+        req_fb.employee_id = Some("jean".to_string());
+        req_fb.enqueue_merge_queue = true;
+        let rep_fb = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &req_fb,
+            &PathWriterWorker {
+                files: vec![("src/lib.py", "def calc():\n    return 3\n")],
+            },
+            Some(&fallback_reviewers),
+            GateRuntimePolicy {
+                mode: FastGateMode::CompileOnly,
+                weakening_scan_enabled: true,
+                allow_fast_zero_changes: false,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("compile_only fallback run");
+        let rev_fb = rep_fb
+            .independent_review
+            .expect("review ran in CompileOnly");
+        assert_eq!(rev_fb.status, REVIEW_PASS);
+        assert_eq!(rev_fb.reviewer, "hange");
+        assert!(rev_fb
+            .notes
+            .iter()
+            .any(|n| n.contains("reviewer_candidate_fallback") && n.contains("levi")));
+
+        // 3) Candidate fallback OFF (`candidate_fallback: false`): stops on 1st failed candidate -> unavailable.
+        let single_try_reviewers = ScriptedReviewers::sequence(
+            vec![
+                Script::Fail,
+                Script::Answer(
+                    json!({"verdict": "pass", "summary_ko": "안 불려야 함", "findings": []}),
+                ),
+            ],
+            Script::Fail,
+        );
+        let rev_no_fb = crate::review::run_independent_review_with_options(
+            &mut ledger,
+            &rep_fb.run.id,
+            &single_try_reviewers,
+            None,
+            crate::review::ReviewRuntimeOptions {
+                candidate_fallback: false,
+                ..Default::default()
+            },
+        )
+        .expect("no fallback review");
+        assert_eq!(rev_no_fb.status, REVIEW_UNAVAILABLE);
+        assert_eq!(single_try_reviewers.requests().len(), 1);
+    }
+
+    #[test]
+    fn stage2_needs_context_attaches_safe_repo_file_once_and_escalates_on_second_request_or_off() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(
+            repo.join("v2/src/helper_ctx.rs"),
+            "pub fn limit() -> usize { 10 }\n// OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n",
+        )
+        .expect("write helper_ctx");
+        fs::write(repo.join(".env"), "SECRET=topsecret\n").expect("write env");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "add context and env"]).expect("commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+
+        // 1) Round 1 answers `needs_context` -> core attaches `v2/src/helper_ctx.rs` (secrets masked)
+        //    while refusing `../outside.txt` and `.env` -> Round 2 answers `pass`!
+        let seq_pass = ScriptedReviewers::sequence(
+            vec![
+                Script::Answer(json!({
+                    "verdict": "needs_context",
+                    "requested_files": ["v2/src/helper_ctx.rs", "../outside.txt", ".env"],
+                    "summary_ko": "상한 상수를 확인해야 합니다.",
+                    "findings": []
+                })),
+                Script::Answer(json!({
+                    "verdict": "pass",
+                    "summary_ko": "첨부된 상한 파일을 확인했고 변경이 정확합니다.",
+                    "findings": []
+                })),
+            ],
+            Script::Fail,
+        );
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &seq_pass);
+        let rev = report.independent_review.as_ref().expect("reviewed");
+        assert_eq!(rev.status, REVIEW_PASS);
+        assert_eq!(seq_pass.requests().len(), 2);
+        let second_ev = evidence_of(&seq_pass.requests()[1]);
+        assert!(second_ev.contains("## 9. Additional Repository Files Requested by Reviewer"));
+        assert!(second_ev.contains("pub fn limit() -> usize { 10 }"));
+        assert!(!second_ev.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!second_ev.contains("topsecret"));
+        assert!(second_ev.contains("[refused by v2-core: invalid or non-relative repository path]"));
+        assert!(second_ev.contains("[refused by v2-core: sensitive credential/secret file path]"));
+
+        // 2) Round 1 `needs_context` AND Round 2 `needs_context` again -> capped at 1 recall (2 calls total),
+        //    records `needs_human` and blocks automatic approval!
+        let seq_still_unsure = ScriptedReviewers::sequence(
+            vec![
+                Script::Answer(json!({
+                    "verdict": "needs_context",
+                    "requested_files": ["v2/src/helper_ctx.rs"],
+                    "summary_ko": "추가 파일 필요",
+                    "findings": []
+                })),
+                Script::Answer(json!({
+                    "verdict": "needs_context",
+                    "requested_files": ["v2/src/other.rs"],
+                    "summary_ko": "여전히 판단하기 어렵습니다.",
+                    "findings": []
+                })),
+            ],
+            Script::Fail,
+        );
+        let rev_unsure = crate::review::run_independent_review_with_options(
+            &mut ledger,
+            &report.run.id,
+            &seq_still_unsure,
+            None,
+            crate::review::ReviewRuntimeOptions::default(),
+        )
+        .expect("unsure review");
+        assert_eq!(
+            seq_still_unsure.requests().len(),
+            2,
+            "must recall at most once"
+        );
+        assert_eq!(rev_unsure.status, REVIEW_NEEDS_HUMAN);
+        assert!(
+            ledger
+                .independent_review_status(&report.run.id)
+                .expect("status")
+                .automatic_approval_blocked
+        );
+
+        // 3) Toggle OFF (`needs_context_recall: false`): 0 recalls (1 call total) -> `needs_human`.
+        let seq_off = ScriptedReviewers::new(Script::Answer(json!({
+            "verdict": "needs_context",
+            "requested_files": ["v2/src/helper_ctx.rs"],
+            "summary_ko": "추가 문맥 필요",
+            "findings": []
+        })));
+        let rev_off = crate::review::run_independent_review_with_options(
+            &mut ledger,
+            &report.run.id,
+            &seq_off,
+            None,
+            crate::review::ReviewRuntimeOptions {
+                needs_context_recall: false,
+                ..Default::default()
+            },
+        )
+        .expect("recall off");
+        assert_eq!(seq_off.requests().len(), 1);
+        assert_eq!(rev_off.status, REVIEW_NEEDS_HUMAN);
+    }
+
+    #[test]
+    fn stage2_call_site_bundle_and_incremental_rereview_focus_on_prior_defects_and_new_lines() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(
+            repo.join("v2/src/fee.rs"),
+            "pub fn compute_fee(amount: i64) -> i64 {\n    amount / 10\n}\n",
+        )
+        .expect("write fee");
+        fs::write(
+            repo.join("v2/src/checkout.rs"),
+            "use crate::fee::compute_fee;\npub fn checkout_total(a: i64) -> i64 {\n    a + compute_fee(a)\n}\n",
+        )
+        .expect("write checkout");
+        fs::write(
+            repo.join("v2/src/invoice.rs"),
+            "// line 1\n// line 2\nuse crate::fee::compute_fee;\npub fn invoice_total(a: i64) -> i64 {\n    a + compute_fee(a)\n}\n// tail\n",
+        )
+        .expect("write invoice");
+        run_git(&repo, &["add", "."]).expect("add");
+        run_git(&repo, &["commit", "-m", "seed fee and two callers"]).expect("commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (_project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+
+        // Run 1 changes `compute_fee` signature and updates `checkout.rs`, forgetting `invoice.rs`!
+        let run1_worker = PathWriterWorker {
+            files: vec![
+                (
+                    "v2/src/fee.rs",
+                    "pub fn compute_fee(amount: i64, vip: bool) -> i64 {\n    if vip { 0 } else { amount / 10 }\n}\n",
+                ),
+                (
+                    "v2/src/checkout.rs",
+                    "use crate::fee::compute_fee;\npub fn checkout_total(a: i64) -> i64 {\n    a + compute_fee(a, false)\n}\n",
+                ),
+            ],
+        };
+        let reject_reviewer = ScriptedReviewers::new(Script::Answer(json!({
+            "verdict": "fail",
+            "rejection_category": "local_defect",
+            "summary_ko": "invoice.rs 호출부 인자 갱신이 빠졌습니다.",
+            "findings": [{
+                "severity": "blocking",
+                "path": "v2/src/fee.rs",
+                "quote": "pub fn compute_fee(amount: i64, vip: bool) -> i64 {",
+                "problem_ko": "invoice.rs의 compute_fee 호출부가 아직 1개 인자로 남아 있습니다."
+            }]
+        })));
+        let mut req1 = fixture_request(&task_id);
+        req1.enqueue_merge_queue = true;
+        req1.max_repairs_override = Some(3);
+        let rep1 = execute_run_with_gate_and_review(
+            &mut ledger,
+            &req1,
+            &run1_worker,
+            &PassingTestGate,
+            Some(&reject_reviewer),
+        )
+        .expect("run1");
+        let rev1 = rep1.independent_review.as_ref().expect("rev1");
+        assert_eq!(rev1.status, REVIEW_FAIL);
+        assert_eq!(
+            rev1.rejection_category.as_deref(),
+            Some(crate::review::REJECTION_LOCAL_DEFECT)
+        );
+        assert_eq!(rev1.rejection_category_ko.as_deref(), Some("국소 결함"));
+        let ev1 = evidence_of(&reject_reviewer.requests()[0]);
+        assert!(
+            ev1.contains("symbol `compute_fee` (signature_changed in `v2/src/fee.rs`): 호출 2곳 중 변경분 포함 1곳 (미포함 1곳)"),
+            "expected call-site count 2 total / 1 in diff in:\n{ev1}"
+        );
+        assert!(ev1.contains("[unincluded call site] v2/src/invoice.rs:5"));
+
+        // Supersede Run 1 for repair; Run 2 starts fresh from base_commit and updates `invoice.rs` too.
+        ledger
+            .supersede_queued_run_for_repair(&rep1.run.id, "fix unincluded caller")
+            .expect("supersede run1");
+        let run2_worker = PathWriterWorker {
+            files: vec![
+                (
+                    "v2/src/fee.rs",
+                    "pub fn compute_fee(amount: i64, vip: bool) -> i64 {\n    if vip { 0 } else { amount / 10 }\n}\n",
+                ),
+                (
+                    "v2/src/checkout.rs",
+                    "use crate::fee::compute_fee;\npub fn checkout_total(a: i64) -> i64 {\n    a + compute_fee(a, false)\n}\n",
+                ),
+                (
+                    "v2/src/invoice.rs",
+                    "// line 1\n// line 2\nuse crate::fee::compute_fee;\npub fn invoice_total(a: i64) -> i64 {\n    a + compute_fee(a, false)\n}\n// tail\n",
+                ),
+            ],
+        };
+        let pass_reviewer = ScriptedReviewers::passing();
+        let mut req2 = fixture_request(&task_id);
+        req2.parent_run_id = Some(rep1.run.id.clone());
+        req2.enqueue_merge_queue = true;
+        req2.max_repairs_override = Some(3);
+        let rep2 = execute_run_with_gate_and_review(
+            &mut ledger,
+            &req2,
+            &run2_worker,
+            &PassingTestGate,
+            Some(&pass_reviewer),
+        )
+        .expect("run2");
+        let rev2 = rep2.independent_review.as_ref().expect("rev2");
+        assert_eq!(rev2.status, REVIEW_PASS);
+        let ev2 = evidence_of(&pass_reviewer.requests()[0]);
+        assert!(ev2.contains(
+            "## 1c. Re-Review Scope — Prior Rejection Findings & Newly Changed Lines Only"
+        ));
+        assert!(ev2.contains("invoice.rs의 compute_fee 호출부가 아직 1개 인자로 남아 있습니다."));
+        // Incremental diff (`prior_commit..run2_commit`) contains ONLY `v2/src/invoice.rs`, NOT `v2/src/checkout.rs`!
+        assert!(ev2.contains("diff --git a/v2/src/invoice.rs b/v2/src/invoice.rs"));
+        assert!(
+            !ev2.contains("diff --git a/v2/src/checkout.rs b/v2/src/checkout.rs"),
+            "re-review diff must show only newly changed lines since prior rejected commit"
+        );
+
+        // Toggle OFF (`incremental_rereview: false`): loads full `base_commit..run2_commit` diff including `checkout.rs`.
+        let subj_full = crate::review::load_review_subject_with_options(
+            &ledger,
+            &rep2.run.id,
+            crate::review::ReviewRuntimeOptions {
+                incremental_rereview: false,
+                ..Default::default()
+            },
+        )
+        .expect("full subject");
+        assert!(subj_full.input.prior_review.is_none());
+        assert!(subj_full
+            .input
+            .diff
+            .contains("diff --git a/v2/src/checkout.rs b/v2/src/checkout.rs"));
     }
 }

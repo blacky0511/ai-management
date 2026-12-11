@@ -895,6 +895,48 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      | `naver-shopping` | 네이버쇼핑 (보관) | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
      | `portfolio-place-traffic` | 플레이스 트래픽 (보관) | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
 
+## D-044 단일 오케스트레이터 전환 2단계: 다른 계열 독립 검수(D-036) 재가동과 보강 (2026-12-11)
+
+상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 1단계(합병 전 기계 검증 복구, `D-043`) 위에 다른 모델 계열 독립 검수(`D-036`)를 게이트 모드와 분리해 재가동하고, 후보 순차 폴백·증거 문서 6종 보강(보조 자료 별도 상한)·합격 기준별 인용 검증·`needs_context` 1회 파일 첨부 재호출·반려 분류 3종·기계 검증/검수 반려 재수정 횟수 분리·증분 재검수를 구현했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 수정과 새 외부 크레이트 추가는 없다.
+
+1. **게이트 모드와 독립 검수의 분리 및 교차 계열 후보 순차 폴백 (`src/worker.rs`, `src/review.rs`, `ops/load-v2-env.ps1`)**:
+   - `execute_single_worker_run_reviewed_by_with_policy`에서 `FastGateMode`(`Tests` · `CompileOnly` · `NoGate`)가 독립 검수자를 끄던 결합을 제거해 오직 `V2_INDEPENDENT_REVIEW` 스위치만 따르게 했고, 작업 브랜치의 `ops/load-v2-env.ps1` 운영 기본값을 `V2_INDEPENDENT_REVIEW="on"`으로 전환했다.
+   - 검수자 선택 규칙은 **"코드 작성 모델과 계열(`model_family`)이 다른 1명"**을 유지한다(Gemini 워커를 Gemini 총괄 `elvin`이 단독 검수하는 동일 계열 자기 검수 원천 차단).
+   - `collect_eligible_reviewers`로 준비된 타 계열 후보 전원을 우선순위대로 모아 첫 후보 호출이 실패(타임아웃·프로세스 오류·동일 계열 드리프트·비정형 JSON·끝 표식 누락)하면 자동으로 다음 후보로 넘어간다. 모든 후보가 실패하면 기존과 동일하게 `unavailable`("검수 못 함")로 기록되어 자동 합병 승인이 차단된다(통과로 치는 우회 경로 없음).
+
+2. **증거 문서(`REVIEW_EVIDENCE.md`) 6종 보강 및 보조 자료 별도 상한 (`src/review.rs`, `src/worker.rs`, `src/autopilot.rs`)**:
+   - ① **최상단 대표 원문 고정(`## 0. CEO Raw Request — 판정 기준은 원문`)**: `extract_ceo_raw_text`로 엘빈 브리핑·과거 대화 맥락을 걷어낸 대표님 원문을 맨 위에 두고 판정 기준이 원문임을 명시한다.
+   - ② **함수 단위 문맥 변경분**: `git diff --function-context`(`-W`)가 변경분 상한(`1,400줄` / `120,000자`) 안에 들어오면 함수 전체 문맥이 붙은 변경분을 본문에 싣고, 거대 함수 수정으로 상한을 넘길 때만 `--unified=3` 전체 변경분 + 별도 보조 상한(`10,000자`) 함수 문맥 발췌(`## 8b`)로 분리해 거짓 미완성(`truncated`) 잠금을 방지한다.
+   - ③ **시그니처 변경·삭제 심볼 호출부 묶음(`## 7b`)**: 변경분에서 시그니처가 바뀌거나 삭제된 심볼(Rust/Python/JS·TS/Go)을 추출해 보존 커밋 트리 전체(`git grep -n -I -w`)에서 검색하고, `"호출 N곳 중 변경분 포함 M곳 (미포함 K곳)"`과 미포함 호출부 앞뒤 3줄(비밀값 마스킹, 별도 보조 상한 `12,000자`)을 첨부한다.
+   - ④ **실행된 테스트 이름과 개수(`## 4b`)**: 검증 명령 전체 출력에서 다중 러너 테스트 이름과 실행 개수를 추출해 표시하고, 0개 실행 시 빈 시험지 합격 경고를 명시한다(별도 보조 상한 `5,000자`).
+   - ⑤ **허용 경로·도면 범위 밖 수정 파일 목록(`## 7a`)**: `allowed_paths`, `prohibited_scope`, 도면 `target_files`/`scope` 밖 수정 파일을 별도 보조 상한(`3,000자`)으로 분리 나열한다.
+   - ⑥ **추가된 줄의 미완성 흔적 스캔(`## 7c`)**: 추가된 줄(`+`)에서 `todo!`, `unimplemented!`, `TODO`/`FIXME`, `NotImplementedError`/스텁, `dbg!`/`println!`/`eprintln!`/`console.log`/`pdb.set_trace`/`breakpoint()`/`debugger;`를 자동 검색해 싣는다(별도 보조 상한 `4,000자`).
+   - **보조 자료 상한 분리 불변식**: 위 보조 섹션들이 각자의 상한에 걸려 잘리더라도 본 변경분(`## 8. Diff`)이 온전하면 `evidence.truncated`는 `false`를 유지해 `"빠진 증거 → 통과 불가"` 오탐이 발생하지 않는다.
+
+3. **합격 기준별 인용 검증 · `needs_context` 1회 재호출 · 반려 분류 3종 (`src/review.rs`)**:
+   - **합격 기준별 인용(`criteria_citations`)**: `pass` 판정 시 각 합격 기준(`1..=N`)마다 실제 변경분 줄(`path` + `quote`)을 인용하게 하고 기존 `quote_is_in_evidence` 로직으로 검증한다. 인용이 빠지거나 변경분에 없는 줄을 인용한 기준이 하나라도 있으면 즉시 `fail`로 반려한다.
+   - **`needs_context` 1회 첨부 재호출**: 검수자가 `verdict: "needs_context"`와 `requested_files`(최대 5개)를 반환하면, 코어가 경로 탈출(`..`/절대경로)과 민감 비밀 파일(`.env*`, `*.pem`, `*.key`, `*secret*` 등)을 차단한 뒤 보존 커밋(`git show <commit>:<path>`)에서 읽어 비밀값을 마스킹해 `## 9`에 붙여 **딱 1회만 재호출**한다. 재호출에서도 `needs_context`를 반환하거나 판단하지 못하면 `needs_human`(사람 확인)으로 보낸다.
+   - **반려 분류 3종(`rejection_category`)**: `fail` 판정에 `local_defect`(`국소 결함`) · `wrong_approach`(`접근 자체가 틀림`) · `wrong_blueprint`(`도면이 틀림`) 분류를 부여하고, 기존 테이블 스키마 변경 없이 `run_independent_reviews`(`notes_json` 메타 태그 왕복)와 `independent_review_recorded` 이벤트 및 재수정 지시문에 기록한다.
+
+4. **재수정 횟수 장부 분리 및 증분 재검수 (`src/autopilot.rs`, `src/core.rs`, `src/review.rs`)**:
+   - **횟수 장부 분리(`RepairBudgets`)**: 기계 검증 실패 재수정(`V2_GATE_REPAIR_MAX_ATTEMPTS`, 기본 `3회`)과 독립 검수 반려 재수정(`V2_REVIEW_REPAIR_MAX_ATTEMPTS`, 기본 `1회`)을 분리 추적한다. **두 번째 검수 반려**가 발생하면 남은 기계 검증 횟수와 무관하게 자동 재수정과 타사 폴백을 즉시 멈추고 검증 통과된 브랜치를 보존한 채 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다.
+   - **증분 재검수(`## 1c` + `prior_commit..commit`)**: 검수 반려 후 생성된 재수정 Run을 재검수할 때는 부모 체인(`parent_run_id`)에서 직전 반려 검수와 보존 커밋(`prior_commit`)을 찾아 **이전 지적 사항 목록(`## 1c`)과 직전 반려 커밋 대비 새로 바뀐 줄(`prior_commit..commit`)만** 검수 증거 본문에 싣는다(미수정 결함 인용 검증을 위해 `base_commit..commit` 변경 줄도 폴백 인용 맵으로 유지).
+
+5. **2단계 환경변수 스위치 및 기본값 정본 (`src/review.rs`, `src/worker.rs`, `src/core.rs`, `ops/load-v2-env.ps1`)**:
+   | 환경변수 | 코드 기본값 | `ops/load-v2-env.ps1` 기본값 | 설명 및 끄는 법 |
+   |---|---|---|---|
+   | `V2_INDEPENDENT_REVIEW` | `on` (`true`) | `on` (기존 `off`에서 전환) | 다른 계열 독립 검수 전체 스위치 (`off`로 비활성화; 게이트 모드와 완전 분리) |
+   | `V2_DISABLE_REVIEW_IN_FAST_GATE` | `off` (`false`) | `off` | `on` 설정 시 구버전처럼 fast 게이트 모드에서 독립 검수 비활성화 |
+   | `V2_REVIEW_CANDIDATE_FALLBACK` | `on` (`true`) | `on` | 첫 후보 호출 실패 시 다음 교차 계열 후보로 순차 전환 (`off`면 첫 후보만 호출) |
+   | `V2_REVIEW_RICH_EVIDENCE` | `on` (`true`) | `on` | 증거 문서 6종 보강 섹션 포함 (`off`면 기존 기본 섹션만 생성) |
+   | `V2_REVIEW_REQUIRE_CRITERIA_CITATIONS` | `on` (`true`) | `on` | `pass` 시 합격 기준마다 변경분 인용 필수 검증 (`off`면 미강제) |
+   | `V2_REVIEW_NEEDS_CONTEXT_RECALL` | `on` (`true`) | `on` | `needs_context` 시 지목 파일 붙여 최대 1회 재호출 (`off`면 즉시 `needs_human`) |
+   | `V2_SEPARATE_REPAIR_BUDGETS` | `on` (`true`) | `on` | 기계 검증 실패와 검수 반려 재수정 횟수 장부 분리 (`off`면 기존 합산 한도 사용) |
+   | `V2_GATE_REPAIR_MAX_ATTEMPTS` | `3` | `3` | 기계 검증 실패 자동 재수정 최대 횟수 (`0..=6`) |
+   | `V2_REVIEW_REPAIR_MAX_ATTEMPTS` | `1` | `1` | 독립 검수 반려 자동 재수정 최대 횟수 (`0..=6`; 초과 시 대표 확인 전환) |
+   | `V2_INCREMENTAL_REREVIEW` | `on` (`true`) | `on` | 재수정 Run 재검수 시 이전 지적 해결 여부 + 새로 바뀐 줄만 검수 (`off`면 전체 변경분 검수) |
+
+
 
 
 

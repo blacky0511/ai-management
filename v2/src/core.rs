@@ -692,7 +692,7 @@ pub struct Ledger {
     conn: Connection,
 }
 
-/// Maximum automated self-repair child runs allowed per task.
+/// Maximum automated self-repair child runs allowed per task (legacy shared cap).
 /// Production defaults to 4 (up to 5 total attempts including Attempt 1) so coding workers
 /// can iteratively fix compiler/test failures inside the isolated worktree without stopping;
 /// `cfg!(test)` defaults to 1 to preserve existing 1-shot ledger tests unless overridden.
@@ -710,6 +710,50 @@ pub fn max_worker_self_repair_runs_from_env() -> usize {
                 4
             }
         }
+    }
+}
+
+/// Whether gate verification repair attempts and independent-review rejection repair attempts
+/// keep separate budgets (`V2_SEPARATE_REPAIR_BUDGETS`, default `on` / `true`, D-044).
+pub fn separate_repair_budgets_enabled_from_env() -> bool {
+    match std::env::var("V2_SEPARATE_REPAIR_BUDGETS") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Maximum automated self-repair child runs for mechanical gate failures (`V2_GATE_REPAIR_MAX_ATTEMPTS`,
+/// default `3`, clamped `0..=6`, D-044).
+pub fn max_gate_repair_runs_from_env() -> usize {
+    match std::env::var("V2_GATE_REPAIR_MAX_ATTEMPTS") {
+        Ok(raw) => raw.trim().parse::<usize>().map(|n| n.min(6)).unwrap_or(3),
+        Err(_) => 3,
+    }
+}
+
+/// Maximum automated self-repair child runs for cross-model independent review rejections
+/// (`V2_REVIEW_REPAIR_MAX_ATTEMPTS`, default `1`, clamped `0..=6`, D-044).
+pub fn max_review_repair_runs_from_env() -> usize {
+    match std::env::var("V2_REVIEW_REPAIR_MAX_ATTEMPTS") {
+        Ok(raw) => raw.trim().parse::<usize>().map(|n| n.min(6)).unwrap_or(1),
+        Err(_) => 1,
+    }
+}
+
+/// Combined ledger ceiling on repair child runs for live worker execution when separated
+/// budgets are active (`max_gate_repairs + max_review_repairs`, default `3 + 1 = 4`).
+pub fn total_worker_repair_cap_from_env() -> usize {
+    if cfg!(test) {
+        max_worker_self_repair_runs_from_env()
+    } else if separate_repair_budgets_enabled_from_env() {
+        max_gate_repair_runs_from_env()
+            .saturating_add(max_review_repair_runs_from_env())
+            .min(12)
+    } else {
+        max_worker_self_repair_runs_from_env()
     }
 }
 

@@ -2571,9 +2571,15 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
                         )
                     })
                     .unwrap_or_default();
+                let cat_label = rev
+                    .rejection_category_ko
+                    .as_deref()
+                    .or(rev.rejection_category.as_deref())
+                    .unwrap_or("국소 결함");
                 let instruction = format!(
                     "## [Cross-Model Review Self-Repair]\n\
                      Your previous attempt (Run `{}`) passed build/tests, but was rejected by the independent cross-model reviewer (`{}/{}`).\n\
+                     - **Rejection category**: {cat_label}\n\
                      - **Reviewer summary**: {}\n\
                      ### Blocking Defects to Fix\n\
                      {findings_block}{diff_section}\n\n\
@@ -2587,7 +2593,7 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
                 return Some(WorkerRepairFeedback {
                     trigger: "independent_review_failed".to_string(),
                     summary: format!(
-                        "타사 교차 검수({}/{}) 불합격 자가 수정: {}",
+                        "타사 교차 검수({}/{}, {cat_label}) 불합격 자가 수정: {}",
                         rev.reviewer_provider,
                         rev.reviewer_model,
                         rev.summary_ko.chars().take(180).collect::<String>()
@@ -2741,7 +2747,7 @@ impl std::fmt::Display for CouncilSkipDecision {
 /// Extracts only the CEO's raw text for the current turn from `description`, stripping Elvin's
 /// expanded work-order preamble, prior conversation context, live project inspection notes,
 /// project guide excerpts, and attachment blocks.
-fn extract_ceo_raw_text(description: &str) -> &str {
+pub(crate) fn extract_ceo_raw_text(description: &str) -> &str {
     const CONTEXT_CUTS: &[&str] = &["[이전 대화 맥락", "[실시간 프로젝트 파일 점검 결과"];
     let mut active_end = description.len();
     for marker in CONTEXT_CUTS {
@@ -3374,6 +3380,62 @@ pub fn should_fast_track_elvin_solo(title: &str, description: &str) -> bool {
     classify_council_skip(title, description).skip
 }
 
+/// Separated automated self-repair budgets (D-044 Stage 2):
+/// - `max_gate_repairs`: mechanical build/test verification failures (default `3`, `V2_GATE_REPAIR_MAX_ATTEMPTS`)
+/// - `max_review_repairs`: cross-model independent review rejections (default `1`, `V2_REVIEW_REPAIR_MAX_ATTEMPTS`;
+///   a 2nd rejection halts automated repair and escalates to CEO confirmation).
+/// - `separate`: when `false` (`V2_SEPARATE_REPAIR_BUDGETS=off`), falls back to a shared counter capped at `shared_max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairBudgets {
+    pub separate: bool,
+    pub max_gate_repairs: usize,
+    pub max_review_repairs: usize,
+    pub shared_max: usize,
+}
+
+impl RepairBudgets {
+    pub fn from_env() -> Self {
+        let separate = crate::core::separate_repair_budgets_enabled_from_env();
+        let max_gate_repairs = crate::core::max_gate_repair_runs_from_env();
+        let max_review_repairs = crate::core::max_review_repair_runs_from_env();
+        let shared_max = crate::core::max_worker_self_repair_runs_from_env();
+        Self {
+            separate,
+            max_gate_repairs,
+            max_review_repairs,
+            shared_max,
+        }
+    }
+
+    pub fn separated(max_gate_repairs: usize, max_review_repairs: usize) -> Self {
+        Self {
+            separate: true,
+            max_gate_repairs,
+            max_review_repairs,
+            shared_max: max_gate_repairs.saturating_add(max_review_repairs),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shared(shared_max: usize) -> Self {
+        Self {
+            separate: false,
+            max_gate_repairs: shared_max,
+            max_review_repairs: shared_max,
+            shared_max,
+        }
+    }
+
+    pub fn total_ceiling(self) -> usize {
+        if self.separate {
+            self.max_gate_repairs
+                .saturating_add(self.max_review_repairs)
+        } else {
+            self.shared_max
+        }
+    }
+}
+
 /// Runs one job to its end and records every stage. Returns the last event type written.
 /// Errors from a step become `autopilot_stopped` with the reason; this only fails when the
 /// ledger itself cannot be read or written.
@@ -3384,17 +3446,18 @@ pub fn run_job(
     slots: &dyn EmployeeSlots,
     on_stage: &dyn Fn(&str, Option<&str>),
 ) -> CoreResult<&'static str> {
-    run_job_with_config(
+    run_job_with_repair_budgets(
         ledger,
         job,
         steps,
         slots,
+        global_aside_queue(),
         on_stage,
         direct_autopilot_enabled_from_env(),
         moa_advisory_enabled_from_env(),
         elvin_fast_track_enabled_from_env(),
         elvin_solo_briefing_enabled_from_env(),
-        crate::core::max_worker_self_repair_runs_from_env(),
+        RepairBudgets::from_env(),
     )
 }
 
@@ -3535,6 +3598,35 @@ fn run_job_with_aside_queue(
     fast_track_enabled: bool,
     solo_briefing_enabled: bool,
     max_repair_attempts: usize,
+) -> CoreResult<&'static str> {
+    run_job_with_repair_budgets(
+        ledger,
+        job,
+        steps,
+        slots,
+        aside_queue,
+        on_stage,
+        direct_autopilot,
+        moa_advisory_enabled,
+        fast_track_enabled,
+        solo_briefing_enabled,
+        RepairBudgets::separated(max_repair_attempts, max_repair_attempts.min(1)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job_with_repair_budgets(
+    ledger: &mut Ledger,
+    job: &AutopilotJob,
+    steps: &dyn AutopilotSteps,
+    slots: &dyn EmployeeSlots,
+    aside_queue: &AsideQueue,
+    on_stage: &dyn Fn(&str, Option<&str>),
+    direct_autopilot: bool,
+    moa_advisory_enabled: bool,
+    fast_track_enabled: bool,
+    solo_briefing_enabled: bool,
+    repair_budgets: RepairBudgets,
 ) -> CoreResult<&'static str> {
     let task = ledger
         .get_task(&job.task_id)?
@@ -4186,19 +4278,55 @@ fn run_job_with_aside_queue(
                 }
             }
 
-            // 3.5. Automated Worker Self-Repair Loop (capped at `max_repair_attempts`, default 4 in prod).
+            // 3.5. Automated Worker Self-Repair Loop with separated gate vs review budgets (D-044):
+            // - Mechanical gate failure (`verification_failed`): up to `max_gate_repairs` (default 3).
+            // - Independent review rejection (`independent_review_failed`): up to `max_review_repairs` (default 1);
+            //   a 2nd rejection stops automatic progress and leaves the verified queued run for CEO decision.
             // Never re-run Aside / browser tasks automatically: side-effectful browser actions
             // (login, posting, form submission) may have already occurred during attempt 1.
             let mut self_repair_attempts = 0usize;
-            if !uses_aside && worker_self_repair_enabled_from_env() && max_repair_attempts > 0 {
-                for repair_attempt in 1..=max_repair_attempts {
+            let mut gate_repair_attempts = 0usize;
+            let mut review_repair_attempts = 0usize;
+            let mut review_second_rejection_escalated = false;
+            let total_repair_ceiling = repair_budgets.total_ceiling();
+            if !uses_aside && worker_self_repair_enabled_from_env() && total_repair_ceiling > 0 {
+                for _ in 0..total_repair_ceiling {
                     if is_task_cancelled(task_id) {
                         return Ok(EVENT_STOPPED);
                     }
                     let Some(feedback) = work.repair_feedback.take() else {
                         break;
                     };
-                    let can_supersede = if feedback.trigger == "independent_review_failed" {
+                    let is_review_trigger = feedback.trigger == "independent_review_failed";
+                    let (within_budget, category_attempt, category_max) = if repair_budgets.separate
+                    {
+                        if is_review_trigger {
+                            (
+                                review_repair_attempts < repair_budgets.max_review_repairs,
+                                review_repair_attempts + 1,
+                                repair_budgets.max_review_repairs,
+                            )
+                        } else {
+                            (
+                                gate_repair_attempts < repair_budgets.max_gate_repairs,
+                                gate_repair_attempts + 1,
+                                repair_budgets.max_gate_repairs,
+                            )
+                        }
+                    } else {
+                        (
+                            self_repair_attempts < repair_budgets.shared_max,
+                            self_repair_attempts + 1,
+                            repair_budgets.shared_max,
+                        )
+                    };
+                    if !within_budget {
+                        if is_review_trigger {
+                            review_second_rejection_escalated = true;
+                        }
+                        break;
+                    }
+                    let can_supersede = if is_review_trigger {
                         match ledger.get_run(&work.run_id)? {
                             Some(_) => ledger
                                 .supersede_queued_run_for_repair(&work.run_id, &feedback.summary)
@@ -4211,6 +4339,7 @@ fn run_job_with_aside_queue(
                     if !can_supersede {
                         break;
                     }
+                    let next_total_attempt = self_repair_attempts + 1;
                     let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
                     record(
                         ledger,
@@ -4219,8 +4348,12 @@ fn run_job_with_aside_queue(
                         prev_run_link.as_deref(),
                         EVENT_SELF_REPAIR,
                         json!({
-                            "attempt": repair_attempt,
-                            "max_attempts": max_repair_attempts,
+                            "attempt": next_total_attempt,
+                            "max_attempts": total_repair_ceiling,
+                            "category_attempt": category_attempt,
+                            "category_max_attempts": category_max,
+                            "gate_repair_attempts": gate_repair_attempts,
+                            "review_repair_attempts": review_repair_attempts,
                             "employee_id": employee.id,
                             "previous_run_id": work.run_id,
                             "trigger": feedback.trigger,
@@ -4249,8 +4382,13 @@ fn run_job_with_aside_queue(
                         return Ok(EVENT_STOPPED);
                     }
                     on_stage("work", Some(&employee.id));
+                    let budget_tag = if is_review_trigger {
+                        format!("Review-Repair {category_attempt}/{category_max}")
+                    } else {
+                        format!("Gate-Repair {category_attempt}/{category_max}")
+                    };
                     let numbered_instruction = format!(
-                        "[Self-Repair Attempt {repair_attempt}/{max_repair_attempts}]\n{}",
+                        "[Self-Repair Attempt {next_total_attempt}/{total_repair_ceiling} ({budget_tag})]\n{}",
                         feedback.repair_instruction
                     );
                     let repair_outcome = steps.repair_work(
@@ -4267,11 +4405,12 @@ fn run_job_with_aside_queue(
                         return Ok(EVENT_STOPPED);
                     }
                     match repair_outcome {
-                        Ok(Some(mut repaired_work)) => {
-                            self_repair_attempts = repair_attempt;
-                            if repair_attempt >= max_repair_attempts {
-                                // Enforce hard cap: never exceed `max_repair_attempts`.
-                                repaired_work.repair_feedback = None;
+                        Ok(Some(repaired_work)) => {
+                            self_repair_attempts = next_total_attempt;
+                            if is_review_trigger {
+                                review_repair_attempts += 1;
+                            } else {
+                                gate_repair_attempts += 1;
                             }
                             work = repaired_work;
                         }
@@ -4280,6 +4419,16 @@ fn run_job_with_aside_queue(
                             return stop(ledger, task_id, project_id, "work", err.to_string());
                         }
                     }
+                }
+                // If the loop exited because total_repair_ceiling was exhausted and the final
+                // verified run STILL holds an independent review rejection, mark escalation.
+                if work
+                    .repair_feedback
+                    .as_ref()
+                    .is_some_and(|fb| fb.trigger == "independent_review_failed")
+                {
+                    review_second_rejection_escalated = true;
+                    work.repair_feedback = None;
                 }
             }
             let self_repaired = self_repair_attempts > 0;
@@ -4474,7 +4623,7 @@ fn run_job_with_aside_queue(
                                         // hit a minor compiler/test mismatch on latest main.
                                         if rebased_work.final_state != "ready_for_human_merge"
                                             && worker_self_repair_enabled_from_env()
-                                            && max_repair_attempts > 0
+                                            && repair_budgets.max_gate_repairs > 0
                                         {
                                             if let Some(fb) = rebased_work.repair_feedback.take() {
                                                 let fix_instr = format!(
@@ -4586,6 +4735,9 @@ fn run_job_with_aside_queue(
                     "preserved_commit": work.preserved_commit,
                     "self_repaired": self_repaired,
                     "self_repair_attempts": self_repair_attempts,
+                    "gate_repair_attempts": gate_repair_attempts,
+                    "review_repair_attempts": review_repair_attempts,
+                    "review_second_rejection_escalated": review_second_rejection_escalated,
                     "cross_provider_fallback_used": cross_provider_fallback_used,
                     "fallback_from_provider": fallback_from_provider,
                     "fallback_to_provider": fallback_to_provider,
@@ -14608,5 +14760,291 @@ mod tests {
             .expect("council_finished event");
         assert_eq!(finished_council["mode"], "elvin_special_bypass");
         assert!(finished_council["bypass_reason"].as_str().is_some());
+    }
+
+    #[test]
+    fn stage2_separated_repair_budgets_allow_three_gate_plus_one_review_and_halt_on_second_review_rejection(
+    ) {
+        struct BudgetProbeSteps {
+            inner: FakeSteps,
+            outcomes: RefCell<Vec<(&'static str, Option<&'static str>)>>,
+            repair_calls: RefCell<usize>,
+            fallback_calls: RefCell<usize>,
+        }
+
+        impl BudgetProbeSteps {
+            fn next_step(&self, idx: usize) -> WorkStep {
+                let mut q = self.outcomes.borrow_mut();
+                let (state, trigger) = if !q.is_empty() {
+                    q.remove(0)
+                } else {
+                    ("ready_for_human_merge", None)
+                };
+                let repair_feedback = trigger.map(|tr| WorkerRepairFeedback {
+                    trigger: tr.to_string(),
+                    summary: format!("triggered by {tr} #{idx}"),
+                    repair_instruction: format!("fix {tr} #{idx}"),
+                });
+                WorkStep {
+                    run_id: format!("probe-run-{idx}"),
+                    final_state: state.to_string(),
+                    failure_reason: (state == "failed").then(|| {
+                        "worker verification gate failed: cargo test (exit 101)".to_string()
+                    }),
+                    preserved_commit: (state == "ready_for_human_merge")
+                        .then(|| format!("commit-{idx}")),
+                    repair_feedback,
+                }
+            }
+        }
+
+        impl AutopilotSteps for BudgetProbeSteps {
+            fn supports_cross_provider_fallback(&self) -> bool {
+                true
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                Ok(self.next_step(0))
+            }
+            fn repair_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                let n = {
+                    let mut c = self.repair_calls.borrow_mut();
+                    *c += 1;
+                    *c
+                };
+                Ok(Some(self.next_step(n)))
+            }
+            fn fallback_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _provider_override: &str,
+                _model_override: &str,
+                _reasoning_override: &str,
+                _fallback_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.fallback_calls.borrow_mut() += 1;
+                Ok(Some(self.next_step(99)))
+            }
+            fn merge(&self, _ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                if run_id == "probe-run-second-reject" {
+                    return Err(CoreError::PolicyBlocked(
+                        "the independent review did not pass (status fail)".to_string(),
+                    ));
+                }
+                Ok(MergeStep {
+                    merge_commit: "merged-sha".to_string(),
+                })
+            }
+        }
+
+        let (_dir, mut ledger, task_a) = setup();
+        assign(&mut ledger, "jean", None);
+
+        // Case A: 3 consecutive mechanical gate failures + 1 review rejection -> all 4 repairs run under separated(3, 1)!
+        let steps_a = BudgetProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            outcomes: RefCell::new(vec![
+                ("failed", Some("verification_failed")),
+                ("failed", Some("verification_failed")),
+                ("failed", Some("verification_failed")),
+                ("ready_for_human_merge", Some("independent_review_failed")),
+                ("ready_for_human_merge", None),
+            ]),
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(0),
+        };
+        let ev_a = run_job_with_repair_budgets(
+            &mut ledger,
+            &job(&task_a, None),
+            &steps_a,
+            &Unlimited,
+            global_aside_queue(),
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            RepairBudgets::separated(3, 1),
+        )
+        .expect("case A");
+        assert_eq!(ev_a, EVENT_FINISHED);
+        assert_eq!(*steps_a.repair_calls.borrow(), 4);
+        let fin_a = last_detail(&ledger, &task_a);
+        assert_eq!(fin_a["gate_repair_attempts"], 3);
+        assert_eq!(fin_a["review_repair_attempts"], 1);
+        assert_eq!(fin_a["review_second_rejection_escalated"], false);
+        assert_eq!(fin_a["merge"]["status"], "merged");
+
+        // Case B: 1st review rejection triggers 1 review repair; 2nd review rejection MUST stop
+        // automatic repair immediately (`review_repair_attempts == 1`) and escalate to CEO (`needs_ceo`)!
+        struct SecondRejectSteps {
+            inner: FakeSteps,
+            repair_calls: RefCell<usize>,
+            fallback_calls: RefCell<usize>,
+        }
+        impl AutopilotSteps for SecondRejectSteps {
+            fn supports_cross_provider_fallback(&self) -> bool {
+                true
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                Ok(WorkStep {
+                    run_id: "probe-run-first-reject".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("c1".to_string()),
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "independent_review_failed".to_string(),
+                        summary: "1차 반려".to_string(),
+                        repair_instruction: "1차 반려 수정".to_string(),
+                    }),
+                })
+            }
+            fn repair_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.repair_calls.borrow_mut() += 1;
+                Ok(Some(WorkStep {
+                    run_id: "probe-run-second-reject".to_string(),
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("c2".to_string()),
+                    repair_feedback: Some(WorkerRepairFeedback {
+                        trigger: "independent_review_failed".to_string(),
+                        summary: "2차 반려".to_string(),
+                        repair_instruction: "2차 반려는 자동 실행 금지".to_string(),
+                    }),
+                }))
+            }
+            fn fallback_work(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                _previous_run_id: &str,
+                _provider_override: &str,
+                _model_override: &str,
+                _reasoning_override: &str,
+                _fallback_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                *self.fallback_calls.borrow_mut() += 1;
+                Ok(None)
+            }
+            fn merge(&self, _ledger: &mut Ledger, _run_id: &str) -> CoreResult<MergeStep> {
+                Err(CoreError::PolicyBlocked(
+                    "the independent review did not pass (status fail)".to_string(),
+                ))
+            }
+        }
+
+        let task_b = new_task(
+            &mut ledger,
+            "second review rejection escalates",
+            "auto_allowed",
+        );
+        let steps_b = SecondRejectSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(0),
+        };
+        let ev_b = run_job_with_repair_budgets(
+            &mut ledger,
+            &job(&task_b, None),
+            &steps_b,
+            &Unlimited,
+            global_aside_queue(),
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            RepairBudgets::separated(3, 1),
+        )
+        .expect("case B");
+        assert_eq!(ev_b, EVENT_FINISHED);
+        assert_eq!(
+            *steps_b.repair_calls.borrow(),
+            1,
+            "2nd review rejection must stop automatic self-repair even when 3 gate repairs remain"
+        );
+        assert_eq!(
+            *steps_b.fallback_calls.borrow(),
+            0,
+            "cross-provider fallback must never override a review rejection"
+        );
+        let fin_b = last_detail(&ledger, &task_b);
+        assert_eq!(fin_b["gate_repair_attempts"], 0);
+        assert_eq!(fin_b["review_repair_attempts"], 1);
+        assert_eq!(fin_b["review_second_rejection_escalated"], true);
+        assert_eq!(fin_b["merge"]["status"], "needs_ceo");
+
+        // Case C: Shared legacy mode (`RepairBudgets::shared(2)`, `V2_SEPARATE_REPAIR_BUDGETS=off`)
+        // caps combined gate + review repairs at 2 total.
+        let task_c = new_task(
+            &mut ledger,
+            "legacy shared budget off toggle",
+            "auto_allowed",
+        );
+        let steps_c = BudgetProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            outcomes: RefCell::new(vec![
+                ("failed", Some("verification_failed")),
+                ("ready_for_human_merge", Some("independent_review_failed")),
+                ("failed", Some("verification_failed")),
+            ]),
+            repair_calls: RefCell::new(0),
+            fallback_calls: RefCell::new(0),
+        };
+        let ev_c = run_job_with_repair_budgets(
+            &mut ledger,
+            &job(&task_c, None),
+            &steps_c,
+            &Unlimited,
+            global_aside_queue(),
+            &|_, _| {},
+            false,
+            false,
+            false,
+            false,
+            RepairBudgets::shared(2),
+        )
+        .expect("case C");
+        assert_eq!(ev_c, EVENT_FINISHED);
+        assert_eq!(*steps_c.repair_calls.borrow(), 2);
     }
 }

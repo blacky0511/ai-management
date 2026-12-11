@@ -130,6 +130,15 @@ if ([string]::IsNullOrWhiteSpace($env:V2_MOA_TIMEOUT_SECONDS)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR)) {
   $env:V2_WORKER_SELF_REPAIR = "on"
 }
+if ([string]::IsNullOrWhiteSpace($env:V2_SEPARATE_REPAIR_BUDGETS)) {
+  $env:V2_SEPARATE_REPAIR_BUDGETS = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_GATE_REPAIR_MAX_ATTEMPTS)) {
+  $env:V2_GATE_REPAIR_MAX_ATTEMPTS = "3"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_REPAIR_MAX_ATTEMPTS)) {
+  $env:V2_REVIEW_REPAIR_MAX_ATTEMPTS = "1"
+}
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS)) {
   $env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS = "4"
 }
@@ -140,7 +149,25 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_SOLO_BRIEFING)) {
   $env:V2_ELVIN_SOLO_BRIEFING = "off"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
-  $env:V2_INDEPENDENT_REVIEW = "off"
+  $env:V2_INDEPENDENT_REVIEW = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_DISABLE_REVIEW_IN_FAST_GATE)) {
+  $env:V2_DISABLE_REVIEW_IN_FAST_GATE = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_CANDIDATE_FALLBACK)) {
+  $env:V2_REVIEW_CANDIDATE_FALLBACK = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_RICH_EVIDENCE)) {
+  $env:V2_REVIEW_RICH_EVIDENCE = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_REQUIRE_CRITERIA_CITATIONS)) {
+  $env:V2_REVIEW_REQUIRE_CRITERIA_CITATIONS = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_NEEDS_CONTEXT_RECALL)) {
+  $env:V2_REVIEW_NEEDS_CONTEXT_RECALL = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_INCREMENTAL_REREVIEW)) {
+  $env:V2_INCREMENTAL_REREVIEW = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_FAST_NO_GATE)) {
   $env:V2_FAST_NO_GATE = "tests"
