@@ -722,7 +722,8 @@ pub fn build_worker_prompts_with_design(
         "Project: {}\nGoal Version: {}\nTask: {}\nRun: {}\n\n\
          Task title: {}\nTask description:\n{}\n\n\
          Goal objective: {}\nGoal scope:\n{}\nProhibited scope:\n{}\nAcceptance checks:\n{}\n\n\
-         Council final decision (approved plan for this task, JSON):\n{}",
+         Approval record for this task (Elvin's solo approval, or the Council's final decision \
+         when a council sat; JSON):\n{}",
         context.project_id,
         context.goal_version_id,
         context.task_id,
@@ -783,7 +784,7 @@ fn extract_solo_briefing_for_worker_prompt(
 ) -> (String, String) {
     let Some(raw) = council_decision_json else {
         return (
-            "(no council decision recorded)".to_string(),
+            "(no approval record)".to_string(),
             explicit_instruction.to_string(),
         );
     };
@@ -6059,7 +6060,10 @@ mod tests {
             assert!(request
                 .user_prompt
                 .contains("Add 1 deterministic test in v2/src/providers/mod.rs"));
-            assert!(request.user_prompt.contains("Council final decision"));
+            assert!(request
+                .user_prompt
+                .contains("Approval record for this task (Elvin's solo approval"));
+            assert!(!request.user_prompt.contains("Council final decision"));
             if self.fail_timeout {
                 return crate::providers::ModelResponse {
                     provider_id: request.provider_id.clone(),

@@ -18,6 +18,7 @@ use crate::limits::{cached_remaining_percents, now_seconds, LimitSources, Provid
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_QUOTA_MIN_REMAINING_PCT: i64 = 0;
@@ -550,9 +551,27 @@ struct CooldownEntry {
     reason: String,
 }
 
-fn cooldown_store() -> &'static Mutex<HashMap<String, CooldownEntry>> {
+/// Runs `f` on the quota cooldown table: one table for the whole server process.
+#[cfg(not(test))]
+fn with_cooldowns<R>(f: impl FnOnce(&mut HashMap<String, CooldownEntry>) -> R) -> R {
     static STORE: OnceLock<Mutex<HashMap<String, CooldownEntry>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    let mut guard = STORE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+/// Under test each thread keeps its own table. The test harness runs every test on its own
+/// thread in one process, and with a shared table a cooldown set (or cleared) by one test
+/// changed the route another test was asserting at the same moment.
+#[cfg(test)]
+fn with_cooldowns<R>(f: impl FnOnce(&mut HashMap<String, CooldownEntry>) -> R) -> R {
+    thread_local! {
+        static STORE: std::cell::RefCell<HashMap<String, CooldownEntry>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    STORE.with(|store| f(&mut store.borrow_mut()))
 }
 
 pub fn normalize_provider_family(provider_id: &str) -> &'static str {
@@ -576,55 +595,55 @@ pub fn mark_provider_quota_exhausted(provider_id: &str, reason: &str) {
         return;
     }
     let until = now_seconds() + QUOTA_COOLDOWN_SECONDS;
-    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        fam.to_string(),
-        CooldownEntry {
-            until_unix: until,
-            reason: reason.chars().take(200).collect(),
-        },
-    );
+    let entry = CooldownEntry {
+        until_unix: until,
+        reason: reason.chars().take(200).collect(),
+    };
+    with_cooldowns(|table| {
+        table.insert(fam.to_string(), entry);
+    });
 }
 
 pub fn clear_provider_quota_cooldown(provider_id: &str) {
     let fam = normalize_provider_family(provider_id);
-    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(fam);
+    with_cooldowns(|table| {
+        table.remove(fam);
+    });
 }
 
 pub fn is_provider_in_cooldown(provider_id: &str, now: i64) -> bool {
     let fam = normalize_provider_family(provider_id);
-    let guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(fam)
-        .map(|entry| entry.until_unix > now)
-        .unwrap_or(false)
+    with_cooldowns(|table| {
+        table
+            .get(fam)
+            .map(|entry| entry.until_unix > now)
+            .unwrap_or(false)
+    })
 }
 
 pub fn mark_gemini_api_key_quota_exhausted(reason: &str) {
     let until = now_seconds() + QUOTA_COOLDOWN_SECONDS;
-    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        GEMINI_API_KEY_COOLDOWN_KEY.to_string(),
-        CooldownEntry {
-            until_unix: until,
-            reason: reason.chars().take(200).collect(),
-        },
-    );
+    let entry = CooldownEntry {
+        until_unix: until,
+        reason: reason.chars().take(200).collect(),
+    };
+    with_cooldowns(|table| {
+        table.insert(GEMINI_API_KEY_COOLDOWN_KEY.to_string(), entry);
+    });
 }
 
 pub fn is_gemini_api_key_in_cooldown(now: i64) -> bool {
-    let guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(GEMINI_API_KEY_COOLDOWN_KEY)
-        .map(|entry| entry.until_unix > now)
-        .unwrap_or(false)
+    with_cooldowns(|table| {
+        table
+            .get(GEMINI_API_KEY_COOLDOWN_KEY)
+            .map(|entry| entry.until_unix > now)
+            .unwrap_or(false)
+    })
 }
 
 #[cfg(test)]
 pub fn clear_all_cooldowns_for_test() {
-    let mut guard = cooldown_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
+    with_cooldowns(|table| table.clear());
 }
 
 pub fn quota_min_remaining_pct() -> i64 {

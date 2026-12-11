@@ -1200,7 +1200,7 @@ impl Ledger {
                                 );
                             }
                             visible_reply.push_str(&format!(
-                                "\n\n📌 [{} · {} 반영 완료] {}\n이제 이 프로젝트 담당 직원, 원탁회의, 루틴 보고, 엘빈 대화에 모두 자동 반영됩니다.",
+                                "\n\n📌 [{} · {} 반영 완료] {}\n이제 이 프로젝트 담당 직원 작업, 루틴 보고, 엘빈 대화에 자동 반영되고, 회의가 열리면 원탁회의에도 반영됩니다.",
                                 proj.name, section_ko, pm.item.trim()
                             ));
                         }
@@ -2405,7 +2405,7 @@ impl Ledger {
                             .ok()
                             .map(|_| {
                                 format!(
-                                    "[{}] 프로젝트 기억({})에 저장했습니다.\n내용: {}\n앞으로 원탁 회의와 담당 직원 작업에 자동 반영됩니다.",
+                                    "[{}] 프로젝트 기억({})에 저장했습니다.\n내용: {}\n앞으로 담당 직원 작업에 자동 반영되고, 회의가 열리면 원탁 회의에도 반영됩니다.",
                                     item.project_name, sec, rule_item
                                 )
                             })
@@ -2976,7 +2976,8 @@ impl Ledger {
     }
 
     /// Enqueues a Telegram notification (and records it in Elvin's shared chat log) when a task
-    /// stops before a worker run begins (e.g., preflight failure, council stop, or missing assignee).
+    /// stops before a worker run begins (e.g., preflight failure, a pre-coding stop, or missing
+    /// assignee). `stage` is the autopilot stop stage; see `autopilot::STAGE_*` for the pre-coding ones.
     pub fn enqueue_autopilot_stop_notifications(
         &mut self,
         task_id: &str,
@@ -2993,7 +2994,12 @@ impl Ledger {
             .unwrap_or_else(|| task.project_id.clone());
         let stage_ko = match stage {
             "preflight" => "시작 전 사전 점검",
+            "prepare" => "작업 시작 준비",
+            "consult" => "엘빈 검토",
+            "advisory" => "자문",
+            "briefing" => "엘빈 작업 지시서 작성",
             "council" => "원탁회의",
+            "ask_user" => "대표님 확인 대기",
             "dispatch" => "담당 배정",
             "policy" => "승인 정책 확인",
             "work" => "직원 작업 준비",
@@ -4253,7 +4259,7 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
 10. 대표님이 앞으로 계속 기억해야 할 규칙을 알려 주며 '기억해 둬 / 이건 이렇게 하면 안 돼 / 지켜야 해'라고 요청한 경우:\n\
    - 여러 프로젝트에 걸친 총괄 분배·운영 규칙이면 확인 답변 뒤 맨 마지막 줄에 추가:\n\
      [[V2_ELVIN_REMEMBER:{{\"title\":\"규칙제목\",\"rule_text\":\"앞으로 적용할 구체적 분배·업무 규칙\"}}]]\n\
-   - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 원탁회의 규칙에 자동 반영됩니다):\n\
+   - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 담당 직원 작업 지침에 자동 반영되고, 회의가 열리면 원탁회의도 봅니다):\n\
      [[V2_PROJECT_MEMORY:{{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}}]]\n\
 11. 대표님이 여러 프로젝트나 여러 역할 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나, 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 과제로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
    - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [23자리 역할별 전문 대원 명부]의 역할 직원 id를 지정하며, 각 과제에 선택적으로 `blueprint`를 함께 적을 수 있습니다):\n\

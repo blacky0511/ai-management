@@ -378,7 +378,7 @@
 
   // ---------- 프로젝트 (등록하기 · 관리하기) ----------
   // 지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 직원(워커)에게 가는 프로젝트 지침서 한 장에 세 칸으로 적는다.
-  // 원탁 회의도 보도록 지켜야 할 것+기억해야 할 것은 목표의 '제약', 하지 말아야 할 것은 목표의 '금지'에 같이 넣는다.
+  // 회의가 열릴 때 원탁 회의도 보도록 지켜야 할 것+기억해야 할 것은 목표의 '제약', 하지 말아야 할 것은 목표의 '금지'에 같이 넣는다.
   const PJ_SECTIONS = [
     { key: "keep", title: "지켜야 할 것", hint: "예: 기존 로그인 방식은 바꾸지 않는다" },
     { key: "remember", title: "기억해야 할 것", hint: "예: 운영 서버는 매일 새벽 3시에 재시작된다" },
@@ -738,7 +738,7 @@
               <label for="pjSec-${s.key}">${s.title} <small>한 줄에 하나씩</small></label>
               <textarea id="pjSec-${s.key}" name="${s.key}" rows="${s.key === "keep" ? 4 : 3}" placeholder="${esc(s.hint)}">${esc(parts[s.key])}</textarea>
             </div>`).join("")}
-            <p class="card-meta pj-note">지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 이 프로젝트 일을 맡는 직원에게 매번 전달되고, 원탁 회의(엘빈·리바이·한지)도 봅니다. 세 칸 합쳐 ${max.toLocaleString()}자까지 · 지금 <b data-pj-count>${pjJoinGuide(parts).length.toLocaleString()}</b>자</p>
+            <p class="card-meta pj-note">지켜야 할 것·기억해야 할 것·하지 말아야 할 것은 이 프로젝트 일을 맡는 직원에게 매번 전달되고, 회의가 열릴 때는 원탁 회의(엘빈·리바이·한지)도 봅니다. 세 칸 합쳐 ${max.toLocaleString()}자까지 · 지금 <b data-pj-count>${pjJoinGuide(parts).length.toLocaleString()}</b>자</p>
           </form>
         </div>
         <footer class="st-modal-foot pj-modal-foot">
@@ -1590,8 +1590,8 @@
           </div>
         </article>
         <article class="card set-card">
-          <h2>원탁 회의 모델</h2>
-          <p class="card-meta">엘빈에게 일을 맡기면 이 세 명이 회의합니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
+          <h2>원탁 3인 모델</h2>
+          <p class="card-meta">엘빈은 맡긴 일을 받아 담당 직원에게 넘깁니다. 세 명은 [회의]를 붙인 일에서 회의하고, 작업한 직원과 다른 계열의 AI일 때 독립 검수도 맡습니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
           <div class="set-leads">${leads}</div>
         </article>
         <article class="card set-card">
@@ -2777,7 +2777,7 @@
             actor: "ceo",
           }),
         });
-        showToast(`${stName(empId)}의 모델을 바꿨습니다. 다음 회의부터 적용됩니다.`);
+        showToast(`${stName(empId)}의 모델을 바꿨습니다. 다음 일부터 적용됩니다.`);
         await renderSettings();
         return;
       }
@@ -3876,11 +3876,25 @@
     return Boolean(j && j.parentTaskId);
   }
 
+  // 코딩 전 단계 값(서버 autopilot.rs 의 STAGE_*) → 화면 문구.
+  // 3인 회의가 실제로 열리는 것은 "council" 하나뿐이다([회의]를 붙인 일). 나머지는 엘빈 혼자 하는 단계다.
+  const ST_PRE_STAGE_KO = {
+    prepare: "엘빈이 준비 중",
+    consult: "엘빈이 검토 중",
+    advisory: "자문 받는 중",
+    briefing: "엘빈이 작업 지시서 작성 중",
+    council: "원탁 회의 중",
+  };
+
+  function stIsPreStage(stage) {
+    return Object.prototype.hasOwnProperty.call(ST_PRE_STAGE_KO, String(stage || ""));
+  }
+
   function stIsPreDeploy(j) {
     if (!j || j.stuck || j.status === "done" || j.isMaster) return false;
     return (
       j.autoStage === "submitting" ||
-      j.autoStage === "council" ||
+      stIsPreStage(j.autoStage) ||
       j.autoStage === "queued" ||
       j.autoStage === "waiting"
     );
@@ -3901,7 +3915,7 @@
   }
 
   // 구간별 5% 스텝업 진행률:
-  // - 맡긴 일(given: 분류·접수·원탁회의·대기): 0% ~ 100% (회의 완료·출격 직전 100%)
+  // - 맡긴 일(given: 분류·접수·코딩 전 단계·대기): 0% ~ 100% (출격 직전 100%)
   // - 진행 중(working: 실제 대원 작업·검증·검수·합병): 출격 시 0%부터 새로 시작해 100%까지 상승
   function stComputeProgress5(j, nowMs) {
     if (!j) return 0;
@@ -3915,7 +3929,7 @@
     let floor = 5;
     let ceil = 20;
     let stepSec = 10;
-    let stageKey = "council";
+    let stageKey = "pre";
     let refMs = stUsToMs(j.createdAt);
     let maxCap = 95;
 
@@ -3938,11 +3952,11 @@
         stageKey = "waiting";
         maxCap = 100;
       } else {
-        // 원탁 회의 중: 25% -> 95% (6초당 5%씩 부드럽게 상승)
+        // 코딩 전 단계(준비·검토·자문·지시서·회의): 25% -> 95% (6초당 5%씩 부드럽게 상승)
         floor = 25;
         ceil = 95;
         stepSec = 6;
-        stageKey = "council";
+        stageKey = "pre";
         refMs = stUsToMs(j.createdAt);
       }
     } else if (j.autoStage === "merge" || j.hasMergeItem) {
@@ -3983,7 +3997,7 @@
 
     let rec = st.progressTrack.get(j.id);
     if (!rec || rec.phase !== phase) {
-      // 맡긴 일(원탁회의) -> 진행 중(대원 출격)으로 단계가 바뀌면 0%대부터 새로 시작한다.
+      // 맡긴 일(코딩 전 단계) -> 진행 중(대원 출격)으로 단계가 바뀌면 0%대부터 새로 시작한다.
       rec = { phase, maxPct: floor, stageKey, stageAt: refMs || now };
       st.progressTrack.set(j.id, rec);
     } else if (rec.stageKey !== stageKey) {
@@ -4053,12 +4067,13 @@
     } else if (task.state === "blocked" || task.policy_state === "blocked") {
       job.stuck = true;
       job.step = 1;
-      job.stageLabel = "막힘 · 원탁 회의에서 차단";
+      job.stageLabel = "막힘 · 시작 전에 멈춤";
     }
     return job;
   }
 
-  // ---------- 자동 진행 (엘빈에게 맡긴 일: 회의 → 직원에게 넘김 → 작업 → 자동 합병, D-032·D-034) ----------
+  // ---------- 자동 진행 (엘빈에게 맡긴 일: 엘빈 승인 → 직원에게 넘김 → 작업 → 검증·검수 → 자동 합병, D-032·D-034·D-046) ----------
+  // 회의는 [회의]를 붙인 일에서만 열린다. 코딩 전 단계 값은 ST_PRE_STAGE_KO 참고.
   function stAutoStopKo(d) {
     const why = String((d && d.reason) || "").trim();
     const shortWhy = why ? (why.length > 160 ? `${why.slice(0, 159)}…` : why) : "";
@@ -4067,11 +4082,29 @@
         return shortWhy || "작업 시작 전 환경 점검에서 멈췄습니다. (프로젝트 폴더가 Git 저장소인지 확인해 주세요.)";
       case "policy":
         return "승인이 필요한 일로 등록돼서 자동으로 돌리지 않았습니다.";
-      case "council":
-        if (/402|payment|insufficient/i.test(why)) return "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI 하나가 결제 문제로 답하지 못했습니다.";
+      case "prepare":
+        return shortWhy
+          ? `작업을 시작하기 전 준비 단계에서 멈췄습니다. (${shortWhy})`
+          : "작업을 시작하기 전 준비 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
+      case "consult":
+        if (/402|payment|insufficient/i.test(why)) return "엘빈이 답을 정리하다가 멈췄습니다. 엘빈이 쓰는 AI가 결제 문제로 답하지 못했습니다.";
+        if (/model .* is not rec/i.test(why)) return "엘빈이 답을 정리하던 중 AI 모델 조회가 일시적으로 흔들려 멈췄습니다. 다시 보내기 한 번이면 바로 복구됩니다.";
+        return shortWhy ? `엘빈이 답을 정리하다가 멈췄습니다. (${shortWhy})` : "엘빈이 답을 정리하다가 멈췄습니다. 엘빈이 쓰는 AI가 제대로 답하지 못했습니다.";
+      case "advisory":
+        return shortWhy ? `자문을 받다가 멈췄습니다. (${shortWhy})` : "자문을 받다가 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
+      case "briefing":
+        if (/402|payment|insufficient/i.test(why)) return "엘빈이 작업 지시서를 쓰다가 멈췄습니다. 엘빈이 쓰는 AI가 결제 문제로 답하지 못했습니다.";
+        return shortWhy ? `엘빈이 작업 지시서를 쓰다가 멈췄습니다. (${shortWhy})` : "엘빈이 작업 지시서를 쓰다가 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
+      case "council": {
         if (/final decision is (ask_user|block)/.test(why)) return "원탁 회의 결과, 엘빈이 대표님 확인이 필요하다고 판단해 작업을 시작하지 않았습니다.";
-        if (/model .* is not rec/i.test(why)) return "원탁 회의 중 AI 모델 조회가 일시적으로 흔들려 멈췄습니다. 다시 보내기 한 번이면 바로 복구됩니다.";
-        return shortWhy ? `원탁 회의에서 멈췄습니다. (${shortWhy})` : "원탁 회의에서 멈췄습니다. 회의에 쓰는 AI가 제대로 답하지 못했습니다.";
+        // stage_schema 2 이상이면 3인 회의에서 멈춘 것이다. 그 전에 쌓인 기록은 엘빈 혼자 하던 단계에서 멈춘 것도 "council"로 남아 있다.
+        const sat = Number((d && d.stage_schema) || 0) >= 2;
+        const where = sat ? "원탁 회의" : "코딩 전 단계";
+        const ai = sat ? "회의에 쓰는 AI" : "이 단계에 쓰는 AI";
+        if (/402|payment|insufficient/i.test(why)) return `${where}에서 멈췄습니다. ${ai} 하나가 결제 문제로 답하지 못했습니다.`;
+        if (/model .* is not rec/i.test(why)) return `${where}에서 AI 모델 조회가 일시적으로 흔들려 멈췄습니다. 다시 보내기 한 번이면 바로 복구됩니다.`;
+        return shortWhy ? `${where}에서 멈췄습니다. (${shortWhy})` : `${where}에서 멈췄습니다. ${ai}가 제대로 답하지 못했습니다.`;
+      }
       case "dispatch":
         if (/no assigned employee/.test(why)) return "이 프로젝트에 담당 직원이 없어서 엘빈이 일을 넘기지 못했습니다. 프로젝트 탭에서 담당 직원을 정해 주세요.";
         if (/not in the roster/.test(why)) return "지정한 직원이 병단 명부에 없어서 일을 넘기지 못했습니다.";
@@ -4097,7 +4130,28 @@
     auto_merge_off: "자동 합병이 꺼져 있어 대표님 승인을 기다립니다.",
     weakening: "원래 있던 테스트나 검사를 바꾼 부분이 있어서 자동으로 합치지 않았습니다. 아래 '합병 전에 확인할 것'을 보고, 괜찮으면 이유를 적고 합병해 주세요.",
     review_failed: "다른 AI가 검수했는데 통과하지 못해서 자동으로 합치지 않았습니다. 아래 검수 의견을 보고 합병하거나 새로 맡겨 주세요.",
+    diff_guardrail: "바뀐 내용에 비밀값 파일이나 데이터를 지우는 SQL 처럼 되돌리기 어려운 흔적이 있어서 자동으로 합치지 않았습니다. 아래 '합병 전에 확인할 것'을 보고, 괜찮으면 이유를 적고 합병해 주세요.",
+    post_merge_gate_failed: "먼저 합쳐진 다른 작업과 합친 결과가 검증을 통과하지 못해서 합치지 않았습니다. 최신 코드 기준으로 다시 작업시켜 주세요.",
+    security_arch_manual_merge: "보안·구조를 건드리는 일이라 대표님이 직접 확인한 뒤에만 합칩니다.",
     other: "합병하지 못했습니다.",
+  };
+
+  // 합병 보류 종류 묶음 (서버 autopilot.rs 의 merge_problem_kind · merge_kind_needs_attention 과 같은 뜻).
+  // - 주의: [합병하기]만 눌러서는 안 되는 것(다시 작업·수정하거나 사람이 내용을 먼저 봐야 한다). 묶음 보고에서 "확인 필요"로 센다.
+  // - 묶음 합병 제외: 위에 더해, 대표가 하나씩 직접 보고 합쳐야 하는 것.
+  // - 다시 작업: 지금 브랜치를 그대로는 합칠 수 없어서 [합병하기]를 보여 주지 않는 것.
+  const ST_MERGE_ATTENTION_KINDS = ["conflict", "branch_moved", "review_failed", "post_merge_gate_failed", "diff_guardrail"];
+  const ST_MERGE_NO_BULK_KINDS = ST_MERGE_ATTENTION_KINDS.concat(["security_arch_manual_merge"]);
+  const ST_MERGE_REDO_KINDS = ["conflict", "branch_moved", "post_merge_gate_failed"];
+  // 최신 코드 위에서 직원이 자동으로 다시 맞추고 재검증·재합병할 수 있는 것.
+  const ST_MERGE_REBASE_KINDS = ["conflict", "post_merge_gate_failed"];
+  const ST_GUARD_KO = {
+    secret_file: "비밀값이 들어갈 수 있는 파일",
+    destructive_sql: "데이터를 지우는 SQL",
+    scan_incomplete: "자동 검사가 일부를 읽지 못함",
+    migration_file: "DB 마이그레이션 파일",
+    payment_module: "결제·과금 코드",
+    deploy_or_ci_config: "배포·CI 설정",
   };
 
   function stIsRealStuck(j) {
@@ -4118,6 +4172,7 @@
     const queued = new Set(ap.queued || []);
     const last = {};
     const tierByTask = {};
+    const lastTierByTask = {};
     const queuedEmpByTask = {};
     const roleReasonByTask = {};
     (ap.recent || []).forEach((r) => {
@@ -4127,6 +4182,8 @@
       if (evEmp) queuedEmpByTask[r.task_id] = evEmp;
       const evReason = String(rd.role_reason || "").trim();
       if (evReason) roleReasonByTask[r.task_id] = evReason;
+      // 서버가 과제별로 기억해 둔 회의 단계(마지막 이벤트에 단계가 안 실려 있어도 남는다).
+      if (r.council_tier) lastTierByTask[r.task_id] = String(r.council_tier);
       if (rd.council_tier) {
         tierByTask[r.task_id] = {
           tier: String(rd.council_tier),
@@ -4144,6 +4201,7 @@
         j.councilTierNumber = tierByTask[j.id].number;
         j.councilTierLabel = tierByTask[j.id].label;
       }
+      j.lastCouncilTier = lastTierByTask[j.id] || (tierByTask[j.id] && tierByTask[j.id].tier) || "";
       if (roleReasonByTask[j.id]) j.roleReason = roleReasonByTask[j.id];
       const preRunEmp = (l && (d.employee_id || d.assign_to)) || queuedEmpByTask[j.id];
       if (preRunEmp && !j.runId) j.employeeId = preRunEmp;
@@ -4152,13 +4210,13 @@
         if (r.employee_id) j.employeeId = r.employee_id;
         j.status = "working";
         j.stuck = false;
-        if (r.stage === "council") {
+        if (stIsPreStage(r.stage)) {
           j.step = 1;
-          j.stageLabel = "원탁 회의 중";
-          j.autoStage = "council";
+          j.stageLabel = ST_PRE_STAGE_KO[r.stage];
+          j.autoStage = r.stage;
         } else if (r.stage === "waiting") {
           j.step = 2;
-          j.stageLabel = "원탁 회의 완료 · 출격 대기";
+          j.stageLabel = j.lastCouncilTier === "tier3_full_council" ? "원탁 회의 완료 · 출격 대기" : "출격 대기";
           j.autoStage = "waiting";
         } else if (r.stage === "conflict_rebase") {
           j.step = 4;
@@ -6062,7 +6120,7 @@
       }
       a.emp = emp;
       const list = byEmp[emp.id] || [];
-      // 출정 확정된(원탁 회의 완료 후) 작업을 우선 잡고, 회의 전/중에는 마을에서 평소처럼 대기한다.
+      // 출정 확정된(코딩 전 단계가 끝난) 작업을 우선 잡고, 그 전에는 마을에서 평소처럼 대기한다.
       a.job = list.find((j) => stIsBattleJob(j)) || list.find((j) => !stIsChildJob(j) && stBucket(j) === "working") || null;
       a.flagJob = list.find((j) => !stIsChildJob(j) && stBucket(j) === "approval" && !j.stuck) || null;
       a.stuckJob = list.find((j) => !stIsChildJob(j) && stBucket(j) === "approval" && j.stuck) || null;
@@ -6140,14 +6198,13 @@
           doneCount += 1;
           pctSum += 100;
           const mergeKind = (c.merge && c.merge.kind) || "";
-          const isReadyMergeClean =
-            c.runState === "ready_for_human_merge" &&
-            !["conflict", "branch_moved", "review_failed", "weakening_blocked"].includes(mergeKind);
+          const mergeHeld = ST_MERGE_ATTENTION_KINDS.includes(mergeKind) || mergeKind === "weakening_blocked";
+          const isReadyMergeClean = c.runState === "ready_for_human_merge" && !mergeHeld;
           const hasErr = Boolean(
             !isReadyMergeClean &&
             (
               (c.stuck && !c.cancelled && !(c.merge && c.merge.status === "needs_ceo" && mergeKind === "auto_merge_off")) ||
-              (c.merge && c.merge.status === "needs_ceo" && ["conflict", "branch_moved", "review_failed", "weakening_blocked"].includes(mergeKind))
+              (c.merge && c.merge.status === "needs_ceo" && mergeHeld)
             )
           );
           if (hasErr) {
@@ -7608,7 +7665,7 @@
             c.status === "ready_to_merge" &&
             c.merge_queue_id &&
             !c.weakening_approval_blocked &&
-            !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+            !ST_MERGE_NO_BULK_KINDS.includes(c.merge_problem_kind || "")
         );
         if (mergeableClean.length >= 1) {
           actBtns.push(
@@ -8440,12 +8497,21 @@
       return `${stJosa(chief, "이", "가")} 방금 보내신 요청을 분류해 알맞은 프로젝트와 담당 대원에게 접수하는 중입니다. 원치 않으시면 아래 [작업 취소]로 바로 취소할 수 있습니다.`;
     }
     if (j.autoStage === "queued") return `${stJosa(chief, "이", "가")} 다른 일을 먼저 처리하고 있어서, 이 일은 차례를 기다리는 중입니다.`;
+    if (j.autoStage === "prepare") return `${stJosa(chief, "이", "가")} 일을 잡고 시작 준비(사전 점검·작업 도면)를 하고 있습니다. 준비가 끝나면 회의 없이 바로 담당 대원에게 일을 넘깁니다. [회의]를 붙인 일만 원탁 회의를 먼저 엽니다.`;
+    if (j.autoStage === "consult") return `${stJosa(chief, "이", "가")} 프로젝트를 읽기 전용으로 살펴보며 혼자 답을 정리하고 있습니다. 회의는 열리지 않고, 프로젝트 파일도 수정하지 않습니다.`;
+    if (j.autoStage === "advisory") return `[자문]을 붙인 일이라 ${stJosa(chief, "이", "가")} 리바이·한지의 의견을 받아 정리하고 있습니다. 정식 회의는 아니며, 자문이 끝나면(실패해도) 담당 대원에게 일을 넘깁니다.`;
+    if (j.autoStage === "briefing") return `${stJosa(chief, "이", "가")} 관련 코드를 먼저 살펴보고 담당 대원에게 줄 작업 지시서를 쓰고 있습니다. 다 쓰면 바로 일을 넘깁니다.`;
     if (j.autoStage === "council") return `원탁 회의 중입니다. 엘빈과 리바이가 서로의 의견을 모르는 채로 각자 판단하고 있고, 의견이 다르면 한지가 함께 봅니다. 회의가 끝나면 ${stJosa(chief, "이", "가")} 담당 대원에게 일을 넘깁니다.`;
-    if (j.autoStage === "waiting") return `회의를 통과했습니다. ${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다 (대원 한 명당 동시에 3건까지).`;
+    if (j.autoStage === "waiting") {
+      const perEmp = Number((st.autopilot && st.autopilot.per_employee) || 0);
+      const passed = j.lastCouncilTier === "tier3_full_council" ? "회의를 통과했습니다. " : "";
+      return `${passed}${whoGa} 다른 일을 하고 있어서 자리가 나면 바로 시작합니다${perEmp > 0 ? ` (대원 한 명당 동시에 ${perEmp}건까지)` : ""}.`;
+    }
     if (j.autoStage === "conflict_rebase") return `${whoGa} 최신 코드와 겹친 충돌을 자동으로 리베이스하고 테스트를 다시 검증하는 중입니다.`;
     if (j.autoStage === "merge") return `${whoGa} 작업을 끝냈고 검증을 통과했습니다. 지금 프로젝트에 합치는 중입니다.`;
     if (j.consultCompleted) {
-      return `${stJosa(chief, "이", "가")} 원탁 회의를 거쳐 요청하신 기획·체크리스트·질문 내용을 정리해 보고했습니다. (프로젝트 파일은 수정하지 않았습니다.)`;
+      const viaCouncil = j.councilTier === "tier3_full_council" ? "원탁 회의를 거쳐 " : "";
+      return `${stJosa(chief, "이", "가")} ${viaCouncil}요청하신 기획·체크리스트·질문 내용을 정리해 보고했습니다. (프로젝트 파일은 수정하지 않았습니다.)`;
     }
     if (j.runState === "reverted") return `${whoGa} 작업을 합쳤다가 대표님 요청으로 되돌렸습니다 (새 되돌림 커밋 생성).`;
     if (j.merge && j.merge.status === "merged") {
@@ -8475,9 +8541,9 @@
     }
     if (j.stuck) {
       const fd = stExtractFailureDetail(j, x && x.detail, x);
-      return fd.headline || "원탁 회의 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
+      return fd.headline || "작업을 시작하기 전 단계에서 멈췄습니다. 아직 작업은 시작되지 않았습니다.";
     }
-    return "지시가 접수됐습니다. 아직 원탁 회의와 작업은 시작되지 않았습니다.";
+    return "지시가 접수됐습니다. 아직 작업은 시작되지 않았습니다.";
   }
 
   // ---------- 첨부 파일 (캡쳐 사진 · 문서) ----------
@@ -8649,7 +8715,7 @@
     const project = opt.pickProject
       ? `<label class="sr-only" for="stReorderProject">프로젝트</label><select id="stReorderProject" name="project_id" title="어느 프로젝트의 일인지">${opts}</select>`
       : `<input type="hidden" name="project_id" value="${esc(opt.projectId)}">`;
-    // 대원에게 직접 맡기는 칸이면 그 대원 id 를 같이 보낸다. 회의는 그대로 거치고, 보고는 엘빈이 한다.
+    // 대원에게 직접 맡기는 칸이면 그 대원 id 를 같이 보낸다. 회의 없이 그 대원에게 바로 넘어가고([회의]를 붙였을 때만 회의), 보고는 엘빈이 한다.
     const assign = opt.assignTo ? `<input type="hidden" name="assign_to" value="${esc(opt.assignTo)}">` : "";
     const directOn = Boolean(opt.allowDirectChief && st.chiefDirect);
     const directChief = opt.allowDirectChief
@@ -8668,7 +8734,7 @@
         </div>`
       : "";
     const defaultHint = opt.assignTo
-      ? `보내면 원탁 회의를 거쳐 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지 · Enter 전송 · Shift+Enter 줄바꿈).`
+      ? `보내면 회의 없이 ${esc(stName(opt.assignTo))}에게 바로 맡기고, 끝나면 ${esc(stName(ST_CHIEF))}이 보고합니다. 캡쳐는 Ctrl+V, 파일은 끌어다 놓아도 됩니다 (하나에 25MB까지 · Enter 전송 · Shift+Enter 줄바꿈).`
       : "캡쳐는 이 칸에서 Ctrl+V 로 바로 붙일 수 있고, 파일을 끌어다 놓아도 됩니다 (하나에 25MB까지). Enter로 바로 보내고, Shift+Enter로 줄을 바꿉니다.";
     const directHint = "텔레그램 자연어와 같은 직통방입니다. 질문은 바로 대답하고, 작업 요청은 엘빈이 단독으로 바로 착수합니다. (Enter 전송 · Shift+Enter 줄바꿈)";
     const directPlaceholder = "엘빈에게 바로 물어보거나 시킬 일을 적어 주세요. (Enter 전송 · Shift+Enter 줄바꿈)";
@@ -8946,10 +9012,11 @@
     if (canCancel) {
       out.push(`<button type="button" class="btn btn-danger" data-st="cancel-task" data-job="${esc(j.id)}">작업 취소</button>`);
     }
-    if (m && m.kind === "conflict" && j.runId && j.runState === "ready_for_human_merge") {
-      out.push(`<button type="button" class="btn btn-brass" data-st="resolve-conflict" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">충돌 자동 리베이스 · 재합병</button>`);
+    if (m && ST_MERGE_REBASE_KINDS.includes(m.kind) && j.runId && j.runState === "ready_for_human_merge") {
+      const rebaseLabel = m.kind === "conflict" ? "충돌 자동 리베이스 · 재합병" : "최신 코드 기준 자동 재작업 · 재합병";
+      out.push(`<button type="button" class="btn btn-brass" data-st="resolve-conflict" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">${rebaseLabel}</button>`);
     }
-    if ((m && !["conflict", "branch_moved"].includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
+    if ((m && !ST_MERGE_REDO_KINDS.includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
       out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
     }
     if (j.runId && j.runState !== "merged" && j.runState !== "reverted" && j.runState !== "rejected" && (j.runState === "ready_for_human_merge" || m)) {
@@ -8959,7 +9026,7 @@
       out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
     }
     if (m || (j.autoStop && j.runId)) {
-      const highlightRedo = Boolean(j.autoStop || (m && ["conflict", "branch_moved"].includes(m.kind)));
+      const highlightRedo = Boolean(j.autoStop || (m && ST_MERGE_REDO_KINDS.includes(m.kind)));
       out.push(`<button type="button" class="btn ${highlightRedo ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
     } else if (j.autoStop) {
       out.push(`<button type="button" class="btn btn-brass" data-st="resend" data-job="${esc(j.id)}">${chief}에게 다시 보내기</button>`);
@@ -8990,16 +9057,41 @@
   };
   const ST_WEAK_JUDGE_KO = { acceptable: "괜찮아 보인다", not_acceptable: "괜찮지 않다", unclear: "판단하기 어렵다" };
 
-  // 합병 전에 확인할 것: 다른 AI의 검수 의견과 원래 있던 테스트·검사를 바꾼 부분.
-  // 약화 확인(acknowledge)은 사람만 할 수 있어서, 이유를 적는 칸을 여기 둔다.
+  // 합병 전에 확인할 것: 다른 AI의 검수 의견, 원래 있던 테스트·검사를 바꾼 부분, 바뀐 내용의 위험 흔적(변경분 가드레일, D-045).
+  // 약화 확인·위험 흔적 확인(acknowledge)은 사람만 할 수 있어서, 이유를 적는 칸을 여기 둔다.
   function stGateHtml(j, detail) {
     const cw = detail.check_weakenings || {};
     const ir = detail.independent_review || {};
+    const dg = detail.diff_guardrails || {};
+    const prp = detail.post_review_policy || null;
     const weak = cw.findings || [];
+    const guard = dg.findings || [];
     const rev = ir.latest || null;
     const showRev = rev && rev.status !== "pass";
-    if (!weak.length && !showRev && !(rev && rev.weakening_summary_ko)) return "";
+    const mergeKind = (j.merge && j.merge.status === "needs_ceo" && j.merge.kind) || "";
+    const waitingMerge = j.runState === "ready_for_human_merge" || (j.merge && j.merge.status === "needs_ceo");
+    // 위험 흔적은 자동 합병을 막았거나(확인 전) 사람이 이미 확인한 기록이 있을 때만 보여 준다.
+    const showGuard = guard.length > 0 && (dg.auto_approval_blocked || dg.acknowledgement || mergeKind === "diff_guardrail");
+    const showManual = mergeKind === "security_arch_manual_merge";
+    if (!weak.length && !showRev && !(rev && rev.weakening_summary_ko) && !showGuard && !showManual) return "";
     const parts = [];
+    if (showGuard) {
+      parts.push(`<p><b>바뀐 내용에서 되돌리기 어려운 흔적 ${guard.length}곳</b></p>`);
+      if (dg.summary_ko) parts.push(`<p class="st-say">${esc(dg.summary_ko)}</p>`);
+      parts.push(`<ul class="st-list">${guard.map((g) => `<li><b>${esc(ST_GUARD_KO[g.kind] || g.kind)}</b>${g.path ? ` — <code>${esc(g.path)}</code>` : ""}${g.explanation_ko ? `<br>${esc(g.explanation_ko)}` : ""}</li>`).join("")}</ul>`);
+      parts.push(stFold("자동 검사가 남긴 원문 (영어)", `<ul class="st-list">${guard.map((g) => `<li><code>${esc(g.kind)}</code> ${esc(g.path || "")} — ${esc(g.detail || "")}${(g.evidence || []).length ? `<br><code>${esc((g.evidence || []).join(", ").slice(0, 400))}</code>` : ""}</li>`).join("")}</ul>`));
+      if (dg.acknowledgement) {
+        parts.push(`<p class="st-fine">확인함: ${esc(dg.acknowledgement.actor)} — ${esc(dg.acknowledgement.note || "")}</p>`);
+      } else if (dg.auto_approval_blocked && waitingMerge) {
+        const savedGuard = (st.guardNotes && st.guardNotes[j.id]) || "";
+        parts.push(`<div class="st-form"><label for="stGuardNote">이 변경이 괜찮다고 본 이유 <small>(합병하려면 꼭 적어 주세요. 기록에 남습니다. 비밀값은 적지 마세요)</small></label>
+          <textarea id="stGuardNote" data-job="${esc(j.id)}" placeholder="예: 지우는 테이블은 이번에 새로 만든 임시 테이블이라 기존 데이터에 영향이 없습니다.">${esc(savedGuard)}</textarea></div>`);
+      }
+    }
+    if (showManual) {
+      parts.push(`<p><b>보안·구조를 건드리는 일</b> — 자동으로 합치지 않고 대표님이 직접 합병합니다.</p>`);
+      if (prp && prp.explanation_ko) parts.push(`<p class="st-say">${esc(prp.explanation_ko)}</p>`);
+    }
     if (rev && (showRev || rev.weakening_summary_ko)) {
       const who = [stName(rev.reviewer) || rev.reviewer, stAiName(rev.reviewer_provider, rev.reviewer_model)].filter(Boolean).join(" · ");
       parts.push(`<p><b>다른 AI 검수</b> — ${esc(ST_IR_SAY[rev.status] || rev.status)}${who ? ` <i>(${esc(who)})</i>` : ""}</p>`);
@@ -9237,6 +9329,17 @@
         logTitle = "상세 오류 기록";
         logBody = fullReason;
       }
+    } else if (j.merge && j.merge.status === "needs_ceo") {
+      // 작업은 끝났고 합병만 보류된 일: 왜 보류됐는지를 그대로 말해 준다.
+      const dirtyFiles = j.merge.kind === "uncommitted_changes" ? stExtractDirtyHint(j.merge.reason) : "";
+      headline = dirtyFiles
+        ? `프로젝트 폴더의 미커밋 파일(${dirtyFiles})과 겹쳐 합치지 않았습니다. 해당 파일을 커밋하거나 정리한 뒤 [합병하기]를 눌러 주세요.`
+        : ST_MERGE_KO[j.merge.kind] || ST_MERGE_KO.other;
+      const mergeReason = String(j.merge.reason || "").trim();
+      if (mergeReason) {
+        logTitle = "합병이 보류된 이유 (원문)";
+        logBody = mergeReason;
+      }
     } else if (fullReason) {
       headline = fullReason.length > 160 ? `${fullReason.slice(0, 159)}…` : fullReason;
       if (fullReason.length > 160) {
@@ -9253,7 +9356,7 @@
   function stCanAutoSuggestElvin(j) {
     if (!j || j.demo || j.pending || j.isMaster || j.consultCompleted) return false;
     if (j.cancelled || j.superseded) return false;
-    if (j.status === "working" || ["queued", "council", "waiting", "merge", "conflict_rebase"].includes(j.autoStage)) {
+    if (j.status === "working" || stIsPreStage(j.autoStage) || ["queued", "waiting", "merge", "conflict_rebase"].includes(j.autoStage)) {
       return false;
     }
     return Boolean(j.runId || j.autoStop || j.stuck || j.status === "done");
@@ -9262,6 +9365,7 @@
   function stComputeElvinBrief(j, detail, x) {
     const chief = esc(stName(ST_CHIEF));
     const cw = (detail && detail.check_weakenings) || {};
+    const dg = (detail && detail.diff_guardrails) || {};
     const ir = (detail && detail.independent_review && detail.independent_review.latest) || null;
     const es =
       (detail && detail.elvin_suggestions) ||
@@ -9313,6 +9417,19 @@
           ["조건 추가해 재작업", "최신 코드 기준으로 다시 작업해 줘. 추가 조건: "],
           ["원인·해결안만 먼저", "지금은 바로 고치지 말고 충돌 원인과 해결안만 먼저 정리해 줘."],
         ];
+      } else if (m && m.kind === "post_merge_gate_failed") {
+        tag = "합병 보류 · 합친 결과 검증 실패";
+        tone = "warn";
+        ask = "이 작업만 놓고 보면 검증을 통과했지만, 먼저 합쳐진 다른 작업과 합친 결과는 검증을 통과하지 못해서 합치지 않았습니다.";
+        options = [
+          "아래 <b>[최신 코드 기준 자동 재작업 · 재합병]</b> 버튼을 누르면 직원이 최신 코드 위에서 다시 맞추고 검증을 통과시켜 합병합니다.",
+          `조건을 바꿔서 다시 시키려면 5번 칸에 적어 보내거나 <b>[${chief}에게 새로 맡기기]</b>를 눌러 주세요.`,
+        ];
+        chips = [
+          ["최신 코드로 다시 작업", "최신 코드 기준으로 다시 작업해서 전체 검증을 통과시켜 줘."],
+          ["실패 원인 먼저 보고", "지금은 고치지 말고, 합친 결과가 왜 검증에 실패했는지 원인만 먼저 정리해 줘."],
+          ["조건 추가해 재작업", "최신 코드 기준으로 다시 작업해 줘. 추가 조건: "],
+        ];
       } else if (m && m.kind === "uncommitted_changes") {
         const dirtyFiles = stExtractDirtyHint(m.reason);
         tag = "합병 보류 · 폴더 미커밋 파일 겹침";
@@ -9328,6 +9445,23 @@
           ["미커밋 파일 정리 방법 안내", "지금 합병을 막고 있는 미커밋 파일들을 안전하게 커밋하거나 정리하는 방법을 쉽게 알려 줘."],
           ["충돌 없는 다른 파일만 분리", "미커밋 파일과 겹치지 않게 수정 범위를 나눠서 다시 진행해 줘."],
           ["한 번 더 검수해 줘", "반영하기 전에 빠진 예외나 위험한 부분이 없는지 한 번 더 검수해 줘."],
+        ];
+      } else if (dg.auto_approval_blocked || (m && m.kind === "diff_guardrail")) {
+        const guardCount = (dg.findings || []).length;
+        tag = "컨펌 필요 · 되돌리기 어려운 변경 감지";
+        tone = "warn";
+        ask = dg.auto_approval_blocked || !dg.acknowledgement
+          ? `바뀐 내용에 비밀값 파일이나 데이터를 지우는 SQL 처럼 되돌리기 어려운 흔적${guardCount ? ` ${guardCount}곳` : ""}이 있어 자동 합병을 멈춰 두었습니다. 대표님이 내용을 직접 확인해 주세요.`
+          : "되돌리기 어려운 흔적은 대표님이 이미 확인하셨습니다. 합병만 남았습니다.";
+        options = [
+          "아래 '합병 전에 확인할 것'에서 어떤 파일의 무엇이 걸렸는지 먼저 봐 주세요.",
+          "괜찮은 변경이라면 확인 칸에 이유를 적고 <b>[합병하기]</b>를 눌러 주세요.",
+          "의도하지 않은 변경이라면 5번 칸에 수정 지시를 적어 보내거나 <b>[폐기]</b>해 주세요.",
+        ];
+        chips = [
+          ["위험한 부분 빼고 재작업", "비밀값 파일이나 데이터를 지우는 SQL 은 건드리지 말고 다시 작업해 줘."],
+          ["왜 필요한지 쉽게 설명", "걸린 변경이 왜 꼭 필요한지, 실행하면 무엇이 지워지거나 바뀌는지 쉬운 말로 설명해 줘."],
+          ["다른 방식으로 수정", "데이터를 지우지 않는 다른 방식으로 다시 작업해 줘: "],
         ];
       } else if (cw.approval_blocked || weak.length > 0) {
         tag = "컨펌 필요 · 테스트 변경 감지";
@@ -9354,6 +9488,32 @@
           ["지적사항 전부 수정", "검수에서 지적된 문제를 전부 고쳐서 다시 올려 줘."],
           ["일부만 수정 요청", "이번 작업에서 아래 부분만 고쳐서 다시 올려 줘: "],
           ["핵심 위험 재점검", "수정 없이 다른 관점에서 핵심 위험만 다시 점검해서 보고해 줘."],
+        ];
+      } else if (m && m.kind === "security_arch_manual_merge") {
+        tag = "컨펌 필요 · 보안·구조 과제";
+        tone = "need";
+        ask = "보안·구조를 건드리는 일이라 자동으로 합치지 않았습니다. 작업·검증·검수는 끝났고, 대표님이 직접 확인한 뒤에만 합칩니다.";
+        options = [
+          "바뀐 파일과 검수 의견을 확인하고, 괜찮으면 아래 <b>[합병하기]</b> 버튼을 눌러 주세요.",
+          "수정하거나 추가로 바꿀 점이 있으면 5번 칸에 적어 보내 주세요.",
+        ];
+        chips = [
+          ["위험한 점만 다시 점검", "반영하기 전에 보안·구조 관점에서 위험한 부분만 한 번 더 점검해서 보고해 줘."],
+          ["이 부분만 수정해 줘", "방금 작업 결과에서 아래 부분만 수정해서 다시 올려 줘: "],
+          ["바뀐 내용 쉽게 설명", "이번 변경이 무엇을 바꾸는지, 잘못되면 어떤 일이 생기는지 쉬운 말로 설명해 줘."],
+        ];
+      } else if (m && m.kind === "other") {
+        tag = "합병 보류 · 확인 필요";
+        tone = "warn";
+        ask = "작업은 끝났지만 프로젝트에 합치지 못했습니다. 아래 멈춘 이유를 보고 다시 합병하거나 새로 맡겨 주세요.";
+        options = [
+          "일시적인 문제였다면 아래 <b>[합병하기]</b> 버튼으로 다시 시도해 주세요.",
+          `같은 문제로 다시 멈추면 <b>[${chief}에게 새로 맡기기]</b>를 누르거나 5번 칸에 지시를 적어 보내 주세요.`,
+        ];
+        chips = [
+          ["멈춘 원인 쉽게 설명", "합병이 왜 멈췄는지 원인과 해결 방법을 쉬운 말로 정리해 줘."],
+          ["최신 코드로 다시 작업", "최신 코드 기준으로 다시 작업해 줘."],
+          ["한 번 더 검수해 줘", "반영하기 전에 빠진 예외나 위험한 부분이 없는지 한 번 더 검수해 줘."],
         ];
       } else {
         tag = "컨펌 요청 · 반영 대기";
@@ -9420,7 +9580,7 @@
         "입력창에서 <b>Tab</b> 키를 눌러 추천 문구(1 → 2 → 3 → 1)를 순환하거나 새 방향을 적어 보내 주세요.",
       ];
       chips = [];
-    } else if (j.status === "working" || ["queued", "council", "waiting", "merge"].includes(j.autoStage)) {
+    } else if (j.status === "working" || stIsPreStage(j.autoStage) || ["queued", "waiting", "merge"].includes(j.autoStage)) {
       tag = "진행 중";
       tone = "info";
       ask = "지금 자동으로 진행 중이라 당장 승인하실 내용은 없습니다. 끝나면 컨펌할 내용을 정리해서 올려 드리겠습니다.";
@@ -9437,7 +9597,7 @@
       tone = "info";
       ask = "지시가 접수되어 차례를 기다리고 있습니다. 빠뜨린 참고 자료나 조건이 있으면 지금 5번 칸에 덧붙여 주세요.";
       options = [
-        "별도 추가 사항이 없다면 기다려 주시면 자동으로 원탁 회의와 작업이 시작됩니다.",
+        "별도 추가 사항이 없다면 기다려 주시면 자동으로 작업이 시작됩니다.",
       ];
       chips = [
         ["참고사항 추가하기", "아까 시킨 일에 참고사항을 추가할게: "],
@@ -9703,7 +9863,28 @@
         html: `<div class="st-council-summary st-council-tone-info">${flow}<p class="st-council-lead">원탁 회의가 진행 중입니다. ${esc(stName("elvin"))}과 ${esc(stName("levi"))}가 서로의 의견을 보지 않고 각자 판단하며, 의견이 갈리면 ${esc(stName("hange"))}가 중재합니다.</p></div>`,
       };
     }
-    return { note: "엘빈 · 리바이 · 한지", html: `<p class="st-hint">원탁 회의 기록을 불러오는 중입니다...</p>` };
+    const solo = stSoloStagePendingHtml(j);
+    if (solo) return solo;
+    return { note: "불러오는 중", html: `<p class="st-hint">엘빈의 판단·회의 기록을 불러오는 중입니다...</p>` };
+  }
+
+  // 회의가 아닌 코딩 전 단계(엘빈 혼자 하는 준비·검토·자문·지시서)에서 ②칸에 보여 줄 안내.
+  function stSoloStagePendingHtml(j) {
+    const elvin = esc(stJosa(stName("elvin"), "이", "가"));
+    const box = (note, text) => ({ note, html: `<div class="st-council-empty"><p>${text}</p></div>` });
+    if (j.autoStage === "prepare") {
+      return box("준비 중", `${elvin} 일을 잡고 시작 준비(사전 점검·작업 도면)를 하고 있습니다. [회의]를 붙인 일만 원탁 회의를 열고, 그 밖의 일은 회의 없이 바로 담당 직원에게 넘어갑니다.`);
+    }
+    if (j.autoStage === "consult") {
+      return box("엘빈 검토 중", `${elvin} 프로젝트를 읽기 전용으로 살펴보며 혼자 답을 정리하고 있습니다. 이 일에는 회의가 열리지 않습니다.`);
+    }
+    if (j.autoStage === "advisory") {
+      return box("자문 중", `[자문]을 붙인 일이라 ${esc(stName("levi"))}·${esc(stName("hange"))}의 의견을 받아 ${elvin} 정리하고 있습니다. 정식 회의는 아니며, 자문이 실패해도 작업은 그대로 시작됩니다.`);
+    }
+    if (j.autoStage === "briefing") {
+      return box("작업 지시서 작성 중", `${elvin} 관련 코드를 먼저 살펴보고 담당 직원에게 줄 작업 지시서를 쓰고 있습니다. 이 일에는 회의가 열리지 않습니다.`);
+    }
+    return null;
   }
 
   function stSplitBriefingForCeo(rawText) {
@@ -9728,10 +9909,12 @@
     if (j.demo) return stCouncilPendingHtml(j);
     if (!session) {
       if (j.autoStage === "council") return stCouncilPendingHtml(j);
+      const soloPending = stSoloStagePendingHtml(j);
+      if (soloPending) return soloPending;
       if (j.autoStage === "queued" || (!j.runId && !j.stuck && j.status !== "done")) {
         return {
-          note: "회의 전",
-          html: `<div class="st-council-empty"><p>아직 원탁 회의를 시작하기 전입니다. ${esc(stJosa(stName("elvin"), "이", "가"))} 일을 잡으면 ${esc(stName("levi"))}와 먼저 독립 검토하고, 의견이 갈리면 ${esc(stName("hange"))}가 함께 봅니다.</p></div>`,
+          note: "시작 전",
+          html: `<div class="st-council-empty"><p>아직 시작 전입니다. ${esc(stJosa(stName("elvin"), "이", "가"))} 일을 잡으면 회의 없이 바로 담당 직원에게 맡깁니다. [회의]를 붙인 일만 ${esc(stName("elvin"))}·${esc(stName("levi"))}·${esc(stName("hange"))}가 먼저 회의합니다.</p></div>`,
         };
       }
       return {
@@ -9773,7 +9956,9 @@
           </div>`,
         };
       }
-      const rationale = fin.rationale ? `<p class="st-council-say">${stRich(fin.rationale)}</p>` : "";
+      // 원장에 영어로 남는 기본 사유 문장(옛 문장 포함)은 아래 한국어 안내와 같은 말이라 다시 보여 주지 않는다.
+      const stockRationale = /^(CEO requested Elvin solo execution directly without Levi\/Hange council\.|Elvin approved this task alone and handed it straight to the assigned employee)/.test(String(fin.rationale || "").trim());
+      const rationale = fin.rationale && !stockRationale ? `<p class="st-council-say">${stRich(fin.rationale)}</p>` : "";
       return {
         note: `${stName("elvin")} 단독 결정`,
         html: `<div class="st-council-summary st-council-tone-${dMeta.tone}">
@@ -9782,7 +9967,7 @@
             <div><b>${esc(stName("elvin"))} 단독 결정</b><span class="st-crole">원탁 회의 생략</span></div>
             <span class="st-cbadge st-cbadge-${dMeta.tone}">${esc(dMeta.label)}</span>
           </div>
-          <p class="st-council-lead">대표님 요청으로 ${esc(stName("levi"))}·${esc(stName("hange"))} 회의 없이 ${esc(stJosa(stName("elvin"), "이", "가"))} 직접 진행을 결정했습니다.</p>
+          <p class="st-council-lead">이 일은 회의 없이 ${esc(stJosa(stName("elvin"), "이", "가"))} 바로 담당 직원에게 맡겼습니다. ${esc(stName("levi"))}·${esc(stName("hange"))}와의 원탁 회의는 [회의]를 붙인 일에서만 엽니다.</p>
           ${rationale}
         </div>`,
       };
@@ -11884,7 +12069,7 @@
             pickProject: true,
             allowAutoClassify: true,
             label: "물어보기 또는 시킬 일",
-            placeholder: "예) 쿠팡트래픽 테스트 체크리스트 짜줘 / 멀티테넌트 설계해 줘 / 해비실 로그인 고쳐줘\n(질문·기획은 엘빈이 원탁 회의로 정리해 보고하고, 코드 수정은 담당 직원에게 자동 분배합니다)",
+            placeholder: "예) 쿠팡트래픽 테스트 체크리스트 짜줘 / 멀티테넌트 설계해 줘 / 해비실 로그인 고쳐줘\n(질문·기획은 엘빈이 정리해 보고하고, 코드 수정은 담당 직원에게 자동 분배합니다. [회의]를 붙이면 엘빈·리바이·한지가 먼저 회의합니다)",
             submit: `${name}에게 보내기`,
           }))
         : "";
@@ -12068,7 +12253,7 @@
       case "merged": return { badge: "합병 완료", cls: "done", icon: "✓" };
       case "ready_to_merge":
         if (c.weakening_approval_blocked) return { badge: "테스트 확인 필요", cls: "stuck", icon: "!" };
-        if (c.has_error) return { badge: "합병 보류", cls: "stuck", icon: "!" };
+        if (c.has_error || ST_MERGE_ATTENTION_KINDS.includes(c.merge_problem_kind || "")) return { badge: "합병 보류", cls: "stuck", icon: "!" };
         return { badge: "합병 대기", cls: "need", icon: "✓" };
       case "completed":
       case "consult_completed":
@@ -12101,7 +12286,7 @@
     const stInfo = stMasterStatusMeta(c);
     const empShort = stName(c.employee_id) || c.employee_name || c.employee_id;
     const actions = [];
-    if (c.status === "ready_to_merge" && c.merge_queue_id && !["conflict", "branch_moved"].includes(c.merge_problem_kind || "")) {
+    if (c.status === "ready_to_merge" && c.merge_queue_id && !ST_MERGE_REDO_KINDS.includes(c.merge_problem_kind || "")) {
       actions.push(`<button type="button" class="btn btn-brass btn-sm" data-st="master-merge-one" data-master="${esc(masterId)}" data-child="${esc(c.task_id)}" data-run="${esc(c.run_id || "")}" data-queue="${esc(c.merge_queue_id)}">합병하기</button>`);
     }
     if (c.merge_queue_id && (c.status === "ready_to_merge" || (c.merge_problem_kind && c.status !== "merged" && c.status !== "reverted" && c.status !== "rejected"))) {
@@ -12117,19 +12302,24 @@
     const receiptHtml = Array.isArray(c.receipt_lines) && c.receipt_lines.length
       ? `<div class="st-receipt"><h4>핵심 요약 3줄 <small>코어 증거 기준</small></h4><ul class="st-receipt-lines">${c.receipt_lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>`
       : "";
-    const errText = c.failure_reason || (c.has_error && c.merge_reason) || "";
+    const heldForLook = c.status === "ready_to_merge" && ST_MERGE_ATTENTION_KINDS.includes(c.merge_problem_kind || "");
+    const errText = c.failure_reason || ((c.has_error || heldForLook) && c.merge_reason) || "";
     const errHtml = errText
       ? `<div class="st-err-box"><div class="st-err-box-head">왜 멈췄는지 · 오류 원인${c.self_repair_attempts ? ` (자가 수리 ${c.self_repair_attempts}회 시도)` : ""}</div><pre class="st-err-log">${esc(String(errText).slice(0, 1200))}</pre></div>`
       : "";
 
     let gateHtml = "";
-    if (c.check_weakenings || c.independent_review) {
+    if (c.check_weakenings || c.independent_review || c.diff_guardrails) {
       gateHtml = stGateHtml(
         { id: c.task_id, runState: c.run_state || "", merge: c.merge_problem_kind ? { status: "needs_ceo", kind: c.merge_problem_kind } : null },
-        { check_weakenings: c.check_weakenings || {}, independent_review: c.independent_review || {} }
+        { check_weakenings: c.check_weakenings || {}, independent_review: c.independent_review || {}, diff_guardrails: c.diff_guardrails || {} }
       );
       if (gateHtml) {
-        gateHtml = gateHtml.replace(/id="stAckNote"/g, `id="stAckNote-${esc(c.task_id)}" data-master-ack-for="${esc(c.task_id)}"`);
+        gateHtml = gateHtml
+          .replace(/id="stAckNote"/g, `id="stAckNote-${esc(c.task_id)}" data-master-ack-for="${esc(c.task_id)}"`)
+          .replace(/for="stAckNote"/g, `for="stAckNote-${esc(c.task_id)}"`)
+          .replace(/id="stGuardNote"/g, `id="stGuardNote-${esc(c.task_id)}" data-master-guard-for="${esc(c.task_id)}"`)
+          .replace(/for="stGuardNote"/g, `for="stGuardNote-${esc(c.task_id)}"`);
       }
     }
 
@@ -12189,7 +12379,7 @@
         c.status === "ready_to_merge" &&
         c.merge_queue_id &&
         !c.weakening_approval_blocked &&
-        !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+        !ST_MERGE_NO_BULK_KINDS.includes(c.merge_problem_kind || "")
     );
 
     const topActions = [];
@@ -12391,14 +12581,31 @@
     }
   }
 
+  // 이유 적는 칸(약화 확인·위험 흔적 확인)은 같은 id 로 대화방과 상세 창 양쪽에 그려질 수 있다.
+  // 누른 단추와 가장 가까운 칸을 먼저 읽고, 비어 있으면 적다가 저장해 둔 글을 쓴다.
+  function stFindNoteBox(btn, boxId) {
+    let node = btn || null;
+    while (node && node !== document.body) {
+      const found = node.querySelector ? node.querySelector(`textarea[id="${boxId}"]`) : null;
+      if (found) return found;
+      node = node.parentElement;
+    }
+    return document.getElementById(boxId);
+  }
+
+  function stReadNote(btn, boxId, saved) {
+    const box = stFindNoteBox(btn, boxId);
+    const typed = box ? box.value.trim() : "";
+    return { box, note: typed || String(saved || "").trim() };
+  }
+
   async function stMasterMergeOne(masterId, childId, runId, queueId, btn) {
     if (btn) btn.disabled = true;
     try {
       const d = runId ? await api(`/api/v1/runs/${stEnc(runId)}`) : null;
       const cw = (d && d.check_weakenings) || {};
       if (cw.approval_blocked && runId) {
-        const box = document.getElementById(`stAckNote-${childId}`);
-        const note = box ? box.value.trim() : "";
+        const { box, note } = stReadNote(btn, `stAckNote-${childId}`, st.ackNotes && st.ackNotes[childId]);
         if (!note) {
           if (box) box.focus();
           throw new Error("원래 있던 테스트·검사를 바꾼 부분이 있습니다. '괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
@@ -12407,6 +12614,20 @@
           method: "POST",
           body: JSON.stringify({ actor: "ceo", note }),
         });
+        if (st.ackNotes) delete st.ackNotes[childId];
+      }
+      const dg = (d && d.diff_guardrails) || {};
+      if (dg.auto_approval_blocked && runId) {
+        const { box: gbox, note: gnote } = stReadNote(btn, `stGuardNote-${childId}`, st.guardNotes && st.guardNotes[childId]);
+        if (!gnote) {
+          if (gbox) gbox.focus();
+          throw new Error("바뀐 내용에 되돌리기 어려운 흔적이 있습니다. '이 변경이 괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
+        }
+        await api(`/api/v1/runs/${stEnc(runId)}/acknowledge-diff-guardrail`, {
+          method: "POST",
+          body: JSON.stringify({ actor: "ceo", note: gnote }),
+        });
+        if (st.guardNotes) delete st.guardNotes[childId];
       }
       await api(`/api/v1/merge-queue/${stEnc(queueId)}/merge`, {
         method: "POST",
@@ -12432,7 +12653,7 @@
         c.status === "ready_to_merge" &&
         c.merge_queue_id &&
         !c.weakening_approval_blocked &&
-        !["conflict", "branch_moved", "review_failed"].includes(c.merge_problem_kind || "")
+        !ST_MERGE_NO_BULK_KINDS.includes(c.merge_problem_kind || "")
     );
     if (!targets.length) {
       showToast("바로 합병할 수 있는 작업이 없습니다.");
@@ -12641,9 +12862,9 @@
       }
 
       if (j.consultCompleted && j.consultReport && !detail) {
-        html += `<div class="st-council-ceo-box"><span class="st-council-ceo-label">엘빈 · 원탁 회의 정리 보고</span><div class="st-text">${stRich(j.consultReport)}</div></div>`;
+        html += `<div class="st-council-ceo-box"><span class="st-council-ceo-label">${j.councilTier === "tier3_full_council" ? "엘빈 · 원탁 회의 정리 보고" : "엘빈 정리 보고"}</span><div class="st-text">${stRich(j.consultReport)}</div></div>`;
       }
-      // ② 원탁 회의 · 의사결정 (전용 2번 칸에 표시, 원본 JSON은 3번 자세히 보기에도 유지)
+      // ② 엘빈 판단 · 원탁 회의 기록 (전용 2번 칸에 표시, 원본 JSON은 3번 자세히 보기에도 유지)
       const session = (councils || []).filter((s) => s.task_id === j.id).pop() || null;
       if (session) {
         const fin = stParse(session.final_decision_json);
@@ -12900,7 +13121,8 @@
   function stTickCouncilAndBanter() {
     // 패키지 3 (①단계): 원탁회의 중인 작업이 있으면 중앙 원탁 3인(엘빈·리바이·한지)이 실시간 티키타카 회의를 벌인다.
     // 개시 선언("작전 회의를 개시한다")은 작업당 1회만 출력하고, 이후엔 엘빈·리바이·한지가 셔플된 다양한 전략/위험/연구 대사를 주고받는다.
-    const councilJobs = st.jobs.filter((j) => j.status === "working" && (j.autoStage === "council" || j.stageLabel === "원탁 회의 중"));
+    // 3인 회의가 실제로 열린 단계("council")에서만 켠다. 엘빈 혼자 하는 준비·검토·자문·지시서 단계에서는 켜지 않는다.
+    const councilJobs = st.jobs.filter((j) => j.status === "working" && j.autoStage === "council");
     const cj = councilJobs.find((j) => j.id === st.councilJobId) || councilJobs[0] || null;
     if (cj) {
       if (st.clock >= (st.nextCouncilSay || 0)) {
@@ -15054,14 +15276,23 @@
         if (!q) throw new Error("합병 대기열에서 이 작업을 찾지 못했습니다.");
         const cw = d.check_weakenings || {};
         if (cw.approval_blocked) {
-          const box = document.getElementById("stAckNote");
-          const note = box ? box.value.trim() : "";
+          const { box, note } = stReadNote(btn, "stAckNote", st.ackNotes && st.ackNotes[j.id]);
           if (!note) {
             if (box) box.focus();
             throw new Error("원래 있던 테스트·검사를 바꾼 부분이 있습니다. '괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
           }
           await api(`/api/v1/runs/${stEnc(j.runId)}/acknowledge-weakening`, { method: "POST", body: JSON.stringify({ actor: "ceo", note }) });
           if (st.ackNotes) delete st.ackNotes[j.id];
+        }
+        const dg = d.diff_guardrails || {};
+        if (dg.auto_approval_blocked) {
+          const { box: gbox, note: gnote } = stReadNote(btn, "stGuardNote", st.guardNotes && st.guardNotes[j.id]);
+          if (!gnote) {
+            if (gbox) gbox.focus();
+            throw new Error("바뀐 내용에 되돌리기 어려운 흔적이 있습니다. '이 변경이 괜찮다고 본 이유'를 적은 뒤 합병해 주세요.");
+          }
+          await api(`/api/v1/runs/${stEnc(j.runId)}/acknowledge-diff-guardrail`, { method: "POST", body: JSON.stringify({ actor: "ceo", note: gnote }) });
+          if (st.guardNotes) delete st.guardNotes[j.id];
         }
         const mergedRes = await api(`/api/v1/merge-queue/${stEnc(q.id)}/merge`, { method: "POST", body: JSON.stringify({ actor: "ceo" }) });
         st.acked.add(j.id);
@@ -15155,10 +15386,18 @@
     }
   }
 
+  // 적던 이유는 과제별로 기억해 둔다(화면이 다시 그려져도 남게). 묶음의 직원별 칸은 id 뒤에 과제 번호가 붙는다.
   els.viewHost.addEventListener("input", (e) => {
-    if (e.target.id !== "stAckNote") return;
+    const t = e.target;
+    const tid = (t && t.id) || "";
+    if (tid === "stGuardNote" || tid.startsWith("stGuardNote-")) {
+      st.guardNotes = st.guardNotes || {};
+      st.guardNotes[t.dataset.job] = t.value;
+      return;
+    }
+    if (tid !== "stAckNote" && !tid.startsWith("stAckNote-")) return;
     st.ackNotes = st.ackNotes || {};
-    st.ackNotes[e.target.dataset.job] = e.target.value;
+    st.ackNotes[t.dataset.job] = t.value;
   });
 
   // 첨부 고르기 · 캡쳐 붙여 넣기(Ctrl+V)
@@ -16238,10 +16477,10 @@
         isChatDock && directNextApproval.nextRoom
           ? `답변을 보냈습니다 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${directNextApproval.count}건)`
           : assignTo === ST_CHIEF
-            ? `${stName(ST_CHIEF)}에게 넘겼습니다. '맡긴 일'에서 원탁 회의를 바로 보실 수 있습니다.`
+            ? `${stName(ST_CHIEF)}에게 넘겼습니다. '맡긴 일'에서 진행 상황을 바로 보실 수 있습니다.`
             : assignTo
               ? `${stName(assignTo)}에게 맡겼습니다. 끝나면 ${stName(ST_CHIEF)}이 보고합니다.`
-              : `${stName(ST_CHIEF)}에게 전달했습니다. '맡긴 일'에서 원탁 회의 후 바로 출격합니다.`
+              : `${stName(ST_CHIEF)}에게 전달했습니다. 회의 없이 바로 담당 직원에게 넘어갑니다. '맡긴 일'에서 진행 상황을 보실 수 있습니다.`
       );
       const parts = [];
       if (fromJob) {

@@ -1,8 +1,8 @@
-const CACHE_NAME = "v2-scout-hq-v2-mf-104";
+const CACHE_NAME = "v2-scout-hq-v2-mf-105";
 const SHELL_ASSETS = [
   "/",
   "/styles.css?v=20261211mf1",
-  "/app.js?v=20261211mf1",
+  "/app.js?v=20261211so1",
   "/routines.css?v=20261210auto2",
   "/routines.js?v=20261210rt4",
   "/usage.css?v=20261205themeA",

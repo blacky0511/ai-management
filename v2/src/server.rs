@@ -418,7 +418,8 @@ struct TaskCreateBody {
     request_hash: Option<String>,
     #[serde(default = "default_policy_state")]
     policy_state: String,
-    /// Hand the task to the autopilot (council -> Elvin dispatches -> employee works). On by
+    /// Hand the task to the autopilot (Elvin approves and dispatches -> employee works ->
+    /// verification and independent review -> merge; a council sits only for `[회의]`). On by
     /// default; it only runs when the server started the autopilot runner (D-032).
     #[serde(default = "default_true")]
     autopilot: bool,
@@ -685,7 +686,9 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
     }
     if autopilot::enabled_from_env() {
         autopilot::start(config.db_path.clone())?;
-        println!("AUTOPILOT=on (tasks go to the council and the assigned employee by themselves)");
+        println!(
+            "AUTOPILOT=on (tasks go to Elvin and the assigned employee by themselves; a council sits only for [회의])"
+        );
     } else {
         println!("AUTOPILOT=off (V2_AUTOPILOT)");
     }

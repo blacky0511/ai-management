@@ -1197,7 +1197,7 @@ pub fn build_review_evidence(
 
     out.push(String::new());
     out.push(
-        "## 3. Council decision (the plan and acceptance conditions the worker was given)"
+        "## 3. Approval record (Elvin's solo approval, or the Council's decision when a council sat: the plan and acceptance conditions the worker was given)"
             .to_string(),
     );
     match input
@@ -1210,7 +1210,7 @@ pub fn build_review_evidence(
             truncated |= cut;
             data_block(&mut out, "council-decision", nonce, &decision);
         }
-        None => out.push("(no council decision recorded for this task)".to_string()),
+        None => out.push("(no approval record for this task)".to_string()),
     }
 
     out.push(String::new());
@@ -4268,7 +4268,7 @@ mod tests {
             "## 2. Project goal",
             "10개 주문에 10% 할인",
             "paths the worker may change: app, tests",
-            "## 3. Council decision",
+            "## 3. Approval record (Elvin's solo approval, or the Council's decision",
             r#"{"decision":"proceed"}"#,
             "## 4. Verification",
             "`pytest tests` -> exit code 0 (passed)",

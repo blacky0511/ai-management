@@ -81,6 +81,18 @@ pub const EVENT_MASTER_RETRYING: &str = "autopilot_master_retrying";
 pub const EVENT_FINISHED: &str = "autopilot_finished";
 pub const EVENT_STOPPED: &str = "autopilot_stopped";
 
+/// Pre-coding stage names, shown on the screen (`CurrentJob.stage`) and recorded as the `stage`
+/// of a stop event. Only `STAGE_COUNCIL` means the 3-way Council actually sat. Stop events
+/// written before this split carry `council` for every pre-coding stop.
+pub const STAGE_PREPARE: &str = "prepare";
+pub const STAGE_CONSULT: &str = "consult";
+pub const STAGE_ADVISORY: &str = "advisory";
+pub const STAGE_BRIEFING: &str = "briefing";
+pub const STAGE_COUNCIL: &str = "council";
+/// Written into every stop event so the screen can tell a `council` stop recorded after the
+/// split (a real Council) from an older one (any pre-coding step).
+pub const STOP_STAGE_SCHEMA: u32 = 2;
+
 /// Prefix Elvin uses when pausing before coding to push back on a risky/flawed idea or ask
 /// at most 1 round of high-leverage clarification questions.
 pub const ASK_CEO_MARKER: &str = "[[V2_ASK_CEO]]";
@@ -119,10 +131,25 @@ pub struct AutopilotStatus {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CurrentJob {
     pub task_id: String,
-    /// `council`, `waiting` (for a free slot of the employee) or `work`. `council` is also
-    /// reported while Elvin works alone before coding (MoA advisory, solo briefing, consult).
+    /// Pre-coding: `prepare` (taken off the queue: pre-flight, approval record, blueprint),
+    /// `consult` (Elvin answers a question/plan alone), `advisory` (`[자문]` MoA advisory),
+    /// `briefing` (Elvin's solo work order) or `council` (the 3-way Council, `[회의]` only).
+    /// Then `waiting` (for a free slot of the employee), `work`, `merge`, `conflict_rebase`,
+    /// or `aside_waiting`. The same pre-coding names are used as the `stage` of a stop event.
     pub stage: String,
     pub employee_id: Option<String>,
+}
+
+impl CurrentJob {
+    /// The entry of a job the runner has just taken: it starts at `prepare`, never at `council`
+    /// (a council is reported only when one really sits).
+    fn taken_by_runner(task_id: &str, employee_id: Option<String>) -> Self {
+        Self {
+            task_id: task_id.to_string(),
+            stage: STAGE_PREPARE.to_string(),
+            employee_id,
+        }
+    }
 }
 
 /// Outcome of the council step.
@@ -949,6 +976,25 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+/// Merge holds that are not a plain "press merge": the work has to be redone, fixed, or looked
+/// at by a person first. A held child of a master order is labelled as needing attention.
+/// `auto_merge_off` and `security_arch_manual_merge` only wait for the person's own merge, and
+/// `uncommitted_changes` is about the project folder, so they are not counted here.
+pub(crate) fn merge_kind_needs_attention(kind: &str) -> bool {
+    merge_kind_counts_as_error(kind) || kind == "diff_guardrail"
+}
+
+/// Merge holds where the work itself has to be done again or fixed. A master order counts such
+/// a child as an error, and "retry the errors" hands it to a worker from scratch.
+/// `diff_guardrail` is deliberately not here: that work passed verification and review and only
+/// waits for a person to read the flagged change, so it must not be redone by a bulk retry.
+pub(crate) fn merge_kind_counts_as_error(kind: &str) -> bool {
+    matches!(
+        kind,
+        "conflict" | "branch_moved" | "review_failed" | "post_merge_gate_failed"
+    )
 }
 
 /// Real steps: Elvin's own pre-coding calls, the live three-person council (when it opens) and
@@ -1850,7 +1896,9 @@ fn stop(
         project_id,
         None,
         EVENT_STOPPED,
-        json!({ "stage": stage, "reason": reason }),
+        // `stage_schema` 2: pre-coding stops carry the split `STAGE_*` names, so `council`
+        // means the 3-way Council. Older stop events have no such field.
+        json!({ "stage": stage, "reason": reason, "stage_schema": STOP_STAGE_SCHEMA }),
     )?;
     if parent_task_id.is_none()
         && !cfg!(test)
@@ -2831,10 +2879,11 @@ fn stop_for_pre_coding_ask_ceo(
     project_id: &str,
     question_ko: String,
     tier_decision: &CouncilTierDecision,
+    stage: &str,
 ) -> CoreResult<&'static str> {
     let session = match ledger.record_elvin_pre_coding_ask_user(task_id, &question_ko) {
         Ok(s) => s,
-        Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+        Err(err) => return stop(ledger, task_id, project_id, stage, err.to_string()),
     };
     record(
         ledger,
@@ -4183,6 +4232,9 @@ fn run_job_with_repair_budgets(
     let mut is_special_bypass = final_tier_decision.stage == "special_automation_bypass";
     let mut special_bypass_reason: Option<String> =
         is_special_bypass.then(|| final_tier_decision.reason.clone());
+    // Set when a pre-coding step of a coding task reported its own stage (advisory, briefing or
+    // council), so the stage can go back to `prepare` once that step is over.
+    let mut pre_coding_step_shown = false;
     if manual_conflict_run_id.is_none() && task.state != "ready" {
         let tier_decision = &final_tier_decision;
         let manual_council = tier_decision.stage == "manual_council";
@@ -4210,7 +4262,9 @@ fn run_job_with_repair_budgets(
         if is_special_bypass && !job.plan_only {
             let session = match ledger.record_elvin_solo_approval(task_id) {
                 Ok(session) => session,
-                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+                Err(err) => {
+                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
+                }
             };
             record(
                 ledger,
@@ -4243,7 +4297,8 @@ fn run_job_with_repair_budgets(
                     && moa_advisory_enabled
                     && tier_decision.tier == CouncilTier::Tier2Advisory);
             let moa_briefing = if run_moa {
-                on_stage("council", Some("elvin"));
+                on_stage(STAGE_ADVISORY, Some("elvin"));
+                pre_coding_step_shown = true;
                 record(
                     ledger,
                     task_id,
@@ -4279,7 +4334,9 @@ fn run_job_with_repair_budgets(
             };
             let session = match session {
                 Ok(session) => session,
-                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+                Err(err) => {
+                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
+                }
             };
             let mode_label = if run_moa {
                 "moa_advisory"
@@ -4318,7 +4375,8 @@ fn run_job_with_repair_budgets(
         } else if auto_fast_track {
             let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
             let raw_briefing_opt = if solo_briefing_enabled {
-                on_stage("council", Some("elvin"));
+                on_stage(STAGE_BRIEFING, Some("elvin"));
+                pre_coding_step_shown = true;
                 record(
                     ledger,
                     task_id,
@@ -4342,7 +4400,7 @@ fn run_job_with_repair_budgets(
                         if is_task_cancelled(task_id) {
                             return Ok(EVENT_STOPPED);
                         }
-                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                        return stop(ledger, task_id, project_id, STAGE_BRIEFING, err.to_string());
                     }
                 };
                 if is_task_cancelled(task_id) {
@@ -4361,6 +4419,7 @@ fn run_job_with_repair_budgets(
                             project_id,
                             question_ko,
                             tier_decision,
+                            STAGE_BRIEFING,
                         );
                     }
                     ElvinBriefingOutcome::WorkOrder(order) => Some(order),
@@ -4374,7 +4433,9 @@ fn run_job_with_repair_budgets(
                 .record_elvin_solo_approval_with_briefing(task_id, briefing_opt.as_deref())
             {
                 Ok(session) => session,
-                Err(err) => return stop(ledger, task_id, project_id, "council", err.to_string()),
+                Err(err) => {
+                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
+                }
             };
             record(
                 ledger,
@@ -4415,7 +4476,12 @@ fn run_job_with_repair_budgets(
                 AsideAcquireOutcome::NotNeeded => None,
                 AsideAcquireOutcome::Acquired(guard) => Some(guard),
             };
-            on_stage("council", Some("elvin"));
+            // Elvin answers alone unless the task carries `[회의]`; only then is it a council.
+            if manual_council {
+                on_stage(STAGE_COUNCIL, None);
+            } else {
+                on_stage(STAGE_CONSULT, Some("elvin"));
+            }
             record(
                 ledger,
                 task_id,
@@ -4439,7 +4505,7 @@ fn run_job_with_repair_budgets(
                         if is_task_cancelled(task_id) {
                             return Ok(EVENT_STOPPED);
                         }
-                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                        return stop(ledger, task_id, project_id, STAGE_CONSULT, err.to_string());
                     }
                 }
             };
@@ -4450,13 +4516,17 @@ fn run_job_with_repair_budgets(
             let (session_id, decision, report_ko) = if let Some(report) = consult_opt {
                 (None, "consult".to_string(), report)
             } else {
+                if !manual_council {
+                    // The solo consult step gave no report, so the Council answers instead.
+                    on_stage(STAGE_COUNCIL, None);
+                }
                 let step = match steps.council(ledger, task_id) {
                     Ok(step) => step,
                     Err(err) => {
                         if is_task_cancelled(task_id) {
                             return Ok(EVENT_STOPPED);
                         }
-                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                        return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
                     }
                 };
                 if is_task_cancelled(task_id) {
@@ -4506,7 +4576,8 @@ fn run_job_with_repair_budgets(
             return Ok(EVENT_FINISHED);
         } else {
             let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
-            on_stage("council", None);
+            on_stage(STAGE_COUNCIL, None);
+            pre_coding_step_shown = true;
             record(
                 ledger,
                 task_id,
@@ -4530,7 +4601,7 @@ fn run_job_with_repair_budgets(
                         if is_task_cancelled(task_id) {
                             return Ok(EVENT_STOPPED);
                         }
-                        return stop(ledger, task_id, project_id, "council", err.to_string());
+                        return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
                     }
                 };
                 if is_task_cancelled(task_id) {
@@ -4545,6 +4616,7 @@ fn run_job_with_repair_budgets(
                                 project_id,
                                 question_ko,
                                 tier_decision,
+                                STAGE_COUNCIL,
                             );
                         }
                         ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
@@ -4568,7 +4640,7 @@ fn run_job_with_repair_budgets(
                     if is_task_cancelled(task_id) {
                         return Ok(EVENT_STOPPED);
                     }
-                    return stop(ledger, task_id, project_id, "council", err.to_string());
+                    return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
                 }
             };
             if is_task_cancelled(task_id) {
@@ -4610,7 +4682,7 @@ fn run_job_with_repair_budgets(
                 let reason = step
                     .reason
                     .unwrap_or_else(|| "the council did not let the work go ahead".to_string());
-                return stop(ledger, task_id, project_id, "council", reason);
+                return stop(ledger, task_id, project_id, STAGE_COUNCIL, reason);
             }
         }
     }
@@ -4637,7 +4709,11 @@ fn run_job_with_repair_budgets(
         return Ok(EVENT_FINISHED);
     }
 
-    // 2. Elvin hands it to an employee.
+    // 2. Elvin hands it to an employee. The pre-coding step is over, so what follows (dispatch,
+    // blueprint) is preparation again: the screen must stop saying advisory/briefing/council.
+    if pre_coding_step_shown {
+        on_stage(STAGE_PREPARE, Some("elvin"));
+    }
     let assignment = ledger.get_active_assignment(project_id, Some(task_id))?;
     let mut special_bypass_assigned = false;
     let employee_id = match (&job.assign_to, &assignment) {
@@ -5413,7 +5489,7 @@ fn run_job_with_repair_budgets(
                                             .unwrap_or("rebased run did not pass verification");
                                         break json!({
                                             "status": "needs_ceo",
-                                            "kind": "conflict",
+                                            "kind": kind,
                                             "reason": format!(
                                                 "{reason} (자동 리베이스 {conflict_rebase_attempts}차 검증 실패: {rebase_note})"
                                             ),
@@ -5430,7 +5506,7 @@ fn run_job_with_repair_budgets(
                                     Err(rebase_err) => {
                                         break json!({
                                             "status": "needs_ceo",
-                                            "kind": "conflict",
+                                            "kind": kind,
                                             "reason": format!(
                                                 "{reason} (자동 리베이스 실행 오류: {rebase_err})"
                                             ),
@@ -5519,6 +5595,11 @@ pub struct TaskProgress {
     pub event_type: String,
     pub detail: Value,
     pub at: String,
+    /// The council tier of the task (`tier1_direct`, `tier2_advisory`, `tier3_full_council`),
+    /// taken from the newest event of the task that carried one. Only some events carry it, so
+    /// `detail` alone loses it as soon as a later event (dispatch, blueprint) arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub council_tier: Option<String>,
 }
 
 /// The last autopilot event of every task that went through the autopilot.
@@ -5540,6 +5621,7 @@ pub fn latest_by_task(ledger: &Ledger) -> CoreResult<Vec<TaskProgress>> {
     })?;
     let mut order: Vec<String> = Vec::new();
     let mut last: HashMap<String, TaskProgress> = HashMap::new();
+    let mut tiers: HashMap<String, String> = HashMap::new();
     for row in rows {
         let (task_id, project_id, event_type, payload, at) = row?;
         let detail = serde_json::from_str::<Value>(&payload)
@@ -5549,6 +5631,14 @@ pub fn latest_by_task(ledger: &Ledger) -> CoreResult<Vec<TaskProgress>> {
         if !last.contains_key(&task_id) {
             order.push(task_id.clone());
         }
+        // A new queue entry starts a new attempt: its tier is decided again.
+        if event_type == EVENT_QUEUED {
+            tiers.remove(&task_id);
+        }
+        if let Some(tier) = detail.get("council_tier").and_then(Value::as_str) {
+            tiers.insert(task_id.clone(), tier.to_string());
+        }
+        let council_tier = tiers.get(&task_id).cloned();
         last.insert(
             task_id.clone(),
             TaskProgress {
@@ -5557,6 +5647,7 @@ pub fn latest_by_task(ledger: &Ledger) -> CoreResult<Vec<TaskProgress>> {
                 event_type,
                 detail,
                 at,
+                council_tier,
             },
         );
     }
@@ -7287,11 +7378,9 @@ fn runner_loop(db_path: &std::path::Path) {
             };
             loop {
                 if let Some(job) = board.queue.pop_front() {
-                    board.running.push(CurrentJob {
-                        task_id: job.task_id.clone(),
-                        stage: "council".to_string(),
-                        employee_id: None,
-                    });
+                    board
+                        .running
+                        .push(CurrentJob::taken_by_runner(&job.task_id, None));
                     break job;
                 }
                 board = match runner.wake.wait(board) {
@@ -7361,11 +7450,10 @@ pub fn enqueue_with_role_reason(
         }),
     )?;
     if runner.parallel == 0 {
-        board.running.push(CurrentJob {
-            task_id: job.task_id.clone(),
-            stage: "council".to_string(),
-            employee_id: job.assign_to.clone(),
-        });
+        board.running.push(CurrentJob::taken_by_runner(
+            &job.task_id,
+            job.assign_to.clone(),
+        ));
         drop(board);
         let db_path = runner.db_path.clone();
         let thread_name = format!("v2-autopilot-{}", &job.task_id[..job.task_id.len().min(8)]);
@@ -7456,6 +7544,10 @@ pub struct MasterChildDetailView {
     pub weakening_count: usize,
     pub weakening_approval_blocked: bool,
     pub check_weakenings: Option<Value>,
+    /// Diff guardrail findings and acknowledgement (D-045), so the screen can show what was
+    /// found and take the person's note before a held child is merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_guardrails: Option<Value>,
     pub independent_review: Option<Value>,
     pub receipt_lines: Vec<String>,
     pub changed_files: Vec<String>,
@@ -7467,6 +7559,19 @@ pub struct MasterChildDetailView {
     pub rerouted_to_task_id: Option<String>,
     pub superseded_by_task_id: Option<String>,
     pub created_at: String,
+}
+
+impl MasterChildDetailView {
+    /// The child waits for a merge that a person has to look at first (see
+    /// [`merge_kind_needs_attention`]). Wider than `has_error`: a diff-guardrail hold needs a
+    /// look but is not an error and is not a retry target.
+    fn merge_hold_needs_attention(&self) -> bool {
+        self.status == "ready_to_merge"
+            && self
+                .merge_problem_kind
+                .as_deref()
+                .is_some_and(merge_kind_needs_attention)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7591,6 +7696,7 @@ fn inspect_master_child(
     let mut weakening_count = 0usize;
     let mut weakening_approval_blocked = false;
     let mut check_weakenings_json = None;
+    let mut diff_guardrails_json = None;
     let mut independent_review_json = None;
     let mut receipt_lines: Vec<String> = Vec::new();
     let mut changed_files: Vec<String> = Vec::new();
@@ -7608,6 +7714,11 @@ fn inspect_master_child(
             weakening_count = cw.findings.len();
             weakening_approval_blocked = cw.approval_blocked;
             check_weakenings_json = Some(json!(cw));
+        }
+        if let Ok(dg) = ledger.diff_guardrail_status(&run.id) {
+            if !dg.findings.is_empty() || dg.acknowledgement.is_some() {
+                diff_guardrails_json = Some(json!(dg));
+            }
         }
         if let Ok(ir) = ledger.independent_review_status(&run.id) {
             independent_review_json = Some(json!(ir));
@@ -7733,10 +7844,9 @@ fn inspect_master_child(
             || final_st == "ready_for_human_merge"
         {
             let err_merge = weakening_approval_blocked
-                || matches!(
-                    merge_problem_kind.as_deref(),
-                    Some("conflict" | "branch_moved" | "review_failed")
-                );
+                || merge_problem_kind
+                    .as_deref()
+                    .is_some_and(merge_kind_counts_as_error);
             ("ready_to_merge".to_string(), err_merge)
         } else if run_state.as_deref() == Some("completed") || final_st == "completed" {
             ("completed".to_string(), false)
@@ -7770,6 +7880,7 @@ fn inspect_master_child(
         weakening_count,
         weakening_approval_blocked,
         check_weakenings: check_weakenings_json,
+        diff_guardrails: diff_guardrails_json,
         independent_review: independent_review_json,
         receipt_lines,
         changed_files,
@@ -7903,7 +8014,9 @@ fn child_status_ko(c: &MasterChildDetailView) -> &'static str {
     match c.status.as_str() {
         "merged" => "완료 · 합병됨",
         "ready_to_merge" if c.weakening_approval_blocked => "완료 · 테스트 변경 확인 필요",
-        "ready_to_merge" if c.has_error => "합병 보류 · 확인 필요",
+        "ready_to_merge" if c.has_error || c.merge_hold_needs_attention() => {
+            "합병 보류 · 확인 필요"
+        }
         "ready_to_merge" => "완료 · 합병 대기",
         "completed" => "완료",
         "consult_completed" => "기획·점검 완료",
@@ -8593,7 +8706,7 @@ fn build_master_evidence_packet(master: &TaskRecord, children: &[MasterChildDeta
             out.push_str(&format!("   - [오류·중단 원인]: {short}\n"));
         }
         if let Some(ref mr) = c.merge_reason {
-            if c.has_error {
+            if c.has_error || c.merge_hold_needs_attention() {
                 let short: String = mr.chars().take(300).collect();
                 out.push_str(&format!("   - [합병 보류 사유]: {short}\n"));
             }
@@ -8731,12 +8844,26 @@ fn build_deterministic_master_report_ko(
         .iter()
         .filter(|c| c.weakening_approval_blocked)
         .collect();
-    if !weakened.is_empty() {
+    // A diff-guardrail hold is not an error (the work passed), so it is listed here, not above.
+    let guardrail_held: Vec<&MasterChildDetailView> = children
+        .iter()
+        .filter(|c| {
+            c.status == "ready_to_merge"
+                && c.merge_problem_kind.as_deref() == Some("diff_guardrail")
+        })
+        .collect();
+    if !weakened.is_empty() || !guardrail_held.is_empty() {
         md.push_str("\n### 합병 전 꼭 확인할 주의사항 (코어 자동 감지)\n");
         for c in &weakened {
             md.push_str(&format!(
                 "- **{} ({})**: 기존 테스트·검사를 변경한 부분 {}건이 감지되었습니다. 해당 직원 탭에서 이유를 확인한 뒤 합병해 주세요.\n",
                 c.project_name, c.employee_name, c.weakening_count
+            ));
+        }
+        for c in &guardrail_held {
+            md.push_str(&format!(
+                "- **{} ({})**: 바뀐 내용에 비밀값 파일이나 데이터를 지우는 SQL 처럼 되돌리기 어려운 흔적이 있어 자동으로 합치지 않았습니다. 해당 직원 탭에서 내용을 확인하고, 괜찮으면 이유를 적은 뒤 합병해 주세요.\n",
+                c.project_name, c.employee_name
             ));
         }
     }
@@ -9581,6 +9708,7 @@ mod tests {
             *stages.borrow(),
             vec![
                 ("council".to_string(), None),
+                ("prepare".to_string(), Some("elvin".to_string())),
                 ("waiting".to_string(), Some("jean".to_string())),
                 ("work".to_string(), Some("jean".to_string())),
                 ("merge".to_string(), Some("jean".to_string()))
@@ -10212,9 +10340,13 @@ mod tests {
             steps.worked.borrow().is_empty(),
             "consult must not run a worker"
         );
+        // `FakeSteps` has no solo consult report, so the Council fixture answers after it.
         assert_eq!(
             *stages.borrow(),
-            vec![("council".to_string(), Some("elvin".to_string()))]
+            vec![
+                ("consult".to_string(), Some("elvin".to_string())),
+                ("council".to_string(), None)
+            ]
         );
         let task = ledger.get_task(&task_id).expect("get").expect("task");
         assert_eq!(task.state, "completed");
@@ -10369,7 +10501,7 @@ mod tests {
         assert_eq!(*steps.council_calls.borrow(), 0);
         assert_eq!(
             stages.borrow().first().cloned(),
-            Some(("council".to_string(), Some("elvin".to_string())))
+            Some(("briefing".to_string(), Some("elvin".to_string())))
         );
         assert_eq!(
             *steps.inner.worked.borrow(),
@@ -10482,7 +10614,7 @@ mod tests {
     }
 
     #[test]
-    fn solo_briefing_error_stops_cleanly_at_council_stage() {
+    fn solo_briefing_error_stops_cleanly_at_briefing_stage() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps = BriefingSteps {
@@ -10511,11 +10643,591 @@ mod tests {
         assert_eq!(*steps.briefing_calls.borrow(), 1);
         assert!(steps.inner.worked.borrow().is_empty());
         let detail = last_detail(&ledger, &task_id);
-        assert_eq!(detail["stage"], "council");
+        assert_eq!(detail["stage"], "briefing");
         assert!(detail["reason"]
             .as_str()
             .unwrap_or("")
             .contains("gemini timeout"));
+    }
+
+    #[test]
+    fn merge_hold_kinds_from_d045_and_d046_are_named_and_need_attention() {
+        let guardrail = merge_problem_kind(
+            "merge not done: diff guardrail blocked automatic merge for run r1: secret_file",
+        );
+        assert_eq!(guardrail, "diff_guardrail");
+        let post_gate = merge_problem_kind(
+            "merge not done: post-merge verification gate failed after base branch advanced: tests",
+        );
+        assert_eq!(post_gate, "post_merge_gate_failed");
+        let manual =
+            merge_problem_kind("security/architecture manual merge required for run r1: 보안 과제");
+        assert_eq!(manual, "security_arch_manual_merge");
+
+        for kind in [
+            "conflict",
+            "branch_moved",
+            "review_failed",
+            "post_merge_gate_failed",
+            "diff_guardrail",
+        ] {
+            assert!(merge_kind_needs_attention(kind), "{kind}");
+        }
+        // These wait for the person's own merge (or a folder clean-up); the work itself is fine.
+        for kind in [
+            "auto_merge_off",
+            "security_arch_manual_merge",
+            "uncommitted_changes",
+            "weakening",
+            "other",
+        ] {
+            assert!(!merge_kind_needs_attention(kind), "{kind}");
+            assert!(!merge_kind_counts_as_error(kind), "{kind}");
+        }
+        // Redo-or-fix holds count as an error of a master order; a diff-guardrail hold needs a
+        // look but the work passed, so a bulk "retry the errors" must not pick it up.
+        for kind in [
+            "conflict",
+            "branch_moved",
+            "review_failed",
+            "post_merge_gate_failed",
+        ] {
+            assert!(merge_kind_counts_as_error(kind), "{kind}");
+        }
+        assert!(!merge_kind_counts_as_error("diff_guardrail"));
+    }
+
+    #[test]
+    fn master_shows_a_diff_guardrail_hold_as_needing_a_look_but_never_retries_it() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        ledger
+            .init_project(ProjectInput {
+                project_id: Some("hq".to_string()),
+                name: "프로젝트 전체 관리".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "dev".to_string(),
+                summary: "HQ".to_string(),
+                objective: "obj".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .expect("hq");
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "armin".to_string(),
+                display_name: "아르민".to_string(),
+                default_provider: "codex-cli".to_string(),
+                default_model_id: "gpt-5.4".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec![],
+                availability: "available".to_string(),
+            })
+            .expect("armin");
+        let child_input = |title: &str| TaskInput {
+            project_id: "hq".to_string(),
+            goal_version_id: None,
+            origin: "pwa".to_string(),
+            request_hash: None,
+            title: title.to_string(),
+            description: "묶음 작업".to_string(),
+            policy_state: "auto_allowed".to_string(),
+        };
+        let master = ledger
+            .create_master_task(child_input("가드레일 보류 묶음"))
+            .expect("master");
+        let guard_child = ledger
+            .create_task_with_hierarchy(child_input("옛 테이블 정리"), Some(&master.id), "child")
+            .expect("guard child");
+        let gate_child = ledger
+            .create_task_with_hierarchy(child_input("정산 화면 수정"), Some(&master.id), "child")
+            .expect("gate child");
+        let run_input = |task_id: &str| RunInput {
+            task_id: task_id.to_string(),
+            employee_id: "armin".to_string(),
+            parent_run_id: None,
+            provider_override: None,
+            model_override: None,
+            reasoning_override: None,
+        };
+
+        let guard_run = ledger.create_run(run_input(&guard_child.id)).expect("run");
+        ledger
+            .record_diff_guardrails(
+                "hq",
+                &guard_child.id,
+                &guard_run.id,
+                &[crate::diff_guardrail::DiffGuardrailFinding {
+                    kind: crate::diff_guardrail::KIND_DESTRUCTIVE_SQL.to_string(),
+                    path: "migrations/0042_cleanup.sql".to_string(),
+                    explanation_ko: "테이블을 통째로 지우는 SQL 문이 추가됐습니다.".to_string(),
+                    detail: "DROP TABLE statement added".to_string(),
+                    evidence: vec!["DROP TABLE legacy_sessions;".to_string()],
+                }],
+            )
+            .expect("record guardrail");
+        record(
+            &mut ledger,
+            &guard_child.id,
+            "hq",
+            Some(&guard_run.id),
+            EVENT_FINISHED,
+            json!({
+                "final_state": "ready_for_human_merge",
+                "employee_id": "armin",
+                "merge": {
+                    "status": "needs_ceo",
+                    "kind": "diff_guardrail",
+                    "reason": "merge not done: diff guardrail blocked automatic merge for run r1"
+                }
+            }),
+        )
+        .expect("guard fin");
+
+        let gate_run = ledger.create_run(run_input(&gate_child.id)).expect("run");
+        record(
+            &mut ledger,
+            &gate_child.id,
+            "hq",
+            Some(&gate_run.id),
+            EVENT_FINISHED,
+            json!({
+                "final_state": "ready_for_human_merge",
+                "employee_id": "armin",
+                "merge": {
+                    "status": "needs_ceo",
+                    "kind": "post_merge_gate_failed",
+                    "reason": "merge not done: post-merge verification gate failed after base branch advanced: tests"
+                }
+            }),
+        )
+        .expect("gate fin");
+
+        let view = build_master_task_view(&ledger, &master.id).expect("view");
+        assert_eq!(view.total_count, 2);
+        assert_eq!(view.needs_merge_count, 2);
+        // Only the work that has to be redone is an error.
+        assert_eq!(view.failed_count, 1);
+        assert_eq!(view.succeeded_count, 1);
+
+        let guard_view = view
+            .children
+            .iter()
+            .find(|c| c.task_id == guard_child.id)
+            .expect("guard child view");
+        assert_eq!(guard_view.status, "ready_to_merge");
+        assert!(!guard_view.has_error);
+        assert_eq!(
+            guard_view.merge_problem_kind.as_deref(),
+            Some("diff_guardrail")
+        );
+        assert_eq!(child_status_ko(guard_view), "합병 보류 · 확인 필요");
+        let guardrails = guard_view
+            .diff_guardrails
+            .as_ref()
+            .expect("the screen gets the guardrail findings of the child");
+        assert_eq!(guardrails["findings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(guardrails["findings"][0]["kind"], "destructive_sql");
+        assert_eq!(guardrails["auto_approval_blocked"], true);
+
+        let gate_view = view
+            .children
+            .iter()
+            .find(|c| c.task_id == gate_child.id)
+            .expect("gate child view");
+        assert!(gate_view.has_error);
+        assert_eq!(child_status_ko(gate_view), "합병 보류 · 확인 필요");
+        assert!(gate_view.diff_guardrails.is_none());
+
+        // "Retry the errors" redoes the post-merge-gate child only; the guardrail child keeps
+        // its verified work and stays where it is.
+        let retry = retry_master_failed_children(&mut ledger, &master.id, None, None, false)
+            .expect("retry errors");
+        assert_eq!(retry.retried_count, 1);
+        assert_eq!(retry.retried[0].old_task_id, gate_child.id);
+        let after = build_master_task_view(&ledger, &master.id).expect("view after retry");
+        let guard_after = after
+            .children
+            .iter()
+            .find(|c| c.task_id == guard_child.id)
+            .expect("guard child is still an active child");
+        assert_eq!(guard_after.status, "ready_to_merge");
+        assert_eq!(guard_after.run_id.as_deref(), Some(guard_run.id.as_str()));
+    }
+
+    #[test]
+    fn runner_entry_of_a_new_job_starts_at_prepare_not_council() {
+        let direct = CurrentJob::taken_by_runner("task-1", Some("jean".to_string()));
+        assert_eq!(direct.task_id, "task-1");
+        assert_eq!(direct.stage, "prepare");
+        assert_eq!(direct.employee_id.as_deref(), Some("jean"));
+        let queued = CurrentJob::taken_by_runner("task-2", None);
+        assert_eq!(queued.stage, "prepare");
+        assert_eq!(queued.employee_id, None);
+    }
+
+    #[test]
+    fn latest_by_task_remembers_the_council_tier_across_later_events() {
+        let (_dir, mut ledger, task_id) = setup();
+        let tier_of = |ledger: &Ledger| {
+            let progress = latest_by_task(ledger).expect("latest");
+            let entry = progress
+                .into_iter()
+                .find(|p| p.task_id == task_id)
+                .expect("task entry");
+            (entry.event_type, entry.council_tier)
+        };
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_COUNCIL_FINISHED,
+            json!({ "decision": "proceed", "council_tier": "tier3_full_council" }),
+        )
+        .expect("council finished");
+        // The dispatch event carries no tier of its own, but the screen still has to know a
+        // Council sat while the job waits for a slot.
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_DISPATCHED,
+            json!({ "employee_id": "jean" }),
+        )
+        .expect("dispatched");
+        assert_eq!(
+            tier_of(&ledger),
+            (
+                EVENT_DISPATCHED.to_string(),
+                Some("tier3_full_council".to_string())
+            )
+        );
+        // A new queue entry is a new attempt: the old tier must not leak into it.
+        record(
+            &mut ledger,
+            &task_id,
+            "proj",
+            None,
+            EVENT_QUEUED,
+            json!({ "solo": false, "plan_only": false }),
+        )
+        .expect("queued again");
+        assert_eq!(tier_of(&ledger), (EVENT_QUEUED.to_string(), None));
+    }
+
+    type StageLog = RefCell<Vec<(String, Option<String>)>>;
+
+    fn tagged_task(ledger: &mut Ledger, title: &str) -> String {
+        ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                request_hash: None,
+                title: title.to_string(),
+                description: "details".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task")
+            .id
+    }
+
+    fn pre_coding_stage_names(stages: &StageLog) -> Vec<String> {
+        stages
+            .borrow()
+            .iter()
+            .map(|(stage, _)| stage.clone())
+            .filter(|stage| {
+                matches!(
+                    stage.as_str(),
+                    "prepare" | "consult" | "advisory" | "briefing" | "council"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn direct_task_never_reports_the_council_stage() {
+        let (_dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+            true,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("direct job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(steps.worked.borrow().len(), 1);
+        // No Council sat and Elvin ran no solo step, so the first stage the job reports itself
+        // is the employee's slot. The runner shows `prepare` until then.
+        assert_eq!(pre_coding_stage_names(&stages), Vec::<String>::new());
+        assert_eq!(
+            stages.borrow().first().cloned(),
+            Some(("waiting".to_string(), Some("jean".to_string())))
+        );
+    }
+
+    #[test]
+    fn manual_council_tag_reports_the_council_stage_even_on_the_direct_path() {
+        let (_dir, mut ledger, _default_task) = setup();
+        assign(&mut ledger, "jean", None);
+        let task_id = tagged_task(&mut ledger, "[회의] 로그인 흐름 다시 설계");
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+            true,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("manual council job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(
+            stages.borrow().first().cloned(),
+            Some(("council".to_string(), None))
+        );
+        // The Council is over once it decided: dispatch and blueprint are `prepare` again, so
+        // the screen stops showing the round table before the employee's slot.
+        assert_eq!(
+            pre_coding_stage_names(&stages),
+            vec!["council".to_string(), "prepare".to_string()]
+        );
+        assert_eq!(
+            stages.borrow().get(1).cloned(),
+            Some(("prepare".to_string(), Some("elvin".to_string())))
+        );
+    }
+
+    struct SoloConsultSteps {
+        inner: FakeSteps,
+        consult: Result<Option<String>, String>,
+        council_calls: RefCell<usize>,
+    }
+
+    impl AutopilotSteps for SoloConsultSteps {
+        fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
+            match &self.consult {
+                Ok(v) => Ok(v.clone()),
+                Err(msg) => Err(CoreError::InvalidState(msg.clone())),
+            }
+        }
+        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+            *self.council_calls.borrow_mut() += 1;
+            self.inner.council(ledger, task_id)
+        }
+        fn work(
+            &self,
+            ledger: &mut Ledger,
+            task_id: &str,
+            employee: &EmployeeRecord,
+            assignment: Option<&ProjectAssignmentRecord>,
+        ) -> CoreResult<WorkStep> {
+            self.inner.work(ledger, task_id, employee, assignment)
+        }
+        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+            self.inner.merge(ledger, run_id)
+        }
+    }
+
+    fn consult_job(task_id: &str) -> AutopilotJob {
+        AutopilotJob {
+            task_id: task_id.to_string(),
+            assign_to: Some("elvin".to_string()),
+            solo: false,
+            plan_only: true,
+        }
+    }
+
+    #[test]
+    fn solo_consult_reports_the_consult_stage_and_never_council() {
+        let (_dir, mut ledger, task_id) = setup();
+        let steps = SoloConsultSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult: Ok(Some("엘빈 단독 보고".to_string())),
+            council_calls: RefCell::new(0),
+        };
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job(
+            &mut ledger,
+            &consult_job(&task_id),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+        )
+        .expect("consult job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.council_calls.borrow(), 0);
+        assert_eq!(
+            *stages.borrow(),
+            vec![("consult".to_string(), Some("elvin".to_string()))]
+        );
+    }
+
+    #[test]
+    fn solo_consult_failure_stops_at_the_consult_stage() {
+        let (_dir, mut ledger, task_id) = setup();
+        let steps = SoloConsultSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult: Err("elvin consult timed out".to_string()),
+            council_calls: RefCell::new(0),
+        };
+        let last = run_job(
+            &mut ledger,
+            &consult_job(&task_id),
+            &steps,
+            &Unlimited,
+            &|_, _| {},
+        )
+        .expect("stopped consult job");
+        assert_eq!(last, EVENT_STOPPED);
+        assert_eq!(*steps.council_calls.borrow(), 0);
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["stage"], "consult");
+        assert!(detail["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("elvin consult timed out"));
+    }
+
+    #[test]
+    fn manual_council_consult_reports_the_council_stage() {
+        let (_dir, mut ledger, _default_task) = setup();
+        let task_id = tagged_task(&mut ledger, "[회의] 결제 구조 기획 정리");
+        let steps = SoloConsultSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            consult: Ok(Some("쓰이면 안 되는 단독 보고".to_string())),
+            council_calls: RefCell::new(0),
+        };
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job(
+            &mut ledger,
+            &consult_job(&task_id),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+        )
+        .expect("manual council consult job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.council_calls.borrow(), 1);
+        assert_eq!(*stages.borrow(), vec![("council".to_string(), None)]);
+    }
+
+    #[test]
+    fn manual_advisory_reports_the_advisory_stage_and_never_council() {
+        let (_dir, mut ledger, _default_task) = setup();
+        assign(&mut ledger, "jean", None);
+        let task_id = tagged_task(&mut ledger, "[자문] 목록 정렬 필터 추가");
+        let steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            moa_result: Ok(Some("자문 요약".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+            true,
+            true,
+            true,
+            false,
+            1,
+        )
+        .expect("advisory job");
+        assert_eq!(last, EVENT_FINISHED);
+        assert_eq!(*steps.moa_calls.borrow(), 1);
+        assert_eq!(
+            stages.borrow().first().cloned(),
+            Some(("advisory".to_string(), Some("elvin".to_string())))
+        );
+        assert_eq!(
+            pre_coding_stage_names(&stages),
+            vec!["advisory".to_string(), "prepare".to_string()]
+        );
+    }
+
+    #[test]
+    fn solo_approval_record_failure_stops_at_prepare_not_council() {
+        let (dir, mut ledger, task_id) = setup();
+        assign(&mut ledger, "jean", None);
+        // Make the approval record itself fail: no Council sat, so the stop must not say so.
+        let side = rusqlite::Connection::open(dir.path().join("ledger.sqlite3")).expect("side db");
+        side.execute_batch(
+            "CREATE TRIGGER refuse_council_sessions BEFORE INSERT ON council_sessions \
+             BEGIN SELECT RAISE(ABORT, 'approval record refused'); END;",
+        )
+        .expect("trigger");
+        drop(side);
+        let steps = FakeSteps::new(FixtureMode::Agree);
+        let stages: StageLog = RefCell::new(Vec::new());
+        let last = run_job_with_config(
+            &mut ledger,
+            &job(&task_id, None),
+            &steps,
+            &Unlimited,
+            &|s, e| {
+                stages
+                    .borrow_mut()
+                    .push((s.to_string(), e.map(str::to_string)))
+            },
+            true,
+            false,
+            false,
+            false,
+            1,
+        )
+        .expect("stopped job");
+        assert_eq!(last, EVENT_STOPPED);
+        assert!(steps.worked.borrow().is_empty());
+        assert!(stages.borrow().is_empty());
+        let detail = last_detail(&ledger, &task_id);
+        assert_eq!(detail["stage"], "prepare");
+        assert_eq!(detail["stage_schema"], 2);
+        assert!(detail["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("approval record refused"));
     }
 
     struct RerouteFakeSteps {
@@ -14172,6 +14884,7 @@ mod tests {
             weakening_count: 0,
             weakening_approval_blocked: false,
             check_weakenings: None,
+            diff_guardrails: None,
             independent_review: None,
             receipt_lines: vec![],
             changed_files: vec![],

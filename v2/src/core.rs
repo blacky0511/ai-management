@@ -3221,7 +3221,7 @@ impl Ledger {
                 "decision": "proceed",
                 "mode": "elvin_solo",
                 "owner": "elvin",
-                "rationale": "CEO requested Elvin solo execution directly without Levi/Hange council.",
+                "rationale": "Elvin approved this task alone and handed it straight to the assigned employee (the default flow: no Levi/Hange council unless the task carries the [회의] tag).",
                 "title": task.title
             })
             .to_string()

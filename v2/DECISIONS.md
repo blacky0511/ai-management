@@ -1018,8 +1018,12 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    | `V2_SHARED_FILE_OWNERSHIP` | `on` (`true`) | `on` | 동일 저장소 병렬 워커 간 공유 파일 단일 소유권 강제 (`off`로 비활성화) |
    | `V2_POST_MERGE_GATE_REVERIFY` | `on` (`true`) | `on` | 기준 브랜치 병렬 전진 시 합병 결과물 검증 게이트 재실행 (`off`로 비활성화) |
 
-
-
-
-
-
+7. **후속 정리: 화면 단계 값 분리와 새 합병 보류 사유 표시 (2026-12-11, 운영 교체는 대표 승인 뒤)**:
+   - **코딩 전 단계 값 분리 (`src/autopilot.rs` `STAGE_*`)**: 화면에 나가는 `CurrentJob.stage` 와 멈춤 이벤트의 `stage` 가 회의가 아닐 때도 전부 `council` 이어서 직행 과제에도 "원탁 회의 중"이 떴다. 이제 `prepare`(대기열에서 꺼낸 뒤 사전 점검·승인 기록·도면), `consult`(질문·기획을 엘빈 혼자 답함), `advisory`(`[자문]`), `briefing`(단독 작업 지시서), `council`(`[회의]` 3인 회의)로 나눈다. `council` 은 3인 회의가 실제로 열릴 때만 나간다. 자문·지시서·회의가 끝나고 배정·도면으로 넘어가면 단계를 다시 `prepare` 로 돌린다(회의가 끝났는데 도면을 만드는 동안 "원탁 회의 중"이 남지 않게).
+   - **회의 단계 기억 (`TaskProgress.council_tier`)**: `GET /api/v1/autopilot` 의 `recent[]` 는 과제별 마지막 이벤트 하나라서, 회의 뒤에 배정·도면 이벤트가 오면 `council_tier` 가 사라졌다. 과제별로 가장 최근에 실린 단계를 따로 실어 보낸다(새 `autopilot_queued` 가 오면 지운다). 화면의 "원탁 회의 완료 · 출격 대기"는 이 값이 `tier3_full_council` 일 때만 나온다.
+   - **멈춤 이벤트 `stage_schema: 2`**: 분리 이후에 기록된 멈춤 이벤트에 붙는다. 그 전에 쌓인 `stage = "council"` 멈춤은 엘빈 단독 단계에서 멈춘 것도 섞여 있어서, 화면은 이 표시가 없는 옛 기록을 "코딩 전 단계에서 멈췄습니다"로 읽는다.
+   - **합병 보류 사유 3종 화면 연결 (`assets/app.js`)**: `diff_guardrail`·`post_merge_gate_failed`·`security_arch_manual_merge` 에 전용 문구를 주고, 승인 칸이 "모두 통과했습니다"로 떨어지지 않게 했다. 변경분 가드레일은 발견 목록과 사유 메모 칸을 보여 주고, 사람이 `[합병하기]`를 누르면 `acknowledge-diff-guardrail` 로 사유를 먼저 남긴다. `post_merge_gate_failed` 는 `[합병하기]` 대신 `[최신 코드 기준 자동 재작업 · 재합병]`(`resolve-conflict` 와 같은 API)을 준다.
+   - **묶음 지시 자식 과제**: "확인이 필요한 보류"(`merge_kind_needs_attention`)와 "오류로 세는 보류"(`merge_kind_counts_as_error`)를 나눴다. `post_merge_gate_failed` 는 다시 해야 하는 일이라 오류로 세고 `[오류만 다시 시키기]` 대상이 된다. `diff_guardrail` 은 검증·검수를 통과한 작업이 사람 확인만 기다리는 것이라 "합병 보류 · 확인 필요"로 표시하되 오류로 세지 않고 재시도 대상에도 넣지 않는다(통과한 작업이 일괄 재시도로 처음부터 다시 도는 것을 막는다). 자식 보기(`MasterChildDetailView`)가 `diff_guardrails` 를 같이 내려주고, 엘빈 종합 보고의 "합병 전 꼭 확인할 주의사항"에도 적힌다. 화면의 묶음 합병에서는 위 3종을 모두 빼고, 자식 칸의 `[합병하기]`도 다시 해야 하는 보류(`conflict`·`branch_moved`·`post_merge_gate_failed`)에는 내지 않는다.
+   - **자동 재작업 뒤의 보류 종류**: 합친 결과 검증 실패(`post_merge_gate_failed`)로 자동 재작업을 한 번 했는데 그것도 통과하지 못하면 보류 종류가 `conflict` 로 기록돼 화면에 "충돌" 문구가 나왔다. 원래 종류를 그대로 기록한다.
+   - **프롬프트 라벨**: 워커 프롬프트의 `Council final decision` 과 검수 프롬프트의 `## 3. Council decision` 을 `Approval record (Elvin's solo approval, or the Council's decision when a council sat ...)` 로 바꿨다. 직행 과제에서는 그 자리에 엘빈 단독 승인 기록이 들어가기 때문이다.
+   - **테스트 격리 (`src/routing.rs`)**: 한도 쿨다운 표가 프로세스 공용이라 병렬 테스트끼리 서로의 쿨다운을 지우거나 덮어썼다(`routing::`+`worker::` 만 돌리면 8회 중 7회 실패). 테스트 빌드에서만 스레드별 표를 쓰게 했고 운영 동작과 단언은 그대로다.
