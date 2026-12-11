@@ -10467,10 +10467,11 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   border-color: rgba(212, 174, 96, 0.36);
   color: #efe5cf;
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip .st-chip-key,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip .q-num,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip b {
-  background: rgba(212, 174, 96, 0.18);
-  color: #f0d08a;
+  background: rgba(212, 174, 96, 0.24);
+  color: #f8de9d;
 }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip.is-tab-active {
   background: #2b3f35;
@@ -10493,10 +10494,53 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
     border-color: rgba(212, 174, 96, 0.36);
     color: #efe5cf;
   }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip .st-chip-key,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip .q-num,
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip b {
-    background: rgba(212, 174, 96, 0.18);
-    color: #f0d08a;
+    background: rgba(212, 174, 96, 0.24);
+    color: #f8de9d;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-ptab.is-detail {
+    background: #18231e;
+    border-color: rgba(194, 150, 66, 0.26);
+    color: #c7d1ca;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-ptab.is-detail.is-on {
+    background: #26352e;
+    border-color: var(--brass);
+    color: #f3ead8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-ptab.is-study {
+    background: rgba(224, 186, 108, 0.12);
+    border-color: rgba(224, 186, 108, 0.36);
+    color: #e6c67d;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-ptab.is-study.is-on {
+    background: var(--brass);
+    border-color: var(--brass);
+    color: #17201c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-panel-body.is-detail {
+    background: #151f1a;
+    border-color: rgba(194, 150, 66, 0.22);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-panel-body.is-study {
+    background: rgba(224, 186, 108, 0.08);
+    border-color: rgba(224, 186, 108, 0.26);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-study-head {
+    color: #e6c67d;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-study-head small {
+    color: #a9b6ae;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-topic-chip {
+    background: #16211c;
+    border-color: rgba(224, 186, 108, 0.3);
+    color: #f3ead8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-topic-chip em {
+    color: #a9b6ae;
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip.is-tab-active {
     background: #2b3f35;

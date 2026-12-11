@@ -8487,9 +8487,12 @@
         }
       }
       const modeIsPlan = st.chatMode === "plan";
-      const ph = room
-        ? (modeIsPlan ? "엘빈에게 점검·기획만 물어보기 (파일 수정 없음) · Enter 전송" : "엘빈에게 이어서 말하기 (Enter 전송, Shift+Enter 줄바꿈)")
-        : (modeIsPlan ? "기획·점검·질문 내용을 적어 주세요 (파일 수정 없음) · Enter 전송" : "엘빈에게 일 시키기... (Enter 전송, Shift+Enter 줄바꿈)");
+      const isCompactMobile = Boolean(window.matchMedia && window.matchMedia("(max-width: 920px)").matches);
+      const ph = isCompactMobile
+        ? (modeIsPlan ? "기획·점검만 물어보기..." : "엘빈에게 말하기...")
+        : room
+          ? (modeIsPlan ? "엘빈에게 점검·기획만 물어보기 (파일 수정 없음) · Enter 전송" : "엘빈에게 이어서 말하기 (Enter 전송, Shift+Enter 줄바꿈)")
+          : (modeIsPlan ? "기획·점검·질문 내용을 적어 주세요 (파일 수정 없음) · Enter 전송" : "엘빈에게 일 시키기... (Enter 전송, Shift+Enter 줄바꿈)");
       compEl.innerHTML = `
         ${chipsHtml ? `<div id="stModalConsultChips" class="st-quick-chips st-cd-chips">${chipsHtml}</div>` : ""}
         ${masterRetryBar}
