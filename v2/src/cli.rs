@@ -144,6 +144,26 @@ pub enum ProjectCommand {
     /// Preview the verified memory, rejection, revert and handover context that will be
     /// reinjected into the next Worker Run for this project (D-038).
     ShowContext(ProjectContextArgs),
+    /// Configure per-project diff guardrail payment/billing module paths (D-045 Stage 3).
+    SetGuardrails(ProjectSetGuardrailsArgs),
+    /// Show the project's diff guardrail payment/billing module paths (D-045 Stage 3).
+    ShowGuardrails(ProjectIdArgs),
+    /// Clear the project's custom diff guardrail settings so defaults apply (D-045 Stage 3).
+    ClearGuardrails(ProjectActorArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectSetGuardrailsArgs {
+    #[arg(long)]
+    pub project_id: String,
+    /// Repository-relative payment/billing file or directory prefix. Repeat for several.
+    #[arg(long)]
+    pub payment_path: Vec<String>,
+    /// When set, disables built-in default payment path patterns so only `--payment-path` matches.
+    #[arg(long, default_value_t = false)]
+    pub no_default_payment_paths: bool,
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -541,6 +561,14 @@ pub enum MergeCommand {
     /// Revert one merged queue item by creating a new `git revert` commit on the base branch
     /// (D-037). Requires a person actor; never resets, forces or pushes.
     Revert(MergeRevertArgs),
+    /// List diff-based guardrail findings of a Run and who confirmed them (D-045 Stage 3).
+    DiffGuardrails(MergeEnqueueArgs),
+    /// Record that a person looked at a Run's diff guardrail findings and why they are safe to
+    /// merge (D-045 Stage 3).
+    AcknowledgeDiffGuardrail(MergeAcknowledgeWeakeningArgs),
+    /// Compare two commits of a repository for diff guardrail risk findings without recording
+    /// anything (D-045 Stage 3).
+    ScanDiffGuardrail(MergeScanWeakeningArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1178,6 +1206,28 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                 )?;
                 print_json(&packet)?;
             }
+            ProjectCommand::SetGuardrails(args) => {
+                let settings = ledger.set_project_guardrail_settings(
+                    &args.project_id,
+                    &args.payment_path,
+                    !args.no_default_payment_paths,
+                    &args.actor,
+                )?;
+                print_json(&settings)?;
+            }
+            ProjectCommand::ShowGuardrails(args) => {
+                let settings = ledger.get_project_guardrail_settings(&args.project_id)?;
+                print_json(&json!({
+                    "project_id": args.project_id,
+                    "guardrails": settings,
+                    "default_when_unset": "built-in payment/billing path patterns enabled"
+                }))?;
+            }
+            ProjectCommand::ClearGuardrails(args) => {
+                let removed =
+                    ledger.clear_project_guardrail_settings(&args.project_id, &args.actor)?;
+                print_json(&json!({ "project_id": args.project_id, "removed": removed }))?;
+            }
         },
         Commands::Goal { command } => match command {
             GoalCommand::Show(args) => {
@@ -1460,6 +1510,35 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                     args.reason.as_deref(),
                 )?;
                 print_json(&outcome)?;
+            }
+            MergeCommand::DiffGuardrails(args) => {
+                print_json(&ledger.diff_guardrail_status(&args.run_id)?)?;
+            }
+            MergeCommand::AcknowledgeDiffGuardrail(args) => {
+                print_json(&ledger.acknowledge_diff_guardrails(
+                    &args.run_id,
+                    &args.actor,
+                    &args.note,
+                )?)?;
+            }
+            MergeCommand::ScanDiffGuardrail(args) => {
+                let settings = match args.project_id.as_deref() {
+                    Some(project_id) => ledger.get_project_guardrail_settings(project_id)?,
+                    None => None,
+                };
+                let findings = crate::diff_guardrail::scan_commit_diff_guardrails(
+                    &args.repo,
+                    &args.base,
+                    &args.commit,
+                    settings.as_ref(),
+                );
+                print_json(&json!({
+                    "repo": args.repo.display().to_string(),
+                    "base": args.base,
+                    "commit": args.commit,
+                    "finding_count": findings.len(),
+                    "findings": findings
+                }))?;
             }
         },
         Commands::Telegram { command } => match command {

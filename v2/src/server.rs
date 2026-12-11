@@ -5108,10 +5108,45 @@ fn dispatch_api(
                 200,
                 &json!({
                     "settings": ledger.get_project_worker_settings(project_id)?,
+                    "guardrails": ledger.get_project_guardrail_settings(project_id)?,
                     "guide": ledger.get_project_worker_guide(project_id)?,
                     "guide_max_chars": crate::core::PROJECT_WORKER_GUIDE_MAX_CHARS
                 }),
             ))
+        }
+        ("GET", ["api", "v1", "projects", project_id, "guardrails"]) => {
+            ledger
+                .get_project(project_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("project {project_id}")))?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "project_id": project_id,
+                    "guardrails": ledger.get_project_guardrail_settings(project_id)?,
+                }),
+            ))
+        }
+        ("POST", ["api", "v1", "projects", project_id, "guardrails"]) => {
+            #[derive(Deserialize)]
+            struct GuardrailBody {
+                #[serde(default)]
+                payment_paths: Vec<String>,
+                #[serde(default = "default_true")]
+                include_default_payment_paths: bool,
+                #[serde(default = "default_actor")]
+                actor: String,
+            }
+            fn default_true() -> bool {
+                true
+            }
+            let parsed: GuardrailBody = serde_json::from_slice(body)?;
+            let saved = ledger.set_project_guardrail_settings(
+                project_id,
+                &parsed.payment_paths,
+                parsed.include_default_payment_paths,
+                &parsed.actor,
+            )?;
+            Ok(HttpResponse::json(200, &json!(saved)))
         }
         ("GET", ["api", "v1", "projects", project_id, "worker-context"]) => {
             let task_id = query_param(query, "task_id");
@@ -5819,6 +5854,8 @@ fn dispatch_api(
                 }
             };
             let live_worktree = inspect_live_worktree_progress(&run);
+            let diff_guardrails = ledger.diff_guardrail_status(run_id)?;
+            let post_review_policy = ledger.get_task_post_review_policy(&run.task_id)?;
             Ok(HttpResponse::json(
                 200,
                 &json!({
@@ -5829,6 +5866,8 @@ fn dispatch_api(
                     "lease": lease,
                     "merge_queue_item": merge_item,
                     "check_weakenings": check_weakenings,
+                    "diff_guardrails": diff_guardrails,
+                    "post_review_policy": post_review_policy,
                     "independent_review": independent_review,
                     "elvin_suggestions": elvin_suggestions,
                     "receipt": receipt,
@@ -5845,6 +5884,11 @@ fn dispatch_api(
         ("POST", ["api", "v1", "runs", run_id, "acknowledge-weakening"]) => {
             let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
             let ack = ledger.acknowledge_check_weakenings(run_id, &parsed.actor, &parsed.note)?;
+            Ok(HttpResponse::json(200, &json!(ack)))
+        }
+        ("POST", ["api", "v1", "runs", run_id, "acknowledge-diff-guardrail"]) => {
+            let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
+            let ack = ledger.acknowledge_diff_guardrails(run_id, &parsed.actor, &parsed.note)?;
             Ok(HttpResponse::json(200, &json!(ack)))
         }
         ("POST", ["api", "v1", "runs", run_id, "artifacts"]) => {
@@ -9949,5 +9993,173 @@ mod tests {
         assert_eq!(list_resp.status, 200);
         let list_json: Value = serde_json::from_slice(&list_resp.body).expect("list json");
         assert_eq!(list_json["proposals"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stage3_project_guardrails_and_diff_guardrail_merge_gate_work_over_http() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "stage3-tok";
+
+        let init_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects",
+                Some(token),
+                br#"{"project_id":"shop-api","name":"Shop API","repository_root":".","base_branch":"main","development_branch":"dev","summary":"shop","objective":"safe billing"}"#,
+            ),
+            token,
+        );
+        assert_eq!(init_resp.status, 200);
+
+        // 1) Configure per-project payment module guardrail path via HTTP API.
+        let set_gr = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects/shop-api/guardrails",
+                Some(token),
+                br#"{"payment_paths":["src/custom_billing"],"include_default_payment_paths":true,"actor":"ceo"}"#,
+            ),
+            token,
+        );
+        assert_eq!(set_gr.status, 200);
+        let get_gr = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                "/api/v1/projects/shop-api/guardrails",
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(get_gr.status, 200);
+        let gr_json: Value = serde_json::from_slice(&get_gr.body).expect("gr json");
+        assert_eq!(
+            gr_json["guardrails"]["payment_paths"],
+            json!(["src/custom_billing"])
+        );
+
+        // 2) Seed employee, task, run, artifact, review, and enqueue for merge with a diff guardrail finding.
+        ledger
+            .seed_employee(EmployeeInput {
+                employee_id: "sasha".to_string(),
+                display_name: "Sasha".to_string(),
+                default_provider: "openai-codex".to_string(),
+                default_model_id: "gpt-6.2-astra".to_string(),
+                default_reasoning_effort: "high".to_string(),
+                capabilities: vec!["rust".to_string()],
+                availability: "available".to_string(),
+            })
+            .expect("emp");
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: "shop-api".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                request_hash: None,
+                title: "정산 반올림 보정".to_string(),
+                description: "소수점 처리".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+        let run = ledger
+            .create_run(RunInput {
+                task_id: task.id.clone(),
+                employee_id: "sasha".to_string(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .expect("run");
+        ledger
+            .record_diff_guardrails(
+                "shop-api",
+                &task.id,
+                &run.id,
+                &[crate::diff_guardrail::DiffGuardrailFinding {
+                    kind: crate::diff_guardrail::KIND_PAYMENT_MODULE.to_string(),
+                    path: "src/custom_billing/charge.rs".to_string(),
+                    explanation_ko: "결제·과금 모듈 파일이 수정되었습니다.".to_string(),
+                    detail: "custom billing edited".to_string(),
+                    evidence: vec!["pub fn charge() {}".to_string()],
+                }],
+            )
+            .expect("record diff guardrail");
+        let art = ledger
+            .create_artifact(ArtifactInput {
+                run_id: run.id.clone(),
+                fixture_payload: json!({"preserved_commit":"abc1234","changed_files":["src/custom_billing/charge.rs"]}),
+                test_command: "cargo test".to_string(),
+                test_exit_code: 0,
+                test_output: "ok".to_string(),
+            })
+            .expect("art");
+        ledger
+            .create_review(ReviewInput {
+                run_id: run.id.clone(),
+                artifact_id: art.id.clone(),
+                verdict: "pass".to_string(),
+                reviewer: "gate-c-verifier".to_string(),
+                checked_artifact_hash: Some(art.diff_hash.clone()),
+            })
+            .expect("review");
+        let mq = ledger.enqueue_for_merge(&run.id).expect("enqueue");
+
+        // 3) GET /api/v1/runs/{id} exposes `diff_guardrails` with Korean summary.
+        let run_detail = route_request(
+            &mut ledger,
+            &make_req("GET", &format!("/api/v1/runs/{}", run.id), Some(token), &[]),
+            token,
+        );
+        assert_eq!(run_detail.status, 200);
+        let detail_json: Value = serde_json::from_slice(&run_detail.body).expect("detail json");
+        assert_eq!(
+            detail_json["diff_guardrails"]["auto_approval_blocked"],
+            true
+        );
+
+        // 4) Standing approval (`ceo-standing-approval`) is refused with 403 Forbidden.
+        let auto_approve = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/approve", mq.id),
+                Some(token),
+                br#"{"actor":"ceo-standing-approval"}"#,
+            ),
+            token,
+        );
+        assert_eq!(auto_approve.status, 403);
+
+        // 5) Explicit human acknowledgement + approval succeeds (200 OK).
+        let ack_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/runs/{}/acknowledge-diff-guardrail", run.id),
+                Some(token),
+                r#"{"actor":"ceo","note":"과금 계산 로직 정상 확인"}"#.as_bytes(),
+            ),
+            token,
+        );
+        assert_eq!(ack_resp.status, 200);
+
+        let human_approve = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                &format!("/api/v1/merge-queue/{}/approve", mq.id),
+                Some(token),
+                br#"{"actor":"ceo"}"#,
+            ),
+            token,
+        );
+        assert_eq!(human_approve.status, 200);
     }
 }

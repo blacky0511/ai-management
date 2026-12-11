@@ -1774,6 +1774,158 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS idx_elvin_dispatch_content
                 ON elvin_dispatch_requests(content_hash, created_at DESC);
 
+            -- Per-project diff guardrail configuration (D-045 Stage 3), e.g., repository-specific
+            -- payment and billing module paths.
+            CREATE TABLE IF NOT EXISTS project_guardrail_settings (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                payment_paths_json TEXT NOT NULL,
+                include_default_payment_paths INTEGER NOT NULL DEFAULT 1
+                    CHECK (include_default_payment_paths IN (0, 1)),
+                updated_at TEXT NOT NULL
+            );
+
+            -- One append-only scan record per Run whose preserved commit was scanned for diff-based
+            -- guardrails (D-045 Stage 3), distinguishing "0 findings" from "never scanned".
+            CREATE TABLE IF NOT EXISTS run_diff_guardrail_scans (
+                run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                finding_count INTEGER NOT NULL,
+                scanned_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_scans_no_update
+            BEFORE UPDATE ON run_diff_guardrail_scans
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail scan records are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_scans_no_delete
+            BEFORE DELETE ON run_diff_guardrail_scans
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail scan records are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_scans_no_replace
+            BEFORE INSERT ON run_diff_guardrail_scans
+            WHEN EXISTS (SELECT 1 FROM run_diff_guardrail_scans WHERE run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail scan records are append-only');
+            END;
+
+            -- Append-only diff-based risk findings per Run (D-045 Stage 3).
+            CREATE TABLE IF NOT EXISTS run_diff_guardrails (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (
+                    kind IN (
+                        'migration_file',
+                        'destructive_sql',
+                        'payment_module',
+                        'deploy_or_ci_config',
+                        'secret_file',
+                        'scan_incomplete'
+                    )
+                ),
+                path TEXT NOT NULL,
+                explanation_ko TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_diff_guardrails_run
+                ON run_diff_guardrails(run_id);
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrails_no_update
+            BEFORE UPDATE ON run_diff_guardrails
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail findings are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrails_no_delete
+            BEFORE DELETE ON run_diff_guardrails
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail findings are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrails_no_replace
+            BEFORE INSERT ON run_diff_guardrails
+            WHEN EXISTS (SELECT 1 FROM run_diff_guardrails WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail findings are append-only');
+            END;
+
+            -- Append-only human confirmations for diff guardrail findings (D-045 Stage 3).
+            CREATE TABLE IF NOT EXISTS run_diff_guardrail_acks (
+                run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                actor TEXT NOT NULL,
+                note TEXT NOT NULL,
+                finding_count INTEGER NOT NULL,
+                acknowledged_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_acks_no_update
+            BEFORE UPDATE ON run_diff_guardrail_acks
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail acknowledgements are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_acks_no_delete
+            BEFORE DELETE ON run_diff_guardrail_acks
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail acknowledgements are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_acks_no_replace
+            BEFORE INSERT ON run_diff_guardrail_acks
+            WHEN EXISTS (SELECT 1 FROM run_diff_guardrail_acks WHERE run_id = NEW.run_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'diff guardrail acknowledgements are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS run_diff_guardrail_acks_need_actor_and_note
+            BEFORE INSERT ON run_diff_guardrail_acks
+            WHEN trim(NEW.actor) = '' OR trim(NEW.note) = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'a diff guardrail acknowledgement needs the name of a person and a note');
+            END;
+
+            -- Append-only post-review & manual-merge policy recorded for security and architecture
+            -- tasks when pre-coding 3-way council is replaced by mandatory cross-family review +
+            -- exclusion from automatic merge (D-045 Stage 3).
+            CREATE TABLE IF NOT EXISTS task_post_review_policies (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                risk_group TEXT NOT NULL CHECK (risk_group IN ('security', 'architecture')),
+                matched_keyword TEXT NOT NULL,
+                matched_source TEXT NOT NULL,
+                require_cross_family_review INTEGER NOT NULL CHECK (require_cross_family_review IN (0, 1)),
+                exclude_auto_merge INTEGER NOT NULL CHECK (exclude_auto_merge IN (0, 1)),
+                explanation_ko TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS task_post_review_policies_no_update
+            BEFORE UPDATE ON task_post_review_policies
+            BEGIN
+                SELECT RAISE(ABORT, 'task post-review policies are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS task_post_review_policies_no_delete
+            BEFORE DELETE ON task_post_review_policies
+            BEGIN
+                SELECT RAISE(ABORT, 'task post-review policies are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS task_post_review_policies_no_replace
+            BEFORE INSERT ON task_post_review_policies
+            WHEN EXISTS (SELECT 1 FROM task_post_review_policies WHERE task_id = NEW.task_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'task post-review policies are append-only');
+            END;
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project

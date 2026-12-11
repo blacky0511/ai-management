@@ -181,6 +181,13 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ALLOW_FAST_ZERO_CHANGES)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_DISTINGUISH_ZERO_TESTS)) {
   $env:V2_DISTINGUISH_ZERO_TESTS = "on"
 }
+# Stage 3 (D-045): Mechanical diff-based guardrails + Security/Architecture post-review gate.
+if ([string]::IsNullOrWhiteSpace($env:V2_DIFF_GUARDRAILS)) {
+  $env:V2_DIFF_GUARDRAILS = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_SECURITY_ARCH_POST_REVIEW_GATE)) {
+  $env:V2_SECURITY_ARCH_POST_REVIEW_GATE = "on"
+}
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
   $env:V2_AUTO_MERGE = "on"
 }

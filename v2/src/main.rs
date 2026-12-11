@@ -4,6 +4,7 @@ mod channels;
 mod cli;
 mod core;
 mod council;
+mod diff_guardrail;
 mod errors;
 mod evolve;
 mod guide;

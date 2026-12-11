@@ -8,6 +8,7 @@
 //!   failure or merge/revert status
 
 use crate::core::{append_event, Ledger};
+use crate::diff_guardrail::guardrail_kind_label_ko;
 use crate::errors::{CoreError, CoreResult};
 use crate::providers::redact_secrets_in_text;
 use crate::review::{
@@ -238,6 +239,8 @@ impl Ledger {
             checks = run_no_changes_verification_checks(self, run_id);
         }
         let weakenings = self.check_weakening_status(run_id)?;
+        let diff_guardrails = self.diff_guardrail_status(run_id)?;
+        let post_review_policy = self.get_task_post_review_policy(&run.task_id)?;
         let ir_status = self.independent_review_status(run_id)?;
         let latest_ir = ir_status.latest.as_ref();
         let merge_item = self.get_merge_queue_by_run(run_id)?;
@@ -373,6 +376,45 @@ impl Ledger {
         }
         if no_tests_executed && !matches!(run.state.as_str(), "failed" | "blocked") {
             risks.push("실행된 자동 테스트가 0개입니다".to_string());
+        }
+        if !diff_guardrails.findings.is_empty() {
+            let mut kinds: Vec<&'static str> = diff_guardrails
+                .findings
+                .iter()
+                .map(|f| guardrail_kind_label_ko(&f.kind))
+                .collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let kinds_str = kinds.into_iter().take(2).collect::<Vec<_>>().join("·");
+            if let Some(ack) = &diff_guardrails.acknowledgement {
+                risks.push(format!(
+                    "변경분 위험 흔적 {}건({kinds_str})은 사람({})이 확인함",
+                    diff_guardrails.findings.len(),
+                    clean_single_line(&ack.actor, 30)
+                ));
+            } else {
+                risks.push(format!(
+                    "변경분 위험 흔적 {}건({kinds_str}) — 자동 합병 보류, 대표님 확인 필요",
+                    diff_guardrails.findings.len()
+                ));
+            }
+        }
+        if let Some(pol) = post_review_policy.as_ref().filter(|p| p.exclude_auto_merge) {
+            let already_merged_or_reverted =
+                matches!(
+                    merge_item.as_ref().map(|m| m.status.as_str()),
+                    Some("merged" | "reverted")
+                ) || matches!(run.state.as_str(), "merged" | "reverted");
+            if !already_merged_or_reverted && !matches!(run.state.as_str(), "failed" | "blocked") {
+                let group_ko = if pol.risk_group == "security" {
+                    "보안·인증"
+                } else {
+                    "아키텍처·구조 개편"
+                };
+                risks.push(format!(
+                    "{group_ko} 과제 — 자동 합병 제외(대표님 직접 확인 후 합병)"
+                ));
+            }
         }
 
         if let Some(rev) = latest_ir {

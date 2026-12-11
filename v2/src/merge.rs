@@ -497,6 +497,12 @@ pub fn approve_and_merge(
             if is_standing {
                 ledger.require_check_weakenings_acknowledged(&item.run_id)?;
                 ledger.require_person_when_review_did_not_pass(&item.run_id, actor)?;
+                ledger.require_person_or_ack_for_diff_guardrails(&item.run_id, actor)?;
+                ledger.require_person_for_task_post_review_policy(
+                    &item.task_id,
+                    &item.run_id,
+                    actor,
+                )?;
             }
         }
         other => {

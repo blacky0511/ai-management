@@ -936,6 +936,34 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    | `V2_REVIEW_REPAIR_MAX_ATTEMPTS` | `1` | `1` | 독립 검수 반려 자동 재수정 최대 횟수 (`0..=6`; 초과 시 대표 확인 전환) |
    | `V2_INCREMENTAL_REREVIEW` | `on` (`true`) | `on` | 재수정 Run 재검수 시 이전 지적 해결 여부 + 새로 바뀐 줄만 검수 (`off`면 전체 변경분 검수) |
 
+## D-045 단일 오케스트레이터 전환 3단계: 변경분 기반 가드레일과 보안·아키텍처 사후 검문 전환 (2026-12-11)
+
+상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 지시문 낱말이 아니라 워커가 실제로 남긴 코드 변경분(`base_commit..recorded_commit`)에서 위험 흔적 5종을 기계로 찾아 자동 합병 승인을 멈추고, 보안(`security`)·아키텍처(`architecture`) 과제는 사전 3인 원탁회의 대기 대신 **타 계열 독립 검수 필수 + 자동 합병 제외**로 전환했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 새 외부 크레이트 추가는 없다.
+
+1. **실제 변경분 기반 기계 가드레일 5종 (`src/diff_guardrail.rs`, `src/worker.rs`)**:
+   - 지시문이 `"주석·공백 정리"`처럼 평범해 보여도 보존 커밋의 실제 `git diff`에서 아래 5종 흔적을 결정론적으로 검출한다:
+     - ① `migration_file`: DB 마이그레이션 파일 추가·수정·경로 변경·삭제(`migrations/`, `alembic/`, `prisma/migrations/`, `supabase/migrations/`, `db/migrate/`, `flyway`, `drizzle/*.sql`, `V1__*.sql`, `db/0001_*.sql` 등).
+     - ② `destructive_sql`: 추가된 코드·SQL 줄의 `DROP (TABLE|INDEX|COLUMN|DATABASE|SCHEMA|VIEW|TRIGGER|...)`, `ALTER (TABLE|COLUMN|INDEX|DATABASE|...)`, `TRUNCATE TABLE` / SQL `TRUNCATE`, `DELETE FROM <table_ident>` (순수 주석 줄, `.md`/`.txt` 문서 산문, Rust `drop(...)`·`vec.truncate(...)` 및 영문 일반 문장 오탐 제외).
+     - ③ `payment_module`: **프로젝트별 설정 결제·과금 보호 경로**(`project_guardrail_settings.payment_paths_json`, `include_default_payment_paths` 선택 가능) + 미설정 시 기본 결제·과금 모듈 경로 패턴(`payment`, `billing`, `checkout`, `refund`, `subscription`, `stripe`, `tosspayments`, `portone` 등).
+     - ④ `deploy_or_ci_config`: 배포 스크립트 및 CI/CD 설정(`.github/workflows/**`, `.gitlab-ci.y*ml`, `Jenkinsfile`, `Dockerfile*`, `docker-compose*`, `fly.toml`, `vercel.json`, `netlify.toml`, `wrangler.toml`, `*.service`, `*.tf`, `deploy/**`, `ops/deploy*`, `ops/start-*` 등).
+     - ⑤ `secret_file`: 비밀값·자격증명 파일(`.env`, `.env.*` [단 실제 비밀값이 없는 `.env.example`/`.env.sample`/`.env.template` 제외], `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `credentials.json`, `client_secret*.json`, `secrets.*`) 및 비테스트 파일 추가 줄에 하드코딩된 개인키·실서비스 API 토큰(저장 전 `[REDACTED]` 가림 처리 필수).
+   - 발견된 흔적은 워커 Run 자체를 실패시키지 않고 추가 전용 테이블(`run_diff_guardrail_scans`, `run_diff_guardrails`, `run_diff_guardrail_acks`)과 `diff_guardrail_detected` 이벤트에 기록한다.
+
+2. **D-031 방식의 사람 확인 병합 관문 및 대표용 한국어 설명 (`src/isolation.rs`, `src/merge.rs`, `src/receipt.rs`, `src/autopilot.rs`)**:
+   - 미확인 변경분 가드레일 흔적이 1건이라도 있으면 자동 승인자(`ceo-standing-approval`, `v2-core`, 모델, 워커, `elvin`/`levi`/`hange` 및 등록 AI 대원)의 병합 승인을 `CoreError::PolicyBlocked`로 거부하고, 대표가 읽을 쉬운 한국어 설명(`explanation_ko` · `summary_ko` · 3줄 영수증 `③ 남은 위험`)을 붙인다.
+   - 실제 사람 행위자(`is_verified_human_actor`)가 `acknowledge_diff_guardrails`(`merge acknowledge-diff-guardrail` / `POST /api/v1/runs/{id}/acknowledge-diff-guardrail`)로 확인 사유를 남기거나 직접 병합을 승인(`approve_merge_queue_item`)할 때만 통과된다.
+
+3. **보안·아키텍처 과제 사후 검문 전환 (`src/autopilot.rs`, `src/worker.rs`, `src/diff_guardrail.rs`)**:
+   - 수동 `[회의]` 태그와 3대 하드 가드레일(`payments` 결제·과금 / `database` DB 스키마·삭제 / `deployment` 배포·운영 교체·push)은 계속 사전 3인 원탁회의(`Tier3FullCouncil`)를 유지하며, 복합 요청(`"보안 인증 및 DB 스키마 변경"`)에서도 3대 하드 가드레일이 우선한다.
+   - 순수 `security`·`architecture` 과제는 사전 3인 회의와 MoA 대기를 생략(`stage = "security_or_architecture_post_gate"`, `Tier1Direct`)하고 즉시 워커를 실행하되, 추가 전용 테이블 `task_post_review_policies`에 정책을 고정해 ① 전역 `V2_INDEPENDENT_REVIEW=off` 또는 `request.independent_review = false`여도 **타 계열 독립 검수를 강제 실행**(검수자 미연결 시 `unavailable` 기록으로 무검수 통과 원천 차단)하고 ② 검수가 `pass`하더라도 **자동 합병에서 제외**해 대표 직접 확인(`merge.status = "needs_ceo"`, `kind = "security_arch_manual_merge"`) 뒤에만 합병되게 했다.
+
+4. **3단계 환경변수 스위치 및 기본값 정본 (`src/diff_guardrail.rs`, `ops/load-v2-env.ps1`)**:
+   | 환경변수 | 코드 기본값 | `ops/load-v2-env.ps1` 기본값 | 설명 및 끄는 법 |
+   |---|---|---|---|
+   | `V2_DIFF_GUARDRAILS` | `on` (`true`) | `on` | 실제 변경분 5종 위험 흔적 스캔 및 자동 합병 승인 차단 (`off` 설정 시 비활성화) |
+   | `V2_SECURITY_ARCH_POST_REVIEW_GATE` | `on` (`true`) | `on` | 보안·아키텍처 과제를 사전 회의 대신 타 계열 검수 필수 + 자동 합병 제외로 처리 (`off`면 기존 사전 3인 원탁회의 복원) |
+
+
 
 
 

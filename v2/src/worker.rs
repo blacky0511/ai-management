@@ -5,6 +5,9 @@ use crate::core::{
     InterventionInput, Ledger, ReviewInput, ReviewRecord, RunRecord, WorkerArtifactInput,
     WorkerRunInput,
 };
+use crate::diff_guardrail::{
+    scan_commit_diff_guardrails, DiffGuardrailFinding, Stage3RuntimePolicy,
+};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
 use crate::providers::{
@@ -1146,6 +1149,9 @@ pub struct WorkerRunReport {
     /// Changes in this Run that weaken, or may weaken, the project's tests or checks (D-031).
     /// When this is not empty the merge cannot be approved until a person acknowledges them.
     pub check_weakenings: Vec<WeakeningFinding>,
+    /// Diff-based guardrail findings detected in the recorded commit (`D-045` Stage 3).
+    /// When non-empty, automatic approvers (`ceo-standing-approval`, models, workers) are refused.
+    pub diff_guardrails: Vec<DiffGuardrailFinding>,
     /// Bounded, secret-redacted `git show --stat --patch` excerpt of this Run's recorded commit,
     /// captured before any failed worktree is cleaned up so 1-shot automated self-repair can see
     /// what Attempt 1 tried.
@@ -2548,38 +2554,54 @@ pub fn execute_single_worker_run(
 ) -> CoreResult<WorkerRunReport> {
     // The independent review calls real models. Unit tests never do: they hand in their own
     // reviewers through `execute_single_worker_run_reviewed_by`.
+    let stage3 = Stage3RuntimePolicy::from_env();
+    let mandatory_post_review = ledger
+        .get_task(&request.task_id)?
+        .and_then(|t| {
+            crate::autopilot::ensure_security_arch_post_review_policy(
+                ledger,
+                &t,
+                stage3.security_arch_post_review_gate,
+            )
+            .ok()
+            .flatten()
+        })
+        .is_some_and(|p| p.require_cross_family_review);
     let live = LiveReviewers;
-    let reviewers: Option<&dyn ReviewerSource> = if live_review_applies(executor) {
-        Some(&live)
-    } else {
-        None
-    };
-    execute_single_worker_run_reviewed_by(ledger, request, executor, reviewers)
-}
-
-/// Whether a Run of this executor is sent to the real reviewers: never from a test build,
-/// not when the step is switched off, and not for a fixed change no model wrote.
-fn live_review_applies(executor: &dyn WorkerExecutor) -> bool {
-    !cfg!(test) && review_enabled_from_env() && !executor.writes_a_fixed_change()
-}
-
-/// `execute_single_worker_run` with the reviewers to ask for the independent review of a
-/// verified result. `None` skips the review.
-pub fn execute_single_worker_run_reviewed_by(
-    ledger: &mut Ledger,
-    request: &WorkerRunRequest,
-    executor: &dyn WorkerExecutor,
-    reviewers: Option<&dyn ReviewerSource>,
-) -> CoreResult<WorkerRunReport> {
-    execute_single_worker_run_reviewed_by_with_policy(
+    let reviewers: Option<&dyn ReviewerSource> =
+        if live_review_applies_with_policy(executor, mandatory_post_review) {
+            Some(&live)
+        } else {
+            None
+        };
+    execute_single_worker_run_reviewed_by_with_stage3_policy(
         ledger,
         request,
         executor,
         reviewers,
         GateRuntimePolicy::from_env(),
+        stage3,
     )
 }
 
+/// Whether a Run of this executor is sent to the real reviewers: never from a test build,
+/// not when the step is switched off (unless mandatory cross-family review is required for a
+/// security/architecture task under D-045), and not for a fixed change no model wrote.
+fn live_review_applies_with_policy(
+    executor: &dyn WorkerExecutor,
+    mandatory_post_review: bool,
+) -> bool {
+    !cfg!(test)
+        && (review_enabled_from_env() || mandatory_post_review)
+        && !executor.writes_a_fixed_change()
+}
+
+#[cfg(test)]
+fn live_review_applies(executor: &dyn WorkerExecutor) -> bool {
+    live_review_applies_with_policy(executor, false)
+}
+
+#[cfg(test)]
 pub fn execute_single_worker_run_reviewed_by_with_policy(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
@@ -2587,33 +2609,65 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
     reviewers: Option<&dyn ReviewerSource>,
     policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
+    execute_single_worker_run_reviewed_by_with_stage3_policy(
+        ledger,
+        request,
+        executor,
+        reviewers,
+        policy,
+        Stage3RuntimePolicy::from_env(),
+    )
+}
+
+pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    reviewers: Option<&dyn ReviewerSource>,
+    policy: GateRuntimePolicy,
+    stage3: Stage3RuntimePolicy,
+) -> CoreResult<WorkerRunReport> {
     let fast_mode = policy.mode;
-    // Stage 2 (D-044): independent review is decoupled from `FastGateMode` and obeys
-    // `V2_INDEPENDENT_REVIEW` (`reviewers` + `request.independent_review`) unless the legacy
-    // coupling switch `V2_DISABLE_REVIEW_IN_FAST_GATE=on` is explicitly set.
-    let effective_reviewers = if fast_mode.is_fast() && disable_review_in_fast_gate_from_env() {
+    let mandatory_post_review = match ledger.get_task(&request.task_id)? {
+        Some(ref task) => crate::autopilot::ensure_security_arch_post_review_policy(
+            ledger,
+            task,
+            stage3.security_arch_post_review_gate,
+        )?
+        .is_some_and(|p| p.require_cross_family_review),
+        None => false,
+    };
+    // Stage 2 (D-044) & Stage 3 (D-045): independent review is decoupled from `FastGateMode`,
+    // and `security`/`architecture` tasks enforce mandatory cross-family review even if
+    // `V2_DISABLE_REVIEW_IN_FAST_GATE=on` is set.
+    let effective_reviewers = if !mandatory_post_review
+        && fast_mode.is_fast()
+        && disable_review_in_fast_gate_from_env()
+    {
         None
     } else {
         reviewers
     };
     if fast_mode == FastGateMode::NoGate {
-        return execute_run_with_gate_review_and_policy(
+        return execute_run_with_gate_review_and_stage3_policy(
             ledger,
             request,
             executor,
             &FastNoGateVerificationGate,
             effective_reviewers,
             policy,
+            stage3,
         );
     }
     if !request.run_cargo_checks {
-        return execute_run_with_gate_review_and_policy(
+        return execute_run_with_gate_review_and_stage3_policy(
             ledger,
             request,
             executor,
             &SkippedVerificationGate,
             effective_reviewers,
             policy,
+            stage3,
         );
     }
     // A project with Worker settings is verified by its own commands (D-028); projects without
@@ -2636,42 +2690,46 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
             if fast_mode == FastGateMode::CompileOnly {
                 let minimal = to_compile_only_commands(&commands);
                 if minimal.is_empty() {
-                    return execute_run_with_gate_review_and_policy(
+                    return execute_run_with_gate_review_and_stage3_policy(
                         ledger,
                         request,
                         executor,
                         &FastNoGateVerificationGate,
                         effective_reviewers,
                         policy,
+                        stage3,
                     );
                 }
-                return execute_run_with_gate_review_and_policy(
+                return execute_run_with_gate_review_and_stage3_policy(
                     ledger,
                     request,
                     executor,
                     &ProjectCommandGate { commands: minimal },
                     effective_reviewers,
                     policy,
+                    stage3,
                 );
             }
             if fast_mode == FastGateMode::Tests {
                 let filtered = to_tests_mode_commands(&commands);
-                return execute_run_with_gate_review_and_policy(
+                return execute_run_with_gate_review_and_stage3_policy(
                     ledger,
                     request,
                     executor,
                     &ProjectCommandGate { commands: filtered },
                     effective_reviewers,
                     policy,
+                    stage3,
                 );
             }
-            execute_run_with_gate_review_and_policy(
+            execute_run_with_gate_review_and_stage3_policy(
                 ledger,
                 request,
                 executor,
                 &ProjectCommandGate { commands },
                 effective_reviewers,
                 policy,
+                stage3,
             )
         }
         None => {
@@ -2679,13 +2737,14 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
                 cargo_target_dir: request.cargo_target_dir.as_deref(),
                 mode: fast_mode,
             };
-            execute_run_with_gate_review_and_policy(
+            execute_run_with_gate_review_and_stage3_policy(
                 ledger,
                 request,
                 executor,
                 &gate,
                 effective_reviewers,
                 policy,
+                stage3,
             )
         }
     }
@@ -2719,6 +2778,7 @@ fn execute_run_with_gate_and_review(
     )
 }
 
+#[cfg(test)]
 fn execute_run_with_gate_review_and_policy(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
@@ -2727,9 +2787,38 @@ fn execute_run_with_gate_review_and_policy(
     reviewers: Option<&dyn ReviewerSource>,
     policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
+    execute_run_with_gate_review_and_stage3_policy(
+        ledger,
+        request,
+        executor,
+        gate,
+        reviewers,
+        policy,
+        Stage3RuntimePolicy::from_env(),
+    )
+}
+
+fn execute_run_with_gate_review_and_stage3_policy(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    gate: &dyn VerificationGate,
+    reviewers: Option<&dyn ReviewerSource>,
+    policy: GateRuntimePolicy,
+    stage3: Stage3RuntimePolicy,
+) -> CoreResult<WorkerRunReport> {
     let task = ledger
         .get_task(&request.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", request.task_id)))?;
+    let post_review_policy = crate::autopilot::ensure_security_arch_post_review_policy(
+        ledger,
+        &task,
+        stage3.security_arch_post_review_gate,
+    )?;
+    let mandatory_post_review = post_review_policy
+        .as_ref()
+        .is_some_and(|p| p.require_cross_family_review);
+    let effective_independent_review = request.independent_review || mandatory_post_review;
     let project = ledger
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
@@ -3027,6 +3116,7 @@ fn execute_run_with_gate_review_and_policy(
     // Filled once the Run's commit is recorded. Declared here so that every later stop reports
     // what was found, also when the gate then fails.
     let mut check_weakenings: Vec<WeakeningFinding> = Vec::new();
+    let mut diff_guardrails: Vec<DiffGuardrailFinding> = Vec::new();
     let mut attempted_diff_excerpt: Option<String> = None;
 
     // Every stop after the Worker ran goes through here: record why, clean up, report.
@@ -3067,6 +3157,7 @@ fn execute_run_with_gate_review_and_policy(
                 reason,
             );
             report.check_weakenings = check_weakenings;
+            report.diff_guardrails = diff_guardrails;
             report.attempted_diff_excerpt = attempted_diff_excerpt;
             return Ok(report);
         }};
@@ -3262,6 +3353,7 @@ fn execute_run_with_gate_review_and_policy(
                             .to_string(),
                     ),
                     check_weakenings,
+                    diff_guardrails,
                     attempted_diff_excerpt,
                     verification_status: clean_v_status.to_string(),
                     executed_test_count: clean_exec_tests,
@@ -3461,6 +3553,42 @@ fn execute_run_with_gate_review_and_policy(
         }
     }
 
+    // Mechanical diff-based guardrails (D-045 Stage 3): inspect the actual commit diff for
+    // migration files, destructive SQL, per-project payment modules, CI/deploy configs, and
+    // secret files. Findings never fail a Run; they refuse automatic merge approvers until a
+    // person confirms them.
+    if stage3.diff_guardrails_enabled && policy.mode != FastGateMode::NoGate {
+        let guardrail_settings = match ledger.get_project_guardrail_settings(&project.id) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                stop_run!(
+                    "blocked",
+                    format!("could not read project diff guardrail settings: {err}"),
+                    changed_files,
+                    None,
+                    Vec::new()
+                );
+            }
+        };
+        diff_guardrails = scan_commit_diff_guardrails(
+            &worktree_path,
+            &base_commit,
+            &recorded_commit,
+            guardrail_settings.as_ref(),
+        );
+        if let Err(err) =
+            ledger.record_diff_guardrails(&project.id, &task.id, &run.id, &diff_guardrails)
+        {
+            stop_run!(
+                "blocked",
+                format!("could not record the diff guardrail findings of this run: {err}"),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
+    }
+
     let verify_started = now();
     let outcome = match gate.run(&worktree_path) {
         Ok(outcome) => outcome,
@@ -3587,7 +3715,9 @@ fn execute_run_with_gate_review_and_policy(
             verify_finished: &verify_finished,
             all_checks_passed,
             enqueue: request.enqueue_merge_queue && merge_queue_skipped_reason.is_none(),
-            review_follows: verified && request.independent_review && reviewers.is_some(),
+            review_follows: verified
+                && ((effective_independent_review && reviewers.is_some())
+                    || (mandatory_post_review && request.enqueue_merge_queue)),
             requested_scope: &requested_scope,
             verification_tool_name,
             gate_reviewer,
@@ -3650,12 +3780,30 @@ fn execute_run_with_gate_review_and_policy(
             && name != COMPILE_ONLY_GATE_REVIEWER
     });
     let independent_review = match reviewers {
-        Some(source) if verified && request.independent_review => Some(run_independent_review(
+        Some(source) if verified && effective_independent_review => Some(run_independent_review(
             ledger,
             &run.id,
             source,
             requested_reviewer.as_deref(),
         )?),
+        None if verified && mandatory_post_review && request.enqueue_merge_queue => {
+            Some(ledger.record_independent_review(crate::review::IndependentReviewInput {
+                run_id: run.id.clone(),
+                project_id: project.id.clone(),
+                task_id: task.id.clone(),
+                artifact_id: Some(artifact.id.clone()),
+                checked_artifact_hash: Some(artifact.diff_hash.clone()),
+                status: crate::review::REVIEW_UNAVAILABLE.to_string(),
+                author_provider: run.resolved_provider.clone(),
+                author_model: run.resolved_model_id.clone(),
+                summary_ko: "보안·구조 변경 과제는 다른 계열 AI 독립 검수가 필수이나 검수자가 연결되지 않아 자동 합병을 보류했습니다. 대표님이 직접 확인해 주세요.".to_string(),
+                failure_reason: Some(
+                    "mandatory cross-family review required for security/architecture task, but no reviewer source was configured".to_string(),
+                ),
+                review_id: Some(review.id.clone()),
+                ..crate::review::IndependentReviewInput::default()
+            })?)
+        }
         _ => None,
     };
     // A passing review writes its own row in the Run's review list; read the Run again.
@@ -3696,6 +3844,7 @@ fn execute_run_with_gate_review_and_policy(
         independent_review,
         merge_queue_skipped_reason,
         check_weakenings,
+        diff_guardrails,
         attempted_diff_excerpt,
         verification_status: verification_status.to_string(),
         executed_test_count,
@@ -3875,6 +4024,7 @@ fn build_failure_report(
         independent_review: None,
         merge_queue_skipped_reason: None,
         check_weakenings: Vec::new(),
+        diff_guardrails: Vec::new(),
         attempted_diff_excerpt: None,
         verification_status: VERIFICATION_STATUS_FAILED.to_string(),
         executed_test_count,
@@ -10164,5 +10314,318 @@ mod tests {
             .input
             .diff
             .contains("diff --git a/v2/src/checkout.rs b/v2/src/checkout.rs"));
+    }
+
+    #[test]
+    fn stage3_diff_guardrails_scan_real_commit_block_auto_merge_and_respect_toggle() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _) = seed_ready_task(&mut ledger, &repo);
+        // Configure repository-specific custom payment module path (`v2/custom_cashier`).
+        ledger
+            .set_project_guardrail_settings(
+                &project_id,
+                &["v2/custom_cashier".to_string()],
+                true,
+                "ceo",
+            )
+            .expect("set project guardrails");
+
+        // Innocent-sounding task title & description (zero high-risk keywords), yet the worker's
+        // actual diff touches all 5 risk categories.
+        let task = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "코드 주석 및 공백 정리".to_string(),
+                description: "내부 헬퍼 함수 가독성 개선".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger
+            .run_council(&task.id, FixtureMode::Agree)
+            .expect("council");
+
+        let risky_worker = PathWriterWorker {
+            files: vec![
+                (
+                    "v2/migrations/0001_drop_old.sql",
+                    "ALTER TABLE orders DROP COLUMN legacy_memo;\nDELETE FROM temp_sessions WHERE active = 0;\n",
+                ),
+                (
+                    "v2/custom_cashier/settle.rs",
+                    "pub fn settle_amount(v: i64) -> i64 { v }\n",
+                ),
+                (
+                    "v2/ops/deploy-prod.ps1",
+                    "Write-Host 'deploying v2'\n",
+                ),
+                (
+                    "v2/.env.production",
+                    "STRIPE_KEY=sk-live-9876543210abcdefghijklmnop\n",
+                ),
+            ],
+        };
+
+        let mut req = fixture_request(&task.id);
+        req.enqueue_merge_queue = true;
+        req.independent_review = false;
+        let policy = GateRuntimePolicy {
+            mode: FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
+            diff_guardrails_enabled: true,
+            security_arch_post_review_gate: true,
+        };
+        let report = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req,
+            &risky_worker,
+            &PassingTestGate,
+            None,
+            policy,
+            stage3_on,
+        )
+        .expect("risky diff run");
+        assert_eq!(report.final_state, "ready_for_human_merge");
+
+        let kinds: Vec<&str> = report
+            .diff_guardrails
+            .iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+        assert!(kinds.contains(&crate::diff_guardrail::KIND_MIGRATION_FILE));
+        assert!(kinds.contains(&crate::diff_guardrail::KIND_DESTRUCTIVE_SQL));
+        assert!(kinds.contains(&crate::diff_guardrail::KIND_PAYMENT_MODULE));
+        assert!(kinds.contains(&crate::diff_guardrail::KIND_DEPLOY_OR_CI_CONFIG));
+        assert!(kinds.contains(&crate::diff_guardrail::KIND_SECRET_FILE));
+
+        let status = ledger
+            .diff_guardrail_status(&report.run.id)
+            .expect("guardrail status");
+        assert!(status.scanned);
+        assert!(status.auto_approval_blocked);
+        assert!(status
+            .summary_ko
+            .as_deref()
+            .unwrap_or("")
+            .contains("자동 합병을 멈췄습니다"));
+        // Verify raw secret never entered SQLite findings.
+        for f in &status.findings {
+            let ev_joined = f.evidence.join(" ");
+            assert!(!ev_joined.contains("sk-live-9876543210abcdefghijklmnop"));
+        }
+
+        // Receipt line 3 carries the plain-Korean warning for the CEO.
+        let receipt = ledger
+            .build_run_receipt(&report.run.id)
+            .expect("run receipt");
+        assert!(
+            receipt.line3_risk.contains("변경분 위험 흔적")
+                && receipt.line3_risk.contains("자동 합병 보류"),
+            "unexpected receipt line 3: {}",
+            receipt.line3_risk
+        );
+
+        let mq = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("mq query")
+            .expect("queued");
+        assert!(mq.diff_guardrail_count >= 5);
+        assert!(mq.auto_merge_excluded);
+
+        // Automatic / non-human approvers are refused with Korean explanation.
+        for bad_actor in ["ceo-standing-approval", "v2-core", "elvin", "worker"] {
+            let err = ledger
+                .approve_merge_queue_item(&mq.id, bad_actor)
+                .expect_err("non-human actor must be refused");
+            assert!(
+                err.to_string().contains("자동 합병을 멈췄습니다")
+                    || err.to_string().contains("explicit human actor"),
+                "unexpected error for {bad_actor}: {err}"
+            );
+        }
+
+        // Human CEO approval succeeds and records the human confirmation atomically.
+        let approved = ledger
+            .approve_merge_queue_item(&mq.id, "ceo")
+            .expect("human ceo approves");
+        assert_eq!(approved.status, "approved_for_human_merge");
+        assert_eq!(
+            approved.diff_guardrails_acknowledged_by.as_deref(),
+            Some("ceo")
+        );
+        assert!(!approved.auto_merge_excluded);
+
+        // Toggle OFF (`diff_guardrails_enabled: false`): scan is skipped and `ceo-standing-approval` succeeds.
+        let task_off = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "스위치 꺼짐 검증".to_string(),
+                description: "가드레일 비활성화 확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task off");
+        ledger
+            .run_council(&task_off.id, FixtureMode::Agree)
+            .expect("council off");
+        let mut req_off = fixture_request(&task_off.id);
+        req_off.enqueue_merge_queue = true;
+        req_off.independent_review = false;
+        let rep_off = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req_off,
+            &risky_worker,
+            &PassingTestGate,
+            None,
+            policy,
+            crate::diff_guardrail::Stage3RuntimePolicy {
+                diff_guardrails_enabled: false,
+                security_arch_post_review_gate: false,
+            },
+        )
+        .expect("run off");
+        assert!(rep_off.diff_guardrails.is_empty());
+        assert!(
+            !ledger
+                .diff_guardrail_status(&rep_off.run.id)
+                .expect("status off")
+                .scanned
+        );
+        let mq_off = ledger
+            .get_merge_queue_by_run(&rep_off.run.id)
+            .expect("mq off")
+            .expect("queued off");
+        ledger
+            .approve_merge_queue_item(&mq_off.id, "ceo-standing-approval")
+            .expect("standing approval allowed when diff guardrails toggled off");
+    }
+
+    #[test]
+    fn stage3_security_and_architecture_tasks_force_cross_family_review_and_exclude_auto_merge() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+
+        // 1) Security task with `req.independent_review = false` STILL forces cross-family review ON
+        //    and STILL refuses `ceo-standing-approval` even after `REVIEW_PASS`.
+        let sec_task = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "세션 인증 토큰 만료 검증 강화".to_string(),
+                description: "만료된 인증 토큰 재사용 차단".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("sec task");
+        ledger
+            .record_elvin_solo_approval(&sec_task.id)
+            .expect("solo approval without 3-way council");
+
+        let pass_reviewer = ScriptedReviewers::passing();
+        let mut req_sec = fixture_request(&sec_task.id);
+        req_sec.enqueue_merge_queue = true;
+        req_sec.independent_review = false; // caller tried to turn review off — Stage 3 must override!
+        let gate_policy = GateRuntimePolicy {
+            mode: FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
+            diff_guardrails_enabled: true,
+            security_arch_post_review_gate: true,
+        };
+        let rep_sec = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req_sec,
+            &adding_worker(),
+            &PassingTestGate,
+            Some(&pass_reviewer),
+            gate_policy,
+            stage3_on,
+        )
+        .expect("sec run");
+        let rev_sec = rep_sec
+            .independent_review
+            .as_ref()
+            .expect("cross-family review forced ON");
+        assert_eq!(rev_sec.status, REVIEW_PASS);
+        assert_ne!(rev_sec.reviewer_provider, rep_sec.run.resolved_provider);
+
+        let mq_sec = ledger
+            .get_merge_queue_by_run(&rep_sec.run.id)
+            .expect("mq sec")
+            .expect("queued sec");
+        assert_eq!(mq_sec.post_review_policy_group.as_deref(), Some("security"));
+        assert!(mq_sec.auto_merge_excluded);
+
+        let err_auto = ledger
+            .approve_merge_queue_item(&mq_sec.id, "ceo-standing-approval")
+            .expect_err("auto-merge must be excluded for security task");
+        assert!(err_auto
+            .to_string()
+            .contains("security/architecture manual merge required"));
+        assert_eq!(
+            crate::autopilot::merge_problem_kind(&err_auto.to_string()),
+            "security_arch_manual_merge"
+        );
+
+        let human_ok = ledger
+            .approve_merge_queue_item(&mq_sec.id, "ceo")
+            .expect("human ceo approves security task");
+        assert_eq!(human_ok.status, "approved_for_human_merge");
+
+        // 2) Failure path: architecture task queued for merge with `reviewers = None` records
+        //    `REVIEW_UNAVAILABLE` so it can never appear unreviewed.
+        let arch_task = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "모듈 아키텍처 구조 개편".to_string(),
+                description: "레이어 분리 구조 개편".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("arch task");
+        ledger
+            .record_elvin_solo_approval(&arch_task.id)
+            .expect("solo approval");
+        let mut req_arch = fixture_request(&arch_task.id);
+        req_arch.enqueue_merge_queue = true;
+        req_arch.independent_review = false;
+        let rep_arch = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req_arch,
+            &adding_worker(),
+            &PassingTestGate,
+            None,
+            gate_policy,
+            stage3_on,
+        )
+        .expect("arch run without reviewer source");
+        let rev_arch = rep_arch
+            .independent_review
+            .as_ref()
+            .expect("unavailable review recorded");
+        assert_eq!(rev_arch.status, crate::review::REVIEW_UNAVAILABLE);
+        let mq_arch = ledger
+            .get_merge_queue_by_run(&rep_arch.run.id)
+            .expect("mq arch")
+            .expect("queued arch");
+        assert!(mq_arch.automatic_approval_blocked);
+        assert!(mq_arch.auto_merge_excluded);
     }
 }
