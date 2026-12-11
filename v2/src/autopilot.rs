@@ -2145,10 +2145,8 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
         format!("프로젝트 폴더: {}", project.repository_root),
     ];
     if let Some(emp) = assigned_employee {
-        let seat_role = crate::core::final_23_seat_roster()
-            .into_iter()
-            .find(|s| s.employee_id.eq_ignore_ascii_case(&emp.id))
-            .map(|s| format!(" · {}", s.role_short_ko))
+        let seat_role = crate::core::employee_role_short_ko(&emp.id)
+            .map(|role| format!(" · {role}"))
             .unwrap_or_default();
         user_parts.push(format!(
             "실행 담당 직원: {} ({}{})",
@@ -2343,10 +2341,8 @@ fn run_moa_advisory_briefing(ledger: &Ledger, task_id: &str) -> CoreResult<Optio
         format!("프로젝트 폴더: {}", project.repository_root),
     ];
     if let Some(emp) = assigned_employee {
-        let seat_role = crate::core::final_23_seat_roster()
-            .into_iter()
-            .find(|s| s.employee_id.eq_ignore_ascii_case(&emp.id))
-            .map(|s| format!(" · {}", s.role_short_ko))
+        let seat_role = crate::core::employee_role_short_ko(&emp.id)
+            .map(|role| format!(" · {role}"))
             .unwrap_or_default();
         base_parts.push(format!(
             "실행 담당 직원: {} ({}{})",
@@ -3312,18 +3308,30 @@ pub const DEFAULT_SPECIAL_BYPASS_PROJECTS: &[&str] = &[
     "coupang-traffic",
     "naver-autocomplete",
 ];
-pub const SPECIAL_ACCOUNT_CREATION_KEYWORDS: &[&str] =
-    &["계정 생성", "대량 가입", "자동 가입", "계정 팜", "다계정"];
+pub const SPECIAL_ACCOUNT_CREATION_KEYWORDS: &[&str] = &[
+    "계정 생성",
+    "계정생성",
+    "대량 가입",
+    "대량가입",
+    "자동 가입",
+    "자동가입",
+    "계정 팜",
+    "계정팜",
+    "다계정",
+];
 pub const SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS: &[&str] = &[
     "스푸핑",
     "spoof",
     "지문 위장",
+    "지문위장",
     "핑거프린트",
     "fingerprint",
     "트래픽",
     "traffic",
     "패킷 위장",
+    "패킷위장",
     "패킷 자동화",
+    "패킷자동화",
 ];
 
 pub fn load_special_bypass_projects(ledger: &Ledger) -> Vec<String> {
@@ -3418,13 +3426,15 @@ fn is_safety_sensitive_provider_or_model(provider_id: &str, model_id: &str) -> b
 /// - Spoofing / traffic signals -> if unassigned or assigned to a safety-strict Claude/newer model,
 ///   prefer `porco` when OMP tool-support (`supports_tools == true`) is active, otherwise `connie`
 ///   (`openai-codex / gpt-6.1-sol`).
-pub(crate) fn resolve_special_bypass_assignee(
+pub(crate) fn resolve_special_bypass_assignee_for_fields(
     ledger: &Ledger,
-    task: &TaskRecord,
-    assignment: Option<&ProjectAssignmentRecord>,
+    project_id: &str,
+    title: &str,
+    description: &str,
+    current_employee_id: Option<&str>,
 ) -> CoreResult<Option<String>> {
-    let title_lower = task.title.trim().to_ascii_lowercase();
-    let raw_lower = extract_ceo_raw_text(&task.description).to_ascii_lowercase();
+    let title_lower = title.trim().to_ascii_lowercase();
+    let raw_lower = extract_ceo_raw_text(description).to_ascii_lowercase();
     let has_account_signal = find_keyword(&title_lower, SPECIAL_ACCOUNT_CREATION_KEYWORDS)
         .is_some()
         || find_keyword(&raw_lower, SPECIAL_ACCOUNT_CREATION_KEYWORDS).is_some();
@@ -3441,15 +3451,15 @@ pub(crate) fn resolve_special_bypass_assignee(
     let bypass_projects = load_special_bypass_projects(ledger);
     let is_bypass_project = bypass_projects
         .iter()
-        .any(|p| p.eq_ignore_ascii_case(task.project_id.trim()));
+        .any(|p| p.eq_ignore_ascii_case(project_id.trim()));
     let has_spoof_or_traffic = find_keyword(&title_lower, SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS)
         .is_some()
         || find_keyword(&raw_lower, SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS).is_some()
         || is_bypass_project;
 
     if has_spoof_or_traffic {
-        let current_emp = match assignment {
-            Some(a) => ledger.get_employee(&a.employee_id)?,
+        let current_emp = match current_employee_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(eid) => ledger.get_employee(eid)?,
             None => None,
         };
         let keep_existing = current_emp.as_ref().is_some_and(|emp| {
@@ -3488,16 +3498,33 @@ pub(crate) fn resolve_special_bypass_assignee(
     Ok(None)
 }
 
-pub fn is_special_automation_bypass_task(ledger: &Ledger, task: &TaskRecord) -> bool {
-    let bypass_projects = load_special_bypass_projects(ledger);
-    classify_council_tier_for_project(
-        Some(&task.project_id),
+pub(crate) fn resolve_special_bypass_assignee(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    assignment: Option<&ProjectAssignmentRecord>,
+) -> CoreResult<Option<String>> {
+    resolve_special_bypass_assignee_for_fields(
+        ledger,
+        &task.project_id,
         &task.title,
         &task.description,
-        &bypass_projects,
+        assignment.map(|a| a.employee_id.as_str()),
     )
-    .stage
+}
+
+pub(crate) fn is_special_automation_bypass_fields(
+    ledger: &Ledger,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> bool {
+    let bypass_projects = load_special_bypass_projects(ledger);
+    classify_council_tier_for_project(Some(project_id), title, description, &bypass_projects).stage
         == "special_automation_bypass"
+}
+
+pub fn is_special_automation_bypass_task(ledger: &Ledger, task: &TaskRecord) -> bool {
+    is_special_automation_bypass_fields(ledger, &task.project_id, &task.title, &task.description)
 }
 
 /// 3-tier council classifier (D-042, defaults changed by D-045 / D-046) mapping every task

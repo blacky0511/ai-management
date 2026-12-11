@@ -6817,6 +6817,24 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
     ]
 }
 
+/// Returns the short Korean role label for any active roster or special-specialist employee ID.
+pub fn employee_role_short_ko(employee_id: &str) -> Option<String> {
+    let target = employee_id.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(seat) = final_23_seat_roster()
+        .into_iter()
+        .find(|s| s.employee_id.eq_ignore_ascii_case(&target))
+    {
+        return Some(seat.role_short_ko);
+    }
+    match target.as_str() {
+        "porco" => Some("계정·스푸핑".to_string()),
+        _ => None,
+    }
+}
+
 /// Returns the canonical 5 reserve/special-specialist seats (Plan 1):
 /// `porco` (account creation / spoofing / traffic via OMP DeepSeek),
 /// `kenny` (emergency engineering), `yelena` (emergency UI/planning/copy),

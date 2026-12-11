@@ -1906,7 +1906,7 @@ impl Ledger {
 4-1. **23자리 역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
    - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
    - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
-   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 일반 브라우저·어사이드 자동화/셀클럽/햄브라우저는 `reiner`, 홈택스 세금계산서 발행·매입 조회·정산·세무 업무는 `miche`, UX 카피·상세페이지 문구면 `petra`를 고르세요.\n\
+   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 일반 브라우저·어사이드 자동화/셀클럽/햄브라우저는 `reiner`, 홈택스 세금계산서 발행·매입 조회·정산·세무 업무는 `miche`, UX 카피·상세페이지 문구면 `petra`, 계정 생성·대량 가입·다계정·스푸핑·지문 위장·트래픽 특수 자동화면 `porco`를 고르세요.\n\
    - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. 일반 상담·기획 `kind:\"consult\"`와 `\"remember\"`는 `employee_id:\"elvin\"`으로 두되, 코드 수정 없이 어사이드(Aside) 브라우저로 실무를 직접 실행하는 `kind:\"consult\"`는 홈택스·세금계산서·정산·세무면 `\"miche\"`, 그 외 일반 브라우저 실무면 `\"reiner\"`를 `employee_id`에 채우세요.\n\
    - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
 5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트·역할로 나눠야 하면 대표님 허락을 묻지 말고 별도 task 항목으로 자율 분담하세요.\n\
@@ -6010,7 +6010,7 @@ impl Ledger {
         let is_aside_consult = is_consult
             && (crate::autopilot::task_uses_aside_browser(&item.title, &full_desc)
                 || item.project_id.eq_ignore_ascii_case("hometax-vault"));
-        let resolved_emp = if is_aside_consult {
+        let mut resolved_emp = if is_aside_consult {
             resolve_consult_aside_employee_id(
                 &item.project_id,
                 &item.title,
@@ -6027,6 +6027,35 @@ impl Ledger {
                 active_employees,
             )
         };
+        let mut role_reason = item.role_reason.clone();
+        if !is_consult
+            && clean_assign.is_none()
+            && crate::autopilot::is_special_automation_bypass_fields(
+                self,
+                &item.project_id,
+                &item.title,
+                &full_desc,
+            )
+        {
+            if let Ok(Some(bypass_emp)) =
+                crate::autopilot::resolve_special_bypass_assignee_for_fields(
+                    self,
+                    &item.project_id,
+                    &item.title,
+                    &full_desc,
+                    resolved_emp.as_deref(),
+                )
+            {
+                let changed = resolved_emp
+                    .as_deref()
+                    .map(|cur| !cur.eq_ignore_ascii_case(&bypass_emp))
+                    .unwrap_or(true);
+                resolved_emp = Some(bypass_emp);
+                if changed || role_reason.is_none() {
+                    role_reason = Some("계정·스푸핑 특수 자동화 전담".to_string());
+                }
+            }
+        }
         ResolvedAutoDispatchItemPlan {
             kind: if is_consult {
                 "consult".to_string()
@@ -6035,7 +6064,7 @@ impl Ledger {
             },
             full_desc,
             employee_id: resolved_emp,
-            role_reason: item.role_reason.clone(),
+            role_reason,
             routine_plan: None,
             is_remember: false,
         }
@@ -6147,11 +6176,17 @@ fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) ->
             ));
         }
     }
+    if active_ids.contains("porco") {
+        lines.push(
+            "- id: \"porco\" | 이름: \"포르코 갈리아르드\" | 역할: \"계정·스푸핑\" (계정 생성·스푸핑·트래픽 특수 전담) | 전문: account-creation, spoof, traffic, special-bypass | 요약: 계정 생성·대량 가입·자동 가입·계정 팜·스푸핑·지문 위장·트래픽 자동화 전담 (DeepSeek OMP)"
+                .to_string(),
+        );
+    }
     let seat_id_set: std::collections::HashSet<String> = roster
         .iter()
         .map(|s| s.employee_id.to_ascii_lowercase())
         .collect();
-    const OFFICIAL_RESERVE_IDS: &[&str] = &["floch", "kenny", "nile", "porco", "yelena"];
+    const OFFICIAL_RESERVE_IDS: &[&str] = &["floch", "kenny", "nile", "yelena"];
     let reserve_lines: Vec<String> = employees
         .iter()
         .filter(|e| {
@@ -6177,6 +6212,9 @@ fn format_role_roster_prompt_block(employees: &[crate::core::EmployeeRecord]) ->
 
 fn seat_short_label(employee_id: &str) -> String {
     let target = employee_id.trim().to_ascii_lowercase();
+    if target == "porco" {
+        return "포르코 · 계정·스푸핑".to_string();
+    }
     if let Some(seat) = crate::core::final_23_seat_roster()
         .into_iter()
         .find(|s| s.employee_id.eq_ignore_ascii_case(&target))
@@ -7865,5 +7903,132 @@ mod tests {
             .as_deref(),
             Some("reiner")
         );
+    }
+
+    #[test]
+    fn porco_is_listed_as_account_spoof_specialist_not_reserve_and_has_short_label() {
+        let emp = |id: &str, name: &str, availability: &str| crate::core::EmployeeRecord {
+            id: id.into(),
+            display_name: name.into(),
+            default_provider: "inferhub".into(),
+            default_model_id: "deepseek-v4.1-flash-1017".into(),
+            default_reasoning_effort: "max".into(),
+            capabilities: vec![],
+            availability: availability.into(),
+        };
+        let employees = vec![
+            emp("sasha", "사샤 브라우스", "available"),
+            emp("porco", "포르코 갈리아르드", "available"),
+            emp("kenny", "케니 아커만", "available"),
+        ];
+        let block = format_role_roster_prompt_block(&employees);
+        let reserve_header = "[활성 예비 대원 (미배정 대기)]";
+        let (main_section, reserve_section) = block
+            .split_once(reserve_header)
+            .expect("reserve header present");
+        assert!(
+            main_section.contains("- id: \"porco\"")
+                && main_section.contains("역할: \"계정·스푸핑\""),
+            "porco must be presented as an active account/spoofing specialist in main roster"
+        );
+        assert!(
+            !reserve_section.contains("- id: \"porco\""),
+            "porco must not be listed under standby reserves"
+        );
+        assert!(reserve_section.contains("- id: \"kenny\""));
+        assert_eq!(seat_short_label("porco"), "포르코 · 계정·스푸핑");
+        assert_eq!(
+            crate::core::employee_role_short_ko("porco").as_deref(),
+            Some("계정·스푸핑")
+        );
+    }
+
+    #[test]
+    fn auto_dispatch_routes_account_creation_and_safety_sensitive_spoofing_to_porco() {
+        let mut ledger = seeded_ledger();
+        ledger
+            .ensure_final_roster_seeded()
+            .expect("seed 23-seat roster");
+        ledger
+            .ensure_reserve_roster_seeded()
+            .expect("seed reserve seats incl. porco");
+        let active_employees = ledger.list_employees().expect("list employees");
+
+        // 1) Account-creation request (even without space: "계정생성") overrides LLM choice -> porco.
+        let acct_item = PlannedAutoDispatchItem {
+            kind: "work".into(),
+            project_id: "adspower-packet".into(),
+            project_name: "국비실".into(),
+            employee_id: Some("connie".into()),
+            role_reason: Some("파이썬 유지보수".into()),
+            title: "네이버 계정생성 재시도 오류 수정".into(),
+            description: "계정생성 단계에서 타임아웃 시 재시도하도록 수정".into(),
+            routine: None,
+            memory: None,
+        };
+        let resolved_acct = ledger.resolve_auto_dispatch_item_plan(
+            &acct_item,
+            "네이버 계정생성 재시도 오류 수정해 줘",
+            None,
+            None,
+            &active_employees,
+        );
+        assert_eq!(resolved_acct.employee_id.as_deref(), Some("porco"));
+        assert_eq!(
+            resolved_acct.role_reason.as_deref(),
+            Some("계정·스푸핑 특수 자동화 전담")
+        );
+
+        // 2) Spoofing request assigned to safety-sensitive Claude (`mikasa`) diverts away to porco/connie.
+        let spoof_item = PlannedAutoDispatchItem {
+            kind: "work".into(),
+            project_id: "adspower-packet".into(),
+            project_name: "국비실".into(),
+            employee_id: Some("mikasa".into()),
+            role_reason: Some("프론트".into()),
+            title: "스푸핑 핑거프린트 헤더 보정".into(),
+            description: "지문위장 헤더 누락을 보정".into(),
+            routine: None,
+            memory: None,
+        };
+        let resolved_spoof = ledger.resolve_auto_dispatch_item_plan(
+            &spoof_item,
+            "스푸핑 지문위장 헤더 누락 고쳐 줘",
+            None,
+            None,
+            &active_employees,
+        );
+        assert!(
+            matches!(
+                resolved_spoof.employee_id.as_deref(),
+                Some("porco") | Some("connie")
+            ),
+            "safety-sensitive assignee must divert to porco or connie, got {:?}",
+            resolved_spoof.employee_id
+        );
+
+        // 3) Spoofing request already on non-safety-sensitive `connie` keeps `connie`.
+        let spoof_connie_item = PlannedAutoDispatchItem {
+            employee_id: Some("connie".into()),
+            ..spoof_item
+        };
+        let resolved_connie = ledger.resolve_auto_dispatch_item_plan(
+            &spoof_connie_item,
+            "스푸핑 지문위장 헤더 누락 고쳐 줘",
+            None,
+            None,
+            &active_employees,
+        );
+        assert_eq!(resolved_connie.employee_id.as_deref(), Some("connie"));
+
+        // 4) Explicit CEO assignee override is always respected.
+        let resolved_explicit = ledger.resolve_auto_dispatch_item_plan(
+            &acct_item,
+            "네이버 계정생성 재시도 오류 수정해 줘",
+            None,
+            Some("armin"),
+            &active_employees,
+        );
+        assert_eq!(resolved_explicit.employee_id.as_deref(), Some("armin"));
     }
 }

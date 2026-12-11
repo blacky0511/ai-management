@@ -670,7 +670,7 @@ pub fn build_worker_prompts_with_design(
         })
         .unwrap_or_else(|| match context.employee_id.to_ascii_lowercase().as_str() {
             "porco" => {
-                " Assigned role: 특수 자동화 예비 대원 (계정 생성·스푸핑·트래픽 전담, OMP 경유)."
+                " Assigned role: 계정·스푸핑 (계정 생성·스푸핑·트래픽 특수 자동화 전담, OMP 경유)."
                     .to_string()
             }
             "floch" | "kenny" | "nile" | "yelena" => {
