@@ -1,8 +1,9 @@
 //! Gate C minimal single Worker Run execution with real Git Worktree isolation.
 
 use crate::core::{
-    now, path_is_allowed, ArtifactRecord, AssignmentSnapshotRecord, InterventionInput, Ledger,
-    ReviewInput, ReviewRecord, RunRecord, WorkerArtifactInput, WorkerRunInput,
+    append_event, now, path_is_allowed, ArtifactRecord, AssignmentSnapshotRecord,
+    InterventionInput, Ledger, ReviewInput, ReviewRecord, RunRecord, WorkerArtifactInput,
+    WorkerRunInput,
 };
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
@@ -124,6 +125,23 @@ pub const AUTO_GATE_REVIEW_KIND: &str = "automatic_verification_gate";
 /// preserved and never queued for merge.
 pub const SKIPPED_GATE_REVIEWER: &str = "verification-skipped";
 pub const SKIPPED_GATE_REVIEW_KIND: &str = "verification_skipped";
+
+/// Recorded when verification commands exited 0 in `tests`/`strict` mode, but 0 tests were
+/// actually executed (either no test command was configured or test runners ran 0 test cases).
+/// Kept distinct from a full test pass (`AUTO_GATE_REVIEWER` / `AUTO_GATE_REVIEW_KIND`).
+pub const NO_TESTS_GATE_REVIEWER: &str = "gate-no-tests-executed";
+pub const NO_TESTS_GATE_REVIEW_KIND: &str = "verification_no_tests_executed";
+
+/// Recorded when `V2_FAST_NO_GATE=compile_only` ran only compile/syntax checks without tests.
+pub const COMPILE_ONLY_GATE_REVIEWER: &str = "gate-compile-only";
+pub const COMPILE_ONLY_GATE_REVIEW_KIND: &str = "verification_compile_only";
+
+pub const VERIFICATION_STATUS_TESTS_PASSED: &str = "tests_passed";
+pub const VERIFICATION_STATUS_NO_TESTS_EXECUTED: &str = "no_tests_executed";
+pub const VERIFICATION_STATUS_COMPILE_ONLY_PASSED: &str = "compile_only_passed";
+pub const VERIFICATION_STATUS_NO_GATE_BYPASSED: &str = "no_gate_bypassed";
+pub const VERIFICATION_STATUS_SKIPPED: &str = "verification_skipped";
+pub const VERIFICATION_STATUS_FAILED: &str = "failed";
 
 /// Tells the Worker what the core does with changes to existing tests and checks (D-031). The
 /// scan runs whatever the Worker does; the sentence is there so that a Worker that has a good
@@ -612,14 +630,21 @@ pub fn build_worker_prompts_with_design(
     } else {
         ""
     };
-    let weakening_clause = match fast_gate_mode_from_env() {
-        FastGateMode::NoGate => {
-            "Fast no-gate mode is active: implement the requested change directly and update any affected tests freely without pausing for test-weakening blocks."
+    let gate_policy = GateRuntimePolicy::from_env();
+    let weakening_clause = if gate_policy.should_run_weakening_scan() {
+        WORKER_CHECK_WEAKENING_RULE
+    } else {
+        match gate_policy.mode {
+            FastGateMode::NoGate => {
+                "Fast no-gate mode is active: implement the requested change directly and update any affected tests freely without pausing for test-weakening blocks."
+            }
+            FastGateMode::CompileOnly => {
+                "Fast compile-only mode (with weakening scan disabled) is active: the core runs only a fast compile/syntax check after you finish."
+            }
+            FastGateMode::Tests | FastGateMode::Strict => {
+                "Implement the requested change cleanly so all compile and test checks pass."
+            }
         }
-        FastGateMode::CompileOnly => {
-            "Fast compile-only mode is active: implement the requested change directly and update any affected code or tests freely without pausing for fmt, clippy, or test-weakening blocks. The core runs only a fast compile/syntax check after you finish."
-        }
-        FastGateMode::Strict => WORKER_CHECK_WEAKENING_RULE,
     };
     let role_clause = crate::core::final_23_seat_roster()
         .into_iter()
@@ -975,6 +1000,14 @@ pub struct VerificationCommandResult {
     /// who has to see that tests really ran: an exit code alone does not show it (D-036).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tail: Option<String>,
+    /// Whether this command invoked a test runner (`cargo test`, `pytest`, `unittest`,
+    /// `vitest`, `jest`, `node --test`, `go test`, etc.).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_test_command: bool,
+    /// Number of executed test cases parsed from the command's full stdout/stderr when known
+    /// (`Some(0)` when a test runner exited with 0 tests executed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executed_tests: Option<usize>,
 }
 
 const VERIFICATION_OUTPUT_TAIL_MAX_LINES: usize = 40;
@@ -1112,6 +1145,11 @@ pub struct WorkerRunReport {
     /// what Attempt 1 tried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempted_diff_excerpt: Option<String>,
+    /// Distinct verification outcome (`tests_passed`, `no_tests_executed`, `compile_only_passed`,
+    /// `no_gate_bypassed`, `verification_skipped`, or `failed`).
+    pub verification_status: String,
+    /// Total number of executed test cases observed across all verification commands.
+    pub executed_test_count: usize,
 }
 
 /// Global language-detected verification settings for repositories that have not registered
@@ -1485,15 +1523,19 @@ trait VerificationGate {
 
 struct CargoVerificationGate<'a> {
     cargo_target_dir: Option<&'a Path>,
-    compile_only: bool,
+    mode: FastGateMode,
 }
 
 impl VerificationGate for CargoVerificationGate<'_> {
     fn run(&self, worktree_path: &Path) -> CoreResult<GateOutcome> {
-        let (checks, all_passed, summary) = if self.compile_only {
-            run_v2_cargo_compile_only_gate(worktree_path, self.cargo_target_dir)?
-        } else {
-            run_v2_cargo_verification_gate(worktree_path, self.cargo_target_dir)?
+        let (checks, all_passed, summary) = match self.mode {
+            FastGateMode::CompileOnly => {
+                run_v2_cargo_compile_only_gate(worktree_path, self.cargo_target_dir)?
+            }
+            FastGateMode::Tests => run_v2_cargo_tests_gate(worktree_path, self.cargo_target_dir)?,
+            FastGateMode::Strict | FastGateMode::NoGate => {
+                run_v2_cargo_verification_gate(worktree_path, self.cargo_target_dir)?
+            }
         };
         Ok(GateOutcome {
             checks,
@@ -1564,23 +1606,26 @@ impl VerificationGate for ProjectCommandGate {
                 continue;
             };
             let label = command.join(" ");
+            let is_test_cmd = is_test_runner_command(command);
             let mut cmd = Command::new(program);
             cmd.args(args)
                 .current_dir(worktree_path)
                 .stdin(std::process::Stdio::null());
             prepare_verification_command_env(&mut cmd);
-            let (code, passed, output_hash, output_tail) = match cmd.output() {
+            let (code, passed, output_hash, output_tail, executed_tests) = match cmd.output() {
                 Ok(output) => {
                     let code = i64::from(output.status.code().unwrap_or(1));
                     let passed = output.status.success();
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     let combined = format!("{stdout}\n{stderr}");
+                    let executed = parse_executed_test_count(&label, is_test_cmd, &combined);
                     (
                         code,
                         passed,
                         sha256_hex(&combined),
                         verification_output_tail_streams(&stdout, &stderr, passed),
+                        executed,
                     )
                 }
                 // A command that cannot start is a failed check, not an error of the core.
@@ -1591,6 +1636,7 @@ impl VerificationGate for ProjectCommandGate {
                         false,
                         sha256_hex(&message),
                         verification_output_tail(&message),
+                        None,
                     )
                 }
             };
@@ -1601,6 +1647,8 @@ impl VerificationGate for ProjectCommandGate {
                 passed,
                 output_hash,
                 output_tail,
+                is_test_command: is_test_cmd,
+                executed_tests,
             });
             if !passed {
                 all_passed = false;
@@ -1619,13 +1667,15 @@ impl VerificationGate for ProjectCommandGate {
 
 /// Verification strictness controlled by `V2_FAST_NO_GATE`.
 /// - `Strict`: full fmt/check/test/clippy + test-weakening guard + independent review (default in tests).
-/// - `CompileOnly`: disables fmt, clippy, test suites, test-weakening blocks, independent review,
-///   and zero-change failures while keeping ONLY a fast compile/syntax check so uncompilable code
-///   cannot be merged and triggers worker self-repair automatically.
-/// - `NoGate`: bypasses all verification checks completely.
+/// - `Tests`: skips fmt and clippy while running compile + project test suites, D-031 test-weakening
+///   guard, Strict zero-change judgment, and distinct recording when 0 tests actually ran.
+/// - `CompileOnly`: skips fmt, clippy, and test suites while running compile/syntax checks, D-031
+///   test-weakening guard, and Strict zero-change judgment.
+/// - `NoGate`: bypasses verification commands and test-weakening scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastGateMode {
     Strict,
+    Tests,
     CompileOnly,
     NoGate,
 }
@@ -1633,6 +1683,46 @@ pub enum FastGateMode {
 impl FastGateMode {
     pub fn is_fast(self) -> bool {
         !matches!(self, Self::Strict)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Tests => "tests",
+            Self::CompileOnly => "compile_only",
+            Self::NoGate => "no_gate",
+        }
+    }
+}
+
+/// Decoupled runtime toggles for Stage 1 mechanical verification recovery (D-043):
+/// - `mode` (`V2_FAST_NO_GATE`): `strict` (code default) | `tests` (ops default) | `compile_only` | `no_gate`
+/// - `weakening_scan_enabled` (`V2_CHECK_WEAKENING_SCAN`, default `true` / `on`): runs D-031 weakening
+///   scan in `Strict`, `Tests`, and `CompileOnly` (keeps `NoGate` unchanged).
+/// - `allow_fast_zero_changes` (`V2_ALLOW_FAST_ZERO_CHANGES`, default `false` / `off`): when `false`,
+///   fast modes evaluate 0-file-change runs using the same rules as `Strict`.
+/// - `distinguish_zero_tests` (`V2_DISTINGUISH_ZERO_TESTS`, default `true` / `on`): when `true`,
+///   records a distinct `no_tests_executed` status/reviewer when 0 tests actually ran in `Tests`/`Strict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateRuntimePolicy {
+    pub mode: FastGateMode,
+    pub weakening_scan_enabled: bool,
+    pub allow_fast_zero_changes: bool,
+    pub distinguish_zero_tests: bool,
+}
+
+impl GateRuntimePolicy {
+    pub fn from_env() -> Self {
+        Self {
+            mode: fast_gate_mode_from_env(),
+            weakening_scan_enabled: check_weakening_scan_enabled_from_env(),
+            allow_fast_zero_changes: allow_fast_zero_changes_from_env(),
+            distinguish_zero_tests: distinguish_zero_tests_from_env(),
+        }
+    }
+
+    pub fn should_run_weakening_scan(self) -> bool {
+        self.mode != FastGateMode::NoGate && self.weakening_scan_enabled
     }
 }
 
@@ -1648,6 +1738,8 @@ impl VerificationGate for FastNoGateVerificationGate {
                 passed: true,
                 output_hash: sha256_hex("fast_no_gate_bypass"),
                 output_tail: None,
+                is_test_command: false,
+                executed_tests: None,
             }],
             all_passed: true,
             summary: "V2_FAST_NO_GATE: verification gate bypassed by CEO policy".to_string(),
@@ -1658,12 +1750,27 @@ impl VerificationGate for FastNoGateVerificationGate {
 
 fn parse_fast_gate_mode(raw: &str) -> FastGateMode {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "tests" | "test" | "tests_only" | "tests-only" | "compile_and_tests" => FastGateMode::Tests,
         "compile_only" | "compile-only" | "compile" | "minimal" | "fast" => {
             FastGateMode::CompileOnly
         }
         "1" | "true" | "on" | "yes" | "full" | "no_gate" | "no-gate" => FastGateMode::NoGate,
         _ => FastGateMode::Strict,
     }
+}
+
+fn parse_env_bool_default_true(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn parse_env_bool_default_false(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
 }
 
 /// Reads `V2_FAST_NO_GATE` to determine worker verification strictness.
@@ -1675,9 +1782,28 @@ pub fn fast_gate_mode_from_env() -> FastGateMode {
         .unwrap_or(FastGateMode::Strict)
 }
 
-/// Returns true when either `CompileOnly` or `NoGate` fast mode is enabled.
-pub fn fast_no_gate_enabled_from_env() -> bool {
-    fast_gate_mode_from_env().is_fast()
+/// Reads `V2_CHECK_WEAKENING_SCAN` (default `true` / `on`).
+pub fn check_weakening_scan_enabled_from_env() -> bool {
+    std::env::var("V2_CHECK_WEAKENING_SCAN")
+        .ok()
+        .map(|v| parse_env_bool_default_true(&v))
+        .unwrap_or(true)
+}
+
+/// Reads `V2_ALLOW_FAST_ZERO_CHANGES` (default `false` / `off`).
+pub fn allow_fast_zero_changes_from_env() -> bool {
+    std::env::var("V2_ALLOW_FAST_ZERO_CHANGES")
+        .ok()
+        .map(|v| parse_env_bool_default_false(&v))
+        .unwrap_or(false)
+}
+
+/// Reads `V2_DISTINGUISH_ZERO_TESTS` (default `true` / `on`).
+pub fn distinguish_zero_tests_from_env() -> bool {
+    std::env::var("V2_DISTINGUISH_ZERO_TESTS")
+        .ok()
+        .map(|v| parse_env_bool_default_true(&v))
+        .unwrap_or(true)
 }
 
 fn program_stem_lower(program: &str) -> String {
@@ -1775,6 +1901,483 @@ fn to_compile_only_commands(commands: &[Vec<String>]) -> Vec<Vec<String>> {
     out
 }
 
+/// Converts a project's verification command list for `FastGateMode::Tests` (D-043):
+/// - Drops pure formatters and linters (`cargo fmt`, `cargo clippy`, `rustfmt`, `ruff`,
+///   `black`, `isort`, `flake8`, `pylint`, `eslint`, `prettier`, `biome`, `gofmt`,
+///   `golangci-lint`, and `npm/pnpm/yarn/bun` `lint`/`format`/`fmt`).
+/// - Preserves all compile/syntax/typecheck commands AND all test runner commands verbatim.
+fn to_tests_mode_commands(commands: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for cmd in commands {
+        let Some((program, args)) = cmd.split_first() else {
+            continue;
+        };
+        let prog = program_stem_lower(program);
+        let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+        let sub = lower_args.first().map(String::as_str).unwrap_or("");
+
+        if prog == "cargo" && matches!(sub, "fmt" | "clippy") {
+            continue;
+        }
+        if matches!(
+            prog.as_str(),
+            "rustfmt"
+                | "clippy-driver"
+                | "ruff"
+                | "black"
+                | "isort"
+                | "flake8"
+                | "pylint"
+                | "eslint"
+                | "prettier"
+                | "biome"
+                | "gofmt"
+                | "golangci-lint"
+        ) {
+            continue;
+        }
+        if matches!(prog.as_str(), "python" | "python3" | "py")
+            && lower_args.windows(2).any(|w| {
+                w[0] == "-m"
+                    && matches!(
+                        w[1].as_str(),
+                        "ruff" | "black" | "isort" | "flake8" | "pylint"
+                    )
+            })
+        {
+            continue;
+        }
+        if matches!(prog.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+            let is_lint_or_fmt = match sub {
+                "lint" | "format" | "fmt" => true,
+                "run" => lower_args
+                    .get(1)
+                    .map(String::as_str)
+                    .is_some_and(|s| matches!(s, "lint" | "format" | "fmt")),
+                _ => false,
+            };
+            if is_lint_or_fmt {
+                continue;
+            }
+        }
+        out.push(cmd.clone());
+    }
+    out
+}
+
+fn is_test_runner_command(cmd: &[String]) -> bool {
+    let Some((program, args)) = cmd.split_first() else {
+        return false;
+    };
+    let prog = program_stem_lower(program);
+    let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let sub = lower_args.first().map(String::as_str).unwrap_or("");
+
+    match prog.as_str() {
+        "cargo" => matches!(sub, "test" | "nextest"),
+        "pytest" | "vitest" | "jest" | "mocha" => true,
+        "python" | "python3" | "py" => {
+            lower_args
+                .windows(2)
+                .any(|w| w[0] == "-m" && matches!(w[1].as_str(), "pytest" | "unittest"))
+                || lower_args.iter().any(|a| {
+                    a == "pytest"
+                        || a.ends_with("_test.py")
+                        || Path::new(a)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("test_") && n.ends_with(".py"))
+                })
+        }
+        "node" | "nodejs" => lower_args.iter().any(|a| {
+            a == "--test"
+                || a.contains("vitest")
+                || a.contains("jest")
+                || a.contains("mocha")
+                || a.ends_with(".test.js")
+                || a.ends_with(".test.cjs")
+                || a.ends_with(".test.mjs")
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            sub == "test"
+                || sub == "vitest"
+                || sub == "jest"
+                || (sub == "run"
+                    && lower_args
+                        .get(1)
+                        .map(String::as_str)
+                        .is_some_and(|s| s == "test" || s.starts_with("test:")))
+        }
+        "go" | "dotnet" => sub == "test",
+        "gradle" | "gradlew" | "mvn" | "mvnw" => lower_args.iter().any(|a| a == "test"),
+        _ => false,
+    }
+}
+
+fn strip_ansi_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            while let Some(&c) = chars.peek() {
+                let code = c as u32;
+                let _ = chars.next();
+                if (0x40..=0x7E).contains(&code) {
+                    break;
+                }
+                if !(0x20..=0x3F).contains(&code) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn count_before_keyword(line: &str, keyword: &str) -> Option<usize> {
+    let tokens: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for pair in tokens.windows(2) {
+        if pair[1].eq_ignore_ascii_case(keyword) {
+            if let Ok(n) = pair[0].parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Parses the number of actually executed test cases from a verification command's full
+/// stdout+stderr across Rust (`cargo test` / `nextest`), Python (`pytest` / `unittest`),
+/// JS/TS (`vitest` / `jest` / `mocha` / `node --test`), Go (`go test`), and Maven/Gradle.
+fn parse_executed_test_count(
+    command_label: &str,
+    is_test_cmd: bool,
+    raw_output: &str,
+) -> Option<usize> {
+    let clean = strip_ansi_codes(raw_output);
+    let lower_all = clean.to_ascii_lowercase();
+
+    // 1. Rust `cargo test` / `rustc --test`: `test result: ok. N passed; M failed; ...`
+    let mut saw_rust_result = false;
+    let mut rust_executed = 0usize;
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with("test result:") {
+            let p = count_before_keyword(t, "passed").unwrap_or(0);
+            let f = count_before_keyword(t, "failed").unwrap_or(0);
+            rust_executed = rust_executed.saturating_add(p.saturating_add(f));
+            saw_rust_result = true;
+        }
+    }
+    if saw_rust_result {
+        return Some(rust_executed);
+    }
+
+    // 1b. `cargo nextest`: `Summary [ 1.23s] 42 tests run: 42 passed, 0 skipped`
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with("Summary ") && (t.contains("tests run:") || t.contains("test run:")) {
+            if let Some(n) =
+                count_before_keyword(t, "tests").or_else(|| count_before_keyword(t, "test"))
+            {
+                return Some(n);
+            }
+        }
+    }
+
+    // 1c. Fallback Rust `running N test(s)` lines without a trailing `test result:` line.
+    let mut saw_running_banner = false;
+    let mut running_total = 0usize;
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("running ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 2 && matches!(parts[1], "test" | "tests") {
+                if let Ok(n) = parts[0].parse::<usize>() {
+                    running_total = running_total.saturating_add(n);
+                    saw_running_banner = true;
+                }
+            }
+        }
+    }
+    if saw_running_banner {
+        return Some(running_total);
+    }
+
+    // 2. Python `unittest` (and Bun): `Ran N test(s) in ...` / `Ran N tests across ...`
+    let mut saw_ran = false;
+    let mut ran_total = 0usize;
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with("Ran ")
+            && (t.contains(" test in ") || t.contains(" tests in ") || t.contains(" tests across "))
+        {
+            if let Some(n) =
+                count_before_keyword(t, "tests").or_else(|| count_before_keyword(t, "test"))
+            {
+                ran_total = ran_total.saturating_add(n);
+                saw_ran = true;
+            }
+        }
+    }
+    if saw_ran {
+        return Some(ran_total);
+    }
+
+    let saw_zero_banner = lower_all.contains("no test files found")
+        || lower_all.contains("no tests found")
+        || lower_all.contains("no tests ran")
+        || lower_all.contains("collected 0 items")
+        || lower_all.contains("testing: warning: no tests to run");
+
+    // 3. Vitest / Jest: `Tests  12 passed (12)` or `Tests: 1 failed, 4 passed, 5 total`
+    let mut saw_js_tests = false;
+    let mut js_tests_total = 0usize;
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with("Tests ") || t.starts_with("Tests:") {
+            let p = count_before_keyword(t, "passed");
+            let f = count_before_keyword(t, "failed");
+            if p.is_some() || f.is_some() {
+                js_tests_total = p.unwrap_or(0).saturating_add(f.unwrap_or(0));
+                saw_js_tests = true;
+            }
+        }
+    }
+    if saw_js_tests {
+        return Some(js_tests_total);
+    }
+
+    // 4. Node built-in test runner (`node --test`): `# pass P` / `ℹ pass P` & `# fail F` / `ℹ fail F`
+    let mut node_pass: Option<usize> = None;
+    let mut node_fail: Option<usize> = None;
+    let mut node_tests: Option<usize> = None;
+    for line in clean.lines() {
+        let t = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('\u{2139}')
+            .trim();
+        if let Some(rest) = t.strip_prefix("pass ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                node_pass = Some(n);
+            }
+        } else if let Some(rest) = t.strip_prefix("fail ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                node_fail = Some(n);
+            }
+        } else if let Some(rest) = t.strip_prefix("tests ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                node_tests = Some(n);
+            }
+        }
+    }
+    if node_pass.is_some() || node_fail.is_some() {
+        return Some(
+            node_pass
+                .unwrap_or(0)
+                .saturating_add(node_fail.unwrap_or(0)),
+        );
+    }
+    if let Some(nt) = node_tests {
+        return Some(nt);
+    }
+
+    // 5. Python `pytest` session summary: `=== 13 passed in 0.12s ===` or `4 passed, 1 failed in 0.08s`
+    let mut pytest_count: Option<usize> = None;
+    for line in clean.lines() {
+        let t = line.trim().trim_matches('=').trim();
+        let looks_like_pytest_summary = t.contains(" in ")
+            && t.ends_with('s')
+            && (t.contains("passed") || t.contains("failed") || t.contains("error"));
+        if looks_like_pytest_summary {
+            let p = count_before_keyword(t, "passed").unwrap_or(0);
+            let f = count_before_keyword(t, "failed").unwrap_or(0);
+            let e1 = count_before_keyword(t, "error").unwrap_or(0);
+            let e2 = count_before_keyword(t, "errors").unwrap_or(0);
+            let sum = p.saturating_add(f).saturating_add(e1).saturating_add(e2);
+            if sum > 0 || t.contains("0 passed") {
+                pytest_count = Some(sum);
+            }
+        }
+    }
+    if let Some(n) = pytest_count {
+        return Some(n);
+    }
+
+    // 6. Mocha: `12 passing (45ms)` / `1 failing`
+    let mut mocha_passing: Option<usize> = None;
+    let mut mocha_failing = 0usize;
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(p) = count_before_keyword(t, "passing") {
+            if t.split_whitespace().nth(1) == Some("passing") {
+                mocha_passing = Some(p);
+            }
+        }
+        if let Some(f) = count_before_keyword(t, "failing") {
+            if t.split_whitespace().nth(1) == Some("failing") {
+                mocha_failing = f;
+            }
+        }
+    }
+    if let Some(p) = mocha_passing {
+        return Some(p.saturating_add(mocha_failing));
+    }
+
+    // 7. Go `go test`
+    let label_lower = command_label.to_ascii_lowercase();
+    if label_lower.starts_with("go test") || label_lower.contains(" go test") {
+        let verbose_cases = clean
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.starts_with("--- PASS:") || t.starts_with("--- FAIL:")
+            })
+            .count();
+        if verbose_cases > 0 {
+            return Some(verbose_cases);
+        }
+        let empty_warnings = clean
+            .lines()
+            .filter(|l| {
+                l.to_ascii_lowercase()
+                    .contains("testing: warning: no tests to run")
+            })
+            .count();
+        let pkg_runs = clean
+            .lines()
+            .filter(|l| {
+                (l.starts_with("ok  \t")
+                    || l.starts_with("ok \t")
+                    || l.starts_with("ok\t")
+                    || l.starts_with("FAIL\t"))
+                    && !l.contains("[no test files]")
+            })
+            .count();
+        return Some(pkg_runs.saturating_sub(empty_warnings));
+    }
+
+    // 8. Maven / Surefire: `Tests run: N, Failures: F, Errors: E, Skipped: S`
+    let mut maven_last: Option<usize> = None;
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Tests run:") {
+            let run_n = rest
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            let skip_n = t
+                .split("Skipped:")
+                .nth(1)
+                .and_then(|s| s.split(',').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Some(n) = run_n {
+                maven_last = Some(n.saturating_sub(skip_n));
+            }
+        }
+    }
+    if let Some(n) = maven_last {
+        return Some(n);
+    }
+
+    if saw_zero_banner {
+        return Some(0);
+    }
+    if is_test_cmd {
+        return Some(0);
+    }
+    None
+}
+
+fn effective_executed_tests_for_check(check: &VerificationCommandResult) -> usize {
+    if let Some(n) = check.executed_tests {
+        return n;
+    }
+    if let Some(tail) = check.output_tail.as_deref() {
+        let cmd_tokens: Vec<String> = check
+            .command
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let is_test = check.is_test_command || is_test_runner_command(&cmd_tokens);
+        if let Some(n) = parse_executed_test_count(&check.command, is_test, tail) {
+            return n;
+        }
+    }
+    0
+}
+
+fn summarize_gate_verification_status(
+    checks: &[VerificationCommandResult],
+    all_checks_passed: bool,
+    verified: bool,
+    policy: GateRuntimePolicy,
+) -> (&'static str, usize, &'static str, &'static str) {
+    let executed_test_count: usize = checks
+        .iter()
+        .map(effective_executed_tests_for_check)
+        .fold(0usize, usize::saturating_add);
+    if !all_checks_passed {
+        return (
+            VERIFICATION_STATUS_FAILED,
+            executed_test_count,
+            AUTO_GATE_REVIEWER,
+            AUTO_GATE_REVIEW_KIND,
+        );
+    }
+    if !verified {
+        return (
+            VERIFICATION_STATUS_SKIPPED,
+            0,
+            SKIPPED_GATE_REVIEWER,
+            SKIPPED_GATE_REVIEW_KIND,
+        );
+    }
+    let is_bypass = policy.mode == FastGateMode::NoGate
+        || checks.iter().any(|c| c.command == "fast_no_gate_bypass");
+    if is_bypass {
+        return (
+            VERIFICATION_STATUS_NO_GATE_BYPASSED,
+            0,
+            AUTO_GATE_REVIEWER,
+            AUTO_GATE_REVIEW_KIND,
+        );
+    }
+    if policy.mode == FastGateMode::CompileOnly {
+        return (
+            VERIFICATION_STATUS_COMPILE_ONLY_PASSED,
+            executed_test_count,
+            COMPILE_ONLY_GATE_REVIEWER,
+            COMPILE_ONLY_GATE_REVIEW_KIND,
+        );
+    }
+    if executed_test_count == 0 && policy.distinguish_zero_tests {
+        return (
+            VERIFICATION_STATUS_NO_TESTS_EXECUTED,
+            0,
+            NO_TESTS_GATE_REVIEWER,
+            NO_TESTS_GATE_REVIEW_KIND,
+        );
+    }
+    (
+        VERIFICATION_STATUS_TESTS_PASSED,
+        executed_test_count,
+        AUTO_GATE_REVIEWER,
+        AUTO_GATE_REVIEW_KIND,
+    )
+}
+
 struct SkippedVerificationGate;
 
 impl VerificationGate for SkippedVerificationGate {
@@ -1786,6 +2389,8 @@ impl VerificationGate for SkippedVerificationGate {
                 passed: true,
                 output_hash: sha256_hex("ok"),
                 output_tail: None,
+                is_test_command: false,
+                executed_tests: None,
             }],
             all_passed: true,
             summary: "verification_skipped_in_unit_fixture: exit=0".to_string(),
@@ -1824,24 +2429,42 @@ pub fn execute_single_worker_run_reviewed_by(
     executor: &dyn WorkerExecutor,
     reviewers: Option<&dyn ReviewerSource>,
 ) -> CoreResult<WorkerRunReport> {
-    let fast_mode = fast_gate_mode_from_env();
+    execute_single_worker_run_reviewed_by_with_policy(
+        ledger,
+        request,
+        executor,
+        reviewers,
+        GateRuntimePolicy::from_env(),
+    )
+}
+
+pub fn execute_single_worker_run_reviewed_by_with_policy(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    reviewers: Option<&dyn ReviewerSource>,
+    policy: GateRuntimePolicy,
+) -> CoreResult<WorkerRunReport> {
+    let fast_mode = policy.mode;
     if fast_mode == FastGateMode::NoGate {
-        return execute_run_with_gate_and_review(
+        return execute_run_with_gate_review_and_policy(
             ledger,
             request,
             executor,
             &FastNoGateVerificationGate,
             None,
+            policy,
         );
     }
     let effective_reviewers = if fast_mode.is_fast() { None } else { reviewers };
     if !request.run_cargo_checks {
-        return execute_run_with_gate_and_review(
+        return execute_run_with_gate_review_and_policy(
             ledger,
             request,
             executor,
             &SkippedVerificationGate,
             effective_reviewers,
+            policy,
         );
     }
     // A project with Worker settings is verified by its own commands (D-028); projects without
@@ -1864,36 +2487,57 @@ pub fn execute_single_worker_run_reviewed_by(
             if fast_mode == FastGateMode::CompileOnly {
                 let minimal = to_compile_only_commands(&commands);
                 if minimal.is_empty() {
-                    return execute_run_with_gate_and_review(
+                    return execute_run_with_gate_review_and_policy(
                         ledger,
                         request,
                         executor,
                         &FastNoGateVerificationGate,
                         None,
+                        policy,
                     );
                 }
-                return execute_run_with_gate_and_review(
+                return execute_run_with_gate_review_and_policy(
                     ledger,
                     request,
                     executor,
                     &ProjectCommandGate { commands: minimal },
                     None,
+                    policy,
                 );
             }
-            execute_run_with_gate_and_review(
+            if fast_mode == FastGateMode::Tests {
+                let filtered = to_tests_mode_commands(&commands);
+                return execute_run_with_gate_review_and_policy(
+                    ledger,
+                    request,
+                    executor,
+                    &ProjectCommandGate { commands: filtered },
+                    effective_reviewers,
+                    policy,
+                );
+            }
+            execute_run_with_gate_review_and_policy(
                 ledger,
                 request,
                 executor,
                 &ProjectCommandGate { commands },
                 effective_reviewers,
+                policy,
             )
         }
         None => {
             let gate = CargoVerificationGate {
                 cargo_target_dir: request.cargo_target_dir.as_deref(),
-                compile_only: fast_mode == FastGateMode::CompileOnly,
+                mode: fast_mode,
             };
-            execute_run_with_gate_and_review(ledger, request, executor, &gate, effective_reviewers)
+            execute_run_with_gate_review_and_policy(
+                ledger,
+                request,
+                executor,
+                &gate,
+                effective_reviewers,
+                policy,
+            )
         }
     }
 }
@@ -1908,12 +2552,31 @@ fn execute_single_worker_run_with_gate(
     execute_run_with_gate_and_review(ledger, request, executor, gate, None)
 }
 
+#[cfg(test)]
 fn execute_run_with_gate_and_review(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
     executor: &dyn WorkerExecutor,
     gate: &dyn VerificationGate,
     reviewers: Option<&dyn ReviewerSource>,
+) -> CoreResult<WorkerRunReport> {
+    execute_run_with_gate_review_and_policy(
+        ledger,
+        request,
+        executor,
+        gate,
+        reviewers,
+        GateRuntimePolicy::from_env(),
+    )
+}
+
+fn execute_run_with_gate_review_and_policy(
+    ledger: &mut Ledger,
+    request: &WorkerRunRequest,
+    executor: &dyn WorkerExecutor,
+    gate: &dyn VerificationGate,
+    reviewers: Option<&dyn ReviewerSource>,
+    policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
     let task = ledger
         .get_task(&request.task_id)?
@@ -2072,7 +2735,7 @@ fn execute_run_with_gate_and_review(
         };
 
     let baseline_verification_report = if request.run_cargo_checks
-        && !fast_no_gate_enabled_from_env()
+        && !policy.mode.is_fast()
         && run.parent_run_id.is_none()
         && !executor.writes_a_fixed_change()
         && is_verify_fix_task(&task.title, &task.description)
@@ -2321,14 +2984,15 @@ fn execute_run_with_gate_and_review(
             &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
             1200,
         );
-        if fast_no_gate_enabled_from_env()
+        let legacy_fast_zero_bypass = policy.mode.is_fast() && policy.allow_fast_zero_changes;
+        if legacy_fast_zero_bypass
             || should_verify_clean_worktree_on_no_changes(
                 &task.title,
                 &task.description,
                 cleaned_note,
             )
         {
-            let outcome = if fast_no_gate_enabled_from_env() {
+            let outcome = if legacy_fast_zero_bypass {
                 FastNoGateVerificationGate.run(&worktree_path)?
             } else {
                 match gate.run(&worktree_path) {
@@ -2368,11 +3032,38 @@ fn execute_run_with_gate_and_review(
                 );
             }
             if outcome.verified && outcome.all_passed && !outcome.checks.is_empty() {
+                let (clean_v_status, clean_exec_tests, _, clean_review_kind) =
+                    summarize_gate_verification_status(
+                        &outcome.checks,
+                        outcome.all_passed,
+                        outcome.verified,
+                        policy,
+                    );
                 let completed_run = ledger.complete_run_verified_no_changes(
                     &run.id,
                     json!(&outcome.checks),
                     &worker_note,
                 )?;
+                if clean_v_status == VERIFICATION_STATUS_NO_TESTS_EXECUTED {
+                    let tx = ledger.immediate_transaction()?;
+                    append_event(
+                        &tx,
+                        "run",
+                        &completed_run.id,
+                        Some(&task.id),
+                        Some(&completed_run.id),
+                        "verification_no_tests_executed",
+                        "v2-core",
+                        json!({
+                            "gate_mode": policy.mode.as_str(),
+                            "verification_status": clean_v_status,
+                            "executed_test_count": 0,
+                            "commands_count": outcome.checks.len(),
+                            "clean_worktree": true,
+                        }),
+                    )?;
+                    tx.commit()?;
+                }
                 let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "verified");
                 let main_unchanged = verify_main_unchanged(
                     &repo_root,
@@ -2411,7 +3102,7 @@ fn execute_run_with_gate_and_review(
                     execution_summary: Some(exec_output.summary),
                     failure_reason: None,
                     preserved_commit: None,
-                    review_kind: Some("automatic_verification_gate".to_string()),
+                    review_kind: Some(clean_review_kind.to_string()),
                     requested_reviewer: None,
                     independent_review: None,
                     merge_queue_skipped_reason: Some(
@@ -2420,6 +3111,8 @@ fn execute_run_with_gate_and_review(
                     ),
                     check_weakenings,
                     attempted_diff_excerpt,
+                    verification_status: clean_v_status.to_string(),
+                    executed_test_count: clean_exec_tests,
                 });
             }
             let failed_cmd = outcome
@@ -2492,7 +3185,7 @@ fn execute_run_with_gate_and_review(
     // Auto-formatting changed V2 Rust files before recording the commit prevents burning the
     // single self-repair slot on trivial whitespace while still running `cargo fmt --check` in the gate.
     if request.run_cargo_checks
-        && !fast_no_gate_enabled_from_env()
+        && !policy.mode.is_fast()
         && verification_tool_name == "cargo_verification_gate"
         && changed_files
             .iter()
@@ -2578,26 +3271,42 @@ fn execute_run_with_gate_and_review(
         })
         .unwrap_or_default();
     attempted_diff_excerpt = capture_commit_diff_excerpt(&worktree_path, &recorded_commit, 3_600);
-    check_weakenings = if fast_no_gate_enabled_from_env() {
-        Vec::new()
-    } else {
-        scan_commit(
+    if policy.should_run_weakening_scan() {
+        check_weakenings = scan_commit(
             &worktree_path,
             &base_commit,
             &recorded_commit,
             &project_verification_commands,
-        )
-    };
-    if let Err(err) =
-        ledger.record_check_weakenings(&project.id, &task.id, &run.id, &check_weakenings)
-    {
-        stop_run!(
-            "blocked",
-            format!("could not record the test and check weakening findings of this run: {err}"),
-            changed_files,
-            None,
-            Vec::new()
         );
+        if let Err(err) =
+            ledger.record_check_weakenings(&project.id, &task.id, &run.id, &check_weakenings)
+        {
+            stop_run!(
+                "blocked",
+                format!(
+                    "could not record the test and check weakening findings of this run: {err}"
+                ),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
+    } else if policy.mode == FastGateMode::NoGate {
+        // Preserve existing `NoGate` behavior verbatim.
+        check_weakenings = Vec::new();
+        if let Err(err) =
+            ledger.record_check_weakenings(&project.id, &task.id, &run.id, &check_weakenings)
+        {
+            stop_run!(
+                "blocked",
+                format!(
+                    "could not record the test and check weakening findings of this run: {err}"
+                ),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
     }
 
     let verify_started = now();
@@ -2689,6 +3398,14 @@ fn execute_run_with_gate_and_review(
             .unwrap_or(1)
     };
 
+    let (verification_status, executed_test_count, gate_reviewer, review_kind) =
+        summarize_gate_verification_status(
+            &verification_checks,
+            all_checks_passed,
+            verified,
+            policy,
+        );
+
     let recorded = record_run_outcome(
         ledger,
         RunOutcomeRecord {
@@ -2704,6 +3421,8 @@ fn execute_run_with_gate_and_review(
                 test_exit_code: aggregate_exit_code,
                 test_output_summary: combined_summary,
                 verification_checks: json!(verification_checks),
+                verification_status: verification_status.to_string(),
+                executed_test_count,
                 preserved_commit: preserved_commit.clone(),
             },
             project_id: &project.id,
@@ -2715,11 +3434,12 @@ fn execute_run_with_gate_and_review(
             verify_started: &verify_started,
             verify_finished: &verify_finished,
             all_checks_passed,
-            verified,
             enqueue: request.enqueue_merge_queue && merge_queue_skipped_reason.is_none(),
             review_follows: verified && request.independent_review && reviewers.is_some(),
             requested_scope: &requested_scope,
             verification_tool_name,
+            gate_reviewer,
+            gate_mode_label: policy.mode.as_str(),
         },
     );
     let (artifact, review) = match recorded {
@@ -2763,12 +3483,6 @@ fn execute_run_with_gate_and_review(
         let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");
     }
 
-    let review_kind = if verified {
-        AUTO_GATE_REVIEW_KIND
-    } else {
-        SKIPPED_GATE_REVIEW_KIND
-    };
-
     // The gate showed that the project's commands pass. Whether the change does what the
     // task asked is put to a reviewer of another model family, on evidence the core
     // assembles from the ledger and from git (D-036). The verified result is already
@@ -2777,7 +3491,11 @@ fn execute_run_with_gate_and_review(
     // ledger failure ends here in an error; the "review started" row written before the
     // result was queued then keeps automatic approval away.
     let requested_reviewer = Some(request.reviewer.clone()).filter(|name| {
-        !name.trim().is_empty() && name != AUTO_GATE_REVIEWER && name != SKIPPED_GATE_REVIEWER
+        !name.trim().is_empty()
+            && name != AUTO_GATE_REVIEWER
+            && name != SKIPPED_GATE_REVIEWER
+            && name != NO_TESTS_GATE_REVIEWER
+            && name != COMPILE_ONLY_GATE_REVIEWER
     });
     let independent_review = match reviewers {
         Some(source) if verified && request.independent_review => Some(run_independent_review(
@@ -2827,6 +3545,8 @@ fn execute_run_with_gate_and_review(
         merge_queue_skipped_reason,
         check_weakenings,
         attempted_diff_excerpt,
+        verification_status: verification_status.to_string(),
+        executed_test_count,
     })
 }
 
@@ -2841,12 +3561,13 @@ struct RunOutcomeRecord<'a> {
     verify_started: &'a str,
     verify_finished: &'a str,
     all_checks_passed: bool,
-    verified: bool,
     enqueue: bool,
     /// An independent review of this result follows (D-036).
     review_follows: bool,
     requested_scope: &'a str,
     verification_tool_name: &'static str,
+    gate_reviewer: &'static str,
+    gate_mode_label: &'static str,
 }
 
 /// Writes the artifact, the audit rows and (when the gate passed) the gate's own review.
@@ -2857,6 +3578,7 @@ fn record_run_outcome(
 ) -> CoreResult<(ArtifactRecord, Option<ReviewRecord>)> {
     let run_id = record.artifact_input.run_id.clone();
     let preserved_commit = record.artifact_input.preserved_commit.clone();
+    let recorded_v_status = record.artifact_input.verification_status.clone();
     let artifact = ledger.create_worker_artifact(record.artifact_input)?;
 
     if let Some(commit) = preserved_commit.as_deref() {
@@ -2903,13 +3625,29 @@ fn record_run_outcome(
     }
 
     // This review is produced by the gate itself. No person or model reviewed the result, so
-    // the ledger records the gate (or the fact that verification was skipped), never a named
-    // reviewer.
-    let reviewer = if record.verified {
-        AUTO_GATE_REVIEWER
-    } else {
-        SKIPPED_GATE_REVIEWER
-    };
+    // the ledger records the gate (including `gate-no-tests-executed` when 0 tests ran or
+    // `verification-skipped` on fixture runs), never a named reviewer.
+    let reviewer = record.gate_reviewer;
+    if recorded_v_status == VERIFICATION_STATUS_NO_TESTS_EXECUTED {
+        let tx = ledger.immediate_transaction()?;
+        append_event(
+            &tx,
+            "run",
+            &run_id,
+            Some(record.task_id),
+            Some(&run_id),
+            "verification_no_tests_executed",
+            "v2-core",
+            json!({
+                "gate_mode": record.gate_mode_label,
+                "verification_status": recorded_v_status,
+                "executed_test_count": 0,
+                "commands_count": record.verification_checks.len(),
+                "clean_worktree": false,
+            }),
+        )?;
+        tx.commit()?;
+    }
     // The gate's review below makes the Run ready for its merge, and the queue entry makes
     // it approvable. Before either exists the ledger says that an independent review is
     // under way, so no automatic approval can slip in while the reviewer is still answering
@@ -2951,6 +3689,10 @@ fn build_failure_report(
     execution_summary: Option<String>,
     failure_reason: String,
 ) -> WorkerRunReport {
+    let executed_test_count: usize = verification_checks
+        .iter()
+        .map(effective_executed_tests_for_check)
+        .fold(0usize, usize::saturating_add);
     WorkerRunReport {
         project_id: project_id.to_string(),
         goal_version_id: goal_version_id.to_string(),
@@ -2982,6 +3724,8 @@ fn build_failure_report(
         merge_queue_skipped_reason: None,
         check_weakenings: Vec::new(),
         attempted_diff_excerpt: None,
+        verification_status: VERIFICATION_STATUS_FAILED.to_string(),
+        executed_test_count,
     }
 }
 
@@ -3747,6 +4491,20 @@ fn run_v2_cargo_compile_only_gate(
     )
 }
 
+fn run_v2_cargo_tests_gate(
+    worktree_path: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> CoreResult<(Vec<VerificationCommandResult>, bool, String)> {
+    let steps: [(&str, &[&str]); 2] = [
+        ("cargo check --locked", &["check", "--locked"]),
+        (
+            "cargo test --locked",
+            &["test", "--locked", "--", "--test-threads=1"],
+        ),
+    ];
+    run_v2_cargo_steps(worktree_path, cargo_target_dir, &steps)
+}
+
 fn run_v2_cargo_verification_gate(
     worktree_path: &Path,
     cargo_target_dir: Option<&Path>,
@@ -3804,6 +4562,8 @@ fn run_v2_cargo_steps(
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{stdout}\n{stderr}");
         let output_hash = sha256_hex(&combined);
+        let is_test_cmd = args.first().copied() == Some("test");
+        let executed_tests = parse_executed_test_count(label, is_test_cmd, &combined);
         summary_lines.push(format!("{label}: exit={code} hash={output_hash}"));
         results.push(VerificationCommandResult {
             command: label.to_string(),
@@ -3811,6 +4571,8 @@ fn run_v2_cargo_steps(
             passed,
             output_hash,
             output_tail: verification_output_tail_streams(&stdout, &stderr, passed),
+            is_test_command: is_test_cmd,
+            executed_tests,
         });
         if !passed {
             all_passed = false;
@@ -4029,6 +4791,8 @@ mod tests {
                     passed: true,
                     output_hash: sha256_hex("test gate ok"),
                     output_tail: Some("running 3 tests\ntest result: ok. 3 passed".to_string()),
+                    is_test_command: true,
+                    executed_tests: None,
                 }],
                 all_passed: true,
                 summary: "test_gate: exit=0".to_string(),
@@ -4047,6 +4811,8 @@ mod tests {
                     passed: false,
                     output_hash: sha256_hex("test gate failed"),
                     output_tail: None,
+                    is_test_command: true,
+                    executed_tests: None,
                 }],
                 all_passed: false,
                 summary: "test_gate: exit=101".to_string(),
@@ -5781,6 +6547,8 @@ mod tests {
                     passed: present,
                     output_hash: sha256_hex("needs ignored file"),
                     output_tail: None,
+                    is_test_command: false,
+                    executed_tests: None,
                 }],
                 all_passed: present,
                 summary: format!("needs_ignored_file: present={present}"),
@@ -5868,6 +6636,8 @@ mod tests {
                     passed: true,
                     output_hash: sha256_hex("changed"),
                     output_tail: None,
+                    is_test_command: false,
+                    executed_tests: None,
                 }],
                 all_passed: true,
                 summary: "tree_changing_gate: exit=0".to_string(),
@@ -7721,6 +8491,8 @@ mod tests {
                     } else {
                         "error[E0425]: cannot find value `broken`".to_string()
                     }),
+                    is_test_command: true,
+                    executed_tests: None,
                 }],
                 all_passed: self.passed,
                 summary: if self.passed {
@@ -7896,6 +8668,8 @@ mod tests {
                             "error[E0425]: cannot find value `missing_sym` in src/lib.rs:42"
                                 .to_string()
                         }),
+                        is_test_command: true,
+                        executed_tests: None,
                     }],
                     all_passed: passed,
                     summary: if passed {
@@ -8196,5 +8970,633 @@ mod tests {
             .notes
             .iter()
             .any(|n| n == "reviewer_policy_refusal_bypassed"));
+    }
+
+    #[test]
+    fn tests_gate_mode_parsing_filtering_and_executed_test_count_parsing() {
+        assert_eq!(parse_fast_gate_mode("tests"), FastGateMode::Tests);
+        assert_eq!(parse_fast_gate_mode("test"), FastGateMode::Tests);
+        assert_eq!(parse_fast_gate_mode("tests_only"), FastGateMode::Tests);
+        assert_eq!(
+            parse_fast_gate_mode("compile_only"),
+            FastGateMode::CompileOnly
+        );
+        assert_eq!(parse_fast_gate_mode("no_gate"), FastGateMode::NoGate);
+        assert_eq!(parse_fast_gate_mode("strict"), FastGateMode::Strict);
+
+        assert!(parse_env_bool_default_true("on"));
+        assert!(parse_env_bool_default_true(""));
+        assert!(!parse_env_bool_default_true("off"));
+        assert!(!parse_env_bool_default_true("0"));
+        assert!(parse_env_bool_default_false("on"));
+        assert!(parse_env_bool_default_false("1"));
+        assert!(!parse_env_bool_default_false("off"));
+        assert!(!parse_env_bool_default_false(""));
+
+        let raw_cmds = vec![
+            vec![
+                "cargo".to_string(),
+                "fmt".to_string(),
+                "--check".to_string(),
+            ],
+            vec![
+                "cargo".to_string(),
+                "check".to_string(),
+                "--locked".to_string(),
+            ],
+            vec![
+                "cargo".to_string(),
+                "test".to_string(),
+                "--locked".to_string(),
+            ],
+            vec![
+                "cargo".to_string(),
+                "clippy".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ],
+            vec![
+                "python.exe".to_string(),
+                "-m".to_string(),
+                "ruff".to_string(),
+                "check".to_string(),
+            ],
+            vec![
+                "python.exe".to_string(),
+                "-m".to_string(),
+                "pytest".to_string(),
+                "-q".to_string(),
+            ],
+            vec!["npm.cmd".to_string(), "run".to_string(), "lint".to_string()],
+            vec!["npm.cmd".to_string(), "test".to_string()],
+        ];
+        let tests_cmds = to_tests_mode_commands(&raw_cmds);
+        assert_eq!(
+            tests_cmds,
+            vec![
+                vec![
+                    "cargo".to_string(),
+                    "check".to_string(),
+                    "--locked".to_string(),
+                ],
+                vec![
+                    "cargo".to_string(),
+                    "test".to_string(),
+                    "--locked".to_string(),
+                ],
+                vec![
+                    "python.exe".to_string(),
+                    "-m".to_string(),
+                    "pytest".to_string(),
+                    "-q".to_string(),
+                ],
+                vec!["npm.cmd".to_string(), "test".to_string()],
+            ]
+        );
+
+        // Multi-binary Rust output + doc-tests 0 -> sums executed (passed + failed).
+        assert_eq!(
+            parse_executed_test_count(
+                "cargo test --locked",
+                true,
+                "running 12 tests\ntest result: ok. 12 passed; 0 failed; 1 ignored\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored"
+            ),
+            Some(12)
+        );
+        // Rust 0 tests executed (only ignored tests).
+        assert_eq!(
+            parse_executed_test_count(
+                "cargo test --locked",
+                true,
+                "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored"
+            ),
+            Some(0)
+        );
+        // Python unittest 0 vs 5 tests.
+        assert_eq!(
+            parse_executed_test_count(
+                "python -m unittest discover",
+                true,
+                "----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_executed_test_count(
+                "python -m unittest discover",
+                true,
+                ".....\n----------------------------------------------------------------------\nRan 5 tests in 0.012s\n\nOK"
+            ),
+            Some(5)
+        );
+        // Pytest summary vs collected 0 items.
+        assert_eq!(
+            parse_executed_test_count(
+                "python -m pytest -q",
+                true,
+                "======= 13 passed, 2 skipped in 0.14s ======="
+            ),
+            Some(13)
+        );
+        assert_eq!(
+            parse_executed_test_count(
+                "python -m pytest -q",
+                true,
+                "collected 0 items\n\n======= no tests ran in 0.01s ======="
+            ),
+            Some(0)
+        );
+        // Vitest with ANSI escape codes + `--passWithNoTests`.
+        assert_eq!(
+            parse_executed_test_count(
+                "node vitest.mjs run --passWithNoTests",
+                true,
+                "\x1b[33mNo test files found, exiting with code 0\x1b[39m"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_executed_test_count(
+                "node vitest.mjs run",
+                true,
+                "\x1b[2m Tests \x1b[22m \x1b[1m\x1b[32m7 passed\x1b[39m\x1b[22m (7)"
+            ),
+            Some(7)
+        );
+        // Node `--test` runner.
+        assert_eq!(
+            parse_executed_test_count(
+                "node --test a.test.cjs",
+                true,
+                "\u{2139} tests 4\n\u{2139} pass 4\n\u{2139} fail 0"
+            ),
+            Some(4)
+        );
+        // Pure syntax compile check -> None (contributes 0 tests).
+        assert_eq!(
+            parse_executed_test_count(
+                "python -B -m compileall -q .",
+                false,
+                "syntax verified 2/2 changed files"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn weakening_scan_runs_in_compile_only_and_tests_modes_blocking_auto_merge_while_preserving_nogate_and_off_toggle(
+    ) {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::write(
+            repo.join("tests/test_core.py"),
+            "def test_important_invariant():\n    assert 1 + 1 == 2\n",
+        )
+        .expect("write base test");
+        run_git(&repo, &["add", "."]).expect("git add");
+        run_git(&repo, &["commit", "-m", "seed existing test"]).expect("git commit");
+
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_compile) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+
+        // Worker weakens the existing assertion (`== 2` -> `== 99`).
+        let weakening_worker = PathWriterWorker {
+            files: vec![(
+                "tests/test_core.py",
+                "def test_important_invariant():\n    assert 1 + 1 == 99\n",
+            )],
+        };
+
+        // 1) CompileOnly + weakening_scan_enabled=true (default) -> weakening recorded & standing approval blocked!
+        let compile_policy = GateRuntimePolicy {
+            mode: FastGateMode::CompileOnly,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let mut req_compile = WorkerRunRequest::for_task(&task_compile);
+        req_compile.enqueue_merge_queue = true;
+        req_compile.independent_review = false;
+        let rep_compile = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &req_compile,
+            &weakening_worker,
+            None,
+            compile_policy,
+        )
+        .expect("compile_only run");
+        assert_eq!(rep_compile.final_state, "ready_for_human_merge");
+        assert_eq!(
+            rep_compile.verification_status,
+            VERIFICATION_STATUS_COMPILE_ONLY_PASSED
+        );
+        assert!(
+            !rep_compile.check_weakenings.is_empty(),
+            "CompileOnly must still detect D-031 test weakening"
+        );
+        let mq_compile = ledger
+            .get_merge_queue_by_run(&rep_compile.run.id)
+            .expect("mq query")
+            .expect("queued");
+        let blocked_err = ledger
+            .approve_merge_queue_item(&mq_compile.id, "ceo-standing-approval")
+            .expect_err("D-031 human gate must block auto-approval in CompileOnly");
+        assert!(matches!(blocked_err, CoreError::PolicyBlocked(_)));
+        ledger
+            .acknowledge_check_weakenings(
+                &rep_compile.run.id,
+                "김현성",
+                "정책 변경으로 기대값 갱신 확인",
+            )
+            .expect("human ack");
+        ledger
+            .approve_merge_queue_item(&mq_compile.id, "김현성")
+            .expect("approved after human ack");
+
+        // 1b) Tests mode + weakening_scan_enabled=true (default) -> weakening recorded & standing approval blocked!
+        let t_tests = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("weak-tests-mode".to_string()),
+                title: "Tests 모드 약화 검사 확인".to_string(),
+                description: "테스트 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task tests");
+        ledger
+            .run_council(&t_tests.id, FixtureMode::Agree)
+            .expect("council");
+        let mut req_tests = WorkerRunRequest::for_task(&t_tests.id);
+        req_tests.enqueue_merge_queue = true;
+        req_tests.independent_review = false;
+        let rep_tests = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &req_tests,
+            &weakening_worker,
+            None,
+            GateRuntimePolicy {
+                mode: FastGateMode::Tests,
+                weakening_scan_enabled: true,
+                allow_fast_zero_changes: false,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("tests mode run");
+        assert!(!rep_tests.check_weakenings.is_empty());
+        let mq_tests = ledger
+            .get_merge_queue_by_run(&rep_tests.run.id)
+            .expect("mq tests")
+            .expect("queued tests");
+        assert!(matches!(
+            ledger
+                .approve_merge_queue_item(&mq_tests.id, "ceo-standing-approval")
+                .expect_err("D-031 human gate must block auto-approval in Tests mode"),
+            CoreError::PolicyBlocked(_)
+        ));
+
+        // 2) CompileOnly + V2_CHECK_WEAKENING_SCAN=off (`weakening_scan_enabled=false`) -> scan skipped.
+        let t_off = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("weak-scan-off".to_string()),
+                title: "약화 검사 스위치 끔 확인".to_string(),
+                description: "테스트 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task off");
+        ledger
+            .run_council(&t_off.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_off = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_off.id),
+            &weakening_worker,
+            None,
+            GateRuntimePolicy {
+                mode: FastGateMode::CompileOnly,
+                weakening_scan_enabled: false,
+                allow_fast_zero_changes: false,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("scan off run");
+        assert!(rep_off.check_weakenings.is_empty());
+        let ws_off = ledger
+            .check_weakening_status(&rep_off.run.id)
+            .expect("ws off");
+        assert!(!ws_off.scanned);
+        assert!(!ws_off.approval_blocked);
+
+        // 3) NoGate preserves existing behavior (weakening scan bypassed, scanned=true with 0 findings).
+        let t_nogate = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("weak-nogate".to_string()),
+                title: "NoGate 기존 동작 유지 확인".to_string(),
+                description: "테스트 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task nogate");
+        ledger
+            .run_council(&t_nogate.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_nogate = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_nogate.id),
+            &weakening_worker,
+            None,
+            GateRuntimePolicy {
+                mode: FastGateMode::NoGate,
+                weakening_scan_enabled: true,
+                allow_fast_zero_changes: false,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("nogate run");
+        assert!(rep_nogate.check_weakenings.is_empty());
+        assert_eq!(
+            rep_nogate.verification_status,
+            VERIFICATION_STATUS_NO_GATE_BYPASSED
+        );
+    }
+
+    #[test]
+    fn fast_modes_reject_unjustified_zero_changes_like_strict_unless_legacy_toggle_enabled() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_compile) = seed_ready_task(&mut ledger, &repo);
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings");
+
+        // 1) Normal coding task with 0 changes in CompileOnly & Tests -> fails like Strict!
+        for (idx, mode) in [
+            FastGateMode::CompileOnly,
+            FastGateMode::Tests,
+            FastGateMode::NoGate,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = if idx == 0 {
+                task_compile.clone()
+            } else {
+                let t = ledger
+                    .create_task(TaskInput {
+                        project_id: project_id.clone(),
+                        goal_version_id: None,
+                        origin: "test".to_string(),
+                        request_hash: Some(format!("zero-change-mode-{idx}")),
+                        title: "신규 버튼 기능 구현".to_string(),
+                        description: "새 저장 버튼을 추가해 주세요.".to_string(),
+                        policy_state: "auto_allowed".to_string(),
+                    })
+                    .expect("task");
+                ledger
+                    .run_council(&t.id, FixtureMode::Agree)
+                    .expect("council");
+                t.id
+            };
+            let rep = execute_single_worker_run_reviewed_by_with_policy(
+                &mut ledger,
+                &WorkerRunRequest::for_task(&tid),
+                &CleanNoOpWorker("원인을 찾지 못해 아무 파일도 고치지 않았습니다."),
+                None,
+                GateRuntimePolicy {
+                    mode,
+                    weakening_scan_enabled: true,
+                    allow_fast_zero_changes: false,
+                    distinguish_zero_tests: true,
+                },
+            )
+            .expect("zero change run");
+            assert_eq!(
+                rep.final_state, "failed",
+                "mode {:?} must fail on unjustified 0 changes like Strict",
+                mode
+            );
+            assert!(rep
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("worker produced no file changes inside worktree"));
+        }
+
+        // 2) With `allow_fast_zero_changes = true` (`V2_ALLOW_FAST_ZERO_CHANGES=on`), legacy completion is restored.
+        let t_legacy = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("zero-change-legacy-on".to_string()),
+                title: "레거시 스위치 확인".to_string(),
+                description: "확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task legacy");
+        ledger
+            .run_council(&t_legacy.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_legacy = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_legacy.id),
+            &CleanNoOpWorker("변경 불필요"),
+            None,
+            GateRuntimePolicy {
+                mode: FastGateMode::CompileOnly,
+                weakening_scan_enabled: true,
+                allow_fast_zero_changes: true,
+                distinguish_zero_tests: true,
+            },
+        )
+        .expect("legacy zero change run");
+        assert_eq!(rep_legacy.final_state, "completed");
+    }
+
+    #[test]
+    fn tests_mode_distinguishes_zero_tests_executed_from_real_test_pass_and_handles_test_failure() {
+        let (_dir, repo) = create_temp_non_v2_repo();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_zero) = seed_ready_task(&mut ledger, &repo);
+
+        // Case 1: Project command exits 0, but 0 tests executed (compile-only / status check).
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[git_command(&["status"])],
+                "test",
+            )
+            .expect("settings zero");
+        let worker = PathWriterWorker {
+            files: vec![("tests/a.txt", "hello\n")],
+        };
+        let tests_policy = GateRuntimePolicy {
+            mode: FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let rep_zero = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&task_zero),
+            &worker,
+            None,
+            tests_policy,
+        )
+        .expect("zero tests run");
+        assert_eq!(rep_zero.final_state, "ready_for_human_merge");
+        assert_eq!(
+            rep_zero.verification_status,
+            VERIFICATION_STATUS_NO_TESTS_EXECUTED
+        );
+        assert_eq!(rep_zero.executed_test_count, 0);
+        assert_eq!(
+            rep_zero.review.as_ref().expect("review").reviewer,
+            NO_TESTS_GATE_REVIEWER
+        );
+        assert_eq!(
+            rep_zero.review_kind.as_deref(),
+            Some(NO_TESTS_GATE_REVIEW_KIND)
+        );
+        assert!(
+            event_types_for_run(&ledger, &rep_zero.run.id)
+                .contains(&"verification_no_tests_executed".to_string()),
+            "append-only ledger must record verification_no_tests_executed event"
+        );
+        let receipt_zero = ledger.build_run_receipt(&rep_zero.run.id).expect("receipt");
+        assert!(receipt_zero.line2_verified.contains("실행된 테스트 0개"));
+        assert!(receipt_zero.line3_risk.contains("실행된 자동 테스트가 0개"));
+
+        // Case 2: Turning off `distinguish_zero_tests` (`V2_DISTINGUISH_ZERO_TESTS=off`) records standard gate pass.
+        let t_toggle_off = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("zero-tests-toggle-off".to_string()),
+                title: "0건 구분 끔 확인".to_string(),
+                description: "확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task toggle off");
+        ledger
+            .run_council(&t_toggle_off.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_toggle_off = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_toggle_off.id),
+            &PathWriterWorker {
+                files: vec![("tests/b.txt", "world\n")],
+            },
+            None,
+            GateRuntimePolicy {
+                distinguish_zero_tests: false,
+                ..tests_policy
+            },
+        )
+        .expect("toggle off run");
+        assert_eq!(
+            rep_toggle_off.verification_status,
+            VERIFICATION_STATUS_TESTS_PASSED
+        );
+        assert_eq!(
+            rep_toggle_off.review.as_ref().expect("review").reviewer,
+            AUTO_GATE_REVIEWER
+        );
+
+        // Case 3: Real test output (>0 tests executed) in `Tests` mode -> `tests_passed` + `AUTO_GATE_REVIEWER`.
+        let t_pass = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("tests-mode-real-pass".to_string()),
+                title: "실제 테스트 통과 확인".to_string(),
+                description: "확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task pass");
+        ledger
+            .run_council(&t_pass.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_pass = execute_run_with_gate_review_and_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_pass.id),
+            &PathWriterWorker {
+                files: vec![("tests/c.txt", "tested\n")],
+            },
+            &PassingTestGate,
+            None,
+            tests_policy,
+        )
+        .expect("real pass run");
+        assert_eq!(
+            rep_pass.verification_status,
+            VERIFICATION_STATUS_TESTS_PASSED
+        );
+        assert_eq!(rep_pass.executed_test_count, 3);
+        assert_eq!(
+            rep_pass.review.as_ref().expect("review").reviewer,
+            AUTO_GATE_REVIEWER
+        );
+        assert_eq!(rep_pass.review_kind.as_deref(), Some(AUTO_GATE_REVIEW_KIND));
+
+        // Case 4: Failing test in `Tests` mode -> Run ends `failed`, branch deleted, status `failed`.
+        ledger
+            .set_project_worker_settings(
+                &project_id,
+                &["tests".to_string()],
+                &[vec!["v2-core-nonexistent-test-runner-xyz".to_string()]],
+                "test",
+            )
+            .expect("settings fail");
+        let t_fail = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "test".to_string(),
+                request_hash: Some("tests-mode-fail".to_string()),
+                title: "테스트 실패 확인".to_string(),
+                description: "확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task fail");
+        ledger
+            .run_council(&t_fail.id, FixtureMode::Agree)
+            .expect("council");
+        let rep_fail = execute_single_worker_run_reviewed_by_with_policy(
+            &mut ledger,
+            &WorkerRunRequest::for_task(&t_fail.id),
+            &PathWriterWorker {
+                files: vec![("tests/d.txt", "broken\n")],
+            },
+            None,
+            tests_policy,
+        )
+        .expect("fail run");
+        assert_eq!(rep_fail.final_state, "failed");
+        assert_eq!(rep_fail.verification_status, VERIFICATION_STATUS_FAILED);
+        assert!(rep_fail.preserved_commit.is_none());
     }
 }

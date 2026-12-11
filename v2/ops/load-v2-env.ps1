@@ -143,7 +143,16 @@ if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
   $env:V2_INDEPENDENT_REVIEW = "off"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_FAST_NO_GATE)) {
-  $env:V2_FAST_NO_GATE = "compile_only"
+  $env:V2_FAST_NO_GATE = "tests"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_CHECK_WEAKENING_SCAN)) {
+  $env:V2_CHECK_WEAKENING_SCAN = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_ALLOW_FAST_ZERO_CHANGES)) {
+  $env:V2_ALLOW_FAST_ZERO_CHANGES = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_DISTINGUISH_ZERO_TESTS)) {
+  $env:V2_DISTINGUISH_ZERO_TESTS = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
   $env:V2_AUTO_MERGE = "on"

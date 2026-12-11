@@ -843,5 +843,58 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
      - 3단계 기술 상태 지침: 1단계 신규·표준(Rust/PostgreSQL/Vite+React+TS+Tailwind), 2단계 현행 유지·점진 이관(국비실·해비실 등 기존 Python 유지), 3단계 신규 금지·레거시(Java·C#·신규 Node/Python 웹서버·MySQL·서버용 SQLite 등).
    - CLI `employee seed-roster`, API `GET /api/v1/organization/roster`·`POST /api/v1/employees/seed-roster`, `GET /api/v1/guide/overview`(`organization_roster`), `v2/ops/worker-guides/_common.md`(2,000자 상한 준수)에 일괄 반영했다.
 
+## D-043 단일 오케스트레이터 전환 1단계: 합병 전 기계 검증 복구 (2026-12-11)
+
+상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 4단계 「단일 오케스트레이터」 전환 중 사전 자문(MoA) 제거(4단계)에 앞서 합병 전 기계 검증을 먼저 복구하는 **1단계**만 분리 구현했다. 기존 SQLite 테이블·컬럼 변경과 새 외부 크레이트 추가는 없다.
+
+1. **테스트·검사 약화 감지(D-031)와 게이트 모드의 분리 (`src/worker.rs`)**:
+   - 기존 `compile_only`에서 약화 검사(`scan_commit`)가 통째로 생략되어 테스트 삭제·단언 수정이 사람 확인 없이 자동 합병(D-034)으로 넘어갈 수 있던 구멍을 막았다.
+   - 이제 `Strict`·`Tests`·`CompileOnly` 모두에서 보존 커밋 생성 직후 `scan_commit` + `record_check_weakenings`가 실행되며, 발견이 1건이라도 있으면 D-031 사람 확인 관문(`acknowledge_check_weakenings`) 전까지 `ceo-standing-approval` 등 비인간 병합 승인이 거부된다.
+   - `NoGate` 모드는 기존 동작(검사 생략 및 빈 목록 기록)을 그대로 유지한다.
+
+2. **Fast 모드 무근거 변경 0건 자동 통과 제거 (`src/worker.rs`)**:
+   - fast 모드에서 워커 변경 파일이 0개일 때 무조건 통과시키던 단축 분기를 제거하고, `Strict`와 동일하게 `should_verify_clean_worktree_on_no_changes` 조건을 만족해 실제 게이트 검증까지 통과한 경우에만 허용하도록 통일했다.
+
+3. **`tests` 게이트 모드 신설 및 실행 테스트 0개 구분 기록 (`src/worker.rs`, `src/core.rs`, `src/receipt.rs`, `src/server.rs`)**:
+   - 새 게이트 모드 `FastGateMode::Tests`(`V2_FAST_NO_GATE=tests`)를 추가했다. `cargo fmt`·`clippy`·`eslint`·`ruff` 등 포맷·린트 명령만 건너뛰고, 컴파일과 프로젝트 검증 명령의 테스트는 그대로 실행한다("관련 테스트만 고르는" 선별 로직은 두지 않음).
+   - 다중 러너 출력 파서(`cargo test`, `pytest`, `unittest`, `node --test`, `vitest`/`jest`, `go test`)를 통해 `Tests`·`Strict` 모드에서 종료 코드 0이어도 **실제 실행된 테스트가 0개인 경우**를 일반 테스트 통과와 분리해 기록한다:
+     - 아티팩트 스냅샷: `verification_status = "no_tests_executed"`, `executed_test_count = 0`
+     - 자동 게이트 리뷰: `reviewer = "gate-no-tests-executed"`, `review_kind = "verification_no_tests_executed"`
+     - 추가 전용 이벤트: `verification_no_tests_executed`
+     - 3줄 영수증(`receipt.rs`): 2줄째 `"실행된 테스트 0개 — 테스트 통과 아님"`, 3줄째 주의 문구 명시.
+
+4. **환경변수 스위치 및 기본값 정본 (`src/worker.rs`, `ops/load-v2-env.ps1`)**:
+   - 모든 신규 동작은 환경변수로 개별 비활성화할 수 있다:
+     | 환경변수 | 코드 기본값 (미설정 시) | `ops/load-v2-env.ps1` 운영 기본값 | 설명 및 끄는 법 |
+     |---|---|---|---|
+     | `V2_FAST_NO_GATE` | `strict` | `tests` (기존 `compile_only`에서 작업 브랜치 전환) | 워커 검증 게이트 모드 (`strict` \| `tests` \| `compile_only` \| `no_gate`) |
+     | `V2_CHECK_WEAKENING_SCAN` | `on` (`true`) | `on` | D-031 약화 감지 실행 여부 (`off` 설정 시 비활성화; `no_gate`는 항상 생략) |
+     | `V2_ALLOW_FAST_ZERO_CHANGES` | `off` (`false`) | `off` | `off`면 fast 모드도 변경 0건을 `strict` 기준으로 판정 (`on` 설정 시 구 동작 복원) |
+     | `V2_DISTINGUISH_ZERO_TESTS` | `on` (`true`) | `on` | `tests`·`strict`에서 실행 테스트 0개를 `no_tests_executed`로 구분 기록 (`off` 설정 시 비활성화) |
+
+5. **1단계 코드·원장 실측 확인 사항**:
+   - **재수정(`repair_work`) 워크트리 기준 커밋 확인**: `src/autopilot.rs`(`LiveSteps::repair_work`, `build_repair_instruction`)와 `src/worker.rs`(`execute_run_with_gate_review_and_policy`)를 대조한 결과, 자가 수정 Run은 이전 실패/반려 Run의 커밋 위에서 이어 고치지 않고 **매번 프로젝트 기준 브랜치 최신 커밋(`base_commit`)에서 깨끗한 새 워크트리를 생성**해 처음부터 다시 적용한다(직전 시도 변경분은 `attempted_diff_excerpt` 텍스트로만 지시문에 첨부됨).
+   - **17개 프로젝트 전체 검증 소요 시간 (운영 원장 `v2-core.sqlite3` 읽기 전용 실측, 2026-12-11 기준)**:
+     | 프로젝트 ID | 이름 | 원장 기록된 검증 명령 종류 | 실행 횟수 | 평균 소요 | 중앙값 (최소~최대) |
+     |---|---|---|---:|---:|---|
+     | `ai-management` | 조사병단 에이전트 | 전체 Cargo 게이트(`fmt`+`check`+`test`[+`clippy`]) / `compile_only` | 11회 / 15회 | `130.08s` / `11.25s` | `130.20s` (`78.23s~171.56s`) / `13.36s` (`0.83s~23.30s`) |
+     | `naver-kit` | 네이버키트 | `cargo.exe test --workspace` | 46회 | `50.41s` | `55.31s` (`2.24s~200.63s`) |
+     | `hometax-vault` | 업무 자동화 (홈택스) | `cargo.exe test` / `compile_only`(`cargo check`) | 1회 / 5회 | `5.79s` / `4.29s` | `5.79s` / `2.73s` (`1.23s~11.67s`) |
+     | `adspower-packet` | 국비실 | `pytest` (현재 설정은 구문 컴파일 검사만 등록) | 2회 | `2.88s` | `3.17s` (`2.59s~3.17s`) |
+     | `reward-offerwall` | 리워드 오퍼월 | TS `transpileModule` + `vitest run --passWithNoTests` | 1회 | `1.67s` | `1.67s` |
+     | `selfpost-py` | 셀프배포 | 구문 컴파일 검사만 기록 (테스트 실행은 측정값 없음) | 11회 | `0.09s` | `0.09s` (`0.08s~0.15s`) |
+     | `coupang-partners-v-2` | 쿠팡파트너스 v2 | 구문 컴파일 검사만 기록 (테스트 실행은 측정값 없음) | 9회 | `0.29s` | `0.37s` (`0.08s~0.42s`) |
+     | `coupang-traffic` | 쿠팡트래픽 | 구문 컴파일 검사만 기록 (테스트 실행은 측정값 없음) | 4회 | `0.08s` | `0.08s` (`0.07s~0.08s`) |
+     | `naver-autocomplete` | 네이버자동완성 | 구문 컴파일 검사만 기록 (테스트 실행은 측정값 없음) | 3회 | `0.07s` | `0.08s` (`0.07s~0.08s`) |
+     | `a809219e-55d5-4a33-b796-5cb8681df369` | 프로젝트 전체 관리 | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `adspower-global` | 해비실 | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `antidetect-browser` | 햄브라우저 | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `naver-website` | 네이버웹사이트 | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `portfolio-selfmarketing-lab` | 셀프마케팅연구소 | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `demo-project` | V2 Core Demo (보관) | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `naver-shopping` | 네이버쇼핑 (보관) | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+     | `portfolio-place-traffic` | 플레이스 트래픽 (보관) | 측정값 없음 | 0회 | 측정값 없음 | 측정값 없음 |
+
+
 
 

@@ -286,16 +286,31 @@ impl Ledger {
         );
 
         // ---- Line 2: How it was verified (core verification commands + D-036 independent review) ----
-        let verify_skipped = checks
-            .iter()
-            .any(|(cmd, _, _)| cmd == "verification_skipped_in_unit_fixture");
+        let verification_status = payload
+            .get("verification_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let verify_skipped = verification_status == "verification_skipped"
+            || checks
+                .iter()
+                .any(|(cmd, _, _)| cmd == "verification_skipped_in_unit_fixture");
+        let no_tests_executed = verification_status == "no_tests_executed";
+        let compile_only_passed = verification_status == "compile_only_passed";
         let verify_part = if verify_skipped {
             "검증 명령을 돌리지 않았습니다 (시험용 생략)".to_string()
         } else if !checks.is_empty() {
             let total = checks.len();
             let passed = checks.iter().filter(|(_, _, ok)| *ok).count();
             if passed == total {
-                format!("검증 명령 {total}개 중 {passed}개 통과")
+                if no_tests_executed {
+                    format!(
+                        "검증 명령 {total}개 중 {passed}개 통과 (실행된 테스트 0개 — 테스트 통과 아님)"
+                    )
+                } else if compile_only_passed {
+                    format!("검증 명령 {total}개 중 {passed}개 통과 (컴파일·구문 확인 전용)")
+                } else {
+                    format!("검증 명령 {total}개 중 {passed}개 통과")
+                }
             } else if let Some((cmd, code, _)) = checks.iter().find(|(_, _, ok)| !*ok) {
                 format!(
                     "검증 명령 {total}개 중 {passed}개 통과 (실패: {}, 종료 코드 {code})",
@@ -355,6 +370,9 @@ impl Ledger {
             }
         } else if !weakenings.scanned && latest_art.is_some() {
             risks.push("테스트 약화 자동 검사를 실행하지 않은 작업입니다".to_string());
+        }
+        if no_tests_executed && !matches!(run.state.as_str(), "failed" | "blocked") {
+            risks.push("실행된 자동 테스트가 0개입니다".to_string());
         }
 
         if let Some(rev) = latest_ir {

@@ -663,14 +663,19 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
         );
     }
     match crate::worker::fast_gate_mode_from_env() {
+        crate::worker::FastGateMode::Tests => {
+            println!(
+                "FAST_GATE=tests (fmt and clippy skipped; compile + project test suites, D-031 test-weakening guard, zero-change check, and 0-tests state distinction ON)"
+            );
+        }
         crate::worker::FastGateMode::CompileOnly => {
             println!(
-                "FAST_GATE=compile_only (fmt, clippy, test suites, test-weakening blocks, and zero-change failures OFF; fast compile/syntax check ON)"
+                "FAST_GATE=compile_only (fmt, clippy, and test suites skipped; fast compile/syntax check, D-031 test-weakening guard, and zero-change check ON)"
             );
         }
         crate::worker::FastGateMode::NoGate => {
             println!(
-                "FAST_GATE=no_gate (verification commands, test-weakening blocks, and zero-change failures bypassed)"
+                "FAST_GATE=no_gate (verification commands and test-weakening blocks bypassed; zero-change check follows V2_ALLOW_FAST_ZERO_CHANGES)"
             );
         }
         crate::worker::FastGateMode::Strict => {}
