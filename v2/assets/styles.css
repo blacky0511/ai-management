@@ -10447,4 +10447,298 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   }
 }
 
+/* ===== 폴드8·모바일 카톡형 초슬림 채팅 (<= 920px) + 다크모드 칩·헤더 대비 보정 ===== */
+.mobile-pane-nav,
+.st-cd-plus-btn,
+.st-cd-send-inline {
+  display: none;
+}
+
+.st-cd-input-row {
+  display: block;
+}
+
+/* 다크모드에서 엘빈 헤더·확인 완료 배지·추천 칩 대비 보정 (PC·모바일 공용) */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-head .st-cd-who b {
+  color: #f8f0dc;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip {
+  background: #1d2b24;
+  border-color: rgba(212, 174, 96, 0.36);
+  color: #efe5cf;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip .q-num,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip b {
+  background: rgba(212, 174, 96, 0.18);
+  color: #f0d08a;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cd-chips .st-quick-chip.is-tab-active {
+  background: #2b3f35;
+  border-color: var(--brass);
+  color: #f8f0dc;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-badge.is-done,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-cb-state.is-done {
+  background: rgba(74, 175, 118, 0.22);
+  color: #9ae8bb;
+  border-color: rgba(140, 228, 177, 0.38);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-head .st-cd-who b {
+    color: #f8f0dc;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip {
+    background: #1d2b24;
+    border-color: rgba(212, 174, 96, 0.36);
+    color: #efe5cf;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip .q-num,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip b {
+    background: rgba(212, 174, 96, 0.18);
+    color: #f0d08a;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cd-chips .st-quick-chip.is-tab-active {
+    background: #2b3f35;
+    border-color: var(--brass);
+    color: #f8f0dc;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-badge.is-done,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-cb-state.is-done {
+    background: rgba(74, 175, 118, 0.22);
+    color: #9ae8bb;
+    border-color: rgba(140, 228, 177, 0.38);
+  }
+}
+
+@media (max-width: 920px) {
+  /* 1) 상단바 초슬림 1줄 고정 + 3사 한도 게이지 숨김 */
+  .topbar {
+    flex-wrap: nowrap !important;
+    min-height: 44px !important;
+    padding: 4px 8px !important;
+    gap: 6px !important;
+  }
+  .topbar-controls .limits,
+  #limitBox.limits {
+    display: none !important;
+  }
+  .topbar-controls {
+    display: flex !important;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .topbar-controls .icon-btn,
+  .mobile-menu-btn {
+    width: 32px !important;
+    height: 32px !important;
+    padding: 0 !important;
+  }
+  .brand {
+    flex: 1 1 auto !important;
+    min-width: 0;
+    gap: 6px !important;
+  }
+  .brand img {
+    width: 24px !important;
+    height: 24px !important;
+  }
+  .brand h1 {
+    display: block !important;
+    font-size: 0.92rem !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 2) 기존 4개 탭 바 제거 → 햄버거 서랍 맨 위로 이동 */
+  .st-wrap.st-layout-a .st-mobile-bar {
+    display: none !important;
+  }
+  .mobile-pane-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    margin-bottom: 2px;
+  }
+  .mobile-pane-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 0.52rem 0.72rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: #efe7d5;
+    font: 700 0.88rem/1.15 var(--font-ui);
+    text-align: left;
+    cursor: pointer;
+  }
+  .mobile-pane-btn.is-on {
+    background: rgba(194, 150, 66, 0.24);
+    border-color: var(--brass);
+    color: #fff6df;
+  }
+  .mobile-pane-btn .mp-badge {
+    min-width: 18px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--crimson);
+    color: #fff;
+    font-size: 0.72rem;
+    text-align: center;
+  }
+  .mobile-pane-divider {
+    height: 1px;
+    margin: 4px 2px;
+    background: rgba(194, 150, 66, 0.28);
+  }
+
+  /* 3) 풀블리드 채팅독 + 엘빈 헤더(아바타·모델 선택줄) 숨김 */
+  body.stage-mode .st-wrap.st-layout-a,
+  .st-wrap.st-layout-a {
+    gap: 0 !important;
+    padding: 0 !important;
+  }
+  .st-wrap.st-layout-a .st-chat-dock {
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  .st-wrap.st-layout-a .st-cd-head {
+    display: none !important;
+  }
+  .st-wrap.st-layout-a .st-cd-subbar {
+    padding: 4px 10px !important;
+    min-height: 34px;
+    gap: 6px;
+  }
+  .st-wrap.st-layout-a .st-cd-room-title {
+    font-size: 0.82rem;
+  }
+  .st-wrap.st-layout-a .st-cd-subbar .btn {
+    padding: 4px 9px;
+    font-size: 0.75rem;
+  }
+
+  /* 4) 본문 폰트는 그대로 유지하면서 좌우·상하 낭비 여백만 제거 */
+  .st-wrap.st-layout-a .st-cd-messages {
+    padding: 8px 10px 10px !important;
+    gap: 8px !important;
+  }
+  .st-wrap.st-layout-a .st-cd-scroll-jumps {
+    right: 6px;
+    bottom: 6px;
+  }
+  .st-wrap.st-layout-a .st-cd-jump-btn {
+    width: 28px;
+    height: 28px;
+    opacity: 0.82;
+  }
+
+  /* 5) 추천 칩 1·2·3: 절대 2줄로 안 넘어가게 가로 1줄 스와이프 고정 */
+  .st-wrap.st-layout-a .st-cd-chips {
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 5px !important;
+    padding: 1px 0 2px !important;
+  }
+  .st-wrap.st-layout-a .st-cd-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .st-wrap.st-layout-a .st-cd-chips .st-quick-chip {
+    flex: 0 0 auto !important;
+    white-space: nowrap !important;
+    padding: 4px 9px !important;
+    font-size: 0.75rem !important;
+    line-height: 1.25 !important;
+  }
+
+  /* 6) 카톡식 초슬림 하단 입력바: [+][1줄 입력창][보내기] (도구바는 + 누를 때만 펼침) */
+  .st-wrap.st-layout-a .st-cd-composer {
+    padding: 5px 8px calc(6px + env(safe-area-inset-bottom, 0px)) !important;
+    gap: 4px !important;
+  }
+  .st-wrap.st-layout-a .st-master-retry-opt {
+    padding: 3px 8px !important;
+    font-size: 0.73rem !important;
+    margin: 0 !important;
+  }
+  .st-wrap.st-layout-a .st-cd-form {
+    gap: 4px !important;
+  }
+  .st-wrap.st-layout-a .st-cd-input-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+  }
+  .st-wrap.st-layout-a .st-cd-plus-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    flex: 0 0 36px;
+    border-radius: 999px;
+    border: 1px solid rgba(194, 150, 66, 0.38);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--ink);
+    font: 700 1.15rem/1 var(--font-ui);
+    cursor: pointer;
+  }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-wrap.st-layout-a .st-cd-plus-btn {
+    color: #efe7d5;
+    background: #111815;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-wrap.st-layout-a .st-cd-plus-btn {
+      color: #efe7d5;
+      background: #111815;
+    }
+  }
+  .nav-tabs {
+    width: min(192px, calc(100vw - 24px)) !important;
+  }
+  .st-wrap.st-layout-a .st-cd-send-inline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 36px;
+    padding: 0 12px;
+    flex: 0 0 auto;
+    border-radius: 18px;
+    font-size: 0.8rem;
+  }
+  .st-wrap.st-layout-a .st-cd-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 36px !important;
+    max-height: 100px;
+    padding: 7px 11px !important;
+    border-radius: 18px !important;
+    line-height: 1.38 !important;
+  }
+  .st-wrap.st-layout-a .st-cd-footbar {
+    display: none;
+  }
+  .st-wrap.st-layout-a .st-cd-form.is-tools-open .st-cd-footbar {
+    display: flex;
+    order: -1;
+    padding: 5px 6px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.16);
+    border: 1px solid rgba(194, 150, 66, 0.28);
+  }
+  .st-wrap.st-layout-a .st-cd-form.is-tools-open .st-cd-footbar .st-cd-send {
+    display: none;
+  }
+}
+
+
 

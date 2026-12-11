@@ -16,7 +16,7 @@
   <link rel="icon" href="/crest.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/Paperlogy-7Bold.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="preload" href="/fonts/Paperlogy-4Regular.ttf" as="font" type="font/ttf" crossorigin>
-  <link rel="stylesheet" href="/styles.css?v=20261212salute1">
+  <link rel="stylesheet" href="/styles.css?v=20261212foldchat1">
   <link rel="stylesheet" href="/usage.css?v=20261205themeA">
   <link rel="stylesheet" href="/routines.css?v=20261210auto2">
 </head>
@@ -31,6 +31,13 @@
     </button>
 
     <nav class="nav-tabs" role="tablist" aria-label="지휘소 화면">
+      <div id="mobilePaneNav" class="mobile-pane-nav" aria-label="채팅·마을 바로가기">
+        <button type="button" class="mobile-pane-btn is-on" data-mpane-nav="chat">엘빈 채팅</button>
+        <button type="button" class="mobile-pane-btn" data-mpane-nav="threads">대화방 <b class="mp-badge" data-mp-badge="threads" hidden></b></button>
+        <button type="button" class="mobile-pane-btn" data-mpane-nav="auto">자동화 <b class="mp-badge" data-mp-badge="auto" hidden></b></button>
+        <button type="button" class="mobile-pane-btn" data-mpane-nav="stage">마을 <b class="mp-badge" data-mp-badge="stage" hidden></b></button>
+        <div class="mobile-pane-divider" aria-hidden="true"></div>
+      </div>
       <button class="nav-tab" role="tab" data-view="village" aria-selected="true"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.6 2.2 9.3h2.1v7.3h4.2v-4.7h3v4.7h4.2V9.3h2.1z" fill="currentColor"/></svg>병단 마을</button>
       <button class="nav-tab" role="tab" data-view="projects" aria-selected="false"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 17.5V3M4.5 3.8h10.2l-2.4 3.3 2.4 3.3H4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>프로젝트</button>
       <button class="nav-tab" role="tab" data-view="roster" aria-selected="false"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7.3" cy="6.6" r="2.9" fill="currentColor"/><path d="M1.8 16.6c0-3.1 2.4-5 5.5-5s5.5 1.9 5.5 5z" fill="currentColor"/><circle cx="14.4" cy="7.4" r="2.2" fill="currentColor"/><path d="M13.9 11.5c2.6-.1 4.6 1.6 4.6 4.3h-4z" fill="currentColor"/></svg>병단 명부</button>
@@ -96,7 +103,7 @@
     </details>
   </dialog>
 
-  <script src="/app.js?v=20261212salute1"></script>
+  <script src="/app.js?v=20261212foldchat1"></script>
   <script src="/usage.js?v=20261205scoutcommand3" defer></script>
   <script src="/routines.js?v=20261210rt4" defer></script>
 </body>

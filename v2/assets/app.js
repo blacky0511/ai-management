@@ -1694,11 +1694,37 @@
     brandHomeBtn.addEventListener("click", () => switchView("village"));
   }
   const syncMobileNavMetrics = () => {
+    const topbar = document.querySelector(".topbar");
+    if (topbar && topbar.offsetHeight > 0) {
+      document.documentElement.style.setProperty("--topbar-h", `${Math.ceil(topbar.offsetHeight)}px`);
+    }
     const navTabs = document.querySelector(".nav-tabs");
     if (!navTabs) return;
     if (window.getComputedStyle(navTabs).position === "fixed" && navTabs.offsetHeight > 0) {
       document.documentElement.style.setProperty("--mobile-nav-h", `${Math.ceil(navTabs.offsetHeight)}px`);
     }
+  };
+  const syncMobileHamburgerPanes = (activePane, railTab, approvalCount, autoCount, outCount) => {
+    const wrap = document.getElementById("mobilePaneNav");
+    if (!wrap) return;
+    const currentKey =
+      activePane === "rail" ? (railTab === "auto" ? "auto" : "threads") : activePane === "stage" ? "stage" : "chat";
+    wrap.querySelectorAll(".mobile-pane-btn[data-mpane-nav]").forEach((btn) => {
+      const key = btn.dataset.mpaneNav || "";
+      const isOn = state.view === "village" && key === currentKey;
+      btn.classList.toggle("is-on", isOn);
+      btn.setAttribute("aria-current", isOn ? "page" : "false");
+    });
+    const setBadge = (key, val) => {
+      const b = wrap.querySelector(`[data-mp-badge="${key}"]`);
+      if (!b) return;
+      const n = Number(val || 0);
+      b.hidden = n <= 0;
+      b.textContent = n > 0 ? String(n) : "";
+    };
+    setBadge("threads", approvalCount);
+    setBadge("auto", autoCount);
+    setBadge("stage", outCount);
   };
   const mobileMenuBtn = document.getElementById("mobileMenuBtn");
   if (mobileMenuBtn) {
@@ -1721,6 +1747,35 @@
         if (isMobileDrawer()) syncMobileMenu(true);
       });
     });
+    const mobilePaneNav = document.getElementById("mobilePaneNav");
+    if (mobilePaneNav) {
+      mobilePaneNav.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".mobile-pane-btn[data-mpane-nav]") : null;
+        if (!btn) return;
+        const mp = btn.dataset.mpaneNav || "chat";
+        if (mp === "threads") {
+          st.railTab = "threads";
+          st.mobilePane = "rail";
+        } else if (mp === "auto") {
+          st.railTab = "auto";
+          st.mobilePane = "rail";
+        } else if (mp === "stage") {
+          st.mobilePane = "stage";
+        } else {
+          st.mobilePane = "chat";
+          st.chatHidden = false;
+        }
+        if (state.view !== "village") {
+          switchView("village");
+        } else {
+          stRenderHud();
+          stRenderPanel(true);
+          stRenderChatDock(true);
+          stLayout();
+        }
+        if (isMobileDrawer()) syncMobileMenu(true);
+      });
+    }
     document.addEventListener("click", (e) => {
       if (!isMobileDrawer() || document.body.classList.contains("mobile-nav-collapsed")) return;
       const nav = document.querySelector(".nav-tabs");
@@ -6669,6 +6724,7 @@
           ${mBtn("stage", "마을", c.out ? `${c.out}` : "")}
           ${mBtn("chat", "엘빈 채팅", "")}
         </nav>`;
+      syncMobileHamburgerPanes(mp, st.railTab || "threads", c.approval || 0, autoAlertCount || 0, c.out || 0);
     }
     stRenderRosterDock(false);
     renderClock();
@@ -8440,7 +8496,11 @@
         <form class="st-cd-form" id="stReorderForm" data-chat-dock="1" data-thread="${esc(room ? room.id : "")}" data-from-job="${esc(latest ? latest.id : "")}" data-project="${esc(latest && latest.projectId ? latest.projectId : "__auto__")}">
           <input type="file" id="stAttachInput" multiple accept="image/*,.pdf,.txt,.md,.json,.csv,.log,.html,.css,.js,.ts,.py,.rs" hidden>
           <div class="st-attach-list" id="stAttachList"></div>
-          <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
+          <div class="st-cd-input-row">
+            <button type="button" class="st-cd-plus-btn" data-st="toggle-chat-tools" aria-expanded="false" aria-label="첨부·어사이드·모드 열기" title="첨부·어사이드·실행모드·새 대화">+</button>
+            <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
+            <button type="submit" class="btn btn-brass btn-sm st-cd-send-inline">보내기</button>
+          </div>
           <div class="st-cd-footbar">
             <button type="button" class="st-cd-tool-btn" data-st="attach-pick" title="스크린샷·파일 첨부">📎 첨부</button>
             ${stCanUseEgoLite() ? `<button type="button" class="st-cd-tool-btn" data-st="open-ego" title="서버 PC 어사이드 브라우저 실시간 열기 (저장된 로그인·비밀번호 유지 · 입력창에 주소가 있으면 그 주소로 이동)">어사이드</button>` : ""}
@@ -8454,6 +8514,13 @@
             </div>
           </div>
         </form>`;
+      if (window.matchMedia && window.matchMedia("(max-width: 920px)").matches) {
+        const renderedBox = compEl.querySelector("#stReorderText");
+        if (renderedBox) {
+          renderedBox.setAttribute("rows", "1");
+          stAutoSizeDockInput(renderedBox);
+        }
+      }
       stRenderAttach();
     }
 
@@ -15090,6 +15157,13 @@
       } catch (_) {}
       stRenderChatDock(true);
       stLayout();
+    } else if (act === "toggle-chat-tools") {
+      const form = t.closest && t.closest("#stReorderForm");
+      if (form) {
+        const opened = form.classList.toggle("is-tools-open");
+        t.setAttribute("aria-expanded", String(opened));
+        t.textContent = opened ? "×" : "+";
+      }
     } else if (act === "chat-mode") {
       const nextMode = t.dataset.mode === "plan" ? "plan" : "exec";
       st.chatMode = nextMode;
