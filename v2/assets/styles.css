@@ -1421,7 +1421,8 @@ main.stage-mode {
 .st-hangout-badge {
   position: absolute;
   left: 50%;
-  top: 50%;
+  /* 모임 한가운데는 대원 몸·이름표에 가려지므로, 뒷줄 두 사람 머리 사이(앞사람 머리 위)에 띄운다 */
+  top: calc(50% - 8.7cqh);
   transform: translate(-50%, -50%);
   padding: 2px 7px;
   border-radius: 999px;

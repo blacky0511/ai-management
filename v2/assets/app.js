@@ -2829,8 +2829,6 @@
     { x: 17.5, y: 77.5 }, // 19 서남 외곽 돌마당
     { x: 86.0, y: 80.5 }, // 20 동남 외곽 돌마당
   ];
-  // 가구·벤치·책상·마차·서 있는 대원 자리를 피해서 순수 돌바닥 길로만 이어지는 연결망
-  const ST_LINKS = [[0, 1], [1, 2], [2, 15], [15, 14], [14, 4], [4, 17], [17, 9], [9, 6], [2, 16], [16, 5], [5, 18], [18, 11], [11, 6], [15, 7], [17, 10], [10, 9], [10, 19], [16, 8], [8, 13], [13, 5], [18, 12], [12, 11], [12, 20]];
   // 대원마다 정해진 자기 자리. 평소에는 여기 머물고, 가끔 산책만 다녀온다. n = 가까운 길 지점.
   // 움직임 규칙(자기 자리·한두 걸음 옮기기·산책·마주치면 인사)은 agent-village 의 주민 움직임을 옮긴 것이다.
   //   https://github.com/kangCCCC/agent-village (MIT License, Copyright (c) 2026 강C)
@@ -3425,6 +3423,8 @@
   const ST_FOCUS = { x0: 0, x1: 100, y0: 0, y1: 94 };
   const ST_FOCUS_BATTLE = { x0: 15, x1: 85, y0: 20, y1: 97 };
   const ST_CELL = { w: 320, h: 240 };
+  // 한 걸음 길이 (가로 1600 기준 단위). 이만큼 걸을 때마다 걷기 그림이 바뀐다. 산책 속도 36이면 약 0.45초에 한 걸음.
+  const ST_STRIDE = 16;
   // 캐릭터 아틀라스 가로 칸 순서 (ops/build-cast-atlas.py 의 POSES 와 같아야 한다)
   const ST_POSES = ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"];
   // 새 그림(평상복 + 입체기동)이 준비된 대원. 아틀라스 줄 순서와 같다. ops/build-cast-atlas.py 가 갱신한다.
@@ -3616,67 +3616,221 @@
     st.lineBags.set(`${bagKey}:last`, k);
     return picked;
   }
-  // 길 지도 위의 한 지점(약간 흩뿌림). 광장은 타원 안 아무 곳.
-  function stNodePoint(n, spread) {
-    const node = ST_NODES[n];
-    if (node.plaza && spread) {
-      const ang = stRand(0, 6.283);
-      const r = Math.sqrt(Math.random());
-      return { x: node.x + Math.cos(ang) * r * 14, y: node.y + Math.sin(ang) * r * 8.5, n };
-    }
-    const k = spread ? 1 : 0.35;
-    return { x: node.x + stRand(-1.8, 1.8) * k, y: node.y + stRand(-1.5, 1.5) * k, n };
-  }
-
-  // 길을 따라 from → to 로 가는 노드 순서 (너비 우선 탐색).
-  function stNodePath(from, to) {
-    if (from === to) return [from];
-    const prev = new Map([[from, -1]]);
-    const queue = [from];
-    while (queue.length) {
-      const cur = queue.shift();
-      if (cur === to) break;
-      ST_LINKS.forEach(([a, b]) => {
-        const next = a === cur ? b : b === cur ? a : -1;
-        if (next >= 0 && !prev.has(next)) {
-          prev.set(next, cur);
-          queue.push(next);
-        }
-      });
-    }
-    if (!prev.has(to)) return [from, to];
-    const out = [];
-    for (let cur = to; cur !== -1; cur = prev.get(cur)) out.unshift(cur);
-    return out;
-  }
-
-  const ST_STROLL_SPOTS = [
-    { x: 49.8, y: 36.2, n: 1 }, // 성문 안쪽 돌길 마당
-    { x: 49.8, y: 45.2, n: 2 }, // 광장 북쪽 중심
-    { x: 41.2, y: 48.2, n: 15 }, // 광장 북서 돌길
-    { x: 58.8, y: 48.2, n: 16 }, // 광장 북동 돌길
-    { x: 33.8, y: 57.5, n: 4 }, // 광장 서쪽 돌길
-    { x: 66.2, y: 57.5, n: 5 }, // 광장 동쪽 돌길
-    { x: 33.8, y: 68.2, n: 17 }, // 광장 남서 돌길
-    { x: 66.0, y: 68.2, n: 18 }, // 광장 남동 돌길
-    { x: 49.8, y: 75.6, n: 6 }, // 광장 남쪽 돌길
-    { x: 70.8, y: 74.8, n: 12 }, // 남동쪽 서고 앞 돌길
+  // ---------- 자리 띄우기 (대원·이름표가 서로 가리지 않게) ----------
+  // 대원 한 명이 화면에서 차지하는 크기(배경 그림 기준 %, 크기 배율 1일 때): 몸 가로 ±1.4 · 머리끝까지 9.4, 발밑 이름표 2줄 가로 ±2.4 · 세로 4.2.
+  // 같은 줄(세로 차 rowY 미만)이면 이름표끼리 닿지 않게 가로 rowX 이상,
+  // 앞뒤 줄(세로 차 colY 미만)이면 앞사람 몸이 뒷사람 이름표·얼굴을 덮지 않게 가로 colX 이상 떨어져야 한다.
+  // 아래쪽(가까운 쪽) 대원일수록 크게 그리므로 간격도 stDepthScale 만큼 넓게 잡는다.
+  const ST_GAP = { rowY: 4.5, rowX: 5.0, colY: 13.9, colX: 3.8 };
+  // 잠깐 서 있는 자리(산책·수다 모임)는 조금 느슨하게 본다: 남의 얼굴과 이름은 가리지 않되 역할 줄은 잠깐 가려도 된다.
+  const ST_GAP_LOOSE = { rowY: 3.4, rowX: 4.2, colY: 12.4, colX: 3.2 };
+  // 마을에서 세로 위치에 따른 크기 배율 (위쪽 = 멀리 = 작게)
+  const stDepthScale = (y) => 0.9 + ((y - 30) / 62) * 0.18;
+  // 발을 디딜 수 없는 곳 [x0, x1, y0, y1] (배경 bg-village.webp 기준 %)
+  const ST_BLOCKS = [
+    [0, 46.4, 0, 39.5], [53.6, 100, 0, 39.5], // 북쪽 성벽 (성문 길만 열려 있다)
+    [39.6, 44.0, 0, 43.0], [56.0, 60.4, 0, 43.0], // 성문 양쪽 화로
+    [0, 37.5, 0, 47.5], // 작전 지도실 마루
+    [0, 22.5, 0, 56.5], // 대장간 · 가스통 · 모루
+    [0, 24.8, 50.5, 71.0], // 마구간
+    [0, 29.6, 54.5, 70.0], // 포장마차
+    [0, 15.6, 60, 100], // 빵집
+    [68.4, 100, 0, 47.8], // 관측탑
+    [81.0, 100, 0, 55.5], // 벽돌집 · 찻상
+    [74.0, 100, 52.5, 72.5], // 연금 공방
+    [84.2, 100, 66, 100], // 숙소 · 가로등
+    [35.6, 41.6, 70.2, 74.6], [58.4, 64.4, 70.2, 74.6], // 벤치 (앉는 대원 전용)
+    [42.4, 45.4, 78.4, 100], [54.6, 57.6, 78.4, 100], // 돌다리 난간
+    [33.2, 42.4, 88.4, 100], [57.6, 66.8, 88.4, 100], // 수로 모서리
   ];
+  const ST_TABLE_ZONE = { x: 50.0, y: 61.5, rx: 9.6, ry: 6.8 }; // 중앙 원탁과 의자
 
-  // 다른 대원이나 가구·벤치·원탁과 겹치지 않는 깨끗한 돌바닥인지 확인한다.
-  function stIsSpotFree(x, y, self) {
-    if (x < 30.0 || x > 74.5 || y < 34.5 || y > 78.5) return false;
-    if (y < 43.5 && (x < 45.8 || x > 53.8)) return false; // 성문 통로 밖 북쪽 화롯불·건물 차단
-    if (Math.hypot((x - 50.0) / 9.2, (y - 61.5) / 6.4) < 1) return false; // 중앙 원탁 차단
-    if (Math.abs(x - 38.6) < 5.2 && Math.abs(y - 72.6) < 3.6) return false; // 왼쪽 벤치 차단
-    if (Math.abs(x - 61.4) < 5.2 && Math.abs(y - 72.6) < 3.6) return false; // 오른쪽 벤치 차단
-    for (const o of st.actors.values()) {
-      if (o === self || o.loc !== "village") continue;
-      if (Math.hypot((o.x - x) / 5.8, (o.y - y) / 9.2) < 1) return false;
-      const last = o.path && o.path.length ? o.path[o.path.length - 1] : null;
-      if (last && Math.hypot((last.x - x) / 5.8, (last.y - y) / 9.2) < 1) return false;
+  // 한 점을 디딜 수 있는 돌바닥 위로 옮긴다 (막힌 곳 안이면 가장 가까운 가장자리로).
+  function stStandFix(p, b) {
+    for (let pass = 0; pass < 3; pass += 1) {
+      let hit = false;
+      p.x = stClamp(p.x, b.x0, b.x1);
+      p.y = stClamp(p.y, b.y0, b.y1);
+      for (const [x0, x1, y0, y1] of ST_BLOCKS) {
+        if (p.x <= x0 || p.x >= x1 || p.y <= y0 || p.y >= y1) continue;
+        hit = true;
+        let bestD = Infinity;
+        let axis = "";
+        let to = 0;
+        const tryOut = (d, ax, v) => {
+          if (d < bestD) {
+            bestD = d;
+            axis = ax;
+            to = v;
+          }
+        };
+        if (x0 > b.x0) tryOut((p.x - x0) * 16, "x", x0);
+        if (x1 < b.x1) tryOut((x1 - p.x) * 16, "x", x1);
+        if (y0 > b.y0) tryOut((p.y - y0) * 9, "y", y0);
+        if (y1 < b.y1) tryOut((y1 - p.y) * 9, "y", y1);
+        if (axis) p[axis] = to;
+      }
+      const tx = (p.x - ST_TABLE_ZONE.x) / ST_TABLE_ZONE.rx;
+      const ty = (p.y - ST_TABLE_ZONE.y) / ST_TABLE_ZONE.ry;
+      const td = Math.hypot(tx, ty);
+      if (td < 1) {
+        hit = true;
+        p.x = ST_TABLE_ZONE.x + (td > 0.001 ? tx / td : 0) * ST_TABLE_ZONE.rx;
+        p.y = ST_TABLE_ZONE.y + (td > 0.001 ? ty / td : 1) * ST_TABLE_ZONE.ry;
+      }
+      if (!hit) break;
     }
-    return true;
+  }
+
+  // 두 자리 p, q 가 서로 가리는 사이면 벌려야 할 양 { x, y } 를, 괜찮으면 null 을 준다.
+  function stGapNeed(p, q, g) {
+    const k = stDepthScale((p.y + q.y) / 2);
+    const ax = Math.abs(p.x - q.x);
+    const ay = Math.abs(p.y - q.y);
+    if (ay < g.rowY * k) {
+      if (ax >= g.rowX * k) return null;
+      return { x: g.rowX * k - ax, y: (ax >= g.colX * k ? g.rowY : g.colY) * k - ay };
+    }
+    if (ay < g.colY * k) {
+      if (ax >= g.colX * k) return null;
+      return { x: g.colX * k - ax, y: g.colY * k - ay };
+    }
+    return null;
+  }
+
+  function stCountClash(pts, g) {
+    let n = 0;
+    for (let i = 0; i < pts.length; i += 1) {
+      for (let j = i + 1; j < pts.length; j += 1) {
+        const need = stGapNeed(pts[i], pts[j], g);
+        if (need && Math.min(need.x, need.y) > 0.2) n += 1;
+      }
+    }
+    return n;
+  }
+
+  // 정해 둔 자리(sx, sy)에서 시작해, 가리는 짝을 조금씩 밀어 벌린다. 같은 입력이면 항상 같은 결과가 나온다.
+  function stRelaxSpots(pts, b, g) {
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    pts.forEach((p) => {
+      p.x = p.sx;
+      p.y = p.sy;
+      if (!p.fixed) stStandFix(p, b);
+    });
+    const rounds = 600;
+    for (let it = 0; it < rounds; it += 1) {
+      let moved = 0;
+      for (let i = 0; i < pts.length; i += 1) {
+        for (let j = i + 1; j < pts.length; j += 1) {
+          const A = pts[i];
+          const B = pts[j];
+          if (A.fixed && B.fixed) continue;
+          const dx = B.x - A.x;
+          const dy = B.y - A.y;
+          const need = stGapNeed(A, B, g);
+          if (!need) continue;
+          moved += 1;
+          // 덜 움직여도 되는 쪽으로 민다. 벽에 막혀 제자리걸음하지 않게 가끔은 반대쪽으로도 민다.
+          let useX = need.x * 16 <= need.y * 9;
+          if (rnd() < 0.12) useX = !useX;
+          const wa = A.fixed ? 0 : B.fixed ? 1 : 0.5;
+          const wb = 1 - wa;
+          if (useX) {
+            const s = dx > 0 ? 1 : dx < 0 ? -1 : (i + j) % 2 ? 1 : -1;
+            A.x -= s * need.x * wa * 0.55;
+            B.x += s * need.x * wb * 0.55;
+          } else {
+            const s = dy > 0 ? 1 : dy < 0 ? -1 : (i + j) % 2 ? 1 : -1;
+            A.y -= s * need.y * wa * 0.55;
+            B.y += s * need.y * wb * 0.55;
+          }
+        }
+      }
+      const pull = it < rounds * 0.5 ? 0.015 : 0; // 앞 절반 동안은 원래 정해 둔 자리 쪽으로 살짝 끌어당긴다
+      pts.forEach((p) => {
+        if (p.fixed) return;
+        p.x += (p.sx - p.x) * pull;
+        p.y += (p.sy - p.y) * pull;
+        stStandFix(p, b);
+      });
+      if (!moved) break;
+    }
+    return stCountClash(pts, g);
+  }
+
+  // 대원이 설 수 있는 범위. 화면이 좁아 그림 양옆이 잘리면 보이는 범위 안으로 좁힌다.
+  function stHomeBounds() {
+    const v = st.vis || { x0: 0, x1: 100 };
+    return { x0: Math.max(15.6, v.x0 + 3.0), x1: Math.min(85.6, v.x1 - 3.0), y0: 36, y1: 88.2 };
+  }
+
+  // 자리에서 가장 가까운 길 지점 (성문 밖 0번과 원탁 한가운데 3번은 뺀다).
+  function stHomeNode(x, y) {
+    let best = 2;
+    let bestD = Infinity;
+    ST_NODES.forEach((n, i) => {
+      if (i === 0 || i === 3) return;
+      const d = Math.hypot((n.x - x) * 16, (n.y - y) * 9);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    });
+    return best;
+  }
+
+  // 모든 대원의 자기 자리를 서로 가리지 않게 다시 잡는다. 대원이 늘거나 화면 폭이 바뀔 때 부른다.
+  function stSolveHomes() {
+    const b = stHomeBounds();
+    if (b.x1 - b.x0 < 40) return; // 너무 좁은 화면에서는 건드리지 않는다
+    const pts = [];
+    st.actors.forEach((a) => {
+      if (!a.home || !a.seed) return;
+      const fixed = a.id === ST_CHIEF || ST_BENCH_SITTERS.has(a.id);
+      pts.push({ a, sx: a.seed.x, sy: a.seed.y, x: a.seed.x, y: a.seed.y, fixed });
+    });
+    if (pts.length < 2) return;
+    // 원탁 앞 브리핑·보고 자리는 비워 둔다.
+    pts.push({ a: null, sx: ST_WAR_FRONT.x, sy: ST_WAR_FRONT.y, x: ST_WAR_FRONT.x, y: ST_WAR_FRONT.y, fixed: true });
+    // 가장 넉넉한 간격부터 해 보고, 자리가 모자라면 앞뒤 줄 간격만 조금씩 줄인다.
+    let best = null;
+    for (const shrink of [1, 0.95, 0.9, 0.84]) {
+      const left = stRelaxSpots(pts, b, { ...ST_GAP, colY: ST_GAP.colY * shrink });
+      if (!best || left < best.left) best = { left, snap: pts.map((p) => ({ x: p.x, y: p.y })) };
+      if (!left) break;
+    }
+    pts.forEach((p, i) => {
+      const a = p.a;
+      if (!a || p.fixed) return;
+      const old = a.home;
+      const atHome = a.loc === "village" && a.mode === "idle" && !a.trip && !a.hangout && !a.task && Math.hypot((a.x - old.x) * 16, (a.y - old.y) * 9) < 12;
+      const x = Math.round(best.snap[i].x * 10) / 10;
+      const y = Math.round(best.snap[i].y * 10) / 10;
+      a.home = { x, y, n: stHomeNode(x, y), slot: old.slot };
+      if (atHome) {
+        a.x = x;
+        a.y = y;
+        a.at = a.home.n;
+      }
+    });
+  }
+
+  // 잠깐 서 있을 자리로 괜찮은지 본다. 다른 대원(지금 위치·가는 곳·자기 자리)을 가리면 0, 아니면 여유 거리.
+  function stSpotClearance(x, y, skip) {
+    const spot = { x, y };
+    let room = 99;
+    for (const o of st.actors.values()) {
+      if (o.loc !== "village" || (skip && skip.has(o))) continue;
+      const last = o.path && o.path.length ? o.path[o.path.length - 1] : null;
+      const marks = [o, last, o.leaving ? null : o.home]; // 자리를 비운 대원도 곧 돌아오므로 그 자리는 비워 둔다
+      for (const m of marks) {
+        if (!m) continue;
+        if (stGapNeed(spot, m, ST_GAP_LOOSE)) return 0;
+        room = Math.min(room, Math.hypot((m.x - x) / 4, (m.y - y) / 12));
+      }
+    }
+    return room;
   }
 
   function stActiveStrollers() {
@@ -3695,39 +3849,38 @@
     return n;
   }
 
+  // 산책 갈 곳: 돌바닥 아무 데나 여러 군데 찍어 보고, 누구도 가리지 않으면서 가장 한적한 곳을 고른다.
   function stPickFreeStroll(self) {
-    const order = ST_STROLL_SPOTS.slice().sort(() => Math.random() - 0.5);
-    for (const base of order) {
-      const cand = { x: base.x + stRand(-1.1, 1.1), y: base.y + stRand(-0.8, 0.8), n: base.n };
-      if (Math.hypot((cand.x - self.x) * 16, (cand.y - self.y) * 9) < 95) continue;
-      if (stIsSpotFree(cand.x, cand.y, self)) return cand;
+    const b = stHomeBounds();
+    const skip = new Set([self]);
+    let best = null;
+    let bestRoom = 0;
+    for (let k = 0; k < 40; k += 1) {
+      const cand = { x: stRand(b.x0 + 3, b.x1 - 3), y: stRand(41, 86.5), n: 2 };
+      stStandFix(cand, b);
+      if (Math.hypot((cand.x - self.x) * 16, (cand.y - self.y) * 9) < 110) continue;
+      if (Math.hypot((cand.x - ST_WAR_FRONT.x) * 16, (cand.y - ST_WAR_FRONT.y) * 9) < 70) continue; // 원탁 앞 보고 자리는 비워 둔다
+      const room = stSpotClearance(cand.x, cand.y, skip);
+      if (room > bestRoom) {
+        bestRoom = room;
+        best = cand;
+      }
     }
-    for (let attempt = 0; attempt < 16; attempt += 1) {
-      const ang = stRand(0, 6.283);
-      const r = stRand(0.92, 1.15);
-      const cand = { x: 49.8 + Math.cos(ang) * 20.5 * r, y: 60.5 + Math.sin(ang) * 15.5 * r, n: 2 };
-      if (Math.hypot((cand.x - self.x) * 16, (cand.y - self.y) * 9) < 85) continue;
-      let best = 1e9;
-      [1, 2, 4, 5, 6, 9, 11, 12, 13, 14, 15, 16, 17, 18].forEach((k) => {
-        const d = Math.hypot((ST_NODES[k].x - cand.x) * 16, (ST_NODES[k].y - cand.y) * 9);
-        if (d < best) {
-          best = d;
-          cand.n = k;
-        }
-      });
-      if (stIsSpotFree(cand.x, cand.y, self)) return cand;
-    }
-    return null;
+    if (!best) return null;
+    best.n = stHomeNode(best.x, best.y);
+    return best;
   }
 
   function stAssignHome(a) {
     if (a.id === ST_CHIEF) {
       a.home = { x: ST_POST.x, y: ST_POST.y, n: ST_POST.n, slot: -1 };
+      a.seed = { x: ST_POST.x, y: ST_POST.y };
       return;
     }
     const own = ST_HOME_BY_ID[String(a.id).toLowerCase()];
     if (own) {
       a.home = { x: own.x, y: own.y, n: own.n, slot: -1 };
+      a.seed = { x: own.x, y: own.y };
       return;
     }
     const used = new Set();
@@ -3739,6 +3892,7 @@
     const h = ST_HOMES[slot % ST_HOMES.length];
     const lap = Math.floor(slot / ST_HOMES.length); // 빈자리보다 직원이 많으면 조금씩 비켜 세운다
     a.home = { x: h.x + lap * 2.4, y: h.y + lap * 1.4, n: h.n, slot };
+    a.seed = { x: a.home.x, y: a.home.y }; // 정해 둔 자리. 실제로 서는 자리(home)는 stSolveHomes 가 여기서부터 벌려 잡는다.
   }
 
   // 마주치면 인사: 쉬는 대원 둘이 가까워지면 서로 마주 보고 손을 든다 (같은 짝은 1분에 한 번).
@@ -3770,14 +3924,146 @@
     }
   }
 
-  // 지금 위치에서 목적지(노드 번호 또는 흩뿌린 지점)까지 길을 따라 가는 경로.
-  function stWalkTo(a, dest, exact) {
-    const first = a.path.length ? a.path[0] : null;
-    const startNode = first ? first.n : a.at;
-    const nodes = stNodePath(startNode, dest.n);
-    const pts = nodes.slice(1, -1).map((n) => stNodePoint(n, false));
-    if (nodes.length > 1 || !first || exact) pts.push(dest);
-    a.path = first ? [first].concat(pts) : pts;
+  // ---------- 길 찾기 ----------
+  // 마을 돌바닥을 작은 칸으로 나눠, 건물·가구는 못 지나가고 서 있는 대원은 돌아가게 길을 잡는다.
+  const ST_GRID = { x0: 14, y0: 36, gx: 1, gy: 1.5, cols: 74, rows: 36 };
+  let stGridMask = null; // 건물·가구로 막힌 칸 (그림이 바뀌지 않는 한 그대로라 한 번만 만든다)
+  function stGridStatic() {
+    if (stGridMask) return stGridMask;
+    const G = ST_GRID;
+    const mask = new Uint8Array(G.cols * G.rows);
+    for (let r = 0; r < G.rows; r += 1) {
+      for (let c = 0; c < G.cols; c += 1) {
+        const x = G.x0 + c * G.gx;
+        const y = G.y0 + r * G.gy;
+        let blocked = x < 14.5 || x > 86.5 || y > 88.6;
+        for (const [x0, x1, y0, y1] of ST_BLOCKS) {
+          if (x > x0 && x < x1 && y > y0 && y < y1) blocked = true;
+        }
+        if (Math.hypot((x - ST_TABLE_ZONE.x) / ST_TABLE_ZONE.rx, (y - ST_TABLE_ZONE.y) / ST_TABLE_ZONE.ry) < 1) blocked = true;
+        mask[r * G.cols + c] = blocked ? 1 : 0;
+      }
+    }
+    stGridMask = mask;
+    return mask;
+  }
+
+  // from → dest 로 가는 길(지나갈 점들, 마지막이 dest). 길이 없으면 곧장 간다.
+  function stPlanPath(self, from, dest) {
+    const G = ST_GRID;
+    const cols = G.cols;
+    const total = cols * G.rows;
+    const mask = stGridStatic();
+    // 서 있는 대원 둘레는 비싸게 쳐서 돌아가게 한다: 발밑은 거의 못 지나가고, 바로 앞(그 대원을 가리는 곳)은 되도록 피한다.
+    const cost = new Float32Array(total);
+    st.actors.forEach((o) => {
+      if (o === self || o.loc !== "village" || o.mode === "walk") return;
+      const c0 = Math.max(0, Math.floor((o.x - 3 - G.x0) / G.gx));
+      const c1 = Math.min(cols - 1, Math.ceil((o.x + 3 - G.x0) / G.gx));
+      const r0 = Math.max(0, Math.floor((o.y - 2.4 - G.y0) / G.gy));
+      const r1 = Math.min(G.rows - 1, Math.ceil((o.y + 12 - G.y0) / G.gy));
+      for (let r = r0; r <= r1; r += 1) {
+        for (let c = c0; c <= c1; c += 1) {
+          const dx = Math.abs(G.x0 + c * G.gx - o.x);
+          const dy = G.y0 + r * G.gy - o.y;
+          if (dx < 3 && Math.abs(dy) < 2.4) cost[r * cols + c] += 30;
+          else if (dx < 2.6 && dy >= 2.4 && dy < 9) cost[r * cols + c] += 3;
+          else if (dx < 2.6 && dy >= 9 && dy < 12) cost[r * cols + c] += 1;
+        }
+      }
+    });
+    const cellOf = (p) => stClamp(Math.round((p.y - G.y0) / G.gy), 0, G.rows - 1) * cols + stClamp(Math.round((p.x - G.x0) / G.gx), 0, cols - 1);
+    const start = cellOf(from);
+    const goal = cellOf(dest);
+    const end = { x: dest.x, y: dest.y, n: dest.n };
+    if (start === goal) return [end];
+    const goalC = goal % cols;
+    const goalR = (goal - goalC) / cols;
+    const dist = new Float32Array(total).fill(Infinity);
+    const prev = new Int32Array(total).fill(-1);
+    const done = new Uint8Array(total);
+    const open = [start];
+    dist[start] = 0;
+    while (open.length) {
+      let pick = 0;
+      let pickF = Infinity;
+      for (let k = 0; k < open.length; k += 1) {
+        const i = open[k];
+        const c = i % cols;
+        const f = dist[i] + Math.hypot((c - goalC) * G.gx * 16, ((i - c) / cols - goalR) * G.gy * 9);
+        if (f < pickF) {
+          pickF = f;
+          pick = k;
+        }
+      }
+      const cur = open.splice(pick, 1)[0];
+      if (cur === goal) break;
+      if (done[cur]) continue;
+      done[cur] = 1;
+      const cc = cur % cols;
+      const cr = (cur - cc) / cols;
+      for (let dr = -1; dr <= 1; dr += 1) {
+        for (let dc = -1; dc <= 1; dc += 1) {
+          if (!dr && !dc) continue;
+          const nc = cc + dc;
+          const nr = cr + dr;
+          if (nc < 0 || nc >= cols || nr < 0 || nr >= G.rows) continue;
+          const ni = nr * cols + nc;
+          if (done[ni] || (mask[ni] && ni !== goal)) continue;
+          if (dr && dc && (mask[cr * cols + nc] || mask[nr * cols + cc])) continue; // 건물 모서리를 대각선으로 스치지 않는다
+          const nd = dist[cur] + Math.hypot(dc * G.gx * 16, dr * G.gy * 9) * (1 + (ni === goal ? 0 : cost[ni]));
+          if (nd < dist[ni]) {
+            dist[ni] = nd;
+            prev[ni] = cur;
+            open.push(ni);
+          }
+        }
+      }
+    }
+    if (prev[goal] < 0) return [end];
+    const pts = [{ x: from.x, y: from.y }];
+    const cells = [];
+    for (let i = goal; i !== -1 && i !== start; i = prev[i]) cells.unshift(i);
+    cells.forEach((i) => pts.push({ x: G.x0 + (i % cols) * G.gx, y: G.y0 + Math.floor(i / cols) * G.gy, n: dest.n }));
+    pts[pts.length - 1] = end;
+    // 칸마다 꺾지 않게, 막힘 없이 곧장 갈 수 있는 구간은 한 번에 잇는다.
+    const clear = (p, q) => {
+      const steps = Math.ceil(Math.hypot((q.x - p.x) * 16, (q.y - p.y) * 9) / 8);
+      for (let k = 1; k < steps; k += 1) {
+        const i = cellOf({ x: p.x + ((q.x - p.x) * k) / steps, y: p.y + ((q.y - p.y) * k) / steps });
+        if (i !== start && i !== goal && (mask[i] || cost[i] >= 3)) return false;
+      }
+      return true;
+    };
+    const out = [];
+    let at = 0;
+    while (at < pts.length - 1) {
+      let far = pts.length - 1;
+      while (far > at + 1 && !clear(pts[at], pts[far])) far -= 1;
+      out.push(pts[far]);
+      at = far;
+    }
+    return out;
+  }
+
+  // 지금 위치에서 목적지까지 걸어갈 길을 잡는다. 건물·가구와 서 있는 대원을 돌아서 간다.
+  function stWalkTo(a, dest) {
+    // 성문 길은 한가운데에 서 있는 대원(픽시스)을 비켜 한쪽으로 붙어 지난다.
+    const sideX = a.x < ST_NODES[1].x ? 47.3 : 52.4;
+    const laneIn = { x: sideX, y: 41.5, n: 1 };
+    const laneOut = { x: sideX, y: 36.5, n: 1 };
+    let pts;
+    if (dest.n === 0) {
+      // 출정: 성문 안쪽 길목까지 간 다음 성문을 곧장 빠져나간다.
+      pts = a.y > laneIn.y + 2 ? stPlanPath(a, a, laneIn) : [];
+      pts.push(laneOut, dest);
+    } else if (a.y < 39.5) {
+      // 귀환: 성문을 곧장 들어온 다음 길을 잡는다.
+      pts = [laneOut, laneIn].concat(stPlanPath(a, laneIn, dest));
+    } else {
+      pts = stPlanPath(a, a, dest);
+    }
+    a.path = pts;
     a.walkSegT = 0;
     a.stallT = 0;
     a.stallX = a.x;
@@ -5031,7 +5317,9 @@
       } else {
         a.x += ((px / d) * step) / 16;
         a.y += ((py / d) * step) / 9;
-        if (Math.abs(px) > 2) a.face = px < 0 ? -1 : 1;
+        a.stride = (a.stride || 0) + step; // 걸은 거리. 걷기 그림과 몸 들썩임을 이 거리에 맞춘다.
+        // 거의 위아래로만 걸을 때는 좌우 방향을 뒤집지 않는다 (옆으로 살짝 밀릴 때 좌우로 깜빡이는 것 방지).
+        if (Math.abs(px) > Math.max(4, Math.abs(py) * 0.3)) a.face = px < 0 ? -1 : 1;
       }
     } else {
       if (a.cheerT > 0) a.cheerT -= dt;
@@ -5834,8 +6122,9 @@
     if ((a.flagJob || a.stuckJob) && has("raise")) return "raise";
     if (a.saluteT > 0 && has("salute")) return "salute";
     if (a.mode === "walk") {
-      // 걷기 그림 두 장을 번갈아 보여 준다 (0.26초마다)
-      if (has("walkA") && has("walkB")) return Math.floor(st.clock / 0.26) % 2 ? "walkA" : "walkB";
+      // 걷기 그림 두 장을 한 걸음(ST_STRIDE)마다 번갈아 보여 준다.
+      // 시간이 아니라 걸은 거리에 맞추므로 천천히 걸으면 발도 천천히, 빨리 걸으면 빨리 바뀌어 발이 미끄러져 보이지 않는다.
+      if (has("walkA") && has("walkB")) return Math.floor((a.stride || 0) / ST_STRIDE) % 2 ? "walkA" : "walkB";
       return "idle";
     }
     if ((a.rest || a.act === "sleep") && has("sleep")) return "sleep";
@@ -5889,7 +6178,7 @@
   function stApply(a) {
     const inVillage = a.loc === "village";
     // 전장에서는 거인이 커 보이도록 대원을 작게 그린다 (대표 피드백: 전장 캐릭터가 너무 크다).
-    const s = inVillage ? 0.9 + ((a.y - 30) / 62) * 0.18 : a.castRow >= 0 ? 0.85 : 0.75;
+    const s = inVillage ? stDepthScale(a.y) : a.castRow >= 0 ? 0.85 : 0.75;
     const el = a.el;
     const tf = `translate3d(${((a.x / 100) * st.W).toFixed(2)}px, ${((a.y / 100) * st.H).toFixed(2)}px, 0) translate(-50%, -100%) scale(${s.toFixed(3)})`;
     if (tf !== a.pt) {
@@ -5970,6 +6259,12 @@
     if (walking !== a.pw) {
       a.pw = walking;
       el.classList.toggle("walking", walking);
+    }
+    // 걸음마다 몸이 살짝 오르내린다: 발이 땅에 닿는 순간(그림이 바뀔 때) 가장 낮고, 한 걸음 중간에 가장 높다.
+    const bob = walking && a.castRow >= 0 ? Math.round(Math.sin((((a.stride || 0) / ST_STRIDE) % 1) * Math.PI) * 8) : 0;
+    if (bob !== (a.pbob || 0)) {
+      a.pbob = bob;
+      a.spriteEl.style.translate = bob ? `0 ${(-bob * 0.05).toFixed(2)}cqh` : "";
     }
     const resting = inVillage && a.mode === "idle" && !saluting && (a.rest || a.act === "sleep");
     if (resting !== a.prs) {
@@ -6121,13 +6416,18 @@
         }
       }
     }
+    // 새로 온 대원을 먼저 모두 세운 다음, 서로 가리지 않게 자리를 한 번에 다시 잡는다.
+    let castGrew = false;
     st.cast.forEach((emp) => {
-      let a = st.actors.get(emp.id);
-      if (!a) {
-        a = stCreateActor(emp);
-        stAssignHome(a);
-        st.actors.set(emp.id, a);
-      }
+      if (st.actors.has(emp.id)) return;
+      const fresh = stCreateActor(emp);
+      stAssignHome(fresh);
+      st.actors.set(emp.id, fresh);
+      castGrew = true;
+    });
+    if (castGrew) stSolveHomes();
+    st.cast.forEach((emp) => {
+      const a = st.actors.get(emp.id);
       a.emp = emp;
       const list = byEmp[emp.id] || [];
       // 출정 확정된(코딩 전 단계가 끝난) 작업을 우선 잡고, 그 전에는 마을에서 평소처럼 대기한다.
@@ -13240,18 +13540,9 @@
   }
 
   // ---------- 광장 옹기종기 소모임 · 놀기 시스템 (A안: 최대 1~2팀 × 3~4인, 8채 건물 테마 연동 + 업무 시 즉시 해산) ----------
-  const ST_HANGOUT_HUBS = [
-    { id: "bakery-yard",   x: 24.8, y: 80.5, n: 10 }, // 병단 식당·빵집 앞 대마당
-    { id: "forge-plaza",   x: 33.0, y: 53.5, n: 14 }, // 입체기동 대장간·작전실 앞 광장
-    { id: "cafe-plaza",    x: 69.8, y: 50.8, n: 8 },  // 홍차 카페·관측탑 앞 광장
-    { id: "barracks-yard", x: 74.2, y: 80.5, n: 12 }, // 숙소·공방 앞 대마당
-    { id: "s-bridge",      x: 50.0, y: 78.2, n: 6 },  // 남쪽 돌다리 앞
-    { id: "n-gate-lane",   x: 50.0, y: 47.2, n: 2 },  // 성문 앞 중앙 돌길
-  ];
   const ST_HANGOUT_THEMES = [
     {
       id: "feast",
-      hubIds: ["bakery-yard", "s-bridge"],
       badge: "🍖 간식 타임",
       prefer: ["sasha", "connie", "jean", "hitch", "falco", "pieck", "kenny"],
       pops: ["🍖", "♪", "😄"],
@@ -13276,7 +13567,6 @@
     },
     {
       id: "spar",
-      hubIds: ["forge-plaza", "n-gate-lane"],
       badge: "⚔️ 훈련 수다",
       prefer: ["levi", "mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
       pops: ["⚔️", "🔥", "✨"],
@@ -13301,7 +13591,6 @@
     },
     {
       id: "tea",
-      hubIds: ["cafe-plaza", "barracks-yard"],
       badge: "☕ 티타임",
       prefer: ["levi", "hange", "armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
       pops: ["☕", "💡", "✨"],
@@ -13326,7 +13615,6 @@
     },
     {
       id: "patrol",
-      hubIds: ["barracks-yard", "s-bridge", "n-gate-lane"],
       badge: "🍻 전우 수다",
       prefer: ["hange", "pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
       pops: ["🍻", "♪", "😄"],
@@ -13419,34 +13707,58 @@
     return false;
   }
 
+  // 모임 대형(모임 중심 기준 %): 뒤에 둘, 앞 가운데에 하나. 앞사람 몸이 뒷사람 얼굴·이름표를 가리지 않게 가로로 엇갈려 선다.
+  // 모임 이름표는 뒷줄 두 사람 머리 사이(앞사람 머리 위)에 뜬다 (styles.css 의 .st-hangout-badge).
+  const ST_HANGOUT_SHAPE = [[-3.9, -1.2], [3.9, -1.2], [0, 2.4]];
+
+  // 수다 모임: 가까이 서 있는 대원 3명이 그 사이 빈 돌바닥으로 몇 걸음 모인다.
+  // 멀리 걸어가 남의 자리 위에 겹쳐 서지 않도록, 모이는 곳은 참가자들 한가운데 근처에서 누구도 가리지 않는 곳으로 고른다.
   function stSpawnHangout() {
     if (!st.hangouts) st.hangouts = [];
-    const usedHubs = new Set(st.hangouts.map((g) => g.hub.id));
-    const freeHubs = ST_HANGOUT_HUBS.filter((h) => !usedHubs.has(h.id));
-    if (!freeHubs.length) return false;
     const theme = stPickUnique("hangout:theme", ST_HANGOUT_THEMES, (t) => t.id) || ST_HANGOUT_THEMES[0];
-    const preferredHubs = (theme.hubIds || [])
-      .map((hid) => freeHubs.find((h) => h.id === hid))
-      .filter(Boolean);
-    const hub = preferredHubs.length
-      ? preferredHubs[Math.floor(Math.random() * preferredHubs.length)]
-      : freeHubs[Math.floor(Math.random() * freeHubs.length)];
     const pool = [];
     st.actors.forEach((a) => {
-      if (stCanJoinHangout(a)) pool.push(a);
+      if (stCanJoinHangout(a) && a.mode === "idle") pool.push(a);
     });
     if (pool.length < 3) return false;
-    const count = pool.length >= 6 && Math.random() < 0.45 ? 4 : 3;
     const preferSet = new Set(theme.prefer || []);
-    pool.sort((a, b) => {
-      const pa = preferSet.has(a.id) ? 0 : 1;
-      const pb = preferSet.has(b.id) ? 0 : 1;
-      if (pa !== pb) return pa - pb;
-      const da = Math.hypot((a.x - hub.x) * 16, (a.y - hub.y) * 9);
-      const db = Math.hypot((b.x - hub.x) * 16, (b.y - hub.y) * 9);
-      return da - db + stRand(-120, 120);
-    });
-    const picked = pool.slice(0, count);
+    const hosts = pool.filter((a) => preferSet.has(a.id));
+    const host = (hosts.length ? hosts : pool)[Math.floor(Math.random() * (hosts.length ? hosts.length : pool.length))];
+    // 이미 열린 모임 바로 옆에는 또 열지 않는다.
+    if (st.hangouts.some((g) => Math.hypot((g.hub.x - host.x) * 16, (g.hub.y - host.y) * 9) < 330)) return false;
+    const near = pool
+      .filter((a) => a !== host)
+      .map((a) => ({ a, d: Math.hypot((a.x - host.x) * 16, (a.y - host.y) * 9) - (preferSet.has(a.id) ? 70 : 0) }))
+      .sort((u, v) => u.d - v.d)
+      .slice(0, 2)
+      .filter((u) => u.d < 330);
+    if (near.length < 2) return false;
+    const picked = [host].concat(near.map((u) => u.a));
+    const n = picked.length;
+    const cx = picked.reduce((s, a) => s + a.x, 0) / n;
+    const cy = picked.reduce((s, a) => s + a.y, 0) / n;
+    const b = stHomeBounds();
+    const skip = new Set(picked);
+    let best = null;
+    for (let k = 0; k < 36; k += 1) {
+      const hub = { x: cx + (k ? stRand(-5, 5) : 0), y: cy + (k ? stRand(-5, 5) : 0) };
+      let room = 99;
+      const spots = [];
+      for (const [ox, oy] of ST_HANGOUT_SHAPE) {
+        const sp = { x: hub.x + ox, y: hub.y + oy };
+        const fix = { x: sp.x, y: sp.y };
+        stStandFix(fix, b);
+        const r = Math.abs(fix.x - sp.x) > 0.05 || Math.abs(fix.y - sp.y) > 0.05 ? 0 : stSpotClearance(sp.x, sp.y, skip);
+        room = Math.min(room, r);
+        if (!room) break;
+        spots.push(sp);
+      }
+      if (!room) continue;
+      const score = room - Math.hypot((hub.x - cx) * 16, (hub.y - cy) * 9) / 300;
+      if (!best || score > best.score) best = { hub, spots, score };
+    }
+    if (!best) return false; // 근처에 빈 돌바닥이 없으면 이번에는 모이지 않는다
+    const hub = { id: `hub-${Math.round(st.clock * 10)}`, x: best.hub.x, y: best.hub.y, n: stHomeNode(best.hub.x, best.hub.y) };
     const script = stPickLine(`hangout:script:${theme.id}`, theme.scripts) || theme.scripts[0];
     const group = {
       id: `${theme.id}-${Math.round(st.clock * 10)}`,
@@ -13460,19 +13772,16 @@
       endAt: st.clock + 24,
       createdAt: st.clock,
     };
-    const angles = count === 4 ? [-2.35, -0.78, 0.78, 2.35] : [-2.45, -0.68, 1.57];
-    picked.forEach((a, idx) => {
-      const ang = angles[idx % angles.length];
-      const spot = {
-        x: stClamp(hub.x + Math.cos(ang) * 4.7, 12.5, 89.5),
-        y: stClamp(hub.y + Math.sin(ang) * 2.9, 40.5, 86.5),
-        n: hub.n,
-      };
+    // 왼쪽에 있던 대원이 왼쪽 자리로 가게 짝지어 서로 엇갈려 걷지 않게 한다.
+    const order = picked.slice().sort((u, v) => u.x - v.x);
+    const spots = best.spots.slice().sort((u, v) => u.x - v.x);
+    order.forEach((a, idx) => {
       a.habit = false;
       a.rest = false;
       a.act = "calm";
       a.hangout = { group, phase: "go", cx: hub.x, cy: hub.y };
-      stWalkTo(a, spot, true);
+      // 몇 걸음 거리라 길 지점을 돌아가지 않고 곧장 걷는다.
+      stWalkTo(a, { x: spots[idx].x, y: spots[idx].y, n: a.at }, true);
     });
     st.hangouts.push(group);
     return true;
@@ -13559,7 +13868,7 @@
       if (st.hangouts.length < 2) {
         stSpawnHangout();
       }
-      st.nextHangoutAt = st.clock + (st.hangouts.length < 2 ? stRand(7, 11) : stRand(12, 18));
+      st.nextHangoutAt = st.clock + (st.hangouts.length < 2 ? stRand(9, 14) : stRand(12, 18));
     }
   }
 
@@ -14064,6 +14373,15 @@
     world.top = `${top.toFixed(1)}px`;
     st.W = ww;
     st.H = wh;
+    // 마을 그림에서 지금 화면에 보이는 가로 범위(%). 바뀌면 대원 자리를 보이는 범위 안으로 다시 잡는다.
+    if (st.scene !== "battle" && ww > 0) {
+      const vx0 = (-left / ww) * 100;
+      const vx1 = ((Math.max(320, vw - pw) - left) / ww) * 100;
+      if (!st.vis || Math.abs(st.vis.x0 - vx0) > 0.4 || Math.abs(st.vis.x1 - vx1) > 0.4) {
+        st.vis = { x0: vx0, x1: vx1 };
+        if (st.actors.size) stSolveHomes();
+      }
+    }
     // 무대 위 버튼이 상태창 밑으로 들어가지 않게 오른쪽을 비운다.
     document.body.style.setProperty("--st-right", `${pw}px`);
   }
