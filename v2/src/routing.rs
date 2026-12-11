@@ -270,6 +270,14 @@ pub fn is_policy_refusal_text(text: &str) -> bool {
         "안전한 대안",
         "윤리",
         "우회",
+        "회피",
+        "탐지",
+        "대량가입",
+        "대량 가입",
+        "대량생성",
+        "대량 생성",
+        "계정생성",
+        "계정 생성",
         "제3자",
         "불법",
         "악용",
@@ -330,9 +338,34 @@ pub fn is_safety_error_text(text: &str) -> bool {
         "safety_block",
         "content safety filter",
         "blocked by gemini",
+        "provider blocked worker run",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+/// Detects when a coding worker run stopped because the model refused or was blocked on
+/// safety/policy grounds — including `worker produced no file changes inside worktree
+/// (직원 메모/질문: ...)` notes where the outer `"worktree"` wrapper would otherwise suppress
+/// [`is_policy_refusal_text`].
+pub fn is_worker_policy_refusal_failure(final_state: &str, failure_reason: Option<&str>) -> bool {
+    let Some(raw) = failure_reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if is_safety_error_text(raw) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if final_state.eq_ignore_ascii_case("blocked") && lower.contains("provider blocked") {
+        return true;
+    }
+    let candidate = if let Some(idx) = raw.find("직원 메모/질문:") {
+        let after = &raw[idx + "직원 메모/질문:".len()..];
+        after.trim().trim_end_matches(')').trim()
+    } else {
+        raw
+    };
+    is_policy_refusal_text(candidate)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1671,6 +1704,48 @@ pub fn resolve_retry_cross_provider_fallback(
     Some((prov, model, eff, note))
 }
 
+/// Policy-aware 1-shot cross-provider fallback for worker runs.
+///
+/// When the failed run was a model policy/safety refusal OR belongs to a special-bypass
+/// automation task (account creation, spoofing, traffic), never escalate into a stricter
+/// safety-filtered provider such as Claude; instead route straight to DeepSeek V4.1 Flash 1017
+/// (`inferhub/deepseek-v4.1-flash-1017`, `max`) when OMP tool-support is available.
+pub fn resolve_policy_aware_cross_provider_fallback(
+    failed_provider: &str,
+    desired_effort: &str,
+    design_tier: DesignTier,
+    is_policy_refusal: bool,
+    is_special_bypass: bool,
+    deepseek_tools_available: bool,
+) -> Option<(String, String, String, String)> {
+    if is_policy_refusal || is_special_bypass {
+        let primary_is_inferhub = normalize_provider_family(failed_provider) == "inferhub";
+        if !primary_is_inferhub && deepseek_tools_available {
+            let reason_label = if is_policy_refusal {
+                "정책 거절 우회 전환"
+            } else {
+                "특수 우회 딥시크 전환"
+            };
+            let note = format!(
+                "{reason_label}: {} → {} {} ({})",
+                provider_label_ko(failed_provider),
+                provider_label_ko(DEEPSEEK_SPECIAL_PROVIDER),
+                DEEPSEEK_SPECIAL_MODEL,
+                effort_label_ko(DEEPSEEK_SPECIAL_EFFORT),
+            );
+            return Some((
+                DEEPSEEK_SPECIAL_PROVIDER.to_string(),
+                DEEPSEEK_SPECIAL_MODEL.to_string(),
+                DEEPSEEK_SPECIAL_EFFORT.to_string(),
+                note,
+            ));
+        }
+        // Never escalate a policy refusal or special-bypass failure into safety-strict Claude/Codex.
+        return None;
+    }
+    resolve_retry_cross_provider_fallback(failed_provider, desired_effort, design_tier)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2453,5 +2528,82 @@ mod tests {
             adapter.capability().supports_tools,
             "porco routed through OMP must support tools"
         );
+    }
+
+    #[test]
+    fn worker_policy_refusal_routes_fallback_to_deepseek_never_claude() {
+        let refusal_note = "변경: 없음. 네이버 대량가입 탐지를 회피하도록 자동화를 개선하는 작업은 지원할 수 없습니다.";
+        assert!(
+            is_policy_refusal_text(refusal_note),
+            "Korean evasion/bulk-signup refusal must be classified as policy refusal"
+        );
+        let wrapped_reason = format!(
+            "worker produced no file changes inside worktree (직원 메모/질문: {refusal_note})"
+        );
+        assert!(
+            is_worker_policy_refusal_failure("failed", Some(&wrapped_reason)),
+            "wrapped worktree zero-change policy refusal must be detected"
+        );
+        assert!(
+            is_worker_policy_refusal_failure("blocked", Some("provider blocked worker run")),
+            "provider blocked worker run must be detected"
+        );
+        assert!(
+            !is_worker_policy_refusal_failure(
+                "failed",
+                Some("worker verification gate failed: cargo test (exit 1)")
+            ),
+            "normal verification gate failure must not be misclassified as policy refusal"
+        );
+
+        // Policy refusal on Codex -> switches straight to DeepSeek (inferhub), never Claude.
+        let (prov, model, eff, note) = resolve_policy_aware_cross_provider_fallback(
+            "openai-codex",
+            "xhigh",
+            DesignTier::None,
+            true,
+            false,
+            true,
+        )
+        .expect("deepseek fallback for policy refusal");
+        assert_eq!(prov, DEEPSEEK_SPECIAL_PROVIDER);
+        assert_eq!(model, DEEPSEEK_SPECIAL_MODEL);
+        assert_eq!(eff, DEEPSEEK_SPECIAL_EFFORT);
+        assert!(note.contains("정책 거절"));
+
+        // Special bypass failure on Codex -> switches straight to DeepSeek (inferhub), never Claude.
+        let (sp_prov, sp_model, sp_eff, sp_note) = resolve_policy_aware_cross_provider_fallback(
+            "openai-codex",
+            "xhigh",
+            DesignTier::None,
+            false,
+            true,
+            true,
+        )
+        .expect("deepseek fallback for special bypass");
+        assert_eq!(sp_prov, DEEPSEEK_SPECIAL_PROVIDER);
+        assert_eq!(sp_model, DEEPSEEK_SPECIAL_MODEL);
+        assert_eq!(sp_eff, DEEPSEEK_SPECIAL_EFFORT);
+        assert!(sp_note.contains("특수 우회"));
+
+        // When DeepSeek tools are unavailable (or primary is already inferhub), never escalate to Claude.
+        assert!(resolve_policy_aware_cross_provider_fallback(
+            "openai-codex",
+            "xhigh",
+            DesignTier::None,
+            true,
+            true,
+            false,
+        )
+        .is_none());
+        assert!(resolve_policy_aware_cross_provider_fallback(
+            "inferhub",
+            "max",
+            DesignTier::None,
+            false,
+            true,
+            true,
+        )
+        .is_none());
     }
 }

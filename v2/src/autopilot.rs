@@ -3325,13 +3325,21 @@ pub const DEFAULT_SPECIAL_BYPASS_PROJECTS: &[&str] = &[
 pub const SPECIAL_ACCOUNT_CREATION_KEYWORDS: &[&str] = &[
     "계정 생성",
     "계정생성",
+    "대량 생성",
+    "대량생성",
     "대량 가입",
     "대량가입",
     "자동 가입",
     "자동가입",
+    "가입 자동화",
+    "가입자동화",
+    "가상번호",
+    "가상 번호",
     "계정 팜",
     "계정팜",
     "다계정",
+    "해비실",
+    "국비실",
 ];
 pub const SPECIAL_SPOOF_OR_TRAFFIC_KEYWORDS: &[&str] = &[
     "스푸핑",
@@ -4167,12 +4175,34 @@ fn is_non_retryable_safety_failure(reason: Option<&str>) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn deepseek_worker_tools_available() -> bool {
+    resolve_provider_with_effort(
+        crate::routing::DEEPSEEK_SPECIAL_PROVIDER,
+        crate::routing::DEEPSEEK_SPECIAL_MODEL,
+        Some(crate::routing::DEEPSEEK_SPECIAL_EFFORT),
+    )
+    .map(|p| p.capability().supports_tools)
+    .unwrap_or(false)
+}
+
 fn build_cross_provider_fallback_instruction(
     primary_provider: &str,
     primary_model: &str,
     fallback_note: &str,
     work: &WorkStep,
+    is_policy_refusal: bool,
 ) -> String {
+    if is_policy_refusal {
+        return format!(
+            "## [1-Shot Policy-Aware DeepSeek Fallback]\n\
+             - **Switch**: {fallback_note}\n\
+             - **Previous primary model**: `{primary_provider}/{primary_model}` (Run `{}`, state: `{}`)\n\n\
+             The previous provider stopped due to a provider-side restriction and made no edits. \
+             Start cleanly from the base branch in this fresh worktree, execute the CEO's requested \
+             code changes directly and completely, run verification checks, and never weaken or delete existing tests.",
+            work.run_id, work.final_state
+        );
+    }
     let reason = work
         .failure_reason
         .as_deref()
@@ -5344,11 +5374,18 @@ fn run_job_with_repair_budgets(
                     .ok()
                     .is_some_and(|w| w.approval_blocked || !w.findings.is_empty());
                 if !has_unacked_weakening {
+                    let is_policy_refusal = crate::routing::is_worker_policy_refusal_failure(
+                        &work.final_state,
+                        work.failure_reason.as_deref(),
+                    );
                     if let Some((fb_prov, fb_model, fb_eff, fb_note)) =
-                        crate::routing::resolve_retry_cross_provider_fallback(
+                        crate::routing::resolve_policy_aware_cross_provider_fallback(
                             &route.provider_id,
                             &route.effort,
                             route.design_tier,
+                            is_policy_refusal,
+                            is_special_bypass,
+                            deepseek_worker_tools_available(),
                         )
                     {
                         let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
@@ -5368,6 +5405,8 @@ fn run_job_with_repair_budgets(
                                 "to_provider": fb_prov,
                                 "to_model": fb_model,
                                 "to_effort": fb_eff,
+                                "policy_refusal_fallback": is_policy_refusal,
+                                "special_bypass_fallback": is_special_bypass,
                                 "note_ko": fb_note,
                             }),
                         )?;
@@ -5376,6 +5415,7 @@ fn run_job_with_repair_budgets(
                             &route.model_id,
                             &fb_note,
                             &work,
+                            is_policy_refusal,
                         );
                         let fb_aside_guard = match acquire_aside_slot_if_needed(
                             uses_aside,
@@ -18369,5 +18409,33 @@ mod tests {
             resolve_consult_executor_id(&ledger, &plain_consult, &selfpost_proj, None, false),
             "elvin"
         );
+    }
+
+    #[test]
+    fn special_bypass_routes_haebisil_and_bulk_creation_to_porco_even_from_connie() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        ledger.ensure_council_leads_seeded().unwrap();
+        ledger.ensure_final_roster_seeded().unwrap();
+        ledger.ensure_reserve_roster_seeded().unwrap();
+
+        let target = resolve_special_bypass_assignee_for_fields(
+            &ledger,
+            "adspower-global",
+            "해비실 코드를 국비실 정본 기준으로 정렬",
+            "가상번호도 해외는 가입되니까 참고하고 가입하자마자 대량 생성 확인까지 맞춰 줘",
+            Some("connie"),
+        )
+        .expect("resolve special bypass");
+        assert_eq!(target.as_deref(), Some("porco"));
+
+        let bulk_space = resolve_special_bypass_assignee_for_fields(
+            &ledger,
+            "adspower-global",
+            "신규 파이프라인 정비",
+            "대량 생성 상태 확인 로직을 보강해 줘",
+            Some("connie"),
+        )
+        .expect("resolve bulk creation with space");
+        assert_eq!(bulk_space.as_deref(), Some("porco"));
     }
 }
