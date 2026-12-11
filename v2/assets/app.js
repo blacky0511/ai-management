@@ -896,9 +896,9 @@
   }
 
   const ST_ROLE_BY_ID = {
-    elvin: "원탁 총괄",
-    levi: "원탁 검수",
-    hange: "원탁 중재",
+    elvin: "총괄 지휘",
+    levi: "코드 검수·정예",
+    hange: "시스템 설계·검수",
     sasha: "Rust 코어",
     armin: "Rust 패킷",
     jean: "Rust 이관",
@@ -929,18 +929,27 @@
     nile: "예비 대원",
   };
 
+  function rosterDisplayName(e) {
+    const id = String((e && e.id) || "").toLowerCase();
+    const raw = String((e && e.display_name) || id);
+    if (id === "elvin" && raw.includes("원탁 총괄")) return "엘빈 단장 (총괄 지휘)";
+    if (id === "levi" && raw.includes("원탁 검수")) return "리바이 병장 (코드 검수·정예)";
+    if (id === "hange" && raw.includes("원탁 중재")) return "한지 분대장 (시스템 설계·검수)";
+    return raw;
+  }
+
   function rosterCardsHtml(emps, projects, ownerOf) {
     return emps.map((e) => {
-      const isLead = ["elvin", "levi", "hange"].includes(e.id);
+      const isCommander = e.id === "elvin";
       const mine = projects.filter((p) => ownerOf[p.id] === e.id);
       const roleShort = ST_ROLE_BY_ID[String(e.id || "").toLowerCase()] || "";
-      return `<button type="button" class="emp-card ${isLead ? "emp-lead" : ""}" data-roster-emp="${esc(e.id)}" aria-haspopup="dialog">
+      return `<button type="button" class="emp-card ${isCommander ? "emp-lead" : ""}" data-roster-emp="${esc(e.id)}" aria-haspopup="dialog">
         ${stAvatar(e.id, 84, 63, "emp-avatar-hd")}
         <div class="emp-summary-info">
           <div class="emp-summary-title">
-            ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
-            <span>${esc(e.display_name)}</span>
-            ${roleShort && !isLead ? `<span class="org-seat-badge is-active">${esc(roleShort)}</span>` : ""}
+            ${isCommander ? `<span class="badge badge-warn">★ 총괄 오케스트레이터</span>` : ""}
+            <span>${esc(rosterDisplayName(e))}</span>
+            ${roleShort && !isCommander ? `<span class="org-seat-badge is-active">${esc(roleShort)}</span>` : ""}
           </div>
           <div class="emp-summary-line">쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))}</div>
           <div class="emp-summary-line">담당: ${esc(mine.map((p) => p.name).join(", ") || "역할 기반 대기")}</div>
@@ -955,7 +964,8 @@
   }
 
   function rosterModalInnerHtml(e, projects, ownerOf) {
-    const isLead = ["elvin", "levi", "hange"].includes(e.id);
+    const isCommander = e.id === "elvin";
+    const roleShort = ST_ROLE_BY_ID[String(e.id || "").toLowerCase()] || "";
     const mine = projects.filter((p) => ownerOf[p.id] === e.id);
     const availText = ROSTER_AVAIL_KO[e.availability] || e.availability;
     return `
@@ -964,9 +974,9 @@
         <div class="st-modal-title">
           <div class="roster-modal-badges">
             <span class="st-chip st-chip-${rosterAvailChip(e.availability)}">${esc(availText)}</span>
-            ${isLead ? `<span class="badge badge-warn">★ 원탁 팀장</span>` : ""}
+            ${isCommander ? `<span class="badge badge-warn">★ 총괄 오케스트레이터</span>` : (roleShort ? `<span class="org-seat-badge is-active">${esc(roleShort)}</span>` : "")}
           </div>
-          <h1 id="rosterEmpModalTitle">${esc(e.display_name)}</h1>
+          <h1 id="rosterEmpModalTitle">${esc(rosterDisplayName(e))}</h1>
           <p>쓰는 AI: ${esc(stAiName(e.default_provider, e.default_model_id))} · 지금 하는 일 ${e.active_run_count}건 · 지금까지 ${e.total_run_count}건</p>
         </div>
         <button type="button" class="st-modal-x" data-roster-close aria-label="닫기" title="닫기 (Esc)">×</button>
@@ -1499,9 +1509,9 @@
     inferhub: "딥시크·키미 (InferHub)",
   };
   const SET_LEADS = [
-    { id: "elvin", role: "회의를 이끌고 최종 결정을 내립니다" },
-    { id: "levi", role: "엘빈과 따로 의견을 냅니다 (서로의 의견은 모릅니다)" },
-    { id: "hange", role: "두 의견이 다를 때만 불려 와 중재합니다" },
+    { id: "elvin", role: "1인 총괄 · 도면을 정리하고 역할에 맞는 대원에게 바로 출격을 지시합니다" },
+    { id: "levi", role: "코드 검수·정예 · 타사 사후 코드 검수와 고난도 구현을 맡습니다" },
+    { id: "hange", role: "시스템 설계·검수 · 아키텍처 설계와 타사 사후 코드 검수를 맡습니다" },
   ];
   const SET_EFFORT = [
     ["auto", "자동 (상황별)"],
@@ -1590,8 +1600,8 @@
           </div>
         </article>
         <article class="card set-card">
-          <h2>원탁 3인 모델</h2>
-          <p class="card-meta">엘빈은 맡긴 일을 받아 담당 직원에게 넘깁니다. 세 명은 [회의]를 붙인 일에서 회의하고, 작업한 직원과 다른 계열의 AI일 때 독립 검수도 맡습니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
+          <h2>총괄 · 핵심 검수 모델</h2>
+          <p class="card-meta">평소에는 엘빈이 혼자 도면을 잡아 역할 대원에게 바로 넘깁니다. 리바이·한지는 타사 사후 코드 검수와 자기 역할 작업, 그리고 [회의]를 붙인 일에서 참여합니다. 다른 대원의 모델은 병단 명부에서 바꿉니다.</p>
           <div class="set-leads">${leads}</div>
         </article>
         <article class="card set-card">
@@ -2825,8 +2835,8 @@
   // 움직임 규칙(자기 자리·한두 걸음 옮기기·산책·마주치면 인사)은 agent-village 의 주민 움직임을 옮긴 것이다.
   //   https://github.com/kangCCCC/agent-village (MIT License, Copyright (c) 2026 강C)
   // 위아래 줄이 겹쳐 이름표를 가리지 않게 좌우로 엇갈려 놓았다.
-  // 대원별 자리. 중앙 원탁에는 지휘부 3인(한지·엘빈·리바이)이 앉고, 나머지 대원은 벤치·성문·공방·계단에 개성 있게 배치 (2026-12-03).
-  const ST_TABLE_CHAIRS = new Set(["elvin", "levi", "hange"]);
+  // 대원별 자리. 중앙 지휘석에는 1인 총괄(엘빈)만 앉고, 리바이·한지를 포함한 모든 대원은 광장·벤치·성문·공방에 배치되어 자유 산책·역할 출격한다.
+  const ST_TABLE_CHAIRS = new Set(["elvin"]);
   const ST_NO_SLEEP = new Set(["elvin", "levi", "hange", "mikasa", "miche", "annie", "petra", "eld", "moblit", "marlo", "zeke", "yelena", "nile"]);
   const ST_SLEEPY = new Set(["sasha", "connie", "jean", "reiner", "pieck", "hitch", "kenny"]);
   const ST_CHAT_LINES = {
@@ -3233,12 +3243,12 @@
     // 사샤 ↔ 에렌 / 베르톨트 ↔ 미카사
     { id: "sasha-eren-1", a: "sasha", toA: "에렌", lineA: "에렌! 영토 되찾으면 진짜 고기 먹나요?", b: "eren", toB: "사샤", lineB: "당연하지! 실컷 먹게 해 줄게, 사샤!", pop: "약속", dist: 155 },
     { id: "bert-mikasa-1", a: "bertholdt", toA: "미카사", lineA: "미카사, 칼날 손질 벌써 다 끝났어?", b: "mikasa", toB: "베르톨트", lineB: "응. 언제든 출격할 수 있게 해 둬야 해.", pop: "점검", dist: 140 },
-    // 중앙 원탁 지휘부 3인(엘빈·리바이·한지) 평시 티키타카
-    { id: "hange-levi-1", a: "hange", toA: "리바이", lineA: "리바이! 새 거인 실험 얘기 좀 들어 봐!", b: "levi", toB: "한지", lineB: "안 들어. 그 손부터 씻고 와라, 망할 안경.", pop: "청소", dist: 285 },
-    { id: "levi-elvin-1", a: "levi", toA: "엘빈", lineA: "엘빈, 다음 원정 보급 목록 확인했나?", b: "elvin", toB: "리바이", lineB: "물론이지, 리바이. 홍차도 넉넉히 챙겼다.", pop: "보급", dist: 170 },
-    { id: "hange-elvin-1", a: "hange", toA: "엘빈", lineA: "엘빈! 벽 밖 지형에 재밌는 가설이 생겼어!", b: "elvin", toB: "한지", lineB: "흥미롭군, 한지. 회의 때 자세히 듣지.", pop: "가설", dist: 170 },
-    { id: "elvin-levi-1", a: "elvin", toA: "리바이", lineA: "리바이, 대원들 사기는 어떤가?", b: "levi", toB: "엘빈", lineB: "청소 상태 빼고는 나쁘지 않아.", pop: "점검", dist: 170 },
-    { id: "levi-hange-1", a: "levi", toA: "한지", lineA: "한지, 책상 위 서류 더미 좀 치워라.", b: "hange", toB: "리바이", lineB: "에이~ 이건 다 귀중한 연구 자료라고!", pop: "연구", dist: 285 },
+    // 총괄·정예 대원 평시 티키타카 (광장 인접·산책 교차 시 발동)
+    { id: "hange-levi-1", a: "hange", toA: "리바이", lineA: "리바이! 새 거인 실험 얘기 좀 들어 봐!", b: "levi", toB: "한지", lineB: "안 들어. 그 손부터 씻고 와라, 망할 안경.", pop: "청소", dist: 260 },
+    { id: "levi-elvin-1", a: "levi", toA: "엘빈", lineA: "엘빈, 다음 원정 보급 목록 확인했나?", b: "elvin", toB: "리바이", lineB: "물론이지, 리바이. 홍차도 넉넉히 챙겼다.", pop: "보급", dist: 255 },
+    { id: "hange-elvin-1", a: "hange", toA: "엘빈", lineA: "엘빈! 벽 밖 지형에 재밌는 가설이 생겼어!", b: "elvin", toB: "한지", lineB: "흥미롭군, 한지. 설계안 정리해서 올려 줘.", pop: "가설", dist: 255 },
+    { id: "elvin-levi-1", a: "elvin", toA: "리바이", lineA: "리바이, 대원들 사기는 어떤가?", b: "levi", toB: "엘빈", lineB: "청소 상태 빼고는 나쁘지 않아.", pop: "점검", dist: 255 },
+    { id: "levi-hange-1", a: "levi", toA: "한지", lineA: "한지, 책상 위 서류 더미 좀 치워라.", b: "hange", toB: "리바이", lineB: "에이~ 이건 다 귀중한 연구 자료라고!", pop: "연구", dist: 260 },
     // 광장 건너 외치기(한지↔모블릿, 미카사↔에렌, 코니↔아르민)
     { id: "hange-moblit-1", a: "hange", toA: "모블릿", lineA: "모블릿! 방금 떠오른 거인 가설 적었어?", b: "moblit", toB: "한지", lineB: "분대장님, 양피지가 다 떨어졌습니다!", pop: "기록", dist: 430 },
     { id: "moblit-hange-1", a: "moblit", toA: "한지", lineA: "분대장님, 제발 식사 좀 하시고 연구하세요!", b: "hange", toB: "모블릿", lineB: "어? 어제 먹지 않았나? 괜찮아, 괜찮아!", pop: "걱정", dist: 430 },
@@ -3359,9 +3369,9 @@
   const ST_WAR_FRONT = { x: 50.0, y: 69.2, n: 6 }; // 중앙 전략 원탁 정면 브리핑·보고 위치
   // 산책 길목을 막거나 책상·화롯불·말뚝에 겹치지 않는 실제 건물 앞·벤치·계단 생활 위치
   const ST_HOME_BY_ID = {
-    // 중앙 전략 원탁 지휘부 (3인)
-    hange: { x: 41.7, y: 60.2, n: 15 }, // 중앙 전략 원탁 왼쪽 의자
-    levi: { x: 58.3, y: 60.2, n: 16 }, // 중앙 전략 원탁 오른쪽 의자
+    // 광장 좌우 정예 구역 (리바이·한지도 일반 역할 대원처럼 마을 자유 배치 · 산책 · 전장 출격)
+    levi: { x: 35.8, y: 56.5, n: 4 }, // 서쪽 작전실·광장 앞 돌길 (코드 검수·정예)
+    hange: { x: 64.2, y: 61.5, n: 5 }, // 동쪽 관측탑·공방 앞 돌광장 (시스템 설계·검수)
     // 북쪽 성문 & 작전실·관측탑 앞 대광장 (8인)
     pixis: { x: 50.0, y: 40.5, n: 1 }, // 성문 정면 사령관 자리 (운영·루틴)
     jean: { x: 42.5, y: 44.2, n: 2 }, // 성문 왼쪽 보초
@@ -7738,7 +7748,7 @@
       if (runImgSources.length) {
         tailCaptureImages = stExtractMarkdownImages(runImgSources.join("\n"));
       }
-      detailLabel = "바뀐 파일 · 검증 · 원탁 기록 보기";
+      detailLabel = "바뀐 파일 · 검증 · 지휘 기록 보기";
       detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
     }
 
@@ -9964,7 +9974,7 @@
         html: `<div class="st-council-summary st-council-tone-${dMeta.tone}">
           <div class="st-council-solo-head">
             ${stAvatar("elvin", 34, 26, "st-council-av")}
-            <div><b>${esc(stName("elvin"))} 단독 결정</b><span class="st-crole">원탁 회의 생략</span></div>
+            <div><b>${esc(stName("elvin"))} 단독 결정</b><span class="st-crole">1인 총괄 직행</span></div>
             <span class="st-cbadge st-cbadge-${dMeta.tone}">${esc(dMeta.label)}</span>
           </div>
           <p class="st-council-lead">이 일은 회의 없이 ${esc(stJosa(stName("elvin"), "이", "가"))} 바로 담당 직원에게 맡겼습니다. ${esc(stName("levi"))}·${esc(stName("hange"))}와의 원탁 회의는 [회의]를 붙인 일에서만 엽니다.</p>
@@ -12164,7 +12174,7 @@
         : `
           ${threadBoxHtml}
           ${sec(1, "작전 명령", "대표님이 보낸 내용", stDescHtml(j.description, { collapsible: true, jobId: j.id }) || `<div class="st-text">${esc(stPlainTitle(j))}</div>`)}
-          ${sec(2, "원탁 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
+          ${sec(2, "지휘 판단", `<span id="stModalCouncilNote">${esc(councilInit.note)}</span>`, `<div id="stModalCouncil">${councilInit.html}</div>`)}
           ${sec(3, "귀환 보고", "핵심 요약", did)}
           ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
         `;
@@ -12208,7 +12218,7 @@
       <nav class="st-mobile-modal-tabs${hasThread ? " has-thread-tab" : ""}" role="tablist" aria-label="보고 구역 전환">
         <button type="button" role="tab" class="st-mm-tab is-active" data-st="mobile-modal-tab" data-mtab="result" aria-selected="true">결과 · 원인</button>
         ${hasThread ? `<button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="thread" data-root="${esc(threadInfo.rootId)}" aria-selected="false">대화 (${threadInfo.chain.length})</button>` : ""}
-        <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="council" aria-selected="false">원탁 요약</button>
+        <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="council" aria-selected="false">지휘 요약</button>
         <button type="button" role="tab" class="st-mm-tab" data-st="mobile-modal-tab" data-mtab="order" aria-selected="false">작전 명령</button>
       </nav>`;
     const modalHeadSub = isMasterCard
@@ -13268,7 +13278,7 @@
       id: "spar",
       hubIds: ["forge-plaza", "n-gate-lane"],
       badge: "⚔️ 훈련 수다",
-      prefer: ["mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
+      prefer: ["levi", "mikasa", "eren", "annie", "kenny", "porco", "floch", "reiner", "ymir"],
       pops: ["⚔️", "🔥", "✨"],
       cheerful: true,
       scripts: [
@@ -13293,7 +13303,7 @@
       id: "tea",
       hubIds: ["cafe-plaza", "barracks-yard"],
       badge: "☕ 티타임",
-      prefer: ["armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
+      prefer: ["levi", "hange", "armin", "pieck", "zeke", "historia", "yelena", "moblit", "onyankopon", "petra"],
       pops: ["☕", "💡", "✨"],
       cheerful: false,
       scripts: [
@@ -13318,7 +13328,7 @@
       id: "patrol",
       hubIds: ["barracks-yard", "s-bridge", "n-gate-lane"],
       badge: "🍻 전우 수다",
-      prefer: ["pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
+      prefer: ["hange", "pixis", "nile", "eld", "oluo", "marlo", "bertholdt", "miche", "jean", "reiner"],
       pops: ["🍻", "♪", "😄"],
       cheerful: true,
       scripts: [

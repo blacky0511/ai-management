@@ -5445,7 +5445,7 @@ impl Ledger {
         let leads = [
             EmployeeInput {
                 employee_id: "elvin".to_string(),
-                display_name: "엘빈 단장 (원탁 총괄)".to_string(),
+                display_name: "엘빈 단장 (총괄 지휘)".to_string(),
                 default_provider: "gemini-cli".to_string(),
                 default_model_id: "gemini-4-neon".to_string(),
                 default_reasoning_effort: "high".to_string(),
@@ -5461,7 +5461,7 @@ impl Ledger {
             },
             EmployeeInput {
                 employee_id: "levi".to_string(),
-                display_name: "리바이 병장 (원탁 검수)".to_string(),
+                display_name: "리바이 병장 (코드 검수·정예)".to_string(),
                 default_provider: "claude-cli".to_string(),
                 default_model_id: "claude-opus-5-5".to_string(),
                 default_reasoning_effort: "xhigh".to_string(),
@@ -5475,7 +5475,7 @@ impl Ledger {
             },
             EmployeeInput {
                 employee_id: "hange".to_string(),
-                display_name: "한지 분대장 (원탁 중재)".to_string(),
+                display_name: "한지 분대장 (시스템 설계·검수)".to_string(),
                 default_provider: "openai-codex".to_string(),
                 default_model_id: "gpt-6.2-astra".to_string(),
                 default_reasoning_effort: "xhigh".to_string(),
