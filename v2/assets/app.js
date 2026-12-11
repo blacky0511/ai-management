@@ -8501,7 +8501,7 @@
           <div class="st-attach-list" id="stAttachList"></div>
           <div class="st-cd-input-row">
             <button type="button" class="st-cd-plus-btn" data-st="toggle-chat-tools" aria-expanded="false" aria-label="첨부·어사이드·모드 열기" title="첨부·어사이드·실행모드·새 대화">+</button>
-            <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
+            <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" enterkeyhint="enter" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
             <button type="submit" class="btn btn-brass btn-sm st-cd-send-inline">보내기</button>
           </div>
           <div class="st-cd-footbar">
@@ -16351,6 +16351,12 @@
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       if (e.isComposing || e.keyCode === 229) return;
+      const isTouchMobile = Boolean(
+        (window.matchMedia &&
+          (window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(hover: none)").matches)) ||
+          /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "")
+      );
+      if (isTouchMobile && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const form = e.target.closest("#stReorderForm");
       if (form) form.requestSubmit();
