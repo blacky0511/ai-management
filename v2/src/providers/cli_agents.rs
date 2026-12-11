@@ -748,10 +748,10 @@ fn allow_external_research_tools(kind: SubscriptionCliKind, command: &str, args:
             args.retain(|a| a != "--no-tools");
             if let Some(index) = args.iter().position(|arg| arg == "--tools") {
                 if let Some(value) = args.get_mut(index + 1) {
-                    *value = "read,grep,glob,bash,web".to_string();
+                    *value = "read,grep,glob,bash,web_search".to_string();
                 }
             } else if let Some(p_idx) = args.iter().position(|arg| arg == "-p") {
-                args.insert(p_idx, "read,grep,glob,bash,web".to_string());
+                args.insert(p_idx, "read,grep,glob,bash,web_search".to_string());
                 args.insert(p_idx, "--tools".to_string());
             }
         }
@@ -3323,7 +3323,7 @@ mod tests {
         assert!(!omp_args.contains(&"--no-tools".to_string()));
         assert!(omp_args
             .windows(2)
-            .any(|w| w == ["--tools", "read,grep,glob,bash,web"]));
+            .any(|w| w == ["--tools", "read,grep,glob,bash,web_search"]));
         let tools_pos = omp_args
             .iter()
             .position(|a| a == "--tools")
