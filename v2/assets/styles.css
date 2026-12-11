@@ -866,7 +866,7 @@ main.stage-mode {
   visibility: visible;
   transition: opacity 0.6s ease;
 }
-.st-village { background-image: url("/sprites/bg-village.webp?v=town8-1"); }
+.st-village { background-image: url("/sprites/bg-village.webp?v=courtyard1"); }
 .st-battle { background-image: url("/sprites/bg-battle.webp?v=seta-1"); }
 /* isolation + contain: 레이아웃·스타일 경계를 가둬 전장 파티클이 전체 페이지 리플로우를 유발하지 않게 한다 */
 .st-layer { position: absolute; inset: 0; isolation: isolate; contain: layout style; }
