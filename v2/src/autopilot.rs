@@ -4801,6 +4801,7 @@ fn run_job_with_repair_budgets(
     }
     let assignment = ledger.get_active_assignment(project_id, Some(task_id))?;
     let mut special_bypass_assigned = false;
+    let project_for_fallback = ledger.get_project(project_id).ok().flatten();
     let employee_id = match (&job.assign_to, &assignment) {
         (Some(direct), _) => direct.clone(),
         (None, _) => {
@@ -4812,6 +4813,10 @@ fn run_job_with_repair_budgets(
                     bypass_emp
                 } else if let Some(a) = &assignment {
                     a.employee_id.clone()
+                } else if let Some(role_emp) =
+                    resolve_role_fallback_employee(ledger, &task, project_for_fallback.as_ref())
+                {
+                    role_emp
                 } else {
                     return stop(
                         ledger,
@@ -4824,6 +4829,10 @@ fn run_job_with_repair_budgets(
                 }
             } else if let Some(a) = &assignment {
                 a.employee_id.clone()
+            } else if let Some(role_emp) =
+                resolve_role_fallback_employee(ledger, &task, project_for_fallback.as_ref())
+            {
+                role_emp
             } else {
                 return stop(
                     ledger,
@@ -6297,6 +6306,124 @@ fn resolve_consult_executor_id(
     "elvin".to_string()
 }
 
+/// Returns `true` when the 23-seat role-based roster (represented by its core engineering seats)
+/// is active in the ledger, allowing tasks to dispatch by role even with zero legacy project owners.
+fn has_final_role_roster_seeded(ledger: &Ledger) -> bool {
+    ["sasha", "armin", "mikasa", "connie"].iter().all(|id| {
+        ledger
+            .get_employee(id)
+            .ok()
+            .flatten()
+            .is_some_and(|e| !crate::routines::is_ghost_or_inactive_routine_employee(&e))
+    })
+}
+
+/// Role-based fallback employee selector when `project_assignments` is empty and no explicit
+/// `assign_to` was provided. Only engages when the 23-seat role roster is seeded so minimal unit
+/// test fixtures keep their exact unassigned-project behaviour.
+fn resolve_role_fallback_employee(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    project: Option<&ProjectRecord>,
+) -> Option<String> {
+    if !has_final_role_roster_seeded(ledger) {
+        return None;
+    }
+    let pick_active = |id: &str| -> Option<String> {
+        ledger
+            .get_employee(id)
+            .ok()
+            .flatten()
+            .filter(|e| !crate::routines::is_ghost_or_inactive_routine_employee(e))
+            .map(|e| e.id)
+    };
+    let ceo_raw = extract_ceo_raw_text(&task.description);
+    let combined = format!("{}\n{}", task.title.trim(), ceo_raw).to_ascii_lowercase();
+    let pid = project
+        .map(|p| p.id.to_ascii_lowercase())
+        .unwrap_or_else(|| task.project_id.to_ascii_lowercase());
+
+    if task_is_finance_tax_work(&pid, &task.title, &task.description) {
+        if let Some(id) = pick_active("miche") {
+            return Some(id);
+        }
+    }
+    if task_uses_aside_browser(&task.title, &task.description) || pid == "antidetect-browser" {
+        if let Some(id) = pick_active("reiner") {
+            return Some(id);
+        }
+    }
+    if combined.contains("패킷")
+        || combined.contains("packet")
+        || combined.contains("tls")
+        || combined.contains("http2")
+        || pid == "naver-kit"
+    {
+        if let Some(id) = pick_active("armin") {
+            return Some(id);
+        }
+    }
+    if combined.contains("디자인")
+        || combined.contains("시안")
+        || combined.contains("로고")
+        || combined.contains("브랜드")
+    {
+        if let Some(id) = pick_active("moblit") {
+            return Some(id);
+        }
+    }
+    if combined.contains("프론트")
+        || combined.contains("화면")
+        || combined.contains("ui")
+        || combined.contains("css")
+        || combined.contains("react")
+        || combined.contains("tailwind")
+        || pid == "naver-website"
+        || pid == "portfolio-selfmarketing-lab"
+        || pid == "reward-offerwall"
+    {
+        if let Some(id) = pick_active("mikasa") {
+            return Some(id);
+        }
+    }
+    if combined.contains("보안") || combined.contains("권한") || combined.contains("비밀값")
+    {
+        if let Some(id) = pick_active("marlo") {
+            return Some(id);
+        }
+    }
+    if combined.contains("마이그레이션")
+        || combined.contains("스키마")
+        || combined.contains("postgres")
+        || combined.contains("sqlite")
+    {
+        if let Some(id) = pick_active("bertholdt") {
+            return Some(id);
+        }
+    }
+    if combined.contains("배포") || combined.contains("터널") || combined.contains("백업") {
+        if let Some(id) = pick_active("onyankopon") {
+            return Some(id);
+        }
+    }
+    if combined.contains("테스트") || combined.contains("회귀") || combined.contains("qa") {
+        if let Some(id) = pick_active("eld") {
+            return Some(id);
+        }
+    }
+    if combined.contains("파이썬")
+        || combined.contains("python")
+        || pid == "adspower-global"
+        || pid == "adspower-packet"
+        || pid == "selfpost-py"
+    {
+        if let Some(id) = pick_active("connie") {
+            return Some(id);
+        }
+    }
+    pick_active("sasha")
+}
+
 enum AsideAcquireOutcome<'a> {
     NotNeeded,
     Acquired(AsideQueueGuard<'a>),
@@ -6754,7 +6881,9 @@ fn eligible_reroute_candidates(
         if folder_name.eq_ignore_ascii_case("workspace") {
             continue;
         }
-        if ledger.get_active_assignment(&proj.id, None)?.is_none() {
+        if ledger.get_active_assignment(&proj.id, None)?.is_none()
+            && !has_final_role_roster_seeded(ledger)
+        {
             continue;
         }
         if require_git_work_ready && !is_project_git_work_ready(ledger, &proj) {
@@ -6881,6 +7010,7 @@ fn try_autonomous_cross_project_reroute(
     let target_emp_id = target_assignment
         .as_ref()
         .map(|a| a.employee_id.clone())
+        .or_else(|| resolve_role_fallback_employee(ledger, task, Some(&chosen)))
         .unwrap_or_default();
     let target_emp_name = if target_emp_id.is_empty() {
         "담당 직원".to_string()
@@ -17988,5 +18118,89 @@ mod tests {
             resolve_consult_executor_id(&ledger, &browser_task, &general_proj, None, true),
             "reiner"
         );
+    }
+
+    #[test]
+    fn role_fallback_dispatches_and_reroutes_without_any_project_assignments() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        ledger.ensure_council_leads_seeded().unwrap();
+        ledger.ensure_final_roster_seeded().unwrap();
+
+        let mk_proj = |ledger: &mut Ledger, id: &str, name: &str| {
+            ledger
+                .init_project(ProjectInput {
+                    project_id: Some(id.to_string()),
+                    name: name.to_string(),
+                    repository_root: ".".to_string(),
+                    base_branch: "main".to_string(),
+                    development_branch: format!("v2/{id}"),
+                    summary: name.to_string(),
+                    objective: name.to_string(),
+                    scope: vec!["**".to_string()],
+                    prohibited_scope: vec![],
+                    constraints: vec![],
+                    acceptance: vec!["ok".to_string()],
+                })
+                .unwrap()
+        };
+        let ai_proj = mk_proj(&mut ledger, "ai-management", "조사병단 에이전트");
+        let kit_proj = mk_proj(&mut ledger, "naver-kit", "네이버키트");
+        let py_proj = mk_proj(&mut ledger, "adspower-global", "해비실");
+        // Confirm zero legacy project_assignments exist.
+        assert_eq!(ledger.clear_all_project_assignments("ceo").unwrap(), 0);
+
+        let ui_task = ledger
+            .create_task(TaskInput {
+                project_id: ai_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "대시보드 CSS 레이아웃 수정".to_string(),
+                description: "모바일 화면 UI 여백을 다듬어 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_role_fallback_employee(&ledger, &ui_task, Some(&ai_proj)).as_deref(),
+            Some("mikasa")
+        );
+
+        let pkt_task = ledger
+            .create_task(TaskInput {
+                project_id: kit_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "TLS 패킷 헤더 보정".to_string(),
+                description: "packet-core 요청 순서를 맞춰 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_role_fallback_employee(&ledger, &pkt_task, Some(&kit_proj)).as_deref(),
+            Some("armin")
+        );
+
+        let py_task = ledger
+            .create_task(TaskInput {
+                project_id: py_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "로그인 예외 처리 수정".to_string(),
+                description: "기존 파이썬 스크립트 오류를 고쳐 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_role_fallback_employee(&ledger, &py_task, Some(&py_proj)).as_deref(),
+            Some("connie")
+        );
+
+        // Cross-repo reroute candidates remain available with zero project_assignments.
+        let candidates = eligible_reroute_candidates(&ledger, &ai_proj.id, false).unwrap();
+        let ids: Vec<&str> = candidates.iter().map(|p| p.id.as_str()).collect();
+        assert!(ids.contains(&"naver-kit"));
+        assert!(ids.contains(&"adspower-global"));
     }
 }

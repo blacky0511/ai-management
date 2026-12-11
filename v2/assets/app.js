@@ -983,9 +983,9 @@
       </header>
       <div class="st-modal-body">
         <section class="emp-sec">
-          <h2>담당 프로젝트</h2>
-          <p class="emp-proj-now">${mine.length ? mine.map((p) => `<span class="st-chip st-chip-info">${esc(p.name)}</span>`).join(" ") : "아직 맡은 프로젝트가 없습니다."}</p>
-          <p class="card-meta" style="margin:0;">담당 프로젝트 배정·변경은 <b>프로젝트</b> 탭에서 할 수 있습니다.</p>
+          <h2>${mine.length ? "담당 프로젝트" : "전담 역할"}</h2>
+          <p class="emp-proj-now">${mine.length ? mine.map((p) => `<span class="st-chip st-chip-info">${esc(p.name)}</span>`).join(" ") : (isCommander ? "모든 프로젝트의 작업을 역할별 대원에게 자동 분배합니다." : `<span class="st-chip st-chip-info">${esc(roleShort || "전문 대원")}</span> 모든 프로젝트에서 이 역할 업무를 자동으로 맡습니다.`)}</p>
+          ${mine.length ? `<p class="card-meta" style="margin:0;">담당 프로젝트 배정·변경은 <b>프로젝트</b> 탭에서 할 수 있습니다.</p>` : ""}
         </section>
         <section class="emp-sec">
           <h2>쓰는 AI · 상태</h2>
@@ -12386,7 +12386,7 @@
       m.innerHTML = `
         <header class="st-modal-head st-modal-head-emp">
           <div class="st-modal-title"><span class="st-chip st-chip-info">${isChief ? "총괄" : "대원 정보"}</span><h2>${esc(emp.display_name)}</h2>
-            <p>담당 프로젝트: ${esc(projNames.join(", ") || "없음")}</p></div>
+            <p>${projNames.length ? `담당 프로젝트: ${esc(projNames.join(", "))}` : (isChief ? "전 프로젝트 총괄 오케스트레이터" : `전담 역할: ${esc(ST_ROLE_BY_ID[String(emp.id || "").toLowerCase()] || "전문 대원")} (전 프로젝트 자동 분배)`)}</p></div>
           ${stAiForm(emp)}
           ${closeBtn}
         </header>
