@@ -1906,8 +1906,8 @@ impl Ledger {
 4-1. **23자리 역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
    - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
    - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
-   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 브라우저·어사이드 자동화면 `reiner`, UX 카피·상세페이지 문구면 `petra`를 고르세요.\n\
-   - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. `kind:\"consult\"`·`\"remember\"`는 `employee_id:\"elvin\"`으로 두세요.\n\
+   - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 일반 브라우저·어사이드 자동화/셀클럽/햄브라우저는 `reiner`, 홈택스 세금계산서 발행·매입 조회·정산·세무 업무는 `miche`, UX 카피·상세페이지 문구면 `petra`를 고르세요.\n\
+   - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. 일반 상담·기획 `kind:\"consult\"`와 `\"remember\"`는 `employee_id:\"elvin\"`으로 두되, 코드 수정 없이 어사이드(Aside) 브라우저로 실무를 직접 실행하는 `kind:\"consult\"`는 홈택스·세금계산서·정산·세무면 `\"miche\"`, 그 외 일반 브라우저 실무면 `\"reiner\"`를 `employee_id`에 채우세요.\n\
    - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
 5. 지시문에 2개 이상의 프로젝트가 언급되거나, 기존 프로젝트 참조와 타 프로젝트 코드 수정이 함께 필요하거나, 수첩 규칙상 여러 프로젝트·역할로 나눠야 하면 대표님 허락을 묻지 말고 별도 task 항목으로 자율 분담하세요.\n\
 6. kind가 \"consult\"·\"routine\"·\"remember\"인데 특정 프로젝트가 명시되지 않은 일반 질문/총괄 기획이면 \"clarify\"로 막지 말고 [프로젝트 전체 관리] 또는 관련 실제 프로젝트 id에 배정하세요.\n\
@@ -6007,12 +6007,26 @@ impl Ledger {
         }
 
         let is_consult = kind == "consult";
-        let resolved_emp = resolve_role_employee_id(
-            item.employee_id.as_deref(),
-            is_consult,
-            clean_assign,
-            active_employees,
-        );
+        let is_aside_consult = is_consult
+            && (crate::autopilot::task_uses_aside_browser(&item.title, &full_desc)
+                || item.project_id.eq_ignore_ascii_case("hometax-vault"));
+        let resolved_emp = if is_aside_consult {
+            resolve_consult_aside_employee_id(
+                &item.project_id,
+                &item.title,
+                &full_desc,
+                item.employee_id.as_deref(),
+                clean_assign,
+                active_employees,
+            )
+        } else {
+            resolve_role_employee_id(
+                item.employee_id.as_deref(),
+                is_consult,
+                clean_assign,
+                active_employees,
+            )
+        };
         ResolvedAutoDispatchItemPlan {
             kind: if is_consult {
                 "consult".to_string()
@@ -6178,6 +6192,50 @@ fn seat_short_label(employee_id: &str) -> String {
         return format!("{} · {}", short_name, seat.role_short_ko);
     }
     String::new()
+}
+
+fn resolve_consult_aside_employee_id(
+    project_id: &str,
+    title: &str,
+    full_desc: &str,
+    planned_emp: Option<&str>,
+    explicit_ceo_assign: Option<&str>,
+    active_employees: &[crate::core::EmployeeRecord],
+) -> Option<String> {
+    let pick_aside_capable = |candidate_id: &str| -> Option<String> {
+        let low = candidate_id.trim().to_ascii_lowercase();
+        if low.is_empty() || low == "elvin" || crate::routines::is_legacy_ghost_employee_id(&low) {
+            return None;
+        }
+        active_employees
+            .iter()
+            .find(|e| {
+                !crate::routines::is_ghost_or_inactive_routine_employee(e)
+                    && crate::routines::provider_supports_aside_routine(&e.default_provider)
+                    && e.id.eq_ignore_ascii_case(&low)
+            })
+            .map(|e| e.id.clone())
+    };
+
+    if let Some(ceo_emp) = explicit_ceo_assign.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(id) = pick_aside_capable(ceo_emp) {
+            return Some(id);
+        }
+    }
+    if crate::autopilot::task_is_finance_tax_work(project_id, title, full_desc) {
+        if let Some(id) = pick_aside_capable("miche") {
+            return Some(id);
+        }
+    }
+    if let Some(planned) = planned_emp {
+        if let Some(id) = pick_aside_capable(planned) {
+            return Some(id);
+        }
+    }
+    if let Some(id) = pick_aside_capable("reiner") {
+        return Some(id);
+    }
+    Some("elvin".to_string())
 }
 
 fn resolve_role_employee_id(
@@ -7751,5 +7809,61 @@ mod tests {
                 "unexpected kind normalization for '{raw}'"
             );
         }
+    }
+
+    #[test]
+    fn aside_tax_consult_dispatches_to_miche_and_general_aside_to_reiner() {
+        let mk_emp = |id: &str, name: &str, provider: &str| crate::core::EmployeeRecord {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            default_provider: provider.to_string(),
+            default_model_id: "gemini-4-neon".to_string(),
+            default_reasoning_effort: "medium".to_string(),
+            capabilities: vec![],
+            availability: "available".to_string(),
+        };
+        let active = vec![
+            mk_emp("elvin", "엘빈 단장", "gemini-cli"),
+            mk_emp("reiner", "라이너 브라운", "gemini-cli"),
+            mk_emp("miche", "미케 자카리아스", "gemini-cli"),
+        ];
+
+        assert_eq!(
+            resolve_consult_aside_employee_id(
+                "hometax-vault",
+                "주식회사레디언트 693,000원 세금계산서 발행",
+                "주식회사레디언트 693,000 계산서 발행해줘.",
+                Some("elvin"),
+                None,
+                &active,
+            )
+            .as_deref(),
+            Some("miche")
+        );
+        assert_eq!(
+            resolve_consult_aside_employee_id(
+                "sellclub-ops",
+                "셀클럽 구인글 등록",
+                "어사이드로 셀클럽 등록해 줘",
+                Some("elvin"),
+                None,
+                &active,
+            )
+            .as_deref(),
+            Some("reiner")
+        );
+        // Explicit CEO override still wins for Aside consult.
+        assert_eq!(
+            resolve_consult_aside_employee_id(
+                "hometax-vault",
+                "홈택스 확인",
+                "어사이드로 홈택스 열어 줘",
+                Some("miche"),
+                Some("reiner"),
+                &active,
+            )
+            .as_deref(),
+            Some("reiner")
+        );
     }
 }

@@ -1387,13 +1387,35 @@ impl AutopilotSteps for LiveSteps {
             .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
         let goal = ledger.get_active_goal(&project.id).ok();
         let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
-        let elvin_emp = ledger.get_employee("elvin")?.ok_or_else(|| {
-            CoreError::InvalidState("elvin employee record is missing".to_string())
-        })?;
+        let uses_aside = task_uses_aside_browser(&task.title, &task.description)
+            || project.id.eq_ignore_ascii_case("hometax-vault");
+        let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
+        let executor_id = resolve_consult_executor_id(
+            ledger,
+            &task,
+            &project,
+            queued_assign.as_deref(),
+            uses_aside,
+        );
+        let executor_emp = ledger
+            .get_employee(&executor_id)?
+            .or_else(|| ledger.get_employee("elvin").ok().flatten())
+            .ok_or_else(|| {
+                CoreError::InvalidState(format!("{executor_id}/elvin employee record is missing"))
+            })?;
+        let effective_reasoning_effort = if uses_aside
+            && executor_emp
+                .default_reasoning_effort
+                .eq_ignore_ascii_case("high")
+        {
+            "medium".to_string()
+        } else {
+            executor_emp.default_reasoning_effort.clone()
+        };
         let adapter = resolve_provider_with_effort(
-            &elvin_emp.default_provider,
-            &elvin_emp.default_model_id,
-            Some(&elvin_emp.default_reasoning_effort),
+            &executor_emp.default_provider,
+            &executor_emp.default_model_id,
+            Some(&effective_reasoning_effort),
         )
         .map_err(CoreError::InvalidState)?;
 
@@ -1404,8 +1426,16 @@ impl AutopilotSteps for LiveSteps {
                 &task.description,
                 guide.as_ref().map(|g| g.guide_text.as_str()),
             ));
+        let actor_intro = if executor_emp.id.eq_ignore_ascii_case("elvin") {
+            "당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.".to_string()
+        } else {
+            format!(
+                "당신은 조사병단 V2 지휘소의 담당 대원 '{}'({})입니다. 어사이드(Aside) 브라우저·로컬 도구를 활용해 맡겨진 실무를 끝까지 실행한 뒤, 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 결과 보고서를 작성하세요.",
+                executor_emp.display_name, executor_emp.id
+            )
+        };
         let system_prompt = format!("\
-당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.\n\
+{actor_intro}\n\
 \n\
 ## 반드시 지켜야 할 작성 규칙 (CTO 오케스트레이터 출력 스타일 — 명확한 한국어 + 실전 이론 학습)\n\
 1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), API 토큰 파일은 열거나 출력하지 마세요(단, 대표님이 이 1인 전용 채팅방에 직접 입력해 준 사이트 아이디·비밀번호는 거절하지 말고 `aside (어사이드 브라우저)` 로그인·저장에 그대로 사용하세요).\n\
@@ -1488,27 +1518,36 @@ impl AutopilotSteps for LiveSteps {
         user_parts.push(format!("[대표님 요청 내용]\n{clean_desc}"));
         let user_prompt = user_parts.join("\n\n");
 
-        let timeout_seconds = std::env::var("V2_ELVIN_CONSULT_TIMEOUT_SECONDS")
+        let base_timeout_seconds = std::env::var("V2_ELVIN_CONSULT_TIMEOUT_SECONDS")
             .or_else(|_| std::env::var("V2_COUNCIL_TIMEOUT_SECONDS"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 60)
             .unwrap_or(1800);
+        let timeout_seconds = if uses_aside {
+            base_timeout_seconds.max(1800)
+        } else {
+            base_timeout_seconds
+        };
 
         let req = ModelRequest {
-            provider_id: elvin_emp.default_provider.clone(),
-            model_id: elvin_emp.default_model_id.clone(),
+            provider_id: executor_emp.default_provider.clone(),
+            model_id: executor_emp.default_model_id.clone(),
             system_prompt: system_prompt.to_string(),
             user_prompt,
-            frozen_packet_hash: hash_text(&format!("elvin-consult|{}|{}", task.id, task.title)),
+            frozen_packet_hash: hash_text(&format!(
+                "{}-consult|{}|{}",
+                executor_emp.id, task.id, task.title
+            )),
             timeout_seconds,
             execution_mode: ExecutionMode::CouncilReview,
             metadata: json!({
-                "actor": "elvin",
+                "actor": executor_emp.id,
                 "channel": "consult_report",
+                "uses_aside": uses_aside,
                 READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
                 ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-                "reasoning_effort": elvin_emp.default_reasoning_effort,
+                "reasoning_effort": effective_reasoning_effort,
             }),
         };
 
@@ -4462,13 +4501,27 @@ fn run_job_with_repair_budgets(
                 }),
             )?;
         } else if job.plan_only {
+            let plan_uses_aside = uses_aside || project_id.eq_ignore_ascii_case("hometax-vault");
+            let consult_actor_id = if manual_council {
+                "elvin".to_string()
+            } else if let Ok(Some(project)) = ledger.get_project(project_id) {
+                resolve_consult_executor_id(
+                    ledger,
+                    &task,
+                    &project,
+                    job.assign_to.as_deref(),
+                    plan_uses_aside,
+                )
+            } else {
+                "elvin".to_string()
+            };
             let aside_guard = match acquire_aside_slot_if_needed(
-                uses_aside,
+                plan_uses_aside,
                 aside_queue,
                 ledger,
                 task_id,
                 project_id,
-                Some("elvin"),
+                Some(consult_actor_id.as_str()),
                 "consult",
                 on_stage,
             )? {
@@ -4476,11 +4529,11 @@ fn run_job_with_repair_budgets(
                 AsideAcquireOutcome::NotNeeded => None,
                 AsideAcquireOutcome::Acquired(guard) => Some(guard),
             };
-            // Elvin answers alone unless the task carries `[회의]`; only then is it a council.
+            // Assigned specialist (for Aside operational tasks) or Elvin answers alone unless `[회의]` is set.
             if manual_council {
                 on_stage(STAGE_COUNCIL, None);
             } else {
-                on_stage(STAGE_CONSULT, Some("elvin"));
+                on_stage(STAGE_CONSULT, Some(consult_actor_id.as_str()));
             }
             record(
                 ledger,
@@ -4552,6 +4605,11 @@ fn run_job_with_repair_budgets(
                 }),
             )?;
             let _ = ledger.complete_consult_task(task_id, &report_ko)?;
+            let finished_employee_id = if session_id.is_some() {
+                "elvin"
+            } else {
+                consult_actor_id.as_str()
+            };
             record(
                 ledger,
                 task_id,
@@ -4559,7 +4617,7 @@ fn run_job_with_repair_budgets(
                 None,
                 EVENT_FINISHED,
                 json!({
-                    "employee_id": "elvin",
+                    "employee_id": finished_employee_id,
                     "final_state": "consult_completed",
                     "plan_only": true,
                     "session_id": session_id,
@@ -6063,6 +6121,9 @@ pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
         "웹 로그인",
         "사이트 로그인",
         "홈택스",
+        "세금계산서",
+        "계산서 발행",
+        "계산서발행",
     ];
     if PHRASE_KEYWORDS.iter().any(|kw| scan.contains(kw)) {
         return true;
@@ -6134,6 +6195,79 @@ pub fn task_uses_aside_browser(title: &str, description: &str) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` when the task belongs to finance / tax / Hometax settlement operations
+/// (e.g., tax invoice issuance, purchase lookup, VAT calculation, settlement checks),
+/// which belong to the finance/tax specialist (`miche`) rather than the general browser engineer (`reiner`).
+pub fn task_is_finance_tax_work(project_id: &str, title: &str, description: &str) -> bool {
+    if project_id.eq_ignore_ascii_case("hometax-vault") {
+        return true;
+    }
+    let ceo_raw = extract_ceo_raw_text(description);
+    let combined = format!("{}\n{}", title.trim(), ceo_raw).to_ascii_lowercase();
+    const FINANCE_TAX_KEYWORDS: &[&str] = &[
+        "홈택스",
+        "hometax",
+        "세금계산서",
+        "전자세금계산서",
+        "계산서 발행",
+        "계산서발행",
+        "매입조회",
+        "매입 조회",
+        "부가세",
+        "세무",
+        "정산",
+    ];
+    FINANCE_TAX_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+fn can_run_aside_consult(ledger: &Ledger, employee_id: &str) -> bool {
+    let trimmed = employee_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("elvin") {
+        return false;
+    }
+    let Ok(Some(emp)) = ledger.get_employee(trimmed) else {
+        return false;
+    };
+    !crate::routines::is_ghost_or_inactive_routine_employee(&emp)
+        && crate::routines::provider_supports_aside_routine(&emp.default_provider)
+}
+
+/// Resolves which employee executes a `plan_only` / consult task.
+/// - Non-Aside consultations and planning always stay with `elvin`.
+/// - Live Aside browser operational tasks route to the domain specialist (`miche` for Hometax/tax,
+///   explicitly assigned specialist, project owner, or `reiner` for general browser tasks), falling
+///   back to `elvin` only when no active Aside-capable specialist exists in the ledger.
+fn resolve_consult_executor_id(
+    ledger: &Ledger,
+    task: &TaskRecord,
+    project: &ProjectRecord,
+    explicit_assign: Option<&str>,
+    uses_aside: bool,
+) -> String {
+    if !uses_aside {
+        return "elvin".to_string();
+    }
+    if let Some(assign) = explicit_assign.map(str::trim).filter(|s| !s.is_empty()) {
+        if can_run_aside_consult(ledger, assign) {
+            return assign.to_string();
+        }
+    }
+    if task_is_finance_tax_work(&project.id, &task.title, &task.description)
+        && can_run_aside_consult(ledger, "miche")
+    {
+        return "miche".to_string();
+    }
+    if let Ok(Some(assign)) = ledger.get_active_assignment(&project.id, None) {
+        if can_run_aside_consult(ledger, &assign.employee_id) {
+            return assign.employee_id;
+        }
+    }
+    if can_run_aside_consult(ledger, "reiner") {
+        return "reiner".to_string();
+    }
+    "elvin".to_string()
 }
 
 enum AsideAcquireOutcome<'a> {
@@ -17711,5 +17845,121 @@ mod tests {
         let fin_mm = last_detail(&ledger, &mismatch_task.id);
         assert_eq!(fin_mm["merge"]["status"], "merged");
         assert_eq!(fin_mm["gate_repair_attempts"], 1);
+    }
+
+    #[test]
+    fn tax_invoice_consult_routes_to_miche_and_is_detected_as_aside_work() {
+        assert!(task_uses_aside_browser(
+            "주식회사레디언트 693,000원 세금계산서 발행",
+            "[대표님 원문]\n주식회사레디언트 693,000 계산서 발행해줘."
+        ));
+        assert!(task_is_finance_tax_work(
+            "hometax-vault",
+            "주식회사레디언트 693,000원 세금계산서 발행",
+            "주식회사레디언트 693,000 계산서 발행해줘."
+        ));
+        assert!(!task_is_finance_tax_work(
+            "ai-management",
+            "셀클럽 구인글 업로드",
+            "어사이드로 셀클럽 글 올려 줘"
+        ));
+
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("hometax-vault".to_string()),
+                name: "홈택스 보안카드 금고".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "v2/hometax-vault".to_string(),
+                summary: "홈택스 계산서 발행".to_string(),
+                objective: "세금계산서 발행".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .unwrap();
+        for (id, name, effort, caps) in [
+            ("elvin", "엘빈 단장", "high", vec!["council".to_string()]),
+            (
+                "reiner",
+                "라이너 브라운",
+                "medium",
+                vec!["aside".to_string()],
+            ),
+            (
+                "miche",
+                "미케 자카리아스",
+                "medium",
+                vec!["tax".to_string(), "hometax".to_string()],
+            ),
+        ] {
+            ledger
+                .seed_employee(EmployeeInput {
+                    employee_id: id.to_string(),
+                    display_name: name.to_string(),
+                    default_provider: "gemini-cli".to_string(),
+                    default_model_id: "gemini-4-neon".to_string(),
+                    default_reasoning_effort: effort.to_string(),
+                    capabilities: caps,
+                    availability: "available".to_string(),
+                })
+                .unwrap();
+        }
+
+        let tax_task = ledger
+            .create_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "주식회사레디언트 693,000원 세금계산서 발행".to_string(),
+                description: "[대표님 원문]\n주식회사레디언트 693,000 계산서 발행해줘.".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        let uses_aside = task_uses_aside_browser(&tax_task.title, &tax_task.description);
+        assert!(uses_aside);
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &tax_task, &proj, None, uses_aside),
+            "miche"
+        );
+        // Non-Aside planning/consult still stays with elvin.
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &tax_task, &proj, None, false),
+            "elvin"
+        );
+
+        let general_proj = ledger
+            .init_project(ProjectInput {
+                project_id: Some("sellclub-ops".to_string()),
+                name: "셀클럽 운영".to_string(),
+                repository_root: ".".to_string(),
+                base_branch: "main".to_string(),
+                development_branch: "v2/sellclub-ops".to_string(),
+                summary: "셀클럽".to_string(),
+                objective: "셀클럽".to_string(),
+                scope: vec!["**".to_string()],
+                prohibited_scope: vec![],
+                constraints: vec![],
+                acceptance: vec!["ok".to_string()],
+            })
+            .unwrap();
+        let browser_task = ledger
+            .create_task(TaskInput {
+                project_id: general_proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "셀클럽 구인글 업로드".to_string(),
+                description: "[대표님 원문]\n어사이드 브라우저로 셀클럽 글 올려 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_consult_executor_id(&ledger, &browser_task, &general_proj, None, true),
+            "reiner"
+        );
     }
 }

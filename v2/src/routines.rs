@@ -27,7 +27,7 @@ use uuid::Uuid;
 const KST_OFFSET_SECS: i64 = 9 * 3600;
 const SCHEDULER_POLL_SECS: u64 = 20;
 const ROUTINE_TIMEOUT_SECS: u64 = 120;
-const ROUTINE_ASIDE_TIMEOUT_SECS: u64 = 480;
+const ROUTINE_ASIDE_TIMEOUT_SECS: u64 = 900;
 pub const ROUTINE_DELAY_GRACE_SECS: i64 = 300;
 const ROUTINE_RUN_GRACE_SECS: i64 = 60;
 const ROUTINE_EXEC_MODE_PREFIX: &str = "routine_execution_mode:";
@@ -1183,7 +1183,15 @@ impl Ledger {
 
         let provider_id = employee.default_provider.clone();
         let model_id = employee.default_model_id.clone();
-        let effort = employee.default_reasoning_effort.clone();
+        let effort = if is_aside_mode
+            && employee
+                .default_reasoning_effort
+                .eq_ignore_ascii_case("high")
+        {
+            "medium".to_string()
+        } else {
+            employee.default_reasoning_effort.clone()
+        };
 
         let context_block = self.build_routine_readonly_context(&routine, &now_kst);
         let project_label = routine
@@ -1252,6 +1260,7 @@ impl Ledger {
         });
         if is_aside_mode {
             if let Some(obj) = req_meta.as_object_mut() {
+                obj.insert("uses_aside".to_string(), json!(true));
                 obj.insert(
                     crate::providers::cli_agents::ALLOW_EXTERNAL_TOOLS_METADATA_KEY.to_string(),
                     json!(true),

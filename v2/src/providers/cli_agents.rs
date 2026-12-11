@@ -158,6 +158,8 @@ pub trait CliProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsCliRunner;
 
+const INTERNAL_DISABLE_IDLE_TIMEOUT_ENV: &str = "V2_INTERNAL_DISABLE_IDLE_TIMEOUT";
+
 impl CliProcessRunner for OsCliRunner {
     fn run(
         &self,
@@ -167,6 +169,9 @@ impl CliProcessRunner for OsCliRunner {
         working_dir: Option<&Path>,
         timeout: Duration,
     ) -> Result<CliCommandResult, ProviderError> {
+        let disable_idle_timeout = environment
+            .get(INTERNAL_DISABLE_IDLE_TIMEOUT_ENV)
+            .is_some_and(|v| v == "1");
         let mut cmd = if cfg!(windows)
             && (command.to_ascii_lowercase().ends_with(".cmd")
                 || command.to_ascii_lowercase().ends_with(".bat"))
@@ -179,7 +184,11 @@ impl CliProcessRunner for OsCliRunner {
         };
         cmd.args(args)
             .env_clear()
-            .envs(environment)
+            .envs(
+                environment
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != INTERNAL_DISABLE_IDLE_TIMEOUT_ENV),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -193,7 +202,7 @@ impl CliProcessRunner for OsCliRunner {
                 ProviderError::ProviderError
             }
         })?;
-        collect_child(child, timeout, working_dir)
+        collect_child(child, timeout, working_dir, disable_idle_timeout)
     }
 }
 
@@ -264,6 +273,7 @@ fn collect_child(
     mut child: Child,
     timeout: Duration,
     working_dir: Option<&Path>,
+    disable_idle_timeout: bool,
 ) -> Result<CliCommandResult, ProviderError> {
     let started = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -276,7 +286,11 @@ fn collect_child(
     let stderr_handle =
         thread::spawn(move || read_pipe_tracking_activity(stderr_pipe, started, err_act));
 
-    let idle_timeout = resolve_worker_idle_timeout(timeout);
+    let idle_timeout = if disable_idle_timeout {
+        None
+    } else {
+        resolve_worker_idle_timeout(timeout)
+    };
     let mut last_wt_probe = Instant::now();
     let mut last_wt_fingerprint = idle_timeout
         .and(working_dir)
@@ -1077,6 +1091,12 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         );
         env.insert("GEMINI_API_KEY".to_string(), api_key.clone());
         env.insert("GOOGLE_API_KEY".to_string(), api_key);
+        if request_is_aside_or_external_tools(request) {
+            env.insert(
+                INTERNAL_DISABLE_IDLE_TIMEOUT_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
 
         let result = match self.runner.run(
             &omp_command,
@@ -1280,6 +1300,12 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
         apply_omp_home_override(&mut env, first_env(&[OMP_HOME_ENV]).as_deref());
         env.insert("INFERHUB_API_KEY".to_string(), api_key.clone());
         env.insert("DSH_INFERHUB_API_KEY".to_string(), api_key);
+        if request_is_aside_or_external_tools(request) {
+            env.insert(
+                INTERNAL_DISABLE_IDLE_TIMEOUT_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
 
         let result = self
             .runner
@@ -1814,7 +1840,13 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             }
         }
 
-        let env = self.build_environment();
+        let mut env = self.build_environment();
+        if request_is_aside_or_external_tools(request) {
+            env.insert(
+                INTERNAL_DISABLE_IDLE_TIMEOUT_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
         let mut result = match self.runner.run(
             command,
             &args,
@@ -3495,5 +3527,84 @@ mod tests {
             Some(""),
             true,
         ));
+    }
+
+    #[test]
+    fn aside_and_external_tools_requests_disable_worker_idle_timeout_while_plain_coding_keeps_it() {
+        let captured_envs = Arc::new(std::sync::Mutex::new(Vec::<HashMap<String, String>>::new()));
+
+        struct EnvCapturingRunner {
+            envs: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+        }
+
+        impl CliProcessRunner for EnvCapturingRunner {
+            fn run(
+                &self,
+                _command: &str,
+                _args: &[String],
+                environment: &HashMap<String, String>,
+                _working_dir: Option<&Path>,
+                _timeout: Duration,
+            ) -> Result<CliCommandResult, ProviderError> {
+                self.envs.lock().unwrap().push(environment.clone());
+                Ok(CliCommandResult {
+                    exit_success: true,
+                    exit_code: Some(0),
+                    stdout: "ok".to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                })
+            }
+        }
+
+        let adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            EnvCapturingRunner {
+                envs: Arc::clone(&captured_envs),
+            },
+        );
+
+        let aside_req = ModelRequest {
+            provider_id: "gemini-cli".to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "sys".to_string(),
+            user_prompt: "issue invoice via aside".to_string(),
+            frozen_packet_hash: "h-aside".to_string(),
+            timeout_seconds: 1800,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({
+                "uses_aside": true,
+                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+            }),
+        };
+        let plain_req = ModelRequest {
+            provider_id: "gemini-cli".to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "sys".to_string(),
+            user_prompt: "edit rust file".to_string(),
+            frozen_packet_hash: "h-plain".to_string(),
+            timeout_seconds: 3600,
+            execution_mode: ExecutionMode::WorkerExecution,
+            metadata: json!({}),
+        };
+
+        let r1 = adapter.complete(&aside_req);
+        let r2 = adapter.complete(&plain_req);
+        assert_eq!(r1.status, ModelResponseStatus::Succeeded);
+        assert_eq!(r2.status, ModelResponseStatus::Succeeded);
+
+        let envs = captured_envs.lock().unwrap();
+        assert_eq!(envs.len(), 2);
+        assert_eq!(
+            envs[0]
+                .get(INTERNAL_DISABLE_IDLE_TIMEOUT_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(envs[1].get(INTERNAL_DISABLE_IDLE_TIMEOUT_ENV), None);
     }
 }
