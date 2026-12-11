@@ -245,13 +245,33 @@ impl Ledger {
         let latest_ir = ir_status.latest.as_ref();
         let merge_item = self.get_merge_queue_by_run(run_id)?;
 
+        let verification_status = payload
+            .get("verification_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let no_tests_executed = verification_status == "no_tests_executed";
+        // D-047: merging is automatic unless the work failed, so a Run whose gate ran zero tests
+        // must say so where the CEO looks first (line 1 tag, first item of line 3).
+        let zero_tests_flag =
+            no_tests_executed && !matches!(run.state.as_str(), "failed" | "blocked");
+        let merged_now = matches!(
+            merge_item.as_ref().map(|m| m.status.as_str()),
+            Some("merged")
+        ) || (merge_item.is_none() && run.state == "merged");
+
         // ---- Line 1: What changed (core-checked independent review summary + git changed files) ----
         let status_prefix = match merge_item.as_ref().map(|m| m.status.as_str()) {
             Some("reverted") => "[되돌림 완료] ",
+            Some("merged") if zero_tests_flag => "[합병 완료 · 테스트 없이] ",
             Some("merged") => "[합병 완료] ",
+            Some("queued" | "approved_for_human_merge") if zero_tests_flag => {
+                "[합병 대기 · 테스트 없이] "
+            }
             Some("queued" | "approved_for_human_merge") => "[합병 대기] ",
             _ if run.state == "reverted" => "[되돌림 완료] ",
+            _ if run.state == "merged" && zero_tests_flag => "[합병 완료 · 테스트 없이] ",
             _ if run.state == "merged" => "[합병 완료] ",
+            _ if zero_tests_flag => "[테스트 없음] ",
             _ => "",
         };
         let ir_summary = latest_ir
@@ -289,15 +309,10 @@ impl Ledger {
         );
 
         // ---- Line 2: How it was verified (core verification commands + D-036 independent review) ----
-        let verification_status = payload
-            .get("verification_status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         let verify_skipped = verification_status == "verification_skipped"
             || checks
                 .iter()
                 .any(|(cmd, _, _)| cmd == "verification_skipped_in_unit_fixture");
-        let no_tests_executed = verification_status == "no_tests_executed";
         let compile_only_passed = verification_status == "compile_only_passed";
         let verify_part = if verify_skipped {
             "검증 명령을 돌리지 않았습니다 (시험용 생략)".to_string()
@@ -350,6 +365,13 @@ impl Ledger {
                 "이미 되돌려진 작업입니다 (되돌림 커밋 {rev_sha}, {who})"
             ));
         }
+        if zero_tests_flag {
+            risks.push(if merged_now {
+                "⚠ 테스트 없이 합쳐졌습니다 — 실행된 자동 테스트가 0개라 실제 동작은 확인되지 않았습니다".to_string()
+            } else {
+                "⚠ 실행된 자동 테스트가 0개입니다 — 검증·검수를 통과하면 테스트 없이 합쳐집니다".to_string()
+            });
+        }
         if !weakenings.findings.is_empty() {
             let mut kinds: Vec<&'static str> = weakenings
                 .findings
@@ -373,9 +395,6 @@ impl Ledger {
             }
         } else if !weakenings.scanned && latest_art.is_some() {
             risks.push("테스트 약화 자동 검사를 실행하지 않은 작업입니다".to_string());
-        }
-        if no_tests_executed && !matches!(run.state.as_str(), "failed" | "blocked") {
-            risks.push("실행된 자동 테스트가 0개입니다".to_string());
         }
         if !diff_guardrails.findings.is_empty() {
             let mut kinds: Vec<&'static str> = diff_guardrails
@@ -730,6 +749,111 @@ mod tests {
             .unwrap();
         let after_ack = ledger.build_run_receipt(&rid).unwrap();
         assert!(after_ack.line3_risk.contains("사람(ceo)이 확인함"));
+    }
+
+    fn seed_zero_test_artifact(ledger: &mut Ledger, rid: &str) -> crate::core::ArtifactRecord {
+        ledger
+            .create_artifact(ArtifactInput {
+                run_id: rid.to_string(),
+                fixture_payload: json!({
+                    "changed_files": ["shop/pricing.py"],
+                    "verification_status": "no_tests_executed",
+                    "verification_checks": [
+                        { "command": "python -m unittest", "exit_code": 0, "passed": true }
+                    ]
+                }),
+                test_command: "python -m unittest".into(),
+                test_exit_code: 0,
+                test_output: "Ran 0 tests".into(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn receipt_puts_the_zero_test_warning_first_while_waiting_and_after_merge() {
+        // Waiting to merge, with a weakening finding that would otherwise come first.
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let (pid, tid, rid) = seed_run(&mut ledger);
+        let art = seed_zero_test_artifact(&mut ledger, &rid);
+        ledger
+            .create_review(ReviewInput {
+                run_id: rid.clone(),
+                artifact_id: art.id,
+                verdict: "pass".into(),
+                reviewer: "gate-c-verifier".into(),
+                checked_artifact_hash: None,
+            })
+            .unwrap();
+        ledger
+            .record_check_weakenings(
+                &pid,
+                &tid,
+                &rid,
+                &[WeakeningFinding {
+                    kind: KIND_TEST_CASES_REMOVED.into(),
+                    path: "tests/test_pricing.py".into(),
+                    detail: "removed old case".into(),
+                    evidence: vec!["test_old".into()],
+                }],
+            )
+            .unwrap();
+        ledger.enqueue_for_merge(&rid).unwrap();
+        let waiting = ledger.build_run_receipt(&rid).unwrap();
+        assert!(waiting
+            .line1_what
+            .starts_with("① 무엇을 바꿨나: [합병 대기 · 테스트 없이] "));
+        assert!(waiting.line2_verified.contains("실행된 테스트 0개"));
+        assert!(waiting
+            .line3_risk
+            .starts_with("③ 남은 위험: ⚠ 실행된 자동 테스트가 0개입니다 — 검증·검수를 통과하면 테스트 없이 합쳐집니다"));
+        assert!(waiting.line3_risk.contains("약화 1건"));
+
+        // Merged.
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let (pid, tid, rid) = seed_run(&mut ledger);
+        let art = seed_zero_test_artifact(&mut ledger, &rid);
+        ledger
+            .record_check_weakenings(&pid, &tid, &rid, &[])
+            .unwrap();
+        ledger
+            .create_review(ReviewInput {
+                run_id: rid.clone(),
+                artifact_id: art.id.clone(),
+                verdict: "pass".into(),
+                reviewer: "gate-c-verifier".into(),
+                checked_artifact_hash: None,
+            })
+            .unwrap();
+        let queued = ledger.enqueue_for_merge(&rid).unwrap();
+        ledger
+            .record_independent_review(IndependentReviewInput {
+                run_id: rid.clone(),
+                project_id: pid,
+                task_id: tid,
+                artifact_id: Some(art.id),
+                checked_artifact_hash: Some(art.diff_hash),
+                status: REVIEW_PASS.into(),
+                reviewer: "elvin".into(),
+                reviewer_provider: "gemini-cli".into(),
+                reviewer_model: "gemini-4-neon".into(),
+                summary_ko: "할인 계산을 고쳤습니다.".into(),
+                ..IndependentReviewInput::default()
+            })
+            .unwrap();
+        ledger.approve_merge_queue_item(&queued.id, "ceo").unwrap();
+        ledger
+            .record_human_merge(&queued.id, "abcdef123456", "ceo")
+            .unwrap();
+        let merged = ledger.build_run_receipt(&rid).unwrap();
+        assert!(merged
+            .line1_what
+            .starts_with("① 무엇을 바꿨나: [합병 완료 · 테스트 없이] "));
+        assert!(merged
+            .line3_risk
+            .starts_with("③ 남은 위험: ⚠ 테스트 없이 합쳐졌습니다 — 실행된 자동 테스트가 0개라"));
+        assert!(!merged
+            .line3_risk
+            .contains("남은 위험이 발견되지 않았습니다"));
     }
 
     #[test]
