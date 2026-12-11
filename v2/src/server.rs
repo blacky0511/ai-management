@@ -436,6 +436,9 @@ struct TaskCreateBody {
     /// Optional conversation thread id so follow-up turns stay inside the same fixed room.
     #[serde(default)]
     thread_id: Option<String>,
+    /// Optional Stage 4 Path A blueprint payload attached at chat intake (`D-046`).
+    #[serde(default)]
+    blueprint: Option<Value>,
 }
 
 fn default_pwa_origin() -> String {
@@ -4557,6 +4560,19 @@ fn dispatch_api(
             if parent_id.is_some() {
                 let _ = ledger.set_task_acked(&task.id, true);
             }
+            if crate::blueprint::stage4_blueprint_enabled_from_env() {
+                if let Some(draft) =
+                    crate::blueprint::draft_from_json_value(parsed.blueprint.as_ref())
+                {
+                    let _ = ledger.record_verified_task_blueprint(
+                        &task.id,
+                        crate::blueprint::SOURCE_PATH_A_CHAT,
+                        &draft,
+                        None,
+                        "elvin",
+                    );
+                }
+            }
             let is_consult_desc = task.description.contains("기획·상담·체크리스트 전용");
             let queued = parsed.autopilot
                 && autopilot::enqueue(
@@ -4616,6 +4632,16 @@ fn dispatch_api(
             };
             let outcome = autopilot::cancel_task(ledger, task_id, parsed.reason.as_deref())?;
             Ok(HttpResponse::json(200, &json!(outcome)))
+        }
+        ("GET", ["api", "v1", "tasks", task_id, "blueprint"]) => {
+            let blueprint = ledger.get_latest_task_blueprint(task_id)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({
+                    "task_id": task_id,
+                    "blueprint": blueprint,
+                }),
+            ))
         }
         ("GET", ["api", "v1", "tasks", task_id, "master"]) => {
             let view = autopilot::build_master_task_view(ledger, task_id)?;
@@ -10082,13 +10108,23 @@ mod tests {
                 "shop-api",
                 &task.id,
                 &run.id,
-                &[crate::diff_guardrail::DiffGuardrailFinding {
-                    kind: crate::diff_guardrail::KIND_PAYMENT_MODULE.to_string(),
-                    path: "src/custom_billing/charge.rs".to_string(),
-                    explanation_ko: "결제·과금 모듈 파일이 수정되었습니다.".to_string(),
-                    detail: "custom billing edited".to_string(),
-                    evidence: vec!["pub fn charge() {}".to_string()],
-                }],
+                &[
+                    crate::diff_guardrail::DiffGuardrailFinding {
+                        kind: crate::diff_guardrail::KIND_PAYMENT_MODULE.to_string(),
+                        path: "src/custom_billing/charge.rs".to_string(),
+                        explanation_ko: "결제·과금 모듈 파일이 수정되었습니다.".to_string(),
+                        detail: "custom billing edited".to_string(),
+                        evidence: vec!["pub fn charge() {}".to_string()],
+                    },
+                    crate::diff_guardrail::DiffGuardrailFinding {
+                        kind: crate::diff_guardrail::KIND_DESTRUCTIVE_SQL.to_string(),
+                        path: "migrations/002_drop.sql".to_string(),
+                        explanation_ko: "위험 SQL 구문(DROP TABLE)이 감지되었습니다.".to_string(),
+                        detail: "destructive SQL in migrations/002_drop.sql: DROP TABLE"
+                            .to_string(),
+                        evidence: vec!["DROP TABLE billing_archive;".to_string()],
+                    },
+                ],
             )
             .expect("record diff guardrail");
         let art = ledger
@@ -10161,5 +10197,77 @@ mod tests {
             token,
         );
         assert_eq!(human_approve.status, 200);
+    }
+
+    #[test]
+    fn stage4_http_task_creation_persists_path_a_blueprint_and_serves_blueprint_endpoint() {
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let token = "stage4-tok";
+
+        let init_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects",
+                Some(token),
+                br#"{"project_id":"bp-demo","name":"Blueprint Demo","repository_root":".","base_branch":"main","development_branch":"dev","summary":"demo","objective":"fast blueprint"}"#,
+            ),
+            token,
+        );
+        assert_eq!(init_resp.status, 200);
+
+        let create_body = json!({
+            "title": "검색창 엔터 입력 지원",
+            "description": "검색창 입력 처리 개선\n\n[대표님 원문]\n검색창에서 엔터 치면 바로 검색되게 해 줘!",
+            "origin": "telegram",
+            "autopilot": false,
+            "blueprint": {
+                "goals": ["전: 버튼 클릭만 동작 -> 후: Enter 키 입력 시 동일 검색 실행"],
+                "prohibited": ["백엔드 DB 스키마 변경 금지"],
+                "hints": [
+                    {
+                        "path": "src/search_box.tsx",
+                        "symbol": "onKeyDown",
+                        "basis": "추정",
+                        "note": "입력 이벤트 핸들러"
+                    }
+                ]
+            }
+        });
+        let create_resp = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/projects/bp-demo/tasks",
+                Some(token),
+                serde_json::to_vec(&create_body).unwrap().as_slice(),
+            ),
+            token,
+        );
+        assert_eq!(create_resp.status, 200);
+        let created_json: Value = serde_json::from_slice(&create_resp.body).unwrap();
+        let task_id = created_json["id"].as_str().expect("task id");
+
+        let get_bp = route_request(
+            &mut ledger,
+            &make_req(
+                "GET",
+                &format!("/api/v1/tasks/{task_id}/blueprint"),
+                Some(token),
+                &[],
+            ),
+            token,
+        );
+        assert_eq!(get_bp.status, 200);
+        let bp_json: Value = serde_json::from_slice(&get_bp.body).unwrap();
+        assert_eq!(bp_json["blueprint"]["source_path"], "path_a_chat");
+        assert_eq!(
+            bp_json["blueprint"]["ceo_raw_text"],
+            "검색창에서 엔터 치면 바로 검색되게 해 줘!"
+        );
+        assert!(bp_json["blueprint"]["rendered_markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[추정]"));
     }
 }

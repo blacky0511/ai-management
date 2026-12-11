@@ -392,9 +392,14 @@ impl Ledger {
                     diff_guardrails.findings.len(),
                     clean_single_line(&ack.actor, 30)
                 ));
-            } else {
+            } else if diff_guardrails.auto_approval_blocked {
                 risks.push(format!(
                     "변경분 위험 흔적 {}건({kinds_str}) — 자동 합병 보류, 대표님 확인 필요",
+                    diff_guardrails.findings.len()
+                ));
+            } else {
+                risks.push(format!(
+                    "변경분 민감 영역 {}건({kinds_str}) 포함(검증·검수 통과 기준 자동 합병 허용)",
                     diff_guardrails.findings.len()
                 ));
             }

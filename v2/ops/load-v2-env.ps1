@@ -116,13 +116,20 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
-# Direct autonomous mode + Non-blocking Parallel MoA Advisory + up to 4x Self-Repair loop.
-# Keeps ONLY isolated worktree + CEO merge approval while eliminating pre-coding blocks.
+# Single-orchestrator autonomous mode (Stage 4 D-046):
+# Pre-coding 180-char automatic MoA is OFF by default (`V2_MOA_ADVISORY=off`, `V2_AUTO_MOA_180=off`);
+# 3-way pre-coding Council opens ONLY on `[회의]` or the 3 hard guardrails (`V2_STRICT_THREE_HARD_COUNCIL=on`).
 if ([string]::IsNullOrWhiteSpace($env:V2_DIRECT_AUTOPILOT)) {
   $env:V2_DIRECT_AUTOPILOT = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_MOA_ADVISORY)) {
-  $env:V2_MOA_ADVISORY = "on"
+  $env:V2_MOA_ADVISORY = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MOA_180)) {
+  $env:V2_AUTO_MOA_180 = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_STRICT_THREE_HARD_COUNCIL)) {
+  $env:V2_STRICT_THREE_HARD_COUNCIL = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_MOA_TIMEOUT_SECONDS)) {
   $env:V2_MOA_TIMEOUT_SECONDS = "300"
@@ -181,12 +188,37 @@ if ([string]::IsNullOrWhiteSpace($env:V2_ALLOW_FAST_ZERO_CHANGES)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_DISTINGUISH_ZERO_TESTS)) {
   $env:V2_DISTINGUISH_ZERO_TESTS = "on"
 }
-# Stage 3 (D-045): Mechanical diff-based guardrails + Security/Architecture post-review gate.
+# Stage 3/4 (D-045 / D-046): Mechanical diff-based guardrails + Option 1 critical-only auto-merge hold
+# + Stage 4 blueprint system & same-repo parallel safeguards.
 if ([string]::IsNullOrWhiteSpace($env:V2_DIFF_GUARDRAILS)) {
   $env:V2_DIFF_GUARDRAILS = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_SECURITY_ARCH_POST_REVIEW_GATE)) {
   $env:V2_SECURITY_ARCH_POST_REVIEW_GATE = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE_HOLD_MODE)) {
+  $env:V2_AUTO_MERGE_HOLD_MODE = "critical_only"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_STAGE4_BLUEPRINT)) {
+  $env:V2_STAGE4_BLUEPRINT = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_VERIFY_SYMBOLS)) {
+  $env:V2_BLUEPRINT_VERIFY_SYMBOLS = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_TIMEOUT_SECONDS)) {
+  $env:V2_BLUEPRINT_TIMEOUT_SECONDS = "40"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_MISMATCH_RETURN)) {
+  $env:V2_BLUEPRINT_MISMATCH_RETURN = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_MISMATCH_MAX_ROUNDS)) {
+  $env:V2_BLUEPRINT_MISMATCH_MAX_ROUNDS = "1"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_SHARED_FILE_OWNERSHIP)) {
+  $env:V2_SHARED_FILE_OWNERSHIP = "on"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_POST_MERGE_GATE_REVERIFY)) {
+  $env:V2_POST_MERGE_GATE_REVERIFY = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
   $env:V2_AUTO_MERGE = "on"

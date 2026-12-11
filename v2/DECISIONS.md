@@ -961,7 +961,54 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    | 환경변수 | 코드 기본값 | `ops/load-v2-env.ps1` 기본값 | 설명 및 끄는 법 |
    |---|---|---|---|
    | `V2_DIFF_GUARDRAILS` | `on` (`true`) | `on` | 실제 변경분 5종 위험 흔적 스캔 및 자동 합병 승인 차단 (`off` 설정 시 비활성화) |
-   | `V2_SECURITY_ARCH_POST_REVIEW_GATE` | `on` (`true`) | `on` | 보안·아키텍처 과제를 사전 회의 대신 타 계열 검수 필수 + 자동 합병 제외로 처리 (`off`면 기존 사전 3인 원탁회의 복원) |
+   | `V2_SECURITY_ARCH_POST_REVIEW_GATE` | `on` (`true`) | `on` | 보안·아키텍처 과제를 사전 회의 대신 타 계열 검수 필수로 처리 (`off`면 기존 사전 3인 원탁회의 복원) |
+
+## D-046 단일 오케스트레이터 전환 4단계: 사전 단계 개편·구속/참고 도면 체계·병렬 작업 보호 및 실속형 무인 합병 확정 (2026-12-11)
+
+상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 1~3단계 합병 전 사후 검증(기계 테스트 게이트 + 타 계열 독립 검수 + 실제 변경분 가드레일)이 완비된 상태에서 마지막으로 앞단 사전 자문 대기를 걷어내고, 구속/참고 도면(Blueprint) 체계와 동일 저장소 병렬 안전장치, 대표가 확정한 **1번 실속형 무인 합병(`critical_only`)** 기준을 적용했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 외부 크레이트 추가는 없다.
+
+1. **180자 기준 자동 MoA 기본 `off` 및 3인 회의 열림 조건 고정 (`src/autopilot.rs`, `ops/load-v2-env.ps1`)**:
+   - `V2_MOA_ADVISORY` 및 `V2_AUTO_MOA_180` 기본값을 모두 `off`(`false`)로 전환해, 180자 이상 장문 과제도 코딩 전 3인 자문 대기 없이 단일 오케스트레이터(엘빈) 직행(`Tier1Direct`, `stage = "long_direct_default"`)으로 처리한다(수동 `[자문]` 태그 또는 `V2_AUTO_MOA_180=on` + `V2_MOA_ADVISORY=on` 설정 시 복원 가능).
+   - `V2_STRICT_THREE_HARD_COUNCIL` 기본값을 `on`(`true`)으로 두어 자동 3인 원탁회의(`Tier3FullCouncil`)는 **수동 `[회의]` 태그**와 **3대 하드 가드레일**(`payments`: 결제·과금·환불 / `database`: 데이터 삭제·테이블 삭제·스키마·마이그레이션·`drop table`·`truncate` / `deployment`: 운영 교체·`main` 병합·배포·`production`·`push`)일 때만 연다. 일상적인 `"정산"`, `"sqlite"`, `"postgres"`, `"db"` 조회·수정은 불필요한 3인 회의를 열지 않는다.
+
+2. **1번 실속형 무인 합병 기준 확정 (`V2_AUTO_MERGE_HOLD_MODE=critical_only`, `src/diff_guardrail.rs`, `src/isolation.rs`, `src/receipt.rs`)**:
+   - 기계 검증 게이트와 타 계열 독립 검수(`REVIEW_PASS`)를 모두 통과한 경우, 일반 코드뿐 아니라 `security`·`architecture` 과제, 일반 마이그레이션(`ALTER`·`DELETE FROM` 포함), 결제 모듈 경로, 배포·CI 설정 변경도 상시 승인(`ceo-standing-approval`)으로 무인 자동 합병된다(변경분 5종 스캔 기록과 3줄 영수증 표시는 그대로 유지).
+   - 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)을 요청하는 경우는 **치명적 위험 3가지**로 한정한다:
+     - ① 자동 리베이스(`V2_CONFLICT_REBASE=on`, 최대 2회)로도 풀리지 않은 **Git 병합 충돌 / 합병 후 게이트 실패**
+     - ② **타 계열 독립 검수 미통과**(`fail` 재수정 한도 소진, `needs_human`, `unavailable`, 또는 `security`·`architecture`·`no_blueprint` 과제의 필수 타 계열 `REVIEW_PASS` 누락) 및 **D-031 기존 테스트·검사 약화**
+     - ③ 실제 변경분의 **치명적 위험 흔적**: 비밀값 파일·실서비스 토큰 노출(`secret_file`), 데이터 증발 위험이 있는 **`DROP` / `TRUNCATE` SQL**(`destructive_sql`), 변경분 판독 불완전(`scan_incomplete`)
+   - `V2_AUTO_MERGE_HOLD_MODE=strict`로 바꾸면 3단계 보수형(5종 전 항목 + 보안·아키텍처 수동 합병)으로 즉시 복원된다.
+
+3. **구속·참고 분리 도면(Blueprint) 체계와 경로 A·B (`src/blueprint.rs`, `src/core.rs`, `src/channels.rs`, `src/server.rs`, `src/autopilot.rs`)**:
+   - 추가 전용 테이블 `task_blueprints`(`BEFORE UPDATE/DELETE/INSERT` append-only 트리거 + 동일 트랜잭션 `task_blueprint_recorded` 이벤트)에 도면을 버전(`revision`)별로 기록한다.
+   - **도면 양식**:
+     - **구속(Binding)**: ① **대표 원문**(코어가 `extract_ceo_raw_text`로 글자 그대로 고정해 LLM 요약·변형 원천 차단, 최우선 기준), ② **목표와 합격 기준**(전·후 동작 기준으로만 기술, 코드 블록·구현 레시피 자동 제거), ③ **금지 범위**
+     - **참고(Advisory)**: **위치 힌트**(파일·심볼). 모든 줄에 **`[읽음(커밋해시)]`** 또는 **`[추정]`** 출처 표기를 강제한다.
+   - **경로 A (`path_a_chat`)**: 채팅 접수 시 엘빈이 이미 읽은 저장소 맥락(기준 커밋 해시 자동 표기)을 바탕으로 `V2_ELVIN_SOLO_TASK` / `V2_ELVIN_DISPATCH_MULTI`(및 `POST /api/v1/projects/{id}/tasks`) 생성과 동시에 도면을 저장해 추가 대기 `0초`로 즉시 워커를 출격시킨다.
+   - **경로 B (`path_b_readonly`)**: 도면 없이 등록된 코드 과제는 읽기 전용 **`30~45초` 상한**(`V2_BLUEPRINT_TIMEOUT_SECONDS`, 기본 `40초`, `30..=45` 클램프)으로 도면을 생성한다. 시간 초과·호출 실패 시 작업을 멈추지 않고 대표 원문으로 직행하되 **`"도면 없음"`(`no_blueprint`)** 표시와 `require_cross_family_review = 1`을 기록해 합병 전 타 계열 독립 검수를 반드시 거치게 한다.
+
+4. **코어 파일·심볼 실존 기계 검증(`"미확인 도면"`)과 워커 `"도면 불일치"` 무패널티 회송 (`src/blueprint.rs`, `src/worker.rs`, `src/autopilot.rs`, `src/core.rs`)**:
+   - **기계 검증(모델 호출 0회)**: 워커 워크트리 기준 커밋(`base_commit`)에서 참고 위치 힌트의 파일과 심볼(함수·타입명)이 실제로 존재하는지 `git show <base_commit>:<path>` 및 식별자 경계 검색으로 확인하고, 하나라도 없으면 **`"미확인 도면"`(`unverified_blueprint`)** 경고와 미확인 항목 목록을 워커 프롬프트 상단에 붙여 전달한다.
+   - **워커 행동 규칙 및 무패널티 회송**: 코드와 도면이 다르면 실제 코드가 맞으며 워커는 목표를 따르고 요약에 `도면과 다른 점:`을 보고한다. 도면 전제가 근본적으로 틀렸을 때 워커가 파일 수정 `0건` 상태로 **`[[V2_BLUEPRINT_MISMATCH]]`**(또는 `도면 불일치:`)와 실제 코드 근거를 반환하면, 코어는 `worker_blueprint_mismatch_reported`(`counts_toward_failure_budget: false`)를 기록해 **기계 검증/검수 재수정 횟수 장부(`gate_repair_attempts`·`review_repair_attempts`·원장 `max_repairs`)에서 완전히 제외**하고 엘빈에게 돌려 도면을 고친 뒤(`mismatch_revision`, 기본 최대 `1회`) 워커를 재출격시킨다.
+
+5. **동일 저장소 병렬 작업 보호 (`src/blueprint.rs`, `src/worker.rs`, `src/merge.rs`)**:
+   - **공유 조율 파일 단일 소유권(`SharedFileOwnershipLease`)**: 같은 저장소에서 동시에 도는 병렬 워커들 중 `Cargo.toml`, `Cargo.lock`, `mod.rs`, `lib.rs`, `main.rs`, 라우트 등록 파일(`server.rs`, `routes.*`, `router.*`, `urls.py`, `app.py`), `package.json`, `pyproject.toml` 등 공유 파일의 수정 소유권은 한 시점에 **단 한 워커에게만 부여**한다. 비소유 병렬 워커에게는 프롬프트 금지 범위를 자동 주입하고, 만약 공유 파일을 수정하면 코어가 `shared_file_ownership_blocked`로 즉시 차단한다.
+   - **리베이스·합병 뒤 결과물 게이트 재실행(`approve_and_merge_with_reverify`)**: 병렬 작업이 먼저 합병되어 기준 브랜치(`base_branch` HEAD)가 해당 Run의 시작 `base_commit`보다 전진한 경우, 텍스트 충돌이 `0건`이어도 임시 분리 워크트리(`git worktree add --detach`)에서 합병 결과물 트리에 프로젝트 검증 게이트를 다시 돌려 통과할 때만 기준 브랜치를 전진시킨다. 게이트 실패 시 기준 브랜치와 로컬 작업 트리를 전혀 건드리지 않고 중단(`post_merge_verification_failed`)한 뒤 자동 리베이스·재수정 또는 대표 확인으로 넘긴다.
+
+6. **4단계 환경변수 스위치 및 기본값 정본 (`src/blueprint.rs`, `src/autopilot.rs`, `src/diff_guardrail.rs`, `ops/load-v2-env.ps1`)**:
+   | 환경변수 | 코드 기본값 | `ops/load-v2-env.ps1` 기본값 | 설명 및 끄는 법 |
+   |---|---|---|---|
+   | `V2_MOA_ADVISORY` | `off` (`false`) | `off` (기존 `on`에서 전환) | 사전 병렬 MoA 자문 전체 스위치 (`on` 설정 시 `[자문]` 또는 `V2_AUTO_MOA_180=on`에서 활성화) |
+   | `V2_AUTO_MOA_180` | `off` (`false`) | `off` | 180자 이상 요청의 자동 `Tier2Advisory` 승격 여부 (`on` 설정 시 구 D-042 180자 기준 복원) |
+   | `V2_STRICT_THREE_HARD_COUNCIL` | `on` (`true`) | `on` | 3인 회의를 `[회의]` 및 3대 하드 가드레일로만 제한 (`off`면 `"정산"`·`"db"` 등 구 키워드 복원) |
+   | `V2_AUTO_MERGE_HOLD_MODE` | `critical_only` | `critical_only` | 자동 합병 보류 민감도 (`critical_only` = 1번 실속형, `strict` = 3단계 보수형, `off` = 가드레일 보류 해제) |
+   | `V2_STAGE4_BLUEPRINT` | `on` (`true`) | `on` | 구속/참고 도면 체계 및 경로 A·B 활성화 (`off`로 비활성화) |
+   | `V2_BLUEPRINT_VERIFY_SYMBOLS` | `on` (`true`) | `on` | 도면 위치 힌트의 기준 커밋 파일·심볼 기계 검증 (`off`로 비활성화) |
+   | `V2_BLUEPRINT_TIMEOUT_SECONDS` | `40` (`30..=45`) | `40` | 경로 B 읽기 전용 도면 생성 제한 시간(초, `30~45초` 범위 클램프) |
+   | `V2_BLUEPRINT_MISMATCH_RETURN` | `on` (`true`) | `on` | 워커 `[[V2_BLUEPRINT_MISMATCH]]` 무패널티 회송 루프 (`off`로 비활성화) |
+   | `V2_BLUEPRINT_MISMATCH_MAX_ROUNDS` | `1` (`0..=3`) | `1` | 도면 불일치 시 엘빈 도면 재작성 최대 횟수 |
+   | `V2_SHARED_FILE_OWNERSHIP` | `on` (`true`) | `on` | 동일 저장소 병렬 워커 간 공유 파일 단일 소유권 강제 (`off`로 비활성화) |
+   | `V2_POST_MERGE_GATE_REVERIFY` | `on` (`true`) | `on` | 기준 브랜치 병렬 전진 시 합병 결과물 검증 게이트 재실행 (`off`로 비활성화) |
 
 
 

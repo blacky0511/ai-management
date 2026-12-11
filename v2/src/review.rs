@@ -3319,6 +3319,34 @@ pub fn load_review_subject_with_options(
         .get_latest_council_session_for_task(&task.id)?
         .and_then(|session| session.final_decision_json);
 
+    let latest_blueprint = ledger.get_latest_task_blueprint(&task.id).ok().flatten();
+    let mut merged_acceptance = goal
+        .as_ref()
+        .map(|g| g.acceptance.clone())
+        .unwrap_or_default();
+    let mut merged_prohibited = goal
+        .as_ref()
+        .map(|g| g.prohibited_scope.clone())
+        .unwrap_or_default();
+    let mut blueprint_ceo_raw: Option<String> = None;
+    if let Some(ref bp) = latest_blueprint {
+        if !bp.ceo_raw_text.trim().is_empty() {
+            blueprint_ceo_raw = Some(bp.ceo_raw_text.clone());
+        }
+        if bp.verification_status != crate::blueprint::STATUS_NO_BLUEPRINT {
+            for g in &bp.goals_and_acceptance {
+                if !g.trim().is_empty() && !merged_acceptance.contains(g) {
+                    merged_acceptance.push(g.clone());
+                }
+            }
+            for p in &bp.prohibited_scope {
+                if !p.trim().is_empty() && !merged_prohibited.contains(p) {
+                    merged_prohibited.push(p.clone());
+                }
+            }
+        }
+    }
+
     Ok(ReviewSubject {
         input: ReviewEvidenceInput {
             run_id: run.id.clone(),
@@ -3328,14 +3356,8 @@ pub fn load_review_subject_with_options(
                 .as_ref()
                 .map(|g| g.objective.clone())
                 .unwrap_or_default(),
-            goal_acceptance: goal
-                .as_ref()
-                .map(|g| g.acceptance.clone())
-                .unwrap_or_default(),
-            goal_prohibited_scope: goal
-                .as_ref()
-                .map(|g| g.prohibited_scope.clone())
-                .unwrap_or_default(),
+            goal_acceptance: merged_acceptance,
+            goal_prohibited_scope: merged_prohibited,
             council_decision_json,
             allowed_paths,
             changed_files,
@@ -3345,7 +3367,7 @@ pub fn load_review_subject_with_options(
             weakenings_scanned: weakening.scanned,
             weakenings: weakening.findings,
             worker_summary: ledger.latest_worker_summary(&run.id)?,
-            ceo_raw_request: None,
+            ceo_raw_request: blueprint_ceo_raw,
             function_context_supplement,
             call_site_reports,
             prior_review: active_prior_review,

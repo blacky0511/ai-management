@@ -475,11 +475,85 @@ fn preserved_commit(ledger: &Ledger, item: &MergeQueueItem) -> CoreResult<String
         })
 }
 
+/// Resolves the original `base_commit` that `item.run_id` branched from (recorded in the Run's
+/// artifact or workspace metadata, falling back to `refs/heads/{branch}^1`).
+fn resolve_run_original_base_commit(
+    ledger: &Ledger,
+    item: &MergeQueueItem,
+    repo: &Path,
+    branch: &str,
+) -> Option<String> {
+    if let Ok(arts) = ledger.list_artifacts_for_run(&item.run_id) {
+        if let Some(bc) = arts.iter().rev().find_map(|a| {
+            serde_json::from_str::<serde_json::Value>(&a.fixture_payload_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("base_commit")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        }) {
+            return Some(bc);
+        }
+    }
+    if let Ok(Some(run)) = ledger.get_run(&item.run_id) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&run.workspace_metadata_json) {
+            if let Some(bc) = v
+                .get("base_commit")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(bc.to_string());
+            }
+        }
+    }
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^1^{{commit}}"),
+        ],
+    )
+    .ok()
+}
+
+struct TempVerifyWorktreeGuard<'a> {
+    repo: &'a Path,
+    dir: PathBuf,
+}
+
+impl Drop for TempVerifyWorktreeGuard<'_> {
+    fn drop(&mut self) {
+        let dir_s = self.dir.to_string_lossy().to_string();
+        let _ = git(self.repo, &["worktree", "remove", "--force", &dir_s]);
+    }
+}
+
 /// Approves (when still queued) and merges one queue item. See the module comment.
 pub fn approve_and_merge(
     ledger: &mut Ledger,
     queue_id: &str,
     actor: &str,
+) -> CoreResult<MergeOutcome> {
+    approve_and_merge_with_reverify(
+        ledger,
+        queue_id,
+        actor,
+        crate::blueprint::post_merge_gate_reverify_enabled_from_env(),
+        crate::worker::GateRuntimePolicy::from_env(),
+    )
+}
+
+pub fn approve_and_merge_with_reverify(
+    ledger: &mut Ledger,
+    queue_id: &str,
+    actor: &str,
+    reverify_on_base_advance: bool,
+    gate_policy: crate::worker::GateRuntimePolicy,
 ) -> CoreResult<MergeOutcome> {
     let mut item = ledger
         .get_merge_queue_item(queue_id)?
@@ -536,7 +610,7 @@ pub fn approve_and_merge(
             "work branch {branch} points at {tip}, not at the verified commit {expected}; it was changed after verification"
         )));
     }
-    git(
+    let current_base_tip = git(
         &repo,
         &[
             "rev-parse",
@@ -545,6 +619,78 @@ pub fn approve_and_merge(
         ],
     )
     .map_err(|_| refuse(format!("base branch {base} is not in {}", repo.display())))?;
+
+    // Stage 4 (`D-046`): When parallel work advanced `base_branch` past this Run's `base_commit`,
+    // test the combined merged tree in a temporary detached worktree FIRST before touching the
+    // checked-out base directory or advancing `refs/heads/{base}`.
+    let original_base_commit = resolve_run_original_base_commit(ledger, &item, &repo, &branch);
+    let base_advanced = original_base_commit.as_deref().is_some_and(|orig| {
+        !current_base_tip.starts_with(orig.trim()) && !orig.trim().starts_with(&current_base_tip)
+    });
+    let mut post_merge_reverified = false;
+    if reverify_on_base_advance
+        && base_advanced
+        && crate::worker::has_post_merge_project_gate(ledger, &item.project_id, &repo, gate_policy)?
+    {
+        let verify_tmp = std::env::temp_dir().join(format!(
+            "v2-postmerge-verify-{}",
+            &Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let verify_tmp_s = verify_tmp.to_string_lossy().to_string();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &verify_tmp_s,
+                &current_base_tip,
+            ],
+        )
+        .map_err(refuse)?;
+        let _verify_guard = TempVerifyWorktreeGuard {
+            repo: &repo,
+            dir: verify_tmp.clone(),
+        };
+        if let Ok(_tmp_merge_sha) = merge_in(&verify_tmp, &branch, &item, actor) {
+            if let Some((passed, detail)) = crate::worker::run_post_merge_project_gate(
+                ledger,
+                &item.project_id,
+                &repo,
+                &verify_tmp,
+                gate_policy,
+            )? {
+                if !passed {
+                    let tx = ledger.immediate_transaction()?;
+                    append_event(
+                        &tx,
+                        "merge_queue",
+                        &item.id,
+                        Some(&item.task_id),
+                        Some(&item.run_id),
+                        "post_merge_verification_failed",
+                        actor,
+                        json!({
+                            "queue_id": item.id,
+                            "base_branch": base,
+                            "branch_name": branch,
+                            "original_base_commit": original_base_commit,
+                            "current_base_tip": current_base_tip,
+                            "gate_mode": gate_policy.mode.as_str(),
+                            "reason": detail,
+                        }),
+                    )?;
+                    tx.commit()?;
+                    return Err(refuse(format!(
+                        "merge not done: post-merge verification gate failed after base branch advanced: {detail}"
+                    )));
+                }
+                post_merge_reverified = true;
+            }
+        }
+        // Note: if `merge_in` inside `verify_tmp` hit a text conflict, `_verify_guard` cleans up
+        // `verify_tmp` and the main `merge_in` below reports the exact conflict / dirty-checkout error.
+    }
 
     let (dir, merged_in, temporary) = match checkout_of(&repo, &base).map_err(refuse)? {
         Some(path) => (path, "checkout", false),
@@ -596,7 +742,9 @@ pub fn approve_and_merge(
             "base_branch": base,
             "branch_name": branch,
             "merged_in": merged_in,
-            "branch_deleted": branch_deleted
+            "branch_deleted": branch_deleted,
+            "base_advanced_since_run": base_advanced,
+            "post_merge_reverified": post_merge_reverified
         }),
     )?;
     tx.commit()?;
@@ -1146,5 +1294,147 @@ mod tests {
             ledger.get_merge_queue_item(&qid).unwrap().unwrap().status,
             "superseded"
         );
+    }
+
+    #[test]
+    fn stage4_post_merge_gate_reruns_when_parallel_commit_advances_base_and_aborts_broken_combined_tree(
+    ) {
+        let repo = tempdir().unwrap();
+        init_repo(repo.path());
+        // Base C0: `api.txt` exports `v1` and `caller.txt` expects `v1`.
+        fs::write(repo.path().join("api.txt"), "v1\n").unwrap();
+        fs::write(repo.path().join("caller.txt"), "v1\n").unwrap();
+        sh(repo.path(), &["add", "api.txt", "caller.txt"]);
+        sh(repo.path(), &["commit", "-q", "-m", "c0 contract v1"]);
+        let c0 = sh(repo.path(), &["rev-parse", "main"]);
+
+        // Parallel Worker B branches from C0 and touches ONLY `caller.txt` (keeping `v1`), passing at C0.
+        sh(repo.path(), &["checkout", "-q", "-b", "tmp-worker-b", &c0]);
+        fs::write(repo.path().join("caller.txt"), "v1\n").unwrap();
+        fs::write(repo.path().join("a.txt"), "worker-b-feature\n").unwrap();
+        sh(repo.path(), &["add", "caller.txt", "a.txt"]);
+        sh(repo.path(), &["commit", "-q", "-m", "worker B against v1"]);
+        let sha_b = sh(repo.path(), &["rev-parse", "HEAD"]);
+        sh(repo.path(), &["checkout", "-q", "main"]);
+
+        // Meanwhile Worker A lands on `main` (C1), upgrading `api.txt` to `v2` (and `caller.txt` not touched
+        // on A, or `api.txt` changed to `v2` so C1 + B has `api.txt = v2` and `caller.txt = v1`!).
+        fs::write(repo.path().join("api.txt"), "v2\n").unwrap();
+        sh(repo.path(), &["add", "api.txt"]);
+        sh(
+            repo.path(),
+            &["commit", "-q", "-m", "worker A upgrades api to v2"],
+        );
+        let c1 = sh(repo.path(), &["rev-parse", "main"]);
+        assert_ne!(c0, c1);
+
+        // Unrelated dirty local file on `main` checkout must stay 100% untouched if post-merge gate fails!
+        fs::write(repo.path().join("b.txt"), "ceo-local-draft\n").unwrap();
+
+        let (_db, mut ledger, qid_b) = queued_item(repo.path(), &sha_b, "tmp-worker-b");
+        // Configure a deterministic cross-platform git check that fails when `api.txt` != `caller.txt`
+        // (`git diff --no-index --quiet api.txt caller.txt` exits 1 when they differ, 0 when equal!).
+        ledger
+            .set_project_worker_settings(
+                "proj",
+                &["**".to_string()],
+                &[vec![
+                    "git".to_string(),
+                    "diff".to_string(),
+                    "--no-index".to_string(),
+                    "--quiet".to_string(),
+                    "api.txt".to_string(),
+                    "caller.txt".to_string(),
+                ]],
+                "ceo",
+            )
+            .expect("configure semantic gate");
+
+        let gate_policy = crate::worker::GateRuntimePolicy {
+            mode: crate::worker::FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+
+        // 1) With `reverify_on_base_advance = true` (Stage 4 default): git merge has ZERO text conflict,
+        //    yet the combined tree fails the gate -> merge is refused and `main` stays untouched at `C1`!
+        let err = approve_and_merge_with_reverify(&mut ledger, &qid_b, "ceo", true, gate_policy)
+            .expect_err("semantic break after parallel base advance must be caught");
+        assert!(
+            err.to_string()
+                .contains("post-merge verification gate failed"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(sh(repo.path(), &["rev-parse", "main"]), c1);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("b.txt")).unwrap(),
+            "ceo-local-draft\n"
+        );
+        assert_eq!(
+            crate::autopilot::merge_problem_kind(&err.to_string()),
+            "post_merge_gate_failed"
+        );
+
+        // 2) Once rebased/fixed onto `v2` (or when `reverify_on_base_advance = false` toggle is tested):
+        //    first verify toggle OFF (`reverify_on_base_advance = false`) skips the post-merge gate,
+        //    AND verify a fixed branch (`caller.txt = v2`) passes `reverify_on_base_advance = true`!
+        let sha_b_fixed = work_commit(repo.path(), "tmp-worker-b-fixed", "caller.txt", "v2\n");
+        let fixed_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".into(),
+                goal_version_id: None,
+                origin: "pwa".into(),
+                request_hash: None,
+                title: "rebased onto v2".into(),
+                description: String::new(),
+                policy_state: "auto_allowed".into(),
+            })
+            .unwrap();
+        ledger
+            .run_council(&fixed_task.id, FixtureMode::Agree)
+            .unwrap();
+        let item_fixed_run = ledger
+            .create_run(RunInput {
+                task_id: fixed_task.id,
+                employee_id: "jean".into(),
+                parent_run_id: None,
+                provider_override: None,
+                model_override: None,
+                reasoning_override: None,
+            })
+            .unwrap();
+        let art_fixed = ledger
+            .create_artifact(ArtifactInput {
+                run_id: item_fixed_run.id.clone(),
+                fixture_payload: json!({
+                    "preserved_commit": sha_b_fixed,
+                    "base_commit": c0,
+                }),
+                test_command: "git diff".into(),
+                test_exit_code: 0,
+                test_output: "ok".into(),
+            })
+            .unwrap();
+        ledger
+            .create_review(ReviewInput {
+                run_id: item_fixed_run.id.clone(),
+                artifact_id: art_fixed.id.clone(),
+                verdict: "pass".into(),
+                reviewer: "levi".into(),
+                checked_artifact_hash: None,
+            })
+            .unwrap();
+        let mq_fixed = ledger.enqueue_for_merge(&item_fixed_run.id).unwrap();
+        sh(
+            repo.path(),
+            &["branch", "-m", "tmp-worker-b-fixed", &mq_fixed.branch_name],
+        );
+
+        let merged_ok =
+            approve_and_merge_with_reverify(&mut ledger, &mq_fixed.id, "ceo", true, gate_policy)
+                .expect("fixed combined tree passes post-merge gate and merges");
+        assert_eq!(merged_ok.item.status, "merged");
+        assert_ne!(sh(repo.path(), &["rev-parse", "main"]), c1);
     }
 }

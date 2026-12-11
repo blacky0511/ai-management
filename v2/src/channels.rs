@@ -1318,13 +1318,14 @@ impl Ledger {
                         &employees,
                     );
                     let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
-                        dispatch_task_to_local_server(
+                        dispatch_task_to_local_server_with_blueprint(
                             &proj.id,
                             &title,
                             &description,
                             assign_emp.as_deref(),
                             false,
                             master_id_ref,
+                            item.blueprint.as_ref(),
                         )
                         .map(|id| (id, "queued"))
                     } else {
@@ -1348,6 +1349,19 @@ impl Ledger {
                         .and_then(|task| {
                             if master_id_ref.is_some() {
                                 let _ = self.set_task_acked(&task.id, true);
+                            }
+                            if crate::blueprint::stage4_blueprint_enabled_from_env() {
+                                if let Some(draft) =
+                                    crate::blueprint::draft_from_json_value(item.blueprint.as_ref())
+                                {
+                                    let _ = self.record_verified_task_blueprint(
+                                        &task.id,
+                                        crate::blueprint::SOURCE_PATH_A_CHAT,
+                                        &draft,
+                                        None,
+                                        "elvin",
+                                    );
+                                }
                             }
                             let queued = autopilot::enqueue(
                                 self,
@@ -1544,6 +1558,12 @@ impl Ledger {
                     } else {
                         intent.description.trim().to_string()
                     };
+                    if !description.contains(user_text.trim())
+                        && !description.contains("[대표님 원문]")
+                    {
+                        description.push_str("\n\n[대표님 원문]\n");
+                        description.push_str(user_text.trim());
+                    }
                     if let Some(att_idx) = user_text.find("[첨부 ") {
                         if !description.contains("[첨부 ") {
                             description.push_str("\n\n");
@@ -1562,13 +1582,14 @@ impl Ledger {
                         None => (Some("elvin".to_string()), true),
                     };
                     let launch_res: Result<(String, &'static str), String> = if dispatch_via_http {
-                        dispatch_task_to_local_server(
+                        dispatch_task_to_local_server_with_blueprint(
                             &proj.id,
                             &title,
                             &description,
                             target_assign.as_deref(),
                             use_solo,
                             None,
+                            intent.blueprint.as_ref(),
                         )
                         .map(|id| (id, "queued"))
                     } else {
@@ -1582,6 +1603,19 @@ impl Ledger {
                             policy_state: "auto_allowed".to_string(),
                         })
                         .and_then(|task| {
+                            if crate::blueprint::stage4_blueprint_enabled_from_env() {
+                                if let Some(draft) = crate::blueprint::draft_from_json_value(
+                                    intent.blueprint.as_ref(),
+                                ) {
+                                    let _ = self.record_verified_task_blueprint(
+                                        &task.id,
+                                        crate::blueprint::SOURCE_PATH_A_CHAT,
+                                        &draft,
+                                        None,
+                                        "elvin",
+                                    );
+                                }
+                            }
                             let queued = autopilot::enqueue(
                                 self,
                                 autopilot::AutopilotJob {
@@ -4207,8 +4241,8 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
      * 폴더 목록: [[V2_ELVIN_READ:{{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}}]]\n\
      * 파일 읽기: [[V2_ELVIN_READ:{{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}}]]\n\
 8. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
-   - 아래 [23자리 역할별 전문 대원 명부], [실시간 V2 지휘소 장부], [대표님 영구 업무 분배 수첩]을 보고 (1) 실제 코드가 들어 있는 `project_id`와 (2) 작업 성격에 맞는 23자리 역할 전문 대원 `employee_id`를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요:\n\
-     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"employee_id\":\"23자리_역할_직원_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\"}}]]\n\
+   - 아래 [23자리 역할별 전문 대원 명부], [실시간 V2 지휘소 장부], [대표님 영구 업무 분배 수첩]을 보고 (1) 실제 코드가 들어 있는 `project_id`와 (2) 작업 성격에 맞는 23자리 역할 전문 대원 `employee_id`를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요(이미 읽은 맥락으로 `blueprint` 도면을 함께 적으면 코딩 전 추가 대기 없이 즉시 출격합니다 — `goals`는 코드 수정 방법 없이 전·후 동작으로만 적고, `hints`마다 실제로 읽은 파일은 `읽음(커밋해시)`, 안 읽고 짐작한 위치는 `추정`으로 표기):\n\
+     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"employee_id\":\"23자리_역할_직원_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\",\"blueprint\":{{\"goals\":[\"전: 기존 동작 -> 후: 목표 동작\"],\"prohibited\":[\"건드리지 말 범위\"],\"hints\":[{{\"path\":\"상대경로.rs\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\",\"note\":\"위치 메모\"}}]}}}}]]\n\
    - 등록된 어떤 프로젝트와도 연결 근거가 전혀 없을 때만 프로젝트 목록을 보여주며 정중히 되물으세요.\n\
    - 대표님이 '딥시크로 해 / 딥시크 4.1 플래시 1017 맥스'로 지정하면 description 안에 반드시 '딥시크로 진행 (deepseek-v4.1-flash-1017 max)' 문구를 포함해 자동 라우팅되게 하세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
@@ -4222,8 +4256,8 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
    - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 원탁회의 규칙에 자동 반영됩니다):\n\
      [[V2_PROJECT_MEMORY:{{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}}]]\n\
 11. 대표님이 여러 프로젝트나 여러 역할 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나, 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 과제로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
-   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [23자리 역할별 전문 대원 명부]의 역할 직원 id를 지정합니다):\n\
-     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 역할 전문 직원이 수행할 구체적 지시문\",\"assign_to\":\"23자리_역할_직원_id\"}}]}}]]\n\
+   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [23자리 역할별 전문 대원 명부]의 역할 직원 id를 지정하며, 각 과제에 선택적으로 `blueprint`를 함께 적을 수 있습니다):\n\
+     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 역할 전문 직원이 수행할 구체적 지시문\",\"assign_to\":\"23자리_역할_직원_id\",\"blueprint\":{{\"goals\":[\"전: ... -> 후: ...\"],\"prohibited\":[\"...\"],\"hints\":[{{\"path\":\"상대경로\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\"}}]}}}}]}}]]\n\
    - V2_ELVIN_DISPATCH_MULTI를 쓸 때는 V2_ELVIN_SOLO_TASK를 함께 넣지 마세요."
     )
 }
@@ -4883,7 +4917,16 @@ fn collect_direct_chat_file_context(
             if found_for_proj.is_empty() {
                 lines.push(format!("- {} ({}): 해당 파일 없음", proj.name, proj.id));
             } else {
-                lines.push(format!("- {} ({}):", proj.name, proj.id));
+                let sha_tag =
+                    crate::blueprint::resolve_repo_base_commit_opt(root, &proj.base_branch)
+                        .map(|sha| {
+                            format!(
+                                " · 기준 커밋 읽음({})",
+                                crate::blueprint::short_commit(&sha)
+                            )
+                        })
+                        .unwrap_or_default();
+                lines.push(format!("- {} ({}{}):", proj.name, proj.id, sha_tag));
                 lines.extend(found_for_proj);
             }
         }
@@ -5098,10 +5141,14 @@ fn execute_elvin_readonly_inspection(
                     format!("{}: {}", start + idx + 1, safe_line)
                 })
                 .collect();
+            let sha_tag = crate::blueprint::resolve_repo_base_commit_opt(root, &proj.base_branch)
+                .map(|sha| format!(" · 읽음({})", crate::blueprint::short_commit(&sha)))
+                .unwrap_or_default();
             let body = format!(
-                "{} ({}) — {} (전체 {}줄 중 {}~{}줄):\n{}",
+                "{} ({}{}) — {} (전체 {}줄 중 {}~{}줄):\n{}",
                 proj.name,
                 proj.id,
+                sha_tag,
                 req.path.trim(),
                 total_lines,
                 start + 1,
@@ -5160,6 +5207,8 @@ struct ElvinMultiDispatchItem {
     description: String,
     #[serde(default, alias = "employee_id")]
     assign_to: Option<String>,
+    #[serde(default)]
+    blueprint: Option<Value>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
@@ -5262,6 +5311,8 @@ struct ElvinSoloTaskIntent {
     title: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    blueprint: Option<Value>,
 }
 
 fn extract_elvin_solo_task(raw: &str) -> (String, Option<ElvinSoloTaskIntent>) {
@@ -6230,6 +6281,26 @@ fn dispatch_task_to_local_server(
     solo: bool,
     parent_task_id: Option<&str>,
 ) -> Result<String, String> {
+    dispatch_task_to_local_server_with_blueprint(
+        project_id,
+        title,
+        description,
+        assign_to,
+        solo,
+        parent_task_id,
+        None,
+    )
+}
+
+fn dispatch_task_to_local_server_with_blueprint(
+    project_id: &str,
+    title: &str,
+    description: &str,
+    assign_to: Option<&str>,
+    solo: bool,
+    parent_task_id: Option<&str>,
+    blueprint: Option<&Value>,
+) -> Result<String, String> {
     let base = std::env::var("V2_LOCAL_API_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -6251,6 +6322,9 @@ fn dispatch_task_to_local_server(
     if let Some(pid) = parent_task_id {
         payload["parent_task_id"] = json!(pid);
         payload["task_kind"] = json!("child");
+    }
+    if let Some(bp) = blueprint {
+        payload["blueprint"] = bp.clone();
     }
     let mut req = client.post(&url).json(&payload);
     if let Ok(token) = std::env::var("V2_API_TOKEN") {

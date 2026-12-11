@@ -215,7 +215,7 @@ pub struct MergeQueueItem {
     pub auto_merge_excluded: bool,
 }
 
-/// Columns of a merge queue item with what the D-031, D-036, D-037 and D-045 tables say about its Run.
+/// Columns of a merge queue item with what the D-031, D-036, D-037, D-045 and D-046 tables say about its Run.
 const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, \
     (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), \
     (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), \
@@ -234,9 +234,16 @@ const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifa
     EXISTS (SELECT 1 FROM run_diff_guardrail_scans dgs WHERE dgs.run_id = merge_queue.run_id), \
     (SELECT prp.risk_group FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id), \
     (SELECT prp.explanation_ko FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id), \
-    ((EXISTS (SELECT 1 FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id) \
-        AND NOT EXISTS (SELECT 1 FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id)) \
-        OR EXISTS (SELECT 1 FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id AND prp.exclude_auto_merge = 1)) \
+    (EXISTS (SELECT 1 FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id) \
+        AND NOT EXISTS (SELECT 1 FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id)), \
+    (EXISTS (SELECT 1 FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id \
+        AND (dg.kind IN ('secret_file', 'scan_incomplete') \
+            OR (dg.kind = 'destructive_sql' AND (UPPER(dg.detail) LIKE '%DROP %' OR UPPER(dg.detail) LIKE '%TRUNCATE%' OR UPPER(dg.explanation_ko) LIKE '%DROP %' OR UPPER(dg.explanation_ko) LIKE '%TRUNCATE%')))) \
+        AND NOT EXISTS (SELECT 1 FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id)), \
+    EXISTS (SELECT 1 FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id AND prp.exclude_auto_merge = 1), \
+    ((EXISTS (SELECT 1 FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id AND prp.require_cross_family_review = 1) \
+        OR COALESCE((SELECT tb.require_cross_family_review FROM task_blueprints tb WHERE tb.task_id = merge_queue.task_id ORDER BY tb.revision DESC, tb.created_at DESC LIMIT 1), 0) <> 0) \
+        AND COALESCE((SELECT r.status <> 'pass' OR r.artifact_id IS NOT merge_queue.artifact_id FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), 1)) \
     FROM merge_queue";
 
 #[derive(Debug, Clone, Serialize)]
@@ -1510,6 +1517,26 @@ fn handover_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HandoverRecord
 }
 
 fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueItem> {
+    let post_review_policy_group: Option<String> = row.get(32)?;
+    let has_any_unacked_diff_guardrail: bool = row.get(34)?;
+    let has_critical_unacked_diff_guardrail: bool = row.get(35)?;
+    let policy_exclude_auto_merge: bool = row.get(36)?;
+    let missing_required_cross_review: bool = row.get(37)?;
+    let hold_mode = crate::diff_guardrail::auto_merge_hold_mode_from_env();
+    let auto_merge_excluded = match hold_mode {
+        crate::diff_guardrail::AutoMergeHoldMode::Off => missing_required_cross_review,
+        crate::diff_guardrail::AutoMergeHoldMode::Strict => {
+            has_any_unacked_diff_guardrail
+                || policy_exclude_auto_merge
+                || post_review_policy_group.is_some()
+                || missing_required_cross_review
+        }
+        crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly => {
+            has_critical_unacked_diff_guardrail
+                || policy_exclude_auto_merge
+                || missing_required_cross_review
+        }
+    };
     Ok(MergeQueueItem {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1543,9 +1570,9 @@ fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueI
         diff_guardrail_count: row.get(29)?,
         diff_guardrails_acknowledged_by: row.get(30)?,
         diff_guardrails_scanned: row.get(31)?,
-        post_review_policy_group: row.get(32)?,
+        post_review_policy_group,
         post_review_policy_explanation_ko: row.get(33)?,
-        auto_merge_excluded: row.get(34)?,
+        auto_merge_excluded,
     })
 }
 

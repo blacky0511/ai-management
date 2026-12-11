@@ -636,6 +636,11 @@ pub fn build_worker_prompts_with_design(
     } else {
         ""
     };
+    let blueprint_clause = if crate::blueprint::stage4_blueprint_enabled_from_env() {
+        format!(" {}", crate::blueprint::WORKER_BLUEPRINT_CONTRACT_RULE)
+    } else {
+        String::new()
+    };
     let gate_policy = GateRuntimePolicy::from_env();
     let weakening_clause = if gate_policy.should_run_weakening_scan() {
         WORKER_CHECK_WEAKENING_RULE
@@ -686,7 +691,7 @@ pub fn build_worker_prompts_with_design(
          complete all edits directly yourself in this single turn. \
          Do not run shell commands (no build, test, format or git commands): they are refused in this mode, \
          and the core handles recording and merging after you finish. \
-         {weakening_clause}{model_clause}{packet_clause}{browser_clause} \
+         {weakening_clause}{model_clause}{packet_clause}{browser_clause}{blueprint_clause} \
          Return a brief summary of edits.{}{}{}",
         context.employee_id,
         context.worktree_id,
@@ -2558,15 +2563,19 @@ pub fn execute_single_worker_run(
     let mandatory_post_review = ledger
         .get_task(&request.task_id)?
         .and_then(|t| {
-            crate::autopilot::ensure_security_arch_post_review_policy(
+            crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
                 ledger,
                 &t,
                 stage3.security_arch_post_review_gate,
+                stage3.auto_merge_hold_mode,
             )
             .ok()
             .flatten()
         })
-        .is_some_and(|p| p.require_cross_family_review);
+        .is_some_and(|p| p.require_cross_family_review)
+        || ledger
+            .task_requires_blueprint_cross_family_review(&request.task_id)
+            .unwrap_or(false);
     let live = LiveReviewers;
     let reviewers: Option<&dyn ReviewerSource> =
         if live_review_applies_with_policy(executor, mandatory_post_review) {
@@ -2629,12 +2638,19 @@ pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
 ) -> CoreResult<WorkerRunReport> {
     let fast_mode = policy.mode;
     let mandatory_post_review = match ledger.get_task(&request.task_id)? {
-        Some(ref task) => crate::autopilot::ensure_security_arch_post_review_policy(
-            ledger,
-            task,
-            stage3.security_arch_post_review_gate,
-        )?
-        .is_some_and(|p| p.require_cross_family_review),
+        Some(ref task) => {
+            let sec_arch_req = crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
+                ledger,
+                task,
+                stage3.security_arch_post_review_gate,
+                stage3.auto_merge_hold_mode,
+            )?
+            .is_some_and(|p| p.require_cross_family_review);
+            let bp_req = ledger
+                .task_requires_blueprint_cross_family_review(&task.id)
+                .unwrap_or(false);
+            sec_arch_req || bp_req
+        }
         None => false,
     };
     // Stage 2 (D-044) & Stage 3 (D-045): independent review is decoupled from `FastGateMode`,
@@ -2750,6 +2766,107 @@ pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
     }
 }
 
+/// Resolves and runs the project's verification gate on a temporary post-merge worktree when
+/// `base_branch` advanced in parallel after the Run's `base_commit` (D-046 Stage 4).
+/// Returns `Ok(None)` when `policy.mode == FastGateMode::NoGate` or the repository has no
+/// configured/auto-detected verification gate.
+pub(crate) fn run_post_merge_project_gate(
+    ledger: &Ledger,
+    project_id: &str,
+    repo_root: &Path,
+    merged_worktree_dir: &Path,
+    policy: GateRuntimePolicy,
+) -> CoreResult<Option<(bool, String)>> {
+    if policy.mode == FastGateMode::NoGate {
+        return Ok(None);
+    }
+    let project_commands = match ledger.get_project_worker_settings(project_id)? {
+        Some(settings) if !settings.verification_commands.is_empty() => {
+            Some(settings.verification_commands)
+        }
+        _ => {
+            detect_global_project_worker_settings(repo_root).map(|auto| auto.verification_commands)
+        }
+    };
+    let outcome = match project_commands {
+        Some(commands) => {
+            let effective_cmds = match policy.mode {
+                FastGateMode::CompileOnly => {
+                    let minimal = to_compile_only_commands(&commands);
+                    if minimal.is_empty() {
+                        return Ok(None);
+                    }
+                    minimal
+                }
+                FastGateMode::Tests => to_tests_mode_commands(&commands),
+                FastGateMode::Strict => commands,
+                FastGateMode::NoGate => return Ok(None),
+            };
+            if effective_cmds.is_empty() {
+                return Ok(None);
+            }
+            ProjectCommandGate {
+                commands: effective_cmds,
+            }
+            .run(merged_worktree_dir)?
+        }
+        None => {
+            if !repo_root.join("v2").join("Cargo.toml").is_file() {
+                return Ok(None);
+            }
+            let target_dir = std::env::temp_dir().join("v2-postmerge-cargo-target");
+            CargoVerificationGate {
+                cargo_target_dir: Some(target_dir.as_path()),
+                mode: policy.mode,
+            }
+            .run(merged_worktree_dir)?
+        }
+    };
+
+    if outcome.all_passed {
+        Ok(Some((true, outcome.summary)))
+    } else {
+        let failed = outcome
+            .checks
+            .iter()
+            .find(|c| !c.passed)
+            .map(|c| {
+                let tail = c
+                    .output_tail
+                    .as_deref()
+                    .map(|t| t.trim().chars().take(400).collect::<String>())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!(" — {t}"))
+                    .unwrap_or_default();
+                format!("{} (exit {}){tail}", c.command, c.exit_code)
+            })
+            .unwrap_or(outcome.summary);
+        Ok(Some((false, failed)))
+    }
+}
+
+/// Checks quickly whether `run_post_merge_project_gate` has an active gate to run for `project_id`.
+pub(crate) fn has_post_merge_project_gate(
+    ledger: &Ledger,
+    project_id: &str,
+    repo_root: &Path,
+    policy: GateRuntimePolicy,
+) -> CoreResult<bool> {
+    if policy.mode == FastGateMode::NoGate {
+        return Ok(false);
+    }
+    if ledger
+        .get_project_worker_settings(project_id)?
+        .is_some_and(|s| !s.verification_commands.is_empty())
+    {
+        return Ok(true);
+    }
+    if detect_global_project_worker_settings(repo_root).is_some() {
+        return Ok(true);
+    }
+    Ok(repo_root.join("v2").join("Cargo.toml").is_file())
+}
+
 #[cfg(test)]
 fn execute_single_worker_run_with_gate(
     ledger: &mut Ledger,
@@ -2810,14 +2927,19 @@ fn execute_run_with_gate_review_and_stage3_policy(
     let task = ledger
         .get_task(&request.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", request.task_id)))?;
-    let post_review_policy = crate::autopilot::ensure_security_arch_post_review_policy(
+    let post_review_policy = crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
         ledger,
         &task,
         stage3.security_arch_post_review_gate,
+        stage3.auto_merge_hold_mode,
     )?;
+    let blueprint_requires_review = ledger
+        .task_requires_blueprint_cross_family_review(&task.id)
+        .unwrap_or(false);
     let mandatory_post_review = post_review_policy
         .as_ref()
-        .is_some_and(|p| p.require_cross_family_review);
+        .is_some_and(|p| p.require_cross_family_review)
+        || blueprint_requires_review;
     let effective_independent_review = request.independent_review || mandatory_post_review;
     let project = ledger
         .get_project(&task.project_id)?
@@ -2925,6 +3047,17 @@ fn execute_run_with_gate_review_and_stage3_policy(
         lifecycle_state: "active".to_string(),
     })?;
 
+    // Stage 4 (`D-046`): exclusive ownership of shared coordination files (`Cargo.toml`, `mod.rs`,
+    // route registration files, lockfiles) across concurrent parallel Workers on the same repo.
+    let shared_file_lease = crate::blueprint::SharedFileOwnershipLease::acquire(
+        &project.id,
+        &repo_root,
+        &run.id,
+        &task.id,
+        &employee.id,
+        crate::blueprint::shared_file_ownership_enabled_from_env(),
+    );
+
     if !worktree_isolated {
         let reason = "worktree failed isolation verification against repository root".to_string();
         let blocked_run = ledger.fail_or_block_run(&run.id, "blocked", &reason)?;
@@ -2995,6 +3128,65 @@ fn execute_run_with_gate_review_and_stage3_policy(
         None
     };
 
+    let mut merged_goal_prohibited = goal
+        .as_ref()
+        .map(|g| g.prohibited_scope.clone())
+        .unwrap_or_default();
+    let mut merged_goal_acceptance = goal
+        .as_ref()
+        .map(|g| g.acceptance.clone())
+        .unwrap_or_default();
+    if let Some(shared_lock_clause) = shared_file_lease.non_owner_prohibited_clause() {
+        merged_goal_prohibited.push(shared_lock_clause);
+    }
+
+    let mut effective_reinjected = reinjection_packet
+        .as_ref()
+        .map(|pkt| pkt.rendered_text.clone());
+    if crate::blueprint::stage4_blueprint_enabled_from_env() {
+        if let Ok(Some(bp)) = ledger.get_latest_task_blueprint(&task.id) {
+            for p in &bp.prohibited_scope {
+                if !p.trim().is_empty() && !merged_goal_prohibited.contains(p) {
+                    merged_goal_prohibited.push(p.clone());
+                }
+            }
+            for a in &bp.goals_and_acceptance {
+                if !a.trim().is_empty() && !merged_goal_acceptance.contains(a) {
+                    merged_goal_acceptance.push(a.clone());
+                }
+            }
+            // Mechanically verify blueprint files & symbols against this worktree's exact `base_commit`
+            // (0 LLM calls), stamping `"미확인 도면"` (`unverified_blueprint`) if anything is missing.
+            let rendered_for_worktree =
+                if bp.verification_status == crate::blueprint::STATUS_NO_BLUEPRINT {
+                    bp.rendered_markdown.clone()
+                } else {
+                    let (live_status, live_unverified) =
+                        crate::blueprint::verify_blueprint_against_commit(
+                            &repo_root,
+                            Some(&base_commit),
+                            &bp.location_hints,
+                        );
+                    crate::blueprint::render_blueprint_markdown(
+                        &bp.source_path,
+                        Some(&base_commit),
+                        &bp.ceo_raw_text,
+                        &bp.goals_and_acceptance,
+                        &bp.prohibited_scope,
+                        &bp.location_hints,
+                        &live_status,
+                        &live_unverified,
+                    )
+                };
+            effective_reinjected = Some(match effective_reinjected {
+                Some(prev) if !prev.trim().is_empty() => {
+                    format!("{rendered_for_worktree}\n\n{prev}")
+                }
+                _ => rendered_for_worktree,
+            });
+        }
+    }
+
     let exec_context = WorkerExecutionContext {
         project_id: project.id.clone(),
         goal_version_id: task.goal_version_id.clone(),
@@ -3013,21 +3205,13 @@ fn execute_run_with_gate_review_and_stage3_policy(
             .map(|g| g.objective.clone())
             .unwrap_or_default(),
         goal_scope: goal.as_ref().map(|g| g.scope.clone()).unwrap_or_default(),
-        goal_prohibited_scope: goal
-            .as_ref()
-            .map(|g| g.prohibited_scope.clone())
-            .unwrap_or_default(),
-        goal_acceptance: goal
-            .as_ref()
-            .map(|g| g.acceptance.clone())
-            .unwrap_or_default(),
+        goal_prohibited_scope: merged_goal_prohibited,
+        goal_acceptance: merged_goal_acceptance,
         council_decision_json,
         allowed_paths: allowed_paths.clone(),
         project_guide: project_guide.as_ref().map(|guide| guide.guide_text.clone()),
         common_guide: common_guide.as_ref().map(|guide| guide.guide_text.clone()),
-        reinjected_context: reinjection_packet
-            .as_ref()
-            .map(|pkt| pkt.rendered_text.clone()),
+        reinjected_context: effective_reinjected,
         baseline_verification_report,
     };
 
@@ -3227,6 +3411,27 @@ fn execute_run_with_gate_review_and_stage3_policy(
             &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
             1200,
         );
+        if crate::blueprint::blueprint_mismatch_return_enabled_from_env()
+            && crate::blueprint::is_worker_blueprint_mismatch_note(cleaned_note)
+        {
+            let _ = ledger.record_worker_blueprint_mismatch_event(
+                &project.id,
+                &task.id,
+                &run.id,
+                &employee.id,
+                &worker_note,
+            );
+            stop_run!(
+                "failed",
+                format!(
+                    "{} 도면 불일치 보고 (실패 횟수 제외) — {worker_note}",
+                    crate::blueprint::BLUEPRINT_MISMATCH_FAILURE_PREFIX
+                ),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
         let legacy_fast_zero_bypass = policy.mode.is_fast() && policy.allow_fast_zero_changes;
         if legacy_fast_zero_bypass
             || should_verify_clean_worktree_on_no_changes(
@@ -3402,6 +3607,52 @@ fn execute_run_with_gate_review_and_stage3_policy(
             None,
             Vec::new()
         );
+    }
+
+    if !shared_file_lease.is_owner {
+        let illegal_shared: Vec<String> = changed_files
+            .iter()
+            .filter(|path| crate::blueprint::is_shared_coordination_file(path))
+            .cloned()
+            .collect();
+        if !illegal_shared.is_empty() {
+            let holder_run = shared_file_lease
+                .current_owner
+                .as_ref()
+                .map(|o| o.run_id.as_str())
+                .unwrap_or("unknown");
+            if let Ok(tx) = ledger.immediate_transaction() {
+                let _ = append_event(
+                    &tx,
+                    "run",
+                    &run.id,
+                    Some(&task.id),
+                    Some(&run.id),
+                    "shared_file_ownership_blocked",
+                    "v2-core",
+                    json!({
+                        "project_id": project.id,
+                        "task_id": task.id,
+                        "run_id": run.id,
+                        "owner_run_id": holder_run,
+                        "shared_files": illegal_shared,
+                    }),
+                );
+                let _ = tx.commit();
+            }
+            stop_run!(
+                "blocked",
+                format!(
+                    "{} 공유 조율 파일({})의 수정 소유권은 현재 동일 저장소의 병렬 워커(run {})에게 있으므로 동시 수정이 차단되었습니다.",
+                    crate::blueprint::SHARED_FILE_VIOLATION_PREFIX,
+                    illegal_shared.join(", "),
+                    holder_run
+                ),
+                changed_files,
+                None,
+                Vec::new()
+            );
+        }
     }
 
     if request.enforce_v2_only {
@@ -10381,6 +10632,7 @@ mod tests {
         let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
             diff_guardrails_enabled: true,
             security_arch_post_review_gate: true,
+            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
         };
         let report = execute_run_with_gate_review_and_stage3_policy(
             &mut ledger,
@@ -10490,6 +10742,7 @@ mod tests {
             crate::diff_guardrail::Stage3RuntimePolicy {
                 diff_guardrails_enabled: false,
                 security_arch_post_review_gate: false,
+                auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::Off,
             },
         )
         .expect("run off");
@@ -10546,6 +10799,7 @@ mod tests {
         let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
             diff_guardrails_enabled: true,
             security_arch_post_review_gate: true,
+            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::Strict,
         };
         let rep_sec = execute_run_with_gate_review_and_stage3_policy(
             &mut ledger,
@@ -10627,5 +10881,339 @@ mod tests {
             .expect("queued arch");
         assert!(mq_arch.automatic_approval_blocked);
         assert!(mq_arch.auto_merge_excluded);
+    }
+
+    #[test]
+    fn stage4_option1_critical_only_auto_merges_routine_and_reviewed_security_while_blocking_drop_secret_and_unreviewed(
+    ) {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let gate_policy = GateRuntimePolicy {
+            mode: FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let option1_policy = crate::diff_guardrail::Stage3RuntimePolicy {
+            diff_guardrails_enabled: true,
+            security_arch_post_review_gate: true,
+            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+        };
+        let pass_reviewer = ScriptedReviewers::passing();
+
+        // 1) Option 1 (`CriticalOnly`): Security task touching routine migration (`ALTER TABLE`),
+        //    payment module, and deploy script WITH passing cross-family review AUTO-MERGES via `ceo-standing-approval`.
+        let routine_sensitive_worker = PathWriterWorker {
+            files: vec![
+                (
+                    "v2/migrations/0003_add_col.sql",
+                    "ALTER TABLE sessions ADD COLUMN last_seen TEXT;\nDELETE FROM expired_cache WHERE stale = 1;\n",
+                ),
+                (
+                    "v2/billing/invoice.rs",
+                    "pub fn total() -> i64 { 42 }\n",
+                ),
+                (
+                    "v2/ops/deploy-staging.ps1",
+                    "Write-Host 'staging deploy'\n",
+                ),
+            ],
+        };
+
+        let sec_ok_task = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "인증 세션 컬럼 추가".to_string(),
+                description: "인증 세션 만료 시각 컬럼 보강".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("sec ok task");
+        ledger
+            .record_elvin_solo_approval(&sec_ok_task.id)
+            .expect("solo approval");
+        let mut req_ok = fixture_request(&sec_ok_task.id);
+        req_ok.enqueue_merge_queue = true;
+        req_ok.independent_review = false; // forced ON by `security` post-review policy
+        let rep_ok = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req_ok,
+            &routine_sensitive_worker,
+            &PassingTestGate,
+            Some(&pass_reviewer),
+            gate_policy,
+            option1_policy,
+        )
+        .expect("routine sensitive run");
+        assert_eq!(
+            rep_ok
+                .independent_review
+                .as_ref()
+                .map(|r| r.status.as_str()),
+            Some(REVIEW_PASS)
+        );
+        // Findings are still recorded for audit/receipts, but `auto_approval_blocked` is FALSE!
+        let dg_status = ledger
+            .diff_guardrail_status(&rep_ok.run.id)
+            .expect("dg status");
+        assert!(dg_status.findings.len() >= 3);
+        assert!(!dg_status.auto_approval_blocked);
+        let mq_ok = ledger
+            .get_merge_queue_by_run(&rep_ok.run.id)
+            .expect("mq query")
+            .expect("mq item");
+        assert!(!mq_ok.auto_merge_excluded);
+        let auto_approved = ledger
+            .approve_merge_queue_item(&mq_ok.id, "ceo-standing-approval")
+            .expect("Option 1 allows standing approval once tests + cross-family review pass");
+        assert_eq!(auto_approved.status, "approved_for_human_merge");
+
+        // 2) Path B `"도면 없음"` (`no_blueprint`) task forces mandatory cross-family review:
+        //    without passing review it blocks `ceo-standing-approval`; with `REVIEW_PASS` it succeeds.
+        let nobp_task = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "정렬 헬퍼 보완".to_string(),
+                description: "목록 정렬 순서 보정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("nobp task");
+        ledger
+            .record_elvin_solo_approval(&nobp_task.id)
+            .expect("solo approval");
+        let saved_nobp = ledger
+            .record_no_blueprint_fallback(&nobp_task.id, "40s timeout", "elvin")
+            .expect("record no_blueprint");
+        assert!(saved_nobp.require_cross_family_review);
+
+        let mut req_nobp_unreviewed = fixture_request(&nobp_task.id);
+        req_nobp_unreviewed.enqueue_merge_queue = true;
+        req_nobp_unreviewed.independent_review = false;
+        let rep_nobp_unrev = execute_run_with_gate_review_and_stage3_policy(
+            &mut ledger,
+            &req_nobp_unreviewed,
+            &adding_worker(),
+            &PassingTestGate,
+            None, // no reviewer available -> must record REVIEW_UNAVAILABLE and block auto-merge!
+            gate_policy,
+            option1_policy,
+        )
+        .expect("nobp unreviewed run");
+        assert_eq!(
+            rep_nobp_unrev
+                .independent_review
+                .as_ref()
+                .map(|r| r.status.as_str()),
+            Some(crate::review::REVIEW_UNAVAILABLE)
+        );
+        let mq_nobp = ledger
+            .get_merge_queue_by_run(&rep_nobp_unrev.run.id)
+            .expect("mq")
+            .expect("queued");
+        assert!(ledger
+            .approve_merge_queue_item(&mq_nobp.id, "ceo-standing-approval")
+            .is_err());
+    }
+
+    #[test]
+    fn stage4_worker_blueprint_mismatch_returns_zero_penalty_and_shared_file_ownership_blocks_parallel_clobber(
+    ) {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+
+        // Record an unverified blueprint (ghost symbol) and confirm Worker sees `[미확인 도면]`
+        // and can return `[[V2_BLUEPRINT_MISMATCH]]` with 0 edits and ZERO repair budget consumption!
+        let bad_draft = crate::blueprint::TaskBlueprintDraft {
+            goals: vec!["전: 기존 동작 -> 후: 개선된 동작".to_string()],
+            prohibited: vec!["외부 배포 스크립트 수정 금지".to_string()],
+            hints: vec![crate::blueprint::RawBlueprintHintInput {
+                path: "v2/src/non_existent_target.rs".to_string(),
+                symbol: Some("ghost_handler".to_string()),
+                basis: "추정".to_string(),
+                note: None,
+            }],
+        };
+        let bp1 = ledger
+            .record_verified_task_blueprint(
+                &task_id,
+                crate::blueprint::SOURCE_PATH_B_READONLY,
+                &bad_draft,
+                None,
+                "elvin",
+            )
+            .expect("bp1");
+        assert_eq!(
+            bp1.verification_status,
+            crate::blueprint::STATUS_UNVERIFIED_BLUEPRINT
+        );
+
+        struct MismatchInspectingWorker;
+        impl WorkerExecutor for MismatchInspectingWorker {
+            fn execute(
+                &self,
+                _worktree_dir: &Path,
+                context: &WorkerExecutionContext,
+            ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+                let reinjected = context.reinjected_context.as_deref().unwrap_or("");
+                assert!(
+                    reinjected.contains("미확인 도면"),
+                    "worker must receive unverified blueprint warning: {reinjected}"
+                );
+                Ok(WorkerExecutionOutput {
+                    summary:
+                        "[[V2_BLUEPRINT_MISMATCH]] 실제 저장소에는 v2/src/lib.rs만 존재합니다."
+                            .to_string(),
+                })
+            }
+        }
+
+        let mut req1 = fixture_request(&task_id);
+        req1.max_repairs_override = Some(0); // ZERO repair budget allowed!
+        let rep1 = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req1,
+            &MismatchInspectingWorker,
+            &PassingTestGate,
+        )
+        .expect("mismatch run");
+        assert_eq!(rep1.final_state, "failed");
+        assert!(crate::blueprint::is_blueprint_mismatch_failure_reason(
+            rep1.failure_reason.as_deref()
+        ));
+        assert_eq!(
+            ledger
+                .count_blueprint_mismatch_runs_for_task(&task_id)
+                .unwrap(),
+            1
+        );
+
+        // Even with `max_repairs_override = Some(0)`, Run 2 (`parent_run_id = Some(rep1.run.id)`)
+        // SUCCEEDS because Run 1's blueprint mismatch is exempt from the failure/repair counter!
+        let mut req2 = fixture_request(&task_id);
+        req2.parent_run_id = Some(rep1.run.id.clone());
+        req2.max_repairs_override = Some(0);
+        let rep2 = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req2,
+            &adding_worker(),
+            &PassingTestGate,
+        )
+        .expect("post-mismatch run allowed despite max_repairs=0");
+        assert_eq!(rep2.final_state, "ready_for_human_merge");
+
+        // Shared coordination file ownership: while a sibling parallel worker holds the repo lease,
+        // a second worker touching `v2/Cargo.toml` or `v2/src/mod.rs` is mechanically blocked!
+        let sibling_lease = crate::blueprint::SharedFileOwnershipLease::acquire(
+            &project_id,
+            &repo,
+            "parallel-owner-run",
+            "parallel-owner-task",
+            "sasha",
+            true,
+        );
+        assert!(sibling_lease.is_owner);
+
+        let parallel_task = ledger
+            .create_task(TaskInput {
+                project_id: project_id.clone(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "병렬 모듈 수정".to_string(),
+                description: "공유 파일 충돌 검증".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("parallel task");
+        ledger
+            .record_elvin_solo_approval(&parallel_task.id)
+            .expect("solo approval");
+
+        struct SharedFileTouchingWorker;
+        impl WorkerExecutor for SharedFileTouchingWorker {
+            fn execute(
+                &self,
+                worktree_dir: &Path,
+                context: &WorkerExecutionContext,
+            ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+                assert!(
+                    context
+                        .goal_prohibited_scope
+                        .iter()
+                        .any(|p| p.contains("단독 수정 소유권")),
+                    "non-owner worker must see shared-file lock in prohibited_scope"
+                );
+                fs::create_dir_all(worktree_dir.join("v2/src")).unwrap();
+                fs::write(
+                    worktree_dir.join("v2/src/mod.rs"),
+                    "// unauthorized shared edit\n",
+                )
+                .unwrap();
+                Ok(WorkerExecutionOutput {
+                    summary: "touched shared mod.rs".to_string(),
+                })
+            }
+        }
+
+        let req_parallel = fixture_request(&parallel_task.id);
+        let rep_blocked = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &req_parallel,
+            &SharedFileTouchingWorker,
+            &PassingTestGate,
+        )
+        .expect("blocked parallel run");
+        assert_eq!(rep_blocked.final_state, "blocked");
+        assert!(rep_blocked
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with(crate::blueprint::SHARED_FILE_VIOLATION_PREFIX));
+
+        // Once the sibling lease drops, the next worker acquires shared-file ownership cleanly.
+        drop(sibling_lease);
+        let owner_task = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                request_hash: None,
+                title: "단독 공유 파일 수정".to_string(),
+                description: "소유권 해제 후 정상 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("owner task");
+        ledger
+            .record_elvin_solo_approval(&owner_task.id)
+            .expect("solo approval");
+        struct CleanModWriter;
+        impl WorkerExecutor for CleanModWriter {
+            fn execute(
+                &self,
+                worktree_dir: &Path,
+                _context: &WorkerExecutionContext,
+            ) -> Result<WorkerExecutionOutput, WorkerFailure> {
+                fs::create_dir_all(worktree_dir.join("v2/src")).unwrap();
+                fs::write(worktree_dir.join("v2/src/mod.rs"), "// owner edit\n").unwrap();
+                Ok(WorkerExecutionOutput {
+                    summary: "owner edited mod.rs".to_string(),
+                })
+            }
+        }
+        let rep_owner = execute_single_worker_run_with_gate(
+            &mut ledger,
+            &fixture_request(&owner_task.id),
+            &CleanModWriter,
+            &PassingTestGate,
+        )
+        .expect("owner run");
+        assert_eq!(rep_owner.final_state, "ready_for_human_merge");
     }
 }

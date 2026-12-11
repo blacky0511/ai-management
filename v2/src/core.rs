@@ -1926,6 +1926,50 @@ impl Ledger {
                 SELECT RAISE(ABORT, 'task post-review policies are append-only');
             END;
 
+            -- Append-only structured single-orchestrator blueprints (D-046 Stage 4):
+            -- Separates binding goals/acceptance/prohibited scope (with verbatim CEO raw text)
+            -- from advisory location hints mechanically verified against base_commit.
+            CREATE TABLE IF NOT EXISTS task_blueprints (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                source_path TEXT NOT NULL CHECK (source_path IN ('path_a_chat', 'path_b_readonly', 'mismatch_revision', 'no_blueprint')),
+                base_commit TEXT,
+                ceo_raw_text TEXT NOT NULL,
+                goals_json TEXT NOT NULL,
+                prohibited_scope_json TEXT NOT NULL,
+                location_hints_json TEXT NOT NULL,
+                verification_status TEXT NOT NULL CHECK (verification_status IN ('verified', 'unverified_blueprint', 'no_blueprint')),
+                unverified_items_json TEXT NOT NULL,
+                rendered_markdown TEXT NOT NULL,
+                require_cross_family_review INTEGER NOT NULL CHECK (require_cross_family_review IN (0, 1)),
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS task_blueprints_no_update
+            BEFORE UPDATE ON task_blueprints
+            BEGIN
+                SELECT RAISE(ABORT, 'task blueprints are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS task_blueprints_no_delete
+            BEFORE DELETE ON task_blueprints
+            BEGIN
+                SELECT RAISE(ABORT, 'task blueprints are append-only');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS task_blueprints_no_replace
+            BEFORE INSERT ON task_blueprints
+            WHEN EXISTS (SELECT 1 FROM task_blueprints WHERE id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'task blueprints are append-only');
+            END;
+
+            CREATE INDEX IF NOT EXISTS idx_task_blueprints_task_rev
+                ON task_blueprints(task_id, revision DESC, created_at DESC);
+
             CREATE INDEX IF NOT EXISTS idx_events_aggregate
                 ON events(aggregate_type, aggregate_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_project
@@ -3799,12 +3843,17 @@ impl Ledger {
                 ))
             })?;
         let existing_runs = self.list_runs_for_task(&task.id)?;
+        let mismatch_exempt_runs = self
+            .count_blueprint_mismatch_runs_for_task(&task.id)
+            .unwrap_or(0);
         if let Some(ref parent_id) = input.parent_run_id {
-            if existing_runs.is_empty() || existing_runs.len() > max_repairs {
+            let countable_existing = existing_runs.len().saturating_sub(mismatch_exempt_runs);
+            if existing_runs.is_empty() || countable_existing > max_repairs {
                 return Err(CoreError::InvalidState(format!(
-                    "task {} allows at most {max_repairs} automated self-repair run(s) (currently has {} run(s))",
+                    "task {} allows at most {max_repairs} automated self-repair run(s) (currently has {} countable run(s), {} blueprint-mismatch exempt)",
                     task.id,
-                    existing_runs.len()
+                    countable_existing,
+                    mismatch_exempt_runs
                 )));
             }
             let Some(parent) = existing_runs.iter().find(|r| r.id == *parent_id) else {

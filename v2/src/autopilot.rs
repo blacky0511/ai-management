@@ -60,6 +60,9 @@ pub const EVENT_MODEL_FALLBACK: &str = "autopilot_model_fallback_started";
 pub const EVENT_ASIDE_QUEUED: &str = "autopilot_aside_queued";
 pub const EVENT_CONFLICT_REBASE: &str = "autopilot_conflict_rebase_started";
 pub const EVENT_REROUTED: &str = "autopilot_rerouted";
+pub const EVENT_BLUEPRINT_READY: &str = "autopilot_blueprint_ready";
+pub const EVENT_BLUEPRINT_NO_BLUEPRINT: &str = "autopilot_blueprint_no_blueprint";
+pub const EVENT_BLUEPRINT_MISMATCH: &str = "autopilot_blueprint_mismatch";
 pub const EVENT_MASTER_DISPATCHED: &str = "autopilot_master_dispatched";
 pub const EVENT_MASTER_PROGRESS: &str = "autopilot_master_progress";
 pub const EVENT_MASTER_AGGREGATING: &str = "autopilot_master_aggregating";
@@ -142,6 +145,18 @@ pub struct WorkStep {
 /// Actor recorded on merges the autopilot makes under the CEO's standing approval (D-034).
 pub const AUTO_MERGE_ACTOR: &str = "ceo-standing-approval";
 
+/// Outcome of Stage 4 Path B read-only blueprint generation or `[[V2_BLUEPRINT_MISMATCH]]` revision.
+#[derive(Debug, Clone)]
+pub enum BlueprintStepOutcome {
+    /// Step runner does not implement blueprint generation (default for legacy `FakeSteps` mocks).
+    NotConfigured,
+    /// Structured blueprint draft generated within the 30-45s read-only budget.
+    Generated(crate::blueprint::TaskBlueprintDraft),
+    /// Timed out or failed; caller records `"도면 없음"` (`no_blueprint`), forces cross-family review,
+    /// and proceeds immediately with the CEO's raw text.
+    Failed(String),
+}
+
 /// Outcome of the merge step after a verified Run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeStep {
@@ -188,6 +203,27 @@ pub trait AutopilotSteps {
     /// the Council approves.
     fn council_scout(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
+    }
+    /// Stage 4 Path B (`D-046`): generates a read-only binding/advisory blueprint within a
+    /// 30-45s upper bound when a coding task was registered without a Path A blueprint.
+    fn generate_blueprint(
+        &self,
+        _ledger: &mut Ledger,
+        _task_id: &str,
+        _timeout_seconds: u64,
+    ) -> CoreResult<BlueprintStepOutcome> {
+        Ok(BlueprintStepOutcome::NotConfigured)
+    }
+    /// Stage 4 (`D-046`): revises a blueprint after a Worker returns `[[V2_BLUEPRINT_MISMATCH]]`
+    /// with zero file edits (zero penalty against Worker failure/repair budgets).
+    fn revise_blueprint_on_mismatch(
+        &self,
+        _ledger: &mut Ledger,
+        _task_id: &str,
+        _worker_mismatch_note: &str,
+        _timeout_seconds: u64,
+    ) -> CoreResult<BlueprintStepOutcome> {
+        Ok(BlueprintStepOutcome::NotConfigured)
     }
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
     fn council_with_investigation(
@@ -878,8 +914,13 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
     } else if reason.contains("changed existing tests or checks") {
         // D-031: findings wait for a person's acknowledgement before any approval.
         "weakening"
-    } else if reason.contains("independent review did not pass") {
-        // D-036: only a person can approve after a review that did not pass.
+    } else if reason.contains("post-merge verification gate failed") {
+        // D-046: base branch advanced in parallel and combined merge tree failed compile/tests.
+        "post_merge_gate_failed"
+    } else if reason.contains("independent review did not pass")
+        || reason.contains("mandatory cross-family review missing or not passed")
+    {
+        // D-036 / D-046: only a person can approve after a review that did not pass or is missing.
         "review_failed"
     } else if reason.contains("diff guardrail blocked automatic merge") {
         // D-045: diff-based guardrail findings refuse automatic approvers until a person confirms.
@@ -1437,6 +1478,35 @@ impl AutopilotSteps for LiveSteps {
         run_elvin_codebase_briefing(ledger, task_id, "council_scout")
     }
 
+    fn generate_blueprint(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        timeout_seconds: u64,
+    ) -> CoreResult<BlueprintStepOutcome> {
+        Ok(run_elvin_readonly_blueprint(
+            ledger,
+            task_id,
+            None,
+            timeout_seconds,
+        ))
+    }
+
+    fn revise_blueprint_on_mismatch(
+        &self,
+        ledger: &mut Ledger,
+        task_id: &str,
+        worker_mismatch_note: &str,
+        timeout_seconds: u64,
+    ) -> CoreResult<BlueprintStepOutcome> {
+        Ok(run_elvin_readonly_blueprint(
+            ledger,
+            task_id,
+            Some(worker_mismatch_note),
+            timeout_seconds,
+        ))
+    }
+
     fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
         self.council_with_investigation(ledger, task_id, None)
     }
@@ -1510,17 +1580,22 @@ impl AutopilotSteps for LiveSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep> {
-        let grounded_instruction = ledger
+        let blueprint_md = if crate::blueprint::stage4_blueprint_enabled_from_env() {
+            ledger
+                .get_latest_task_blueprint(task_id)?
+                .map(|bp| bp.rendered_markdown)
+        } else {
+            None
+        };
+        let grounded = ledger
             .get_latest_task_grounded_briefing(task_id)?
             .unwrap_or_default();
-        execute_live_worker_attempt(
-            ledger,
-            task_id,
-            employee,
-            assignment,
-            None,
-            grounded_instruction,
-        )
+        let instruction = match blueprint_md {
+            Some(bp) if grounded.trim().is_empty() => bp,
+            Some(bp) => format!("{bp}\n\n{grounded}"),
+            None => grounded,
+        };
+        execute_live_worker_attempt(ledger, task_id, employee, assignment, None, instruction)
     }
 
     fn repair_work(
@@ -2379,7 +2454,124 @@ Synthesize the CEO request and any arriving advisor notes (Claude / Codex) into 
     Ok(None)
 }
 
+fn run_elvin_readonly_blueprint(
+    ledger: &Ledger,
+    task_id: &str,
+    mismatch_feedback: Option<&str>,
+    timeout_seconds: u64,
+) -> BlueprintStepOutcome {
+    let Ok(Some(task)) = ledger.get_task(task_id) else {
+        return BlueprintStepOutcome::Failed("task not found".to_string());
+    };
+    let Ok(Some(project)) = ledger.get_project(&task.project_id) else {
+        return BlueprintStepOutcome::Failed("project not found".to_string());
+    };
+    let Some(elvin_emp) = ledger.get_employee("elvin").ok().flatten() else {
+        return BlueprintStepOutcome::Failed("elvin employee record missing".to_string());
+    };
+    let Ok(adapter) = resolve_provider_with_effort(
+        &elvin_emp.default_provider,
+        &elvin_emp.default_model_id,
+        Some(&elvin_emp.default_reasoning_effort),
+    ) else {
+        return BlueprintStepOutcome::Failed("elvin provider adapter unavailable".to_string());
+    };
+    let repo_root = Path::new(&project.repository_root);
+    let base_commit =
+        crate::blueprint::resolve_repo_base_commit_opt(repo_root, &project.base_branch);
+    let allowed_paths = ledger
+        .get_project_worker_settings(&project.id)
+        .ok()
+        .flatten()
+        .map(|s| s.allowed_paths)
+        .or_else(|| detect_global_project_worker_settings(repo_root).map(|auto| auto.allowed_paths))
+        .unwrap_or_default();
+    let ceo_raw = extract_ceo_raw_text(&task.description);
+    let effective_ceo = if ceo_raw.trim().is_empty() {
+        task.title.trim()
+    } else {
+        ceo_raw
+    };
+    let (system_prompt, user_prompt) = crate::blueprint::build_readonly_blueprint_prompts(
+        &project.id,
+        &project.name,
+        &project.repository_root,
+        base_commit.as_deref(),
+        &task.title,
+        effective_ceo,
+        &allowed_paths,
+        mismatch_feedback,
+    );
+    let bounded_timeout = timeout_seconds.clamp(
+        crate::blueprint::MIN_BLUEPRINT_TIMEOUT_SECONDS,
+        crate::blueprint::MAX_BLUEPRINT_TIMEOUT_SECONDS,
+    );
+    let channel = if mismatch_feedback.is_some() {
+        "blueprint_mismatch_revision"
+    } else {
+        "blueprint_path_b"
+    };
+    let req = ModelRequest {
+        provider_id: elvin_emp.default_provider,
+        model_id: elvin_emp.default_model_id,
+        system_prompt,
+        user_prompt,
+        frozen_packet_hash: hash_text(&format!(
+            "elvin-{channel}|{}|{}|{}",
+            task.id,
+            task.title,
+            mismatch_feedback.unwrap_or("")
+        )),
+        timeout_seconds: bounded_timeout,
+        execution_mode: ExecutionMode::CouncilReview,
+        metadata: json!({
+            "actor": "elvin",
+            "channel": channel,
+            READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+            "reasoning_effort": "medium",
+        }),
+    };
+    let resp = adapter.complete(&req);
+    if resp.status != ModelResponseStatus::Succeeded {
+        let err = resp
+            .error_message
+            .unwrap_or_else(|| format!("blueprint model status {:?}", resp.status));
+        return BlueprintStepOutcome::Failed(err);
+    }
+    let cleaned = strip_leaked_tool_markup(&resp.text);
+    if crate::routing::is_policy_refusal_text(&cleaned) {
+        if let Some(ds_text) = fallback_deepseek_briefing(
+            &req.system_prompt,
+            &req.user_prompt,
+            &format!("elvin-{channel}-ds|{}|{}", task.id, task.title),
+            bounded_timeout,
+            &project.repository_root,
+            channel,
+        ) {
+            if let Some(draft) = crate::blueprint::parse_blueprint_draft_from_model_output(&ds_text)
+            {
+                return BlueprintStepOutcome::Generated(draft);
+            }
+        }
+        return BlueprintStepOutcome::Failed(
+            "policy refusal during blueprint generation".to_string(),
+        );
+    }
+    match crate::blueprint::parse_blueprint_draft_from_model_output(&cleaned) {
+        Some(draft) => BlueprintStepOutcome::Generated(draft),
+        None => BlueprintStepOutcome::Failed(
+            "blueprint output did not contain a valid goals/hints JSON draft".to_string(),
+        ),
+    }
+}
+
 fn resolve_base_worker_briefing_for_repair(ledger: &Ledger, task_id: &str) -> CoreResult<String> {
+    if crate::blueprint::stage4_blueprint_enabled_from_env() {
+        if let Some(bp) = ledger.get_latest_task_blueprint(task_id)? {
+            return Ok(bp.rendered_markdown);
+        }
+    }
     if let Some(grounded) = ledger.get_latest_task_grounded_briefing(task_id)? {
         return Ok(grounded);
     }
@@ -2647,15 +2839,70 @@ fn stop_for_pre_coding_ask_ceo(
     stop(ledger, task_id, project_id, "ask_user", question_ko)
 }
 
-/// Enables non-blocking parallel MoA advisory (Claude || Codex -> Neon structured work order)
-/// for debugging, feature edits/additions, and architecture work while skipping simple/video/research tasks.
+/// Enables non-blocking parallel MoA advisory (Claude || Codex -> Neon structured work order).
+/// Stage 4 (D-046): defaults to `false` (`off`) so single-orchestrator execution has zero
+/// pre-coding multi-model wait unless explicitly re-enabled via `V2_MOA_ADVISORY=on` or `[자문]`.
 pub fn moa_advisory_enabled_from_env() -> bool {
     match std::env::var("V2_MOA_ADVISORY") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => false,
+    }
+}
+
+/// Stage 4 (D-046): controls whether `>= 180` Unicode chars on CEO raw text automatically promotes
+/// a task to `Tier2Advisory` (`V2_AUTO_MOA_180`, default `false` / `off`).
+pub fn auto_moa_180_enabled_from_env() -> bool {
+    match std::env::var("V2_AUTO_MOA_180") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => false,
+    }
+}
+
+/// Stage 4 (D-046): when `true` (default, `V2_STRICT_THREE_HARD_COUNCIL=on`), automatic 3-person
+/// pre-coding Council (`Tier3FullCouncil`) opens ONLY on `[회의]` or the 3 hard guardrails
+/// (결제·과금·환불 / DB 삭제·스키마·마이그레이션 / 운영 배포·운영 교체·main 병합·push), excluding
+/// routine mentions of `"정산"`, `"sqlite"`, `"postgres"`, or `"db"`.
+pub fn strict_three_hard_council_enabled_from_env() -> bool {
+    match std::env::var("V2_STRICT_THREE_HARD_COUNCIL") {
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         ),
-        Err(_) => !cfg!(test),
+        Err(_) => true,
+    }
+}
+
+/// Policy flags controlling pre-coding tier classification (Stage 3 D-045 + Stage 4 D-046).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreCodingClassifierPolicy {
+    pub security_arch_post_review_gate: bool,
+    pub auto_moa_180: bool,
+    pub strict_three_hard_council: bool,
+    pub auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
+}
+
+impl PreCodingClassifierPolicy {
+    pub fn from_env() -> Self {
+        Self {
+            security_arch_post_review_gate:
+                crate::diff_guardrail::security_arch_post_review_gate_enabled_from_env(),
+            auto_moa_180: auto_moa_180_enabled_from_env(),
+            strict_three_hard_council: strict_three_hard_council_enabled_from_env(),
+            auto_merge_hold_mode: crate::diff_guardrail::auto_merge_hold_mode_from_env(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn legacy_d042_with_stage3(
+        security_arch_post_review_gate: bool,
+        auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
+    ) -> Self {
+        Self {
+            security_arch_post_review_gate,
+            auto_moa_180: true,
+            strict_three_hard_council: false,
+            auto_merge_hold_mode,
+        }
     }
 }
 
@@ -2990,6 +3237,8 @@ fn find_hard_guardrail_match(text_lower: &str) -> Option<(&'static str, &'static
                 "스키마",
                 "마이그레이션",
                 "migration",
+                "drop table",
+                "truncate",
             ],
             ascii_tokens: &[],
         },
@@ -3135,21 +3384,34 @@ pub fn classify_council_tier_for_project(
     description: &str,
     bypass_projects: &[String],
 ) -> CouncilTierDecision {
-    classify_council_tier_for_project_with_stage3(
+    classify_council_tier_with_policy(
         project_id,
         title,
         description,
         bypass_projects,
-        crate::diff_guardrail::security_arch_post_review_gate_enabled_from_env(),
+        PreCodingClassifierPolicy::from_env(),
     )
 }
 
+#[cfg(test)]
 pub fn classify_council_tier_for_project_with_stage3(
     project_id: Option<&str>,
     title: &str,
     description: &str,
     bypass_projects: &[String],
     security_arch_post_review_gate: bool,
+) -> CouncilTierDecision {
+    let mut policy = PreCodingClassifierPolicy::from_env();
+    policy.security_arch_post_review_gate = security_arch_post_review_gate;
+    classify_council_tier_with_policy(project_id, title, description, bypass_projects, policy)
+}
+
+pub fn classify_council_tier_with_policy(
+    project_id: Option<&str>,
+    title: &str,
+    description: &str,
+    bypass_projects: &[String],
+    policy: PreCodingClassifierPolicy,
 ) -> CouncilTierDecision {
     let clean_title = title.trim();
     let ceo_raw = extract_ceo_raw_text(description);
@@ -3251,17 +3513,20 @@ pub fn classify_council_tier_for_project_with_stage3(
         }
     }
 
-    // Pre-compute high-risk matches, checking council-mandatory groups (`payments`, `database`,
-    // `deployment`) BEFORE `security`/`architecture` so combined tasks (e.g. "결제 보안 및 DB")
-    // always remain on `Tier3FullCouncil`.
-    let council_high_risk_hit =
-        if let Some((group, kw)) = find_council_mandatory_high_risk_match(&title_lower) {
-            Some(("title", group, kw))
-        } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&raw_lower) {
-            Some(("ceo_raw", group, kw))
-        } else {
-            None
-        };
+    // Pre-compute high-risk matches:
+    // - Under Stage 4 default (`strict_three_hard_council == true`), ONLY the 3 hard guardrails
+    //   open `Tier3FullCouncil`.
+    // - Under `V2_STRICT_THREE_HARD_COUNCIL=off`, legacy keywords (`정산`, `sqlite`, `postgres`, `db`)
+    //   also open `Tier3FullCouncil`.
+    let council_high_risk_hit = if policy.strict_three_hard_council {
+        hard_guardrail_hit
+    } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&title_lower) {
+        Some(("title", group, kw))
+    } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&raw_lower) {
+        Some(("ceo_raw", group, kw))
+    } else {
+        None
+    };
     let post_review_risk_hit =
         if let Some((group, kw)) = find_post_review_gated_risk_match(&title_lower) {
             Some(("title", group, kw))
@@ -3357,19 +3622,21 @@ pub fn classify_council_tier_for_project_with_stage3(
         );
     }
 
-    // Stage 4b: Security & Architecture tasks -> skip pre-coding Council, enforce cross-family review + no auto-merge (D-045).
+    // Stage 4b: Security & Architecture tasks -> skip pre-coding Council, enforce cross-family review (D-045 / D-046).
     if let Some((source, group, kw)) = post_review_risk_hit {
-        if security_arch_post_review_gate {
+        if policy.security_arch_post_review_gate {
+            let exclude_auto_merge =
+                policy.auto_merge_hold_mode == crate::diff_guardrail::AutoMergeHoldMode::Strict;
             return CouncilTierDecision {
                 tier: CouncilTier::Tier1Direct,
                 tier_number: CouncilTier::Tier1Direct.tier_number(),
                 skip: true,
                 stage: "security_or_architecture_post_gate",
                 reason: format!(
-                    "post-review-gated `{group}` keyword `{kw}` in {source} (mandatory cross-family review + no auto-merge)"
+                    "post-review-gated `{group}` keyword `{kw}` in {source} (mandatory cross-family review, exclude_auto_merge={exclude_auto_merge})"
                 ),
                 mandatory_cross_family_review: true,
-                exclude_auto_merge: true,
+                exclude_auto_merge,
                 post_review_risk_group: Some(group),
                 post_review_matched_keyword: Some(kw),
                 post_review_matched_source: Some(source),
@@ -3382,13 +3649,24 @@ pub fn classify_council_tier_for_project_with_stage3(
         );
     }
 
-    // Stage 5: CEO raw text Unicode character length threshold -> Tier 2 Lightweight Advisory.
+    // Stage 5: CEO raw text Unicode character length threshold.
+    // Under Stage 4 default (`auto_moa_180 == false`), 180+ char requests go straight to
+    // single-orchestrator execution (`Tier1Direct`, `long_direct_default`) without MoA wait.
     let threshold = CEO_RAW_COUNCIL_CHAR_THRESHOLD;
     if raw_char_count >= threshold {
+        if policy.auto_moa_180 {
+            return make(
+                CouncilTier::Tier2Advisory,
+                "long_ceo_raw",
+                format!("ceo_raw length {raw_char_count} >= {threshold} chars (auto_moa_180=on)"),
+            );
+        }
         return make(
-            CouncilTier::Tier2Advisory,
-            "long_ceo_raw",
-            format!("ceo_raw length {raw_char_count} >= {threshold} chars"),
+            CouncilTier::Tier1Direct,
+            "long_direct_default",
+            format!(
+                "ceo_raw length {raw_char_count} >= {threshold} chars (auto_moa_180=off -> single-orchestrator direct)"
+            ),
         );
     }
 
@@ -3399,12 +3677,26 @@ pub fn classify_council_tier_for_project_with_stage3(
     )
 }
 
-/// Ensures that a `security` or `architecture` task routed under D-045 (`V2_SECURITY_ARCH_POST_REVIEW_GATE=on`)
+/// Ensures that a `security` or `architecture` task routed under D-045/D-046 (`V2_SECURITY_ARCH_POST_REVIEW_GATE=on`)
 /// has its append-only `task_post_review_policies` record persisted in the ledger.
 pub fn ensure_security_arch_post_review_policy(
     ledger: &mut Ledger,
     task: &TaskRecord,
     security_arch_gate_enabled: bool,
+) -> CoreResult<Option<crate::diff_guardrail::TaskPostReviewPolicyRecord>> {
+    ensure_security_arch_post_review_policy_with_mode(
+        ledger,
+        task,
+        security_arch_gate_enabled,
+        crate::diff_guardrail::auto_merge_hold_mode_from_env(),
+    )
+}
+
+pub fn ensure_security_arch_post_review_policy_with_mode(
+    ledger: &mut Ledger,
+    task: &TaskRecord,
+    security_arch_gate_enabled: bool,
+    hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
 ) -> CoreResult<Option<crate::diff_guardrail::TaskPostReviewPolicyRecord>> {
     if !security_arch_gate_enabled {
         return Ok(None);
@@ -3413,12 +3705,15 @@ pub fn ensure_security_arch_post_review_policy(
         return Ok(Some(existing));
     }
     let bypass_projects = load_special_bypass_projects(ledger);
-    let decision = classify_council_tier_for_project_with_stage3(
+    let mut policy = PreCodingClassifierPolicy::from_env();
+    policy.security_arch_post_review_gate = true;
+    policy.auto_merge_hold_mode = hold_mode;
+    let decision = classify_council_tier_with_policy(
         Some(&task.project_id),
         &task.title,
         &task.description,
         &bypass_projects,
-        true,
+        policy,
     );
     if decision.stage != "security_or_architecture_post_gate" {
         return Ok(None);
@@ -3435,9 +3730,10 @@ pub fn ensure_security_arch_post_review_policy(
             matched_source: source.to_string(),
             require_cross_family_review: decision.mandatory_cross_family_review,
             exclude_auto_merge: decision.exclude_auto_merge,
-            explanation_ko: crate::diff_guardrail::build_security_arch_policy_explanation_ko(
-                group, kw,
-            ),
+            explanation_ko:
+                crate::diff_guardrail::build_security_arch_policy_explanation_ko_for_mode(
+                    group, kw, hold_mode,
+                ),
         },
     )?;
     Ok(Some(rec))
@@ -4337,6 +4633,88 @@ fn run_job_with_repair_budgets(
     if is_task_cancelled(task_id) {
         return Ok(EVENT_STOPPED);
     }
+
+    // 2.5. Stage 4 (`D-046`) Blueprint Preparation:
+    // - Path A (`path_a_chat`): already recorded during chat intake -> zero extra wait.
+    // - Path B (`path_b_readonly`): coding task registered without a blueprint -> 30-45s read-only
+    //   blueprint generation. On failure/timeout, records `"도면 없음"` (`no_blueprint`), forces
+    //   mandatory cross-family review (`require_cross_family_review = true`), and proceeds immediately.
+    if manual_conflict_run_id.is_none()
+        && !uses_aside
+        && crate::blueprint::stage4_blueprint_enabled_from_env()
+    {
+        if let Some(existing_bp) = ledger.get_latest_task_blueprint(task_id)? {
+            record(
+                ledger,
+                task_id,
+                project_id,
+                None,
+                EVENT_BLUEPRINT_READY,
+                json!({
+                    "blueprint_id": existing_bp.id,
+                    "revision": existing_bp.revision,
+                    "source_path": existing_bp.source_path,
+                    "verification_status": existing_bp.verification_status,
+                    "unverified_count": existing_bp.unverified_items.len(),
+                    "require_cross_family_review": existing_bp.require_cross_family_review,
+                    "extra_wait": false,
+                }),
+            )?;
+        } else {
+            let bp_timeout = crate::blueprint::blueprint_timeout_seconds_from_env();
+            match steps.generate_blueprint(ledger, task_id, bp_timeout)? {
+                BlueprintStepOutcome::NotConfigured => {}
+                BlueprintStepOutcome::Generated(draft) => {
+                    let saved = ledger.record_verified_task_blueprint(
+                        task_id,
+                        crate::blueprint::SOURCE_PATH_B_READONLY,
+                        &draft,
+                        None,
+                        "elvin",
+                    )?;
+                    record(
+                        ledger,
+                        task_id,
+                        project_id,
+                        None,
+                        EVENT_BLUEPRINT_READY,
+                        json!({
+                            "blueprint_id": saved.id,
+                            "revision": saved.revision,
+                            "source_path": saved.source_path,
+                            "verification_status": saved.verification_status,
+                            "unverified_count": saved.unverified_items.len(),
+                            "require_cross_family_review": saved.require_cross_family_review,
+                            "timeout_seconds": bp_timeout,
+                        }),
+                    )?;
+                }
+                BlueprintStepOutcome::Failed(reason) => {
+                    let saved = ledger.record_no_blueprint_fallback(task_id, &reason, "elvin")?;
+                    record(
+                        ledger,
+                        task_id,
+                        project_id,
+                        None,
+                        EVENT_BLUEPRINT_NO_BLUEPRINT,
+                        json!({
+                            "blueprint_id": saved.id,
+                            "revision": saved.revision,
+                            "source_path": saved.source_path,
+                            "verification_status": saved.verification_status,
+                            "require_cross_family_review": true,
+                            "timeout_seconds": bp_timeout,
+                            "reason": reason,
+                        }),
+                    )?;
+                }
+            }
+        }
+    }
+
+    if is_task_cancelled(task_id) {
+        return Ok(EVENT_STOPPED);
+    }
     let outcome = if let Some(existing_run_id) = manual_conflict_run_id {
         let preserved = ledger
             .list_artifacts_for_run(&existing_run_id)
@@ -4407,6 +4785,111 @@ fn run_job_with_repair_budgets(
     }
     match outcome {
         Ok(mut work) => {
+            // 3.1. Stage 4 (`D-046`) Zero-Penalty `[[V2_BLUEPRINT_MISMATCH]]` Return Loop:
+            // When the Worker reports a fundamental blueprint mismatch without editing files,
+            // it does NOT consume `gate_repair_attempts` or `review_repair_attempts`; Elvin
+            // revises the blueprint from the Worker's verified code facts and re-dispatches.
+            let mut blueprint_mismatch_rounds = 0usize;
+            let max_blueprint_mismatch_rounds =
+                if crate::blueprint::blueprint_mismatch_return_enabled_from_env() {
+                    crate::blueprint::blueprint_mismatch_max_rounds_from_env()
+                } else {
+                    0
+                };
+            while !uses_aside
+                && blueprint_mismatch_rounds < max_blueprint_mismatch_rounds
+                && work.final_state == "failed"
+                && crate::blueprint::is_blueprint_mismatch_failure_reason(
+                    work.failure_reason.as_deref(),
+                )
+            {
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                let mismatch_detail = crate::blueprint::extract_blueprint_mismatch_detail(
+                    work.failure_reason.as_deref(),
+                );
+                let bp_timeout = crate::blueprint::blueprint_timeout_seconds_from_env();
+                let revised_bp_markdown = match steps.revise_blueprint_on_mismatch(
+                    ledger,
+                    task_id,
+                    &mismatch_detail,
+                    bp_timeout,
+                )? {
+                    BlueprintStepOutcome::NotConfigured => break,
+                    BlueprintStepOutcome::Generated(revised_draft) => {
+                        let saved = ledger.record_verified_task_blueprint(
+                            task_id,
+                            crate::blueprint::SOURCE_MISMATCH_REVISION,
+                            &revised_draft,
+                            None,
+                            "elvin",
+                        )?;
+                        saved.rendered_markdown
+                    }
+                    BlueprintStepOutcome::Failed(err_reason) => {
+                        let saved = ledger.record_no_blueprint_fallback(
+                            task_id,
+                            &format!("도면 불일치 재작성 실패: {err_reason}"),
+                            "elvin",
+                        )?;
+                        saved.rendered_markdown
+                    }
+                };
+                blueprint_mismatch_rounds += 1;
+                let prev_run_link = ledger.get_run(&work.run_id)?.map(|r| r.id);
+                record(
+                    ledger,
+                    task_id,
+                    project_id,
+                    prev_run_link.as_deref(),
+                    EVENT_BLUEPRINT_MISMATCH,
+                    json!({
+                        "round": blueprint_mismatch_rounds,
+                        "max_rounds": max_blueprint_mismatch_rounds,
+                        "employee_id": employee.id,
+                        "previous_run_id": work.run_id,
+                        "counts_toward_failure_budget": false,
+                        "worker_mismatch_report": mismatch_detail,
+                    }),
+                )?;
+                on_stage("waiting", Some(&employee.id));
+                let rev_slot = SlotGuard::take(slots, &employee.id);
+                if is_task_cancelled(task_id) {
+                    drop(rev_slot);
+                    return Ok(EVENT_STOPPED);
+                }
+                on_stage("work", Some(&employee.id));
+                let re_instruction = format!(
+                    "[Blueprint Revised by Elvin — Round {blueprint_mismatch_rounds}/{max_blueprint_mismatch_rounds} (Zero Failure Penalty)]\n\
+                     {revised_bp_markdown}\n\n\
+                     [직전 워커 코드 확인 사실]\n\
+                     {mismatch_detail}\n\n\
+                     수정된 도면과 실제 저장소 코드를 바탕으로 구속 목표(대표 원문·합격 기준)를 구현하세요."
+                );
+                let rev_outcome = steps.repair_work(
+                    ledger,
+                    task_id,
+                    &employee,
+                    route_assignment,
+                    &work.run_id,
+                    &re_instruction,
+                );
+                drop(rev_slot);
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                match rev_outcome {
+                    Ok(Some(next_work)) => {
+                        work = next_work;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return stop(ledger, task_id, project_id, "work", err.to_string());
+                    }
+                }
+            }
+
             let is_no_changes_failure = work.final_state == "failed"
                 && work.failure_reason.as_deref().is_some_and(|r| {
                     r.starts_with("worker produced no file changes inside worktree")
@@ -4740,7 +5223,7 @@ fn run_job_with_repair_budgets(
                         Err(err) => {
                             let reason = err.to_string();
                             let kind = merge_problem_kind(&reason);
-                            if kind == "conflict"
+                            if matches!(kind, "conflict" | "post_merge_gate_failed")
                                 && conflict_rebase_attempts < max_conflict_rebase_attempts
                                 && !is_task_cancelled(task_id)
                             {
@@ -9674,10 +10157,22 @@ mod tests {
             "DB 스키마 마이그레이션",
             "새 테이블 추가 및 기존 컬럼 이전"
         ));
-        assert!(!should_fast_track_elvin_solo(
+        // Stage 4 (D-046): 180+ char non-high-risk requests fast-track through single-orchestrator
+        // Elvin by default (`V2_AUTO_MOA_180=off`), while legacy `auto_moa_180=true` routes to Tier 2.
+        let long_req = "요구사항 ".repeat(150);
+        assert!(should_fast_track_elvin_solo("긴 복합 기능 요청", &long_req));
+        let legacy_long = classify_council_tier_with_policy(
+            None,
             "긴 복합 기능 요청",
-            &"요구사항 ".repeat(150)
-        ));
+            &long_req,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::Strict,
+            ),
+        );
+        assert!(!legacy_long.skip);
+        assert_eq!(legacy_long.tier, CouncilTier::Tier2Advisory);
     }
 
     #[test]
@@ -10843,7 +11338,18 @@ mod tests {
         );
         assert_eq!(sec_cls.stage, "security_or_architecture_post_gate");
         assert!(sec_cls.mandatory_cross_family_review);
-        assert!(sec_cls.exclude_auto_merge);
+        assert!(!sec_cls.exclude_auto_merge);
+        let sec_cls_strict = classify_council_tier_with_policy(
+            None,
+            "셀프배포 로그인 버그 디버깅",
+            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정",
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::Strict,
+            ),
+        );
+        assert!(sec_cls_strict.exclude_auto_merge);
 
         let arch_cls = classify_council_tier(
             "워커 파이프라인 아키텍처 개편",
@@ -10851,13 +11357,14 @@ mod tests {
         );
         assert_eq!(arch_cls.stage, "security_or_architecture_post_gate");
         assert!(arch_cls.mandatory_cross_family_review);
-        assert!(arch_cls.exclude_auto_merge);
+        assert!(!arch_cls.exclude_auto_merge);
         assert!(!should_run_moa_advisory(
             "워커 파이프라인 아키텍처 개편",
             "격리 작업실 구조 설계 변경 및 리팩터링"
         ));
 
-        // Tier 2 MoA advisory includes explicit `[자문]` and long non-high-risk feature work.
+        // Tier 2 MoA advisory: explicit `[자문]` always runs MoA, whereas 180+ char feature work
+        // defaults to Tier 1 (`V2_AUTO_MOA_180=off`) unless `auto_moa_180` is enabled.
         assert!(should_run_moa_advisory(
             "[자문] 대시보드 정렬 필터 추가",
             "목록 정렬 기준과 UX 흐름을 함께 검토해 줘"
@@ -10865,10 +11372,21 @@ mod tests {
         let long_feature =
             "새 필터 조건을 목록 상단에 배치하고 선택 값을 저장하는 일반 화면 기능을 구현해 줘. "
                 .repeat(5);
-        assert!(should_run_moa_advisory(
+        assert!(!should_run_moa_advisory(
             "목록 필터 기능 추가",
             &long_feature
         ));
+        let legacy_moa_long = classify_council_tier_with_policy(
+            None,
+            "목록 필터 기능 추가",
+            &long_feature,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert_eq!(legacy_moa_long.tier, CouncilTier::Tier2Advisory);
     }
 
     struct MoaMockSteps {
@@ -11067,7 +11585,9 @@ mod tests {
         assert!(sec_steps.inner.merged.borrow().is_empty());
         let sec_fin = last_detail(&ledger, &sec_task.id);
         assert_eq!(sec_fin["merge"]["status"], "needs_ceo");
-        assert_eq!(sec_fin["merge"]["kind"], "security_arch_manual_merge");
+        // Under Option 1 (`CriticalOnly`), `FakeSteps` has no cross-family `REVIEW_PASS` record,
+        // so auto-merge is still strictly blocked with `"review_failed"`.
+        assert_eq!(sec_fin["merge"]["kind"], "review_failed");
     }
 
     struct MultiRepairSteps {
@@ -12096,7 +12616,7 @@ mod tests {
         assert!(d_risky_research.skip);
         assert_eq!(d_risky_research.stage, "security_or_architecture_post_gate");
         assert!(d_risky_research.mandatory_cross_family_review);
-        assert!(d_risky_research.exclude_auto_merge);
+        assert!(!d_risky_research.exclude_auto_merge);
         let d_risky_research_legacy = classify_council_tier_for_project_with_stage3(
             None,
             t_risky_res,
@@ -12128,13 +12648,26 @@ mod tests {
         assert!(d_pay_copy.reason.contains("payments"));
         assert!(d_pay_copy.reason.contains("title"));
 
-        // Stage 3 guarded by `< 180` char limit: long request mentioning "문구" falls to Stage 5.
+        // Stage 3 guarded by `< 180` char limit: long request mentioning "문구" falls to Stage 5
+        // (`long_direct_default` under Stage 4 default `auto_moa_180=off`; `long_ceo_raw` when `auto_moa_180=on`).
         let filler = "가".repeat(175);
         let long_copy = format!("문구와 여백도 손보고 {filler}");
         assert!(long_copy.chars().count() >= CEO_RAW_COUNCIL_CHAR_THRESHOLD);
         let d_long_copy = classify_council_skip("화면 손질", &long_copy);
-        assert!(!d_long_copy.skip);
-        assert_eq!(d_long_copy.stage, "long_ceo_raw");
+        assert!(d_long_copy.skip);
+        assert_eq!(d_long_copy.stage, "long_direct_default");
+        let d_long_copy_legacy = classify_council_tier_with_policy(
+            None,
+            "화면 손질",
+            &long_copy,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert!(!d_long_copy_legacy.skip);
+        assert_eq!(d_long_copy_legacy.stage, "long_ceo_raw");
     }
 
     #[test]
@@ -12179,7 +12712,18 @@ mod tests {
             );
             assert_eq!(decision.stage, "security_or_architecture_post_gate");
             assert!(decision.mandatory_cross_family_review);
-            assert!(decision.exclude_auto_merge);
+            assert!(!decision.exclude_auto_merge);
+            let strict_decision = classify_council_tier_with_policy(
+                None,
+                title,
+                desc,
+                &[],
+                PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                    true,
+                    crate::diff_guardrail::AutoMergeHoldMode::Strict,
+                ),
+            );
+            assert!(strict_decision.exclude_auto_merge);
             assert_eq!(decision.post_review_risk_group, Some(expected_group));
             assert_eq!(decision.post_review_matched_source, Some(expected_source));
             assert!(decision.reason.contains(expected_group));
@@ -12197,17 +12741,40 @@ mod tests {
             assert_eq!(legacy.stage, "high_risk");
         }
 
-        // ASCII boundary matching for `db` and `push`: true positives.
-        for (title, desc, expected_group) in [
-            ("DB 정리", "테이블 확인", "database"),
-            ("저장 수정", "DB에 저장 로직 보강", "database"),
-            ("브랜치 처리", "git push 실행해 줘", "deployment"),
-            ("원격 반영", "push해 줘", "deployment"),
+        // ASCII boundary matching: under Stage 4 default (`strict_three_hard_council = true`),
+        // `push` (3rd hard guardrail) opens 3-way council while generic `"DB"` without schema/delete
+        // stays `Tier1Direct`; under `strict_three_hard_council = false`, generic `"DB"` also opens council.
+        for (title, desc) in [
+            ("브랜치 처리", "git push 실행해 줘"),
+            ("원격 반영", "push해 줘"),
         ] {
             let decision = classify_council_skip(title, desc);
             assert!(!decision.skip, "miss: {title} / {desc}");
             assert_eq!(decision.stage, "high_risk");
-            assert!(decision.reason.contains(expected_group));
+            assert!(decision.reason.contains("deployment"));
+        }
+        for (title, desc) in [
+            ("DB 정리", "테이블 확인"),
+            ("저장 수정", "DB에 저장 로직 보강"),
+        ] {
+            let stage4_default = classify_council_skip(title, desc);
+            assert!(
+                stage4_default.skip,
+                "generic DB should fast-track in Stage 4: {stage4_default}"
+            );
+            let legacy_db = classify_council_tier_with_policy(
+                None,
+                title,
+                desc,
+                &[],
+                PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                    true,
+                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+                ),
+            );
+            assert!(!legacy_db.skip, "legacy db miss: {title} / {desc}");
+            assert_eq!(legacy_db.stage, "high_risk");
+            assert!(legacy_db.reason.contains("database"));
         }
 
         // ASCII boundary matching for `db` and `push`: false positives must NOT trigger high-risk.
@@ -12238,8 +12805,20 @@ mod tests {
 
         let exact_180 = "가".repeat(180);
         let d_180 = classify_council_skip("일반 작업", &exact_180);
-        assert!(!d_180.skip);
-        assert_eq!(d_180.stage, "long_ceo_raw");
+        assert!(d_180.skip);
+        assert_eq!(d_180.stage, "long_direct_default");
+        let d_180_legacy = classify_council_tier_with_policy(
+            None,
+            "일반 작업",
+            &exact_180,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert!(!d_180_legacy.skip);
+        assert_eq!(d_180_legacy.stage, "long_ceo_raw");
 
         // Elvin-expanded preamble (370+ chars with high-risk words) + stacked CEO raw markers +
         // quoted prior `[대표님 답변·추가 지시]` inside `[이전 대화 맥락]` must extract ONLY the
@@ -12289,13 +12868,14 @@ mod tests {
         let (_dir, mut ledger, short_task_id) = setup();
         assign(&mut ledger, "jean", None);
 
-        // 1a) Direct autopilot + MoA on a Tier 2 long request runs `moa_advisory` and records `long_ceo_raw`.
+        // 1a) Direct autopilot + MoA on an explicit `[자문]` Tier 2 request runs `moa_advisory` and records `manual_advisory`,
+        //     while a 190-char untagged request skips MoA under Stage 4 default (`long_direct_default`).
         let tier2_moa_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "대시보드 검색 필터 확장".to_string(),
+                title: "[자문] 대시보드 검색 필터 확장".to_string(),
                 description: "가".repeat(190),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -12336,7 +12916,7 @@ mod tests {
             assert_eq!(detail["mode"], "moa_advisory");
             assert_eq!(detail["council_tier"], "tier2_advisory");
             assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "long_ceo_raw");
+            assert_eq!(detail["classifier_stage"], "manual_advisory");
         }
 
         // 1b) Direct autopilot + MoA on a Tier 3 high-risk task runs full 3-way council (0 MoA)
@@ -12480,7 +13060,8 @@ mod tests {
                 .contains("< 180"));
         }
 
-        // 4) Full 3-way council on 180+ char CEO raw text records `long_ceo_raw`.
+        // 4) Under Stage 4 default (`auto_moa_180=off`), 180+ char non-high-risk CEO raw text
+        //    fast-tracks directly via Elvin without calling 3-way council (`long_direct_default`).
         let long_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -12507,29 +13088,22 @@ mod tests {
             true,
             false,
         )
-        .expect("long council job");
+        .expect("long fast-track job");
         assert_eq!(last_long, EVENT_FINISHED);
-        assert_eq!(*council_steps.council_calls.borrow(), 1);
+        assert_eq!(*council_steps.council_calls.borrow(), 0);
         assert_eq!(*council_steps.briefing_calls.borrow(), 0);
         let long_evs = events(&ledger, &long_task.id);
-        let long_started = &long_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("long started")
-            .1;
         let long_finished = &long_evs
             .iter()
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
             .expect("long finished")
             .1;
-        for detail in [long_started, long_finished] {
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "long_ceo_raw");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains(">= 180"));
-        }
+        assert_eq!(long_finished["classifier_skip"], true);
+        assert_eq!(long_finished["classifier_stage"], "long_direct_default");
+        assert!(long_finished["classifier_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains(">= 180"));
     }
 
     #[test]
@@ -13356,11 +13930,25 @@ mod tests {
         ));
 
         let long_normal = "가".repeat(190);
-        let t2_long = classify_council_tier("목록 필터 개선", &long_normal);
-        assert_eq!(t2_long.tier, CouncilTier::Tier2Advisory);
-        assert_eq!(t2_long.tier_number, 2);
-        assert_eq!(t2_long.stage, "long_ceo_raw");
-        assert!(!t2_long.skip);
+        let t1_long_default = classify_council_tier("목록 필터 개선", &long_normal);
+        assert_eq!(t1_long_default.tier, CouncilTier::Tier1Direct);
+        assert_eq!(t1_long_default.tier_number, 1);
+        assert_eq!(t1_long_default.stage, "long_direct_default");
+        assert!(t1_long_default.skip);
+        let t2_long_legacy = classify_council_tier_with_policy(
+            None,
+            "목록 필터 개선",
+            &long_normal,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert_eq!(t2_long_legacy.tier, CouncilTier::Tier2Advisory);
+        assert_eq!(t2_long_legacy.tier_number, 2);
+        assert_eq!(t2_long_legacy.stage, "long_ceo_raw");
+        assert!(!t2_long_legacy.skip);
 
         // Tier 3: `[회의]` beats `[자문]` and `[바로]`, and high-risk always routes to Tier 3.
         let t3_precedence = classify_council_tier("[바로] [자문] [회의] 문구 수정", "글자 수정");
@@ -15365,10 +15953,11 @@ mod tests {
             .expect("recorded policy");
         assert_eq!(arch_policy.risk_group, "architecture");
         assert!(arch_policy.require_cross_family_review);
-        assert!(arch_policy.exclude_auto_merge);
+        assert!(!arch_policy.exclude_auto_merge);
         let arch_detail = last_detail(&ledger, &arch_task.id);
         assert_eq!(arch_detail["merge"]["status"], "needs_ceo");
-        assert_eq!(arch_detail["merge"]["kind"], "security_arch_manual_merge");
+        // Under Option 1 (`CriticalOnly`), missing cross-family `REVIEW_PASS` still holds auto-merge (`review_failed`).
+        assert_eq!(arch_detail["merge"]["kind"], "review_failed");
         assert!(arch_detail["merge"]["reason"]
             .as_str()
             .unwrap_or("")
@@ -15437,13 +16026,24 @@ mod tests {
                     "proj",
                     task_id,
                     &run.id,
-                    &[crate::diff_guardrail::DiffGuardrailFinding {
-                        kind: crate::diff_guardrail::KIND_MIGRATION_FILE.to_string(),
-                        path: "migrations/001_drop.sql".to_string(),
-                        explanation_ko: "DB 마이그레이션 파일이 추가되었습니다.".to_string(),
-                        detail: "migration added".to_string(),
-                        evidence: vec!["DROP TABLE old_logs;".to_string()],
-                    }],
+                    &[
+                        crate::diff_guardrail::DiffGuardrailFinding {
+                            kind: crate::diff_guardrail::KIND_MIGRATION_FILE.to_string(),
+                            path: "migrations/001_drop.sql".to_string(),
+                            explanation_ko: "DB 마이그레이션 파일이 추가되었습니다.".to_string(),
+                            detail: "migration added".to_string(),
+                            evidence: vec!["DROP TABLE old_logs;".to_string()],
+                        },
+                        crate::diff_guardrail::DiffGuardrailFinding {
+                            kind: crate::diff_guardrail::KIND_DESTRUCTIVE_SQL.to_string(),
+                            path: "migrations/001_drop.sql".to_string(),
+                            explanation_ko: "위험 SQL 구문(DROP TABLE)이 포함되었습니다."
+                                .to_string(),
+                            detail: "destructive SQL in migrations/001_drop.sql: DROP TABLE"
+                                .to_string(),
+                            evidence: vec!["DROP TABLE old_logs;".to_string()],
+                        },
+                    ],
                 )?;
                 Ok(WorkStep {
                     run_id: run.id,
@@ -15493,6 +16093,344 @@ mod tests {
         assert!(dg_fin["merge"]["reason"]
             .as_str()
             .unwrap_or("")
-            .contains("DB 마이그레이션 파일 변경"));
+            .contains("위험 SQL 구문"));
+    }
+
+    #[test]
+    fn stage4_autopilot_path_a_skips_wait_path_b_falls_back_to_no_blueprint_and_mismatch_revises_without_consuming_repair_budget(
+    ) {
+        let (_dir, mut ledger, _t0) = setup();
+        assign(&mut ledger, "jean", None);
+
+        struct Stage4BlueprintMockSteps {
+            inner: FakeSteps,
+            gen_outcome: BlueprintStepOutcome,
+            rev_outcome: BlueprintStepOutcome,
+            gen_calls: RefCell<usize>,
+            rev_calls: RefCell<usize>,
+            observed_timeouts: RefCell<Vec<u64>>,
+            mismatch_first_work: bool,
+            fail_gate_once_after_mismatch: bool,
+            work_calls: RefCell<usize>,
+            repair_calls: RefCell<usize>,
+        }
+
+        impl AutopilotSteps for Stage4BlueprintMockSteps {
+            fn generate_blueprint(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                timeout_seconds: u64,
+            ) -> CoreResult<BlueprintStepOutcome> {
+                *self.gen_calls.borrow_mut() += 1;
+                self.observed_timeouts.borrow_mut().push(timeout_seconds);
+                Ok(self.gen_outcome.clone())
+            }
+            fn revise_blueprint_on_mismatch(
+                &self,
+                _ledger: &mut Ledger,
+                _task_id: &str,
+                _worker_mismatch_note: &str,
+                timeout_seconds: u64,
+            ) -> CoreResult<BlueprintStepOutcome> {
+                *self.rev_calls.borrow_mut() += 1;
+                self.observed_timeouts.borrow_mut().push(timeout_seconds);
+                Ok(self.rev_outcome.clone())
+            }
+            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
+                self.inner.council(ledger, task_id)
+            }
+            fn work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                assignment: Option<&ProjectAssignmentRecord>,
+            ) -> CoreResult<WorkStep> {
+                *self.work_calls.borrow_mut() += 1;
+                if self.mismatch_first_work {
+                    let run = ledger.create_run(crate::core::RunInput {
+                        task_id: task_id.to_string(),
+                        employee_id: employee.id.clone(),
+                        parent_run_id: None,
+                        provider_override: None,
+                        model_override: None,
+                        reasoning_override: None,
+                    })?;
+                    let note = "[[V2_BLUEPRINT_MISMATCH]] 실제 파일은 src/actual_router.rs 입니다.";
+                    ledger.record_worker_blueprint_mismatch_event(
+                        "proj",
+                        task_id,
+                        &run.id,
+                        &employee.id,
+                        note,
+                    )?;
+                    let _ = ledger.fail_or_block_run(
+                        &run.id,
+                        "failed",
+                        &format!(
+                            "{} {note}",
+                            crate::blueprint::BLUEPRINT_MISMATCH_FAILURE_PREFIX
+                        ),
+                    )?;
+                    return Ok(WorkStep {
+                        run_id: run.id,
+                        final_state: "failed".to_string(),
+                        failure_reason: Some(format!(
+                            "{} {note}",
+                            crate::blueprint::BLUEPRINT_MISMATCH_FAILURE_PREFIX
+                        )),
+                        preserved_commit: None,
+                        repair_feedback: None,
+                    });
+                }
+                self.inner.work(ledger, task_id, employee, assignment)
+            }
+            fn repair_work(
+                &self,
+                ledger: &mut Ledger,
+                task_id: &str,
+                employee: &EmployeeRecord,
+                _assignment: Option<&ProjectAssignmentRecord>,
+                previous_run_id: &str,
+                _repair_instruction: &str,
+            ) -> CoreResult<Option<WorkStep>> {
+                let idx = {
+                    let mut c = self.repair_calls.borrow_mut();
+                    *c += 1;
+                    *c
+                };
+                let run = ledger.create_run(crate::core::RunInput {
+                    task_id: task_id.to_string(),
+                    employee_id: employee.id.clone(),
+                    parent_run_id: Some(previous_run_id.to_string()),
+                    provider_override: None,
+                    model_override: None,
+                    reasoning_override: None,
+                })?;
+                if self.fail_gate_once_after_mismatch && idx == 1 {
+                    let _ = ledger.fail_or_block_run(
+                        &run.id,
+                        "failed",
+                        "worker verification gate failed: cargo test (exit 101)",
+                    )?;
+                    return Ok(Some(WorkStep {
+                        run_id: run.id,
+                        final_state: "failed".to_string(),
+                        failure_reason: Some(
+                            "worker verification gate failed: cargo test (exit 101)".to_string(),
+                        ),
+                        preserved_commit: None,
+                        repair_feedback: Some(WorkerRepairFeedback {
+                            trigger: "verification_failed".to_string(),
+                            summary: "gate compile error".to_string(),
+                            repair_instruction: "fix compile error".to_string(),
+                        }),
+                    }));
+                }
+                Ok(Some(WorkStep {
+                    run_id: run.id,
+                    final_state: "ready_for_human_merge".to_string(),
+                    failure_reason: None,
+                    preserved_commit: Some("c0ffee1".to_string()),
+                    repair_feedback: None,
+                }))
+            }
+            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
+                self.inner.merge(ledger, run_id)
+            }
+        }
+
+        // 1) Path A: Task already has a `path_a_chat` blueprint -> `generate_blueprint` is NOT called (0 wait).
+        let path_a_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                title: "정렬 버튼 추가".to_string(),
+                description: "최신순 정렬 버튼을 추가해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .unwrap();
+        ledger
+            .record_verified_task_blueprint(
+                &path_a_task.id,
+                crate::blueprint::SOURCE_PATH_A_CHAT,
+                &crate::blueprint::TaskBlueprintDraft {
+                    goals: vec!["전: 정렬 고정 -> 후: 최신순 전환".to_string()],
+                    prohibited: vec![],
+                    hints: vec![],
+                },
+                None,
+                "elvin",
+            )
+            .unwrap();
+        let steps_a = Stage4BlueprintMockSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            gen_outcome: BlueprintStepOutcome::Failed("must not run".to_string()),
+            rev_outcome: BlueprintStepOutcome::NotConfigured,
+            gen_calls: RefCell::new(0),
+            rev_calls: RefCell::new(0),
+            observed_timeouts: RefCell::new(Vec::new()),
+            mismatch_first_work: false,
+            fail_gate_once_after_mismatch: false,
+            work_calls: RefCell::new(0),
+            repair_calls: RefCell::new(0),
+        };
+        let last_a = run_job_with_config(
+            &mut ledger,
+            &job(&path_a_task.id, None),
+            &steps_a,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            true,
+            false,
+            1,
+        )
+        .unwrap();
+        assert_eq!(last_a, EVENT_FINISHED);
+        assert_eq!(*steps_a.gen_calls.borrow(), 0);
+        let evs_a = events(&ledger, &path_a_task.id);
+        let bp_ready_a = &evs_a
+            .iter()
+            .find(|(k, _)| k == EVENT_BLUEPRINT_READY)
+            .expect("path A ready event")
+            .1;
+        assert_eq!(bp_ready_a["source_path"], "path_a_chat");
+        assert_eq!(bp_ready_a["extra_wait"], false);
+
+        // 2) Path B failure/timeout (30-45s cap): records `"도면 없음"` (`no_blueprint`), sets
+        //    `require_cross_family_review = true`, does NOT stop the task, dispatches Worker with CEO raw text,
+        //    and blocks auto-merge if cross-family `REVIEW_PASS` has not run!
+        let path_b_fail_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "cli".to_string(),
+                title: "외부 CLI 직접 등록 과제".to_string(),
+                description: "도면 없이 등록된 코드 과제 원문".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .unwrap();
+        let steps_b_fail = Stage4BlueprintMockSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            gen_outcome: BlueprintStepOutcome::Failed("timed out after 40s".to_string()),
+            rev_outcome: BlueprintStepOutcome::NotConfigured,
+            gen_calls: RefCell::new(0),
+            rev_calls: RefCell::new(0),
+            observed_timeouts: RefCell::new(Vec::new()),
+            mismatch_first_work: false,
+            fail_gate_once_after_mismatch: false,
+            work_calls: RefCell::new(0),
+            repair_calls: RefCell::new(0),
+        };
+        let last_b_fail = run_job_with_config(
+            &mut ledger,
+            &job(&path_b_fail_task.id, None),
+            &steps_b_fail,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            false,
+            true,
+            false,
+            1,
+        )
+        .unwrap();
+        assert_eq!(last_b_fail, EVENT_FINISHED);
+        assert_eq!(*steps_b_fail.gen_calls.borrow(), 1);
+        let t_used = steps_b_fail.observed_timeouts.borrow()[0];
+        assert!(
+            (30..=45).contains(&t_used),
+            "Path B timeout must be within 30..=45s, got {t_used}"
+        );
+        assert_eq!(*steps_b_fail.work_calls.borrow(), 1);
+        let saved_nobp = ledger
+            .get_latest_task_blueprint(&path_b_fail_task.id)
+            .unwrap()
+            .expect("no_blueprint saved");
+        assert_eq!(saved_nobp.verification_status, "no_blueprint");
+        assert!(saved_nobp.require_cross_family_review);
+        let fin_b = last_detail(&ledger, &path_b_fail_task.id);
+        assert_eq!(fin_b["merge"]["status"], "needs_ceo");
+        assert_eq!(fin_b["merge"]["kind"], "review_failed");
+
+        // 3) Blueprint mismatch (`[[V2_BLUEPRINT_MISMATCH]]`) revises blueprint and does NOT
+        //    consume the 1-attempt gate repair budget (`RepairBudgets::separated(1, 0)`):
+        //    Run 1 returns mismatch -> Elvin revises blueprint -> Run 2 hits 1 gate failure ->
+        //    Run 3 still gets its full 1/1 gate self-repair and merges!
+        let mismatch_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "라우터 경로 수정".to_string(),
+                description: "라우터 엔드포인트를 실제 파일에 맞게 추가해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .unwrap();
+        let steps_mm = Stage4BlueprintMockSteps {
+            inner: FakeSteps::new(FixtureMode::Agree),
+            gen_outcome: BlueprintStepOutcome::Generated(crate::blueprint::TaskBlueprintDraft {
+                goals: vec!["전: 엔드포인트 없음 -> 후: 응답 반환".to_string()],
+                prohibited: vec![],
+                hints: vec![crate::blueprint::RawBlueprintHintInput {
+                    path: "src/wrong_router.rs".to_string(),
+                    symbol: Some("route".to_string()),
+                    basis: "추정".to_string(),
+                    note: None,
+                }],
+            }),
+            rev_outcome: BlueprintStepOutcome::Generated(crate::blueprint::TaskBlueprintDraft {
+                goals: vec!["전: 엔드포인트 없음 -> 후: 응답 반환".to_string()],
+                prohibited: vec![],
+                hints: vec![crate::blueprint::RawBlueprintHintInput {
+                    path: "src/actual_router.rs".to_string(),
+                    symbol: Some("route".to_string()),
+                    basis: "추정".to_string(),
+                    note: Some("워커 실측 반영".to_string()),
+                }],
+            }),
+            gen_calls: RefCell::new(0),
+            rev_calls: RefCell::new(0),
+            observed_timeouts: RefCell::new(Vec::new()),
+            mismatch_first_work: true,
+            fail_gate_once_after_mismatch: true,
+            work_calls: RefCell::new(0),
+            repair_calls: RefCell::new(0),
+        };
+        let last_mm = run_job_with_repair_budgets(
+            &mut ledger,
+            &job(&mismatch_task.id, None),
+            &steps_mm,
+            &Unlimited,
+            global_aside_queue(),
+            &|_, _| {},
+            true,
+            false,
+            true,
+            false,
+            RepairBudgets::separated(1, 0),
+        )
+        .unwrap();
+        assert_eq!(last_mm, EVENT_FINISHED);
+        assert_eq!(*steps_mm.rev_calls.borrow(), 1);
+        // 1 re-dispatch after blueprint revision + 1 gate self-repair = 2 repair_work calls,
+        // proving mismatch consumed 0 of the 1-attempt gate repair budget!
+        assert_eq!(*steps_mm.repair_calls.borrow(), 2);
+        let latest_bp = ledger
+            .get_latest_task_blueprint(&mismatch_task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest_bp.source_path, "mismatch_revision");
+        assert_eq!(latest_bp.revision, 2);
+        let fin_mm = last_detail(&ledger, &mismatch_task.id);
+        assert_eq!(fin_mm["merge"]["status"], "merged");
+        assert_eq!(fin_mm["gate_repair_attempts"], 1);
     }
 }
