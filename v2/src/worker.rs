@@ -11216,4 +11216,144 @@ mod tests {
         .expect("owner run");
         assert_eq!(rep_owner.final_state, "ready_for_human_merge");
     }
+
+    #[test]
+    fn stage4_single_orchestrator_pre_council_off_forces_post_review_on_payments_database_and_deployment(
+    ) {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let gate_policy = GateRuntimePolicy {
+            mode: FastGateMode::Tests,
+            weakening_scan_enabled: true,
+            allow_fast_zero_changes: false,
+            distinguish_zero_tests: true,
+        };
+        let option1_policy = crate::diff_guardrail::Stage3RuntimePolicy {
+            diff_guardrails_enabled: true,
+            security_arch_post_review_gate: true,
+            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+        };
+        let pass_reviewer = ScriptedReviewers::passing();
+
+        // All 3 former hard-council categories (`payments`, `database`, `deployment`) proceed directly
+        // under 1-person Elvin approval (`record_elvin_solo_approval`), persist `task_post_review_policies`,
+        // force cross-family review ON even when `req.independent_review = false`, refuse `ceo-standing-approval`
+        // if unreviewed, and allow `ceo-standing-approval` once cross-family `REVIEW_PASS` passes!
+        for (title, desc, expected_group) in [
+            (
+                "결제 환불 수수료 보정",
+                "환불 정산 소수점 반올림 보완",
+                "payments",
+            ),
+            (
+                "DB 스키마 마이그레이션",
+                "세션 인덱스 컬럼 추가",
+                "database",
+            ),
+            (
+                "실서버 운영 배포 스크립트 보완",
+                "production 헬스체크 재시도 추가",
+                "deployment",
+            ),
+        ] {
+            // 1) Unreviewed (`reviewers = None`) -> records `REVIEW_UNAVAILABLE` and blocks `ceo-standing-approval`.
+            let unrev_task = ledger
+                .create_task(TaskInput {
+                    project_id: project_id.clone(),
+                    goal_version_id: None,
+                    origin: "cli".to_string(),
+                    request_hash: None,
+                    title: title.to_string(),
+                    description: desc.to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                })
+                .expect("unrev task");
+            ledger
+                .record_elvin_solo_approval(&unrev_task.id)
+                .expect("1-person solo approval");
+            let mut req_unrev = fixture_request(&unrev_task.id);
+            req_unrev.enqueue_merge_queue = true;
+            req_unrev.independent_review = false; // caller tried to turn review off — forced ON!
+            let rep_unrev = execute_run_with_gate_review_and_stage3_policy(
+                &mut ledger,
+                &req_unrev,
+                &adding_worker(),
+                &PassingTestGate,
+                None,
+                gate_policy,
+                option1_policy,
+            )
+            .expect("unrev run");
+            let pol = ledger
+                .get_task_post_review_policy(&unrev_task.id)
+                .expect("policy query")
+                .expect("policy persisted");
+            assert_eq!(pol.risk_group, expected_group);
+            assert!(pol.require_cross_family_review);
+            assert!(!pol.exclude_auto_merge);
+            assert_eq!(
+                rep_unrev
+                    .independent_review
+                    .as_ref()
+                    .map(|r| r.status.as_str()),
+                Some(crate::review::REVIEW_UNAVAILABLE)
+            );
+            let mq_unrev = ledger
+                .get_merge_queue_by_run(&rep_unrev.run.id)
+                .expect("mq")
+                .expect("queued");
+            assert!(
+                ledger
+                    .approve_merge_queue_item(&mq_unrev.id, "ceo-standing-approval")
+                    .is_err(),
+                "{expected_group} must block standing auto-merge without REVIEW_PASS"
+            );
+
+            // 2) Cross-family `REVIEW_PASS` -> standing auto-merge succeeds cleanly!
+            let rev_task = ledger
+                .create_task(TaskInput {
+                    project_id: project_id.clone(),
+                    goal_version_id: None,
+                    origin: "cli".to_string(),
+                    request_hash: None,
+                    title: title.to_string(),
+                    description: desc.to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                })
+                .expect("rev task");
+            ledger
+                .record_elvin_solo_approval(&rev_task.id)
+                .expect("1-person solo approval");
+            let mut req_rev = fixture_request(&rev_task.id);
+            req_rev.enqueue_merge_queue = true;
+            req_rev.independent_review = false;
+            let rep_rev = execute_run_with_gate_review_and_stage3_policy(
+                &mut ledger,
+                &req_rev,
+                &adding_worker(),
+                &PassingTestGate,
+                Some(&pass_reviewer),
+                gate_policy,
+                option1_policy,
+            )
+            .expect("rev run");
+            assert_eq!(
+                rep_rev
+                    .independent_review
+                    .as_ref()
+                    .map(|r| r.status.as_str()),
+                Some(REVIEW_PASS)
+            );
+            let mq_rev = ledger
+                .get_merge_queue_by_run(&rep_rev.run.id)
+                .expect("mq rev")
+                .expect("queued rev");
+            let approved = ledger
+                .approve_merge_queue_item(&mq_rev.id, "ceo-standing-approval")
+                .expect("standing approval succeeds once cross-family review passes");
+            assert_eq!(approved.status, "approved_for_human_merge");
+        }
+    }
 }

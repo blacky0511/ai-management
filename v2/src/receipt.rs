@@ -411,10 +411,12 @@ impl Ledger {
                     Some("merged" | "reverted")
                 ) || matches!(run.state.as_str(), "merged" | "reverted");
             if !already_merged_or_reverted && !matches!(run.state.as_str(), "failed" | "blocked") {
-                let group_ko = if pol.risk_group == "security" {
-                    "보안·인증"
-                } else {
-                    "아키텍처·구조 개편"
+                let group_ko = match pol.risk_group.as_str() {
+                    "payments" => "결제·과금",
+                    "database" => "DB 스키마·삭제",
+                    "deployment" => "운영 배포·교체",
+                    "security" => "보안·인증",
+                    _ => "아키텍처·구조 개편",
                 };
                 risks.push(format!(
                     "{group_ko} 과제 — 자동 합병 제외(대표님 직접 확인 후 합병)"

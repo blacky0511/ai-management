@@ -967,9 +967,9 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 1~3단계 합병 전 사후 검증(기계 테스트 게이트 + 타 계열 독립 검수 + 실제 변경분 가드레일)이 완비된 상태에서 마지막으로 앞단 사전 자문 대기를 걷어내고, 구속/참고 도면(Blueprint) 체계와 동일 저장소 병렬 안전장치, 대표가 확정한 **1번 실속형 무인 합병(`critical_only`)** 기준을 적용했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 외부 크레이트 추가는 없다.
 
-1. **180자 기준 자동 MoA 기본 `off` 및 3인 회의 열림 조건 고정 (`src/autopilot.rs`, `ops/load-v2-env.ps1`)**:
+1. **180자 기준 자동 MoA 및 키워드 자동 사전 원탁회의 기본 `off` — 100% 단일 오케스트레이터 전환 (`src/autopilot.rs`, `src/core.rs`, `src/diff_guardrail.rs`, `ops/load-v2-env.ps1`)**:
    - `V2_MOA_ADVISORY` 및 `V2_AUTO_MOA_180` 기본값을 모두 `off`(`false`)로 전환해, 180자 이상 장문 과제도 코딩 전 3인 자문 대기 없이 단일 오케스트레이터(엘빈) 직행(`Tier1Direct`, `stage = "long_direct_default"`)으로 처리한다(수동 `[자문]` 태그 또는 `V2_AUTO_MOA_180=on` + `V2_MOA_ADVISORY=on` 설정 시 복원 가능).
-   - `V2_STRICT_THREE_HARD_COUNCIL` 기본값을 `on`(`true`)으로 두어 자동 3인 원탁회의(`Tier3FullCouncil`)는 **수동 `[회의]` 태그**와 **3대 하드 가드레일**(`payments`: 결제·과금·환불 / `database`: 데이터 삭제·테이블 삭제·스키마·마이그레이션·`drop table`·`truncate` / `deployment`: 운영 교체·`main` 병합·배포·`production`·`push`)일 때만 연다. 일상적인 `"정산"`, `"sqlite"`, `"postgres"`, `"db"` 조회·수정은 불필요한 3인 회의를 열지 않는다.
+   - **대표 확정 1번(자동 사전 원탁회의 완전 `off`, `V2_AUTO_PRE_COUNCIL=off`)**: 코딩 전 3인 원탁회의(`Tier3FullCouncil`)는 오직 대표가 직접 **`[회의]`** 태그를 붙였을 때만 열린다(`stage = "manual_council"`). 기존 키워드 기반 3대 하드 가드레일(`payments`: 결제·과금·환불 / `database`: 데이터 삭제·테이블 삭제·스키마·마이그레이션·`drop table`·`truncate` / `deployment`: 운영 교체·`main` 병합·배포·`production`·`push`)도 사전 3인 토론 대신 즉시 엘빈 1인 지휘로 코딩을 시작(`stage = "high_risk_post_review_gate"`, `Tier1Direct`)하되, `task_post_review_policies`(`require_cross_family_review = 1`)에 자동 등록해 **코딩 직후 타 계열 AI 실제 변경분(diff) 독립 검수(`REVIEW_PASS`)를 필수 강제**한다. 특수 자동화 우회 프로젝트(`adspower-packet`, `coupang-traffic` 등) 안에서도 이 3대 가드레일 키워드가 감지되면 `special_automation_bypass`로 빠지지 않고 반드시 `high_risk_post_review_gate`(타사 코드 검수 필수)를 거친다(`V2_AUTO_PRE_COUNCIL=on` 설정 시 키워드 기반 사전 3인 원탁회의 즉시 복원).
 
 2. **1번 실속형 무인 합병 기준 확정 (`V2_AUTO_MERGE_HOLD_MODE=critical_only`, `src/diff_guardrail.rs`, `src/isolation.rs`, `src/receipt.rs`)**:
    - 기계 검증 게이트와 타 계열 독립 검수(`REVIEW_PASS`)를 모두 통과한 경우, 일반 코드뿐 아니라 `security`·`architecture` 과제, 일반 마이그레이션(`ALTER`·`DELETE FROM` 포함), 결제 모듈 경로, 배포·CI 설정 변경도 상시 승인(`ceo-standing-approval`)으로 무인 자동 합병된다(변경분 5종 스캔 기록과 3줄 영수증 표시는 그대로 유지).
@@ -1000,7 +1000,8 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    |---|---|---|---|
    | `V2_MOA_ADVISORY` | `off` (`false`) | `off` (기존 `on`에서 전환) | 사전 병렬 MoA 자문 전체 스위치 (`on` 설정 시 `[자문]` 또는 `V2_AUTO_MOA_180=on`에서 활성화) |
    | `V2_AUTO_MOA_180` | `off` (`false`) | `off` | 180자 이상 요청의 자동 `Tier2Advisory` 승격 여부 (`on` 설정 시 구 D-042 180자 기준 복원) |
-   | `V2_STRICT_THREE_HARD_COUNCIL` | `on` (`true`) | `on` | 3인 회의를 `[회의]` 및 3대 하드 가드레일로만 제한 (`off`면 `"정산"`·`"db"` 등 구 키워드 복원) |
+   | `V2_AUTO_PRE_COUNCIL` | `off` (`false`) | `off` | 키워드 기반 자동 사전 3인 원탁회의 여부 (`off` = `[회의]` 수동 태그 전용 + 결제·DB·배포도 사후 타사 코드 검수 필수로 직행; `on` = 3대 하드 가드레일 사전 3인 회의 복원) |
+   | `V2_STRICT_THREE_HARD_COUNCIL` | `on` (`true`) | `on` | `V2_AUTO_PRE_COUNCIL=on` 또는 사후 고위험 분류 시 대상을 3대 하드 가드레일로만 제한 (`off`면 `"정산"`·`"db"` 등 구 키워드 포함) |
    | `V2_AUTO_MERGE_HOLD_MODE` | `critical_only` | `critical_only` | 자동 합병 보류 민감도 (`critical_only` = 1번 실속형, `strict` = 3단계 보수형, `off` = 가드레일 보류 해제) |
    | `V2_STAGE4_BLUEPRINT` | `on` (`true`) | `on` | 구속/참고 도면 체계 및 경로 A·B 활성화 (`off`로 비활성화) |
    | `V2_BLUEPRINT_VERIFY_SYMBOLS` | `on` (`true`) | `on` | 도면 위치 힌트의 기준 커밋 파일·심볼 기계 검증 (`off`로 비활성화) |

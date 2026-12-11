@@ -1898,7 +1898,7 @@ impl Ledger {
             CREATE TABLE IF NOT EXISTS task_post_review_policies (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id),
                 project_id TEXT NOT NULL REFERENCES projects(id),
-                risk_group TEXT NOT NULL CHECK (risk_group IN ('security', 'architecture')),
+                risk_group TEXT NOT NULL CHECK (risk_group IN ('security', 'architecture', 'payments', 'database', 'deployment')),
                 matched_keyword TEXT NOT NULL,
                 matched_source TEXT NOT NULL,
                 require_cross_family_review INTEGER NOT NULL CHECK (require_cross_family_review IN (0, 1)),

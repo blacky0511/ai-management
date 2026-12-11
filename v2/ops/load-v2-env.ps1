@@ -116,9 +116,12 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
-# Single-orchestrator autonomous mode (Stage 4 D-046):
-# Pre-coding 180-char automatic MoA is OFF by default (`V2_MOA_ADVISORY=off`, `V2_AUTO_MOA_180=off`);
-# 3-way pre-coding Council opens ONLY on `[회의]` or the 3 hard guardrails (`V2_STRICT_THREE_HARD_COUNCIL=on`).
+# Single-orchestrator autonomous mode (Stage 4 D-046 — 100% 1-person orchestrator):
+# Pre-coding 180-char automatic MoA AND automatic pre-coding 3-person Council are BOTH OFF by default
+# (`V2_MOA_ADVISORY=off`, `V2_AUTO_MOA_180=off`, `V2_AUTO_PRE_COUNCIL=off`).
+# 3-person Council opens ONLY when the CEO explicitly writes `[회의]`; high-risk groups
+# (`payments`, `database`, `deployment`, `security`, `architecture`) go straight to coding
+# and enforce mandatory post-coding cross-family AI diff review + mechanical diff guardrails.
 if ([string]::IsNullOrWhiteSpace($env:V2_DIRECT_AUTOPILOT)) {
   $env:V2_DIRECT_AUTOPILOT = "on"
 }
@@ -127,6 +130,9 @@ if ([string]::IsNullOrWhiteSpace($env:V2_MOA_ADVISORY)) {
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MOA_180)) {
   $env:V2_AUTO_MOA_180 = "off"
+}
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_PRE_COUNCIL)) {
+  $env:V2_AUTO_PRE_COUNCIL = "off"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_STRICT_THREE_HARD_COUNCIL)) {
   $env:V2_STRICT_THREE_HARD_COUNCIL = "on"

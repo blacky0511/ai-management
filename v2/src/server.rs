@@ -9515,9 +9515,28 @@ mod tests {
         let seeded_json: Value = serde_json::from_slice(&r_seed.body).expect("seeded json");
         assert_eq!(seeded_json.as_array().unwrap().len(), 23);
 
-        // 3) POST /api/v1/council/classify returns 3-tier council decisions.
-        let req_t3 = serde_json::to_vec(&json!({
+        // 3) POST /api/v1/council/classify returns single-orchestrator post-review gate decisions
+        //    by default (`V2_AUTO_PRE_COUNCIL=off`) and Tier 3 Full Council on explicit `[회의]`.
+        let req_pay = serde_json::to_vec(&json!({
             "title": "결제 정산 로직 수정",
+            "description": "환불 금액 검증 보강"
+        }))
+        .unwrap();
+        let r_cls_pay = route_request(
+            &mut ledger,
+            &make_req("POST", "/api/v1/council/classify", Some(token), &req_pay),
+            token,
+        );
+        assert_eq!(r_cls_pay.status, 200);
+        let cls_pay_json: Value = serde_json::from_slice(&r_cls_pay.body).expect("cls pay json");
+        assert_eq!(cls_pay_json["tier"], "tier1_direct");
+        assert_eq!(cls_pay_json["tier_number"], 1);
+        assert_eq!(cls_pay_json["stage"], "high_risk_post_review_gate");
+        assert_eq!(cls_pay_json["mandatory_cross_family_review"], true);
+        assert_eq!(cls_pay_json["post_review_risk_group"], "payments");
+
+        let req_t3 = serde_json::to_vec(&json!({
+            "title": "[회의] 결제 정산 로직 수정",
             "description": "환불 금액 검증 보강"
         }))
         .unwrap();
@@ -9530,6 +9549,7 @@ mod tests {
         let cls_json: Value = serde_json::from_slice(&r_cls.body).expect("cls json");
         assert_eq!(cls_json["tier"], "tier3_full_council");
         assert_eq!(cls_json["tier_number"], 3);
+        assert_eq!(cls_json["stage"], "manual_council");
 
         // 4) GET /api/v1/autopilot exposes `aside_queue` snapshot.
         let r_auto = route_request(

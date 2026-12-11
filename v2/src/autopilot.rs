@@ -2872,12 +2872,25 @@ pub fn strict_three_hard_council_enabled_from_env() -> bool {
     }
 }
 
+/// Stage 4 (`D-046`): controls whether automatic keyword-triggered pre-coding 3-person Council
+/// (`Tier3FullCouncil`) runs without a manual `[회의]` tag (`V2_AUTO_PRE_COUNCIL`, default `false` / `off`).
+/// When `false` (default — 100% single-orchestrator), 3-person Council opens ONLY on `[회의]`, while
+/// `payments` / `database` / `deployment` tasks go straight to coding and enforce mandatory post-coding
+/// cross-family AI diff review (`mandatory_cross_family_review = true`) + mechanical diff guardrails.
+pub fn auto_pre_council_enabled_from_env() -> bool {
+    match std::env::var("V2_AUTO_PRE_COUNCIL") {
+        Ok(v) => switch_is_on(&v),
+        Err(_) => false,
+    }
+}
+
 /// Policy flags controlling pre-coding tier classification (Stage 3 D-045 + Stage 4 D-046).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreCodingClassifierPolicy {
     pub security_arch_post_review_gate: bool,
     pub auto_moa_180: bool,
     pub strict_three_hard_council: bool,
+    pub auto_pre_council: bool,
     pub auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
 }
 
@@ -2888,6 +2901,7 @@ impl PreCodingClassifierPolicy {
                 crate::diff_guardrail::security_arch_post_review_gate_enabled_from_env(),
             auto_moa_180: auto_moa_180_enabled_from_env(),
             strict_three_hard_council: strict_three_hard_council_enabled_from_env(),
+            auto_pre_council: auto_pre_council_enabled_from_env(),
             auto_merge_hold_mode: crate::diff_guardrail::auto_merge_hold_mode_from_env(),
         }
     }
@@ -2901,6 +2915,7 @@ impl PreCodingClassifierPolicy {
             security_arch_post_review_gate,
             auto_moa_180: true,
             strict_three_hard_council: false,
+            auto_pre_council: true,
             auto_merge_hold_mode,
         }
     }
@@ -3403,6 +3418,9 @@ pub fn classify_council_tier_for_project_with_stage3(
 ) -> CouncilTierDecision {
     let mut policy = PreCodingClassifierPolicy::from_env();
     policy.security_arch_post_review_gate = security_arch_post_review_gate;
+    if !security_arch_post_review_gate {
+        policy.auto_pre_council = true;
+    }
     classify_council_tier_with_policy(project_id, title, description, bypass_projects, policy)
 }
 
@@ -3613,8 +3631,29 @@ pub fn classify_council_tier_with_policy(
         }
     }
 
-    // Stage 4a: Council-mandatory high-risk categories (`payments`, `database`, `deployment`) -> Tier 3 Full Council.
+    // Stage 4a: High-risk categories (`payments`, `database`, `deployment`):
+    // - Under Stage 4 default (`auto_pre_council == false`, 100% single-orchestrator), skip pre-coding
+    //   3-person Council and enforce mandatory post-coding cross-family AI diff review!
+    // - When `V2_AUTO_PRE_COUNCIL=on` (`auto_pre_council == true`), open `Tier3FullCouncil`.
     if let Some((source, group, kw)) = council_high_risk_hit {
+        if !policy.auto_pre_council {
+            let exclude_auto_merge =
+                policy.auto_merge_hold_mode == crate::diff_guardrail::AutoMergeHoldMode::Strict;
+            return CouncilTierDecision {
+                tier: CouncilTier::Tier1Direct,
+                tier_number: CouncilTier::Tier1Direct.tier_number(),
+                skip: true,
+                stage: "high_risk_post_review_gate",
+                reason: format!(
+                    "post-review-gated `{group}` keyword `{kw}` in {source} (auto_pre_council=off -> mandatory cross-family review, exclude_auto_merge={exclude_auto_merge})"
+                ),
+                mandatory_cross_family_review: true,
+                exclude_auto_merge,
+                post_review_risk_group: Some(group),
+                post_review_matched_keyword: Some(kw),
+                post_review_matched_source: Some(source),
+            };
+        }
         return make(
             CouncilTier::Tier3FullCouncil,
             "high_risk",
@@ -3624,7 +3663,7 @@ pub fn classify_council_tier_with_policy(
 
     // Stage 4b: Security & Architecture tasks -> skip pre-coding Council, enforce cross-family review (D-045 / D-046).
     if let Some((source, group, kw)) = post_review_risk_hit {
-        if policy.security_arch_post_review_gate {
+        if policy.security_arch_post_review_gate || !policy.auto_pre_council {
             let exclude_auto_merge =
                 policy.auto_merge_hold_mode == crate::diff_guardrail::AutoMergeHoldMode::Strict;
             return CouncilTierDecision {
@@ -3715,7 +3754,10 @@ pub fn ensure_security_arch_post_review_policy_with_mode(
         &bypass_projects,
         policy,
     );
-    if decision.stage != "security_or_architecture_post_gate" {
+    if !matches!(
+        decision.stage,
+        "security_or_architecture_post_gate" | "high_risk_post_review_gate"
+    ) {
         return Ok(None);
     }
     let group = decision.post_review_risk_group.unwrap_or("security");
@@ -4095,7 +4137,12 @@ fn run_job_with_repair_budgets(
         &task.description,
         &bypass_projects,
     );
-    if !job.plan_only && final_tier_decision.stage == "security_or_architecture_post_gate" {
+    if !job.plan_only
+        && matches!(
+            final_tier_decision.stage,
+            "security_or_architecture_post_gate" | "high_risk_post_review_gate"
+        )
+    {
         let _ = ensure_security_arch_post_review_policy(ledger, &task, true)?;
     }
     let mut is_special_bypass = final_tier_decision.stage == "special_automation_bypass";
@@ -10149,14 +10196,36 @@ mod tests {
             "목록 검색 필터 추가",
             "날짜 범위 필터를 추가하고 테스트를 통과시켜 줘"
         ));
-        assert!(!should_fast_track_elvin_solo(
+        // Under Stage 4 single-orchestrator default (`V2_AUTO_PRE_COUNCIL=off`), `payments` / `database`
+        // skip pre-coding 3-person Council with `mandatory_cross_family_review = true`, while manual `[회의]`
+        // (and legacy `auto_pre_council = true`) open `Tier3FullCouncil`.
+        assert!(should_fast_track_elvin_solo(
             "결제 정산 로직 수정",
             "결제 실패 시 환불 처리 보강"
         ));
-        assert!(!should_fast_track_elvin_solo(
+        let pay_gate = classify_council_tier("결제 정산 로직 수정", "결제 실패 시 환불 처리 보강");
+        assert_eq!(pay_gate.stage, "high_risk_post_review_gate");
+        assert!(pay_gate.mandatory_cross_family_review);
+        assert!(should_fast_track_elvin_solo(
             "DB 스키마 마이그레이션",
             "새 테이블 추가 및 기존 컬럼 이전"
         ));
+        assert!(!should_fast_track_elvin_solo(
+            "[회의] 결제 정산 로직 수정",
+            "결제 실패 시 환불 처리 보강"
+        ));
+        let legacy_pay = classify_council_tier_with_policy(
+            None,
+            "결제 정산 로직 수정",
+            "결제 실패 시 환불 처리 보강",
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::Strict,
+            ),
+        );
+        assert!(!legacy_pay.skip);
+        assert_eq!(legacy_pay.tier, CouncilTier::Tier3FullCouncil);
         // Stage 4 (D-046): 180+ char non-high-risk requests fast-track through single-orchestrator
         // Elvin by default (`V2_AUTO_MOA_180=off`), while legacy `auto_moa_180=true` routes to Tier 2.
         let long_req = "요구사항 ".repeat(150);
@@ -10287,17 +10356,18 @@ mod tests {
     fn fast_track_high_risk_task_still_runs_full_council_instead_of_solo_briefing() {
         let (_dir, mut ledger, _task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let risky = ledger
+        // 1) Manual `[회의]` runs full 3-way council instead of solo briefing.
+        let manual_council = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 정산 로직 수정".to_string(),
+                title: "[회의] 결제 정산 로직 수정".to_string(),
                 description: "결제 실패 시 환불 처리 보강".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
             })
-            .expect("risky task");
+            .expect("manual council task");
         let steps = BriefingSteps {
             inner: FakeSteps::new(FixtureMode::Agree),
             briefing: Ok(Some("should not run".to_string())),
@@ -10305,7 +10375,7 @@ mod tests {
             council_calls: RefCell::new(0),
         };
         let job = AutopilotJob {
-            task_id: risky.id.clone(),
+            task_id: manual_council.id.clone(),
             assign_to: None,
             solo: false,
             plan_only: false,
@@ -10319,10 +10389,58 @@ mod tests {
             true,
             true,
         )
-        .expect("risky job");
+        .expect("manual council job");
         assert_eq!(last, EVENT_FINISHED);
         assert_eq!(*steps.briefing_calls.borrow(), 0);
         assert_eq!(*steps.council_calls.borrow(), 1);
+
+        // 2) Untagged `payments` task under `V2_AUTO_PRE_COUNCIL=off` skips 3-way pre-coding council
+        //    and persists `task_post_review_policies` (`mandatory_cross_family_review = true`).
+        let untagged_risky = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 로직 수정".to_string(),
+                description: "결제 실패 시 환불 처리 보강".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("untagged risky task");
+        let steps_direct = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Ok(Some("1. 목표: 환불 처리 보강".to_string())),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_direct = run_job_with_elvin_flags(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: untagged_risky.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &steps_direct,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+        )
+        .expect("untagged risky job");
+        assert_eq!(last_direct, EVENT_FINISHED);
+        assert_eq!(*steps_direct.council_calls.borrow(), 0);
+        assert_eq!(*steps_direct.briefing_calls.borrow(), 1);
+        let pol = ledger
+            .get_task_post_review_policy(&untagged_risky.id)
+            .expect("query policy")
+            .expect("payments post-review policy recorded");
+        assert_eq!(pol.risk_group, "payments");
+        assert!(pol.require_cross_family_review);
+        assert_eq!(
+            last_detail(&ledger, &untagged_risky.id)["merge"]["kind"],
+            "review_failed"
+        );
     }
 
     #[test]
@@ -10803,7 +10921,7 @@ mod tests {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 정산 트랜잭션 보강".to_string(),
+                title: "[회의] 결제 정산 트랜잭션 보강".to_string(),
                 description: format!("결제 실패 시 환불 정산 무결성 보장 {}", "상세 ".repeat(180)),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -11238,13 +11356,13 @@ mod tests {
         assert_eq!(*steps_normal.council_calls.borrow(), 0);
         assert_eq!(steps_normal.inner.worked.borrow().len(), 1);
 
-        // 2) Tier 3 high-risk task MUST NOT be bypassed by direct autopilot; formal 3-way council gates it.
+        // 2) Manual `[회의]` Tier 3 task MUST NOT be bypassed by direct autopilot; formal 3-way council gates it.
         let risky = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 보안 인증 및 DB 마이그레이션".to_string(),
+                title: "[회의] 결제 보안 인증 및 DB 마이그레이션".to_string(),
                 description: "결제·보안·인증·배포 요구사항 ".repeat(60),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -11266,11 +11384,50 @@ mod tests {
             true,
             false,
         )
-        .expect("direct autopilot must gate tier3 high risk");
+        .expect("direct autopilot must gate tier3 manual council");
         assert_eq!(last_risky, EVENT_STOPPED);
         assert_eq!(*steps_risky.briefing_calls.borrow(), 0);
         assert_eq!(*steps_risky.council_calls.borrow(), 1);
         assert!(steps_risky.inner.worked.borrow().is_empty());
+
+        // 3) Untagged `payments`/`database` task under `V2_AUTO_PRE_COUNCIL=off` skips pre-coding
+        //    council (`0` council calls), records `task_post_review_policies`, and refuses unreviewed auto-merge.
+        let untagged_high_risk = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 보안 인증 및 DB 마이그레이션".to_string(),
+                description: "결제·보안·인증·배포 요구사항 ".repeat(60),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("untagged high risk");
+        let steps_untagged = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Err("briefing should not be called".to_string()),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_untagged = run_job_with_mode(
+            &mut ledger,
+            &job(&untagged_high_risk.id, None),
+            &steps_untagged,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            false,
+        )
+        .expect("untagged high risk runs direct with post-review gate");
+        assert_eq!(last_untagged, EVENT_FINISHED);
+        assert_eq!(*steps_untagged.council_calls.borrow(), 0);
+        assert_eq!(steps_untagged.inner.worked.borrow().len(), 1);
+        assert!(steps_untagged.inner.merged.borrow().is_empty());
+        assert_eq!(
+            last_detail(&ledger, &untagged_high_risk.id)["merge"]["kind"],
+            "review_failed"
+        );
     }
 
     #[test]
@@ -11320,12 +11477,26 @@ mod tests {
             )
         ));
 
-        // Tier 3 council-mandatory high-risk tasks (`payments`, `database`, `deployment`) route
-        // to Full 3-Way Council (NOT lightweight Tier 2 MoA advisory), whereas `security` and
-        // `architecture` tasks skip pre-coding council/MoA and enforce post-coding cross-family
-        // review + manual merge under Stage 3 (`D-045`).
-        assert!(should_run_full_council(
+        // Under Stage 4 single-orchestrator default (`V2_AUTO_PRE_COUNCIL=off`), `payments`,
+        // `database`, `deployment`, `security`, and `architecture` ALL skip pre-coding council/MoA
+        // and enforce post-coding cross-family AI diff review; manual `[회의]` (or `auto_pre_council=on`)
+        // opens Full 3-Way Council.
+        assert!(!should_run_full_council(
             "신규 결제 알림 기능 추가",
+            "텔레그램 결제 완료 알림 웹훅 연동 구현"
+        ));
+        assert!(!should_run_moa_advisory(
+            "신규 결제 알림 기능 추가",
+            "텔레그램 결제 완료 알림 웹훅 연동 구현"
+        ));
+        let pay_cls = classify_council_tier(
+            "신규 결제 알림 기능 추가",
+            "텔레그램 결제 완료 알림 웹훅 연동 구현",
+        );
+        assert_eq!(pay_cls.stage, "high_risk_post_review_gate");
+        assert!(pay_cls.mandatory_cross_family_review);
+        assert!(should_run_full_council(
+            "[회의] 신규 결제 알림 기능 추가",
             "텔레그램 결제 완료 알림 웹훅 연동 구현"
         ));
         assert!(!should_run_moa_advisory(
@@ -11502,15 +11673,15 @@ mod tests {
         assert_eq!(*skip_moa.moa_calls.borrow(), 0);
         assert_eq!(skip_moa.inner.worked.borrow().len(), 1);
 
-        // 3) Tier 3 council-mandatory high-risk task (`database` / `payments` / `deployment`) under
-        //    production flags (`direct=true, moa=true`) enters formal 3-way council (never downgraded
-        //    to non-blocking MoA) and blocks on Unresolved.
+        // 3) Manual `[회의]` Tier 3 task enters formal 3-way council (never downgraded to non-blocking MoA)
+        //    and blocks on Unresolved, while untagged `database` task skips pre-coding council & MoA
+        //    and enforces post-coding cross-family review.
         let high_risk_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "패킷 DB 스키마 마이그레이션 및 수정".to_string(),
+                title: "[회의] 패킷 DB 스키마 마이그레이션 및 수정".to_string(),
                 description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -11538,10 +11709,61 @@ mod tests {
             false,
             4,
         )
-        .expect("tier3 high risk gated by formal council");
+        .expect("tier3 manual council gated by formal council");
         assert_eq!(last3, EVENT_STOPPED);
         assert_eq!(*tier3_moa.moa_calls.borrow(), 0);
         assert!(tier3_moa.inner.worked.borrow().is_empty());
+
+        let db_post_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "패킷 DB 스키마 마이그레이션 및 수정".to_string(),
+                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("db post-review task");
+        let db_post_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("must not run moa".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last_db_post = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: db_post_task.id.clone(),
+                assign_to: None,
+                solo: false,
+                plan_only: false,
+            },
+            &db_post_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            4,
+        )
+        .expect("db task skips pre-council and enforces post-review");
+        assert_eq!(last_db_post, EVENT_FINISHED);
+        assert_eq!(*db_post_steps.moa_calls.borrow(), 0);
+        assert_eq!(db_post_steps.inner.worked.borrow().len(), 1);
+        assert!(db_post_steps.inner.merged.borrow().is_empty());
+        assert_eq!(
+            ledger
+                .get_task_post_review_policy(&db_post_task.id)
+                .expect("policy")
+                .expect("some")
+                .risk_group,
+            "database"
+        );
+        assert_eq!(
+            last_detail(&ledger, &db_post_task.id)["merge"]["kind"],
+            "review_failed"
+        );
 
         // 3b) Pure `security` task skips pre-coding council & MoA, runs the worker, and excludes
         //     automatic merge (`merge.status == "needs_ceo"`, `D-045` Stage 3).
@@ -12588,9 +12810,32 @@ mod tests {
             결제 정산 오류 확인해 줘\n\n\
             [이전 대화 맥락]\n\
             - 직전 요청: [바로] 빠르게 처리";
-        let d_ignored = classify_council_skip("정산 확인", preamble_tag);
-        assert!(!d_ignored.skip);
-        assert_eq!(d_ignored.stage, "high_risk");
+        let d_ignored = classify_council_tier("정산 확인", preamble_tag);
+        assert!(d_ignored.skip);
+        assert_eq!(d_ignored.stage, "high_risk_post_review_gate");
+        assert!(d_ignored.mandatory_cross_family_review);
+        let d_ignored_legacy = classify_council_tier_with_policy(
+            None,
+            "정산 확인",
+            preamble_tag,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert!(!d_ignored_legacy.skip);
+        assert_eq!(d_ignored_legacy.stage, "high_risk");
+
+        let preamble_council_tag = "\
+            [회의] 엘빈이 부풀린 지시서\n\n\
+            [대표님 원문]\n\
+            목록 순서 확인해 줘\n\n\
+            [이전 대화 맥락]\n\
+            - 직전 요청: [회의] 검토";
+        let d_ignored_council = classify_council_tier("목록 확인", preamble_council_tag);
+        assert!(d_ignored_council.skip);
+        assert_eq!(d_ignored_council.stage, "short_default");
     }
 
     #[test]
@@ -12639,14 +12884,29 @@ mod tests {
         assert!(d_typo_en.skip);
         assert_eq!(d_typo_en.stage, "simple_copy_or_ui");
 
-        // Stage 3 guarded by Stage 4 (safety rule): `"결제 버튼 문구 수정"` must NOT auto-skip.
+        // Stage 3 guarded by Stage 4 (safety rule): `"결제 버튼 문구 수정"` must NOT fall into unguarded
+        // `simple_copy_or_ui`; under `V2_AUTO_PRE_COUNCIL=off` it routes to `high_risk_post_review_gate`
+        // (`mandatory_cross_family_review = true`), and under `auto_pre_council=on` to `high_risk`.
         let t_pay_copy = "결제 버튼 문구 수정";
         let r_pay_copy = "환불 안내 글자만 바꿔 줘";
-        let d_pay_copy = classify_council_skip(t_pay_copy, r_pay_copy);
-        assert!(!d_pay_copy.skip);
-        assert_eq!(d_pay_copy.stage, "high_risk");
+        let d_pay_copy = classify_council_tier(t_pay_copy, r_pay_copy);
+        assert!(d_pay_copy.skip);
+        assert_eq!(d_pay_copy.stage, "high_risk_post_review_gate");
+        assert!(d_pay_copy.mandatory_cross_family_review);
         assert!(d_pay_copy.reason.contains("payments"));
         assert!(d_pay_copy.reason.contains("title"));
+        let d_pay_copy_legacy = classify_council_tier_with_policy(
+            None,
+            t_pay_copy,
+            r_pay_copy,
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert!(!d_pay_copy_legacy.skip);
+        assert_eq!(d_pay_copy_legacy.stage, "high_risk");
 
         // Stage 3 guarded by `< 180` char limit: long request mentioning "문구" falls to Stage 5
         // (`long_direct_default` under Stage 4 default `auto_moa_180=off`; `long_ceo_raw` when `auto_moa_180=on`).
@@ -12686,11 +12946,33 @@ mod tests {
             ),
         ];
         for (title, desc, expected_group, expected_source) in council_cases {
-            let decision = classify_council_skip(title, desc);
-            assert!(!decision.skip, "expected council high-risk: {decision}");
-            assert_eq!(decision.stage, "high_risk");
+            let decision = classify_council_tier(title, desc);
+            assert!(
+                decision.skip,
+                "expected single-orchestrator post-review direct: {decision}"
+            );
+            assert_eq!(decision.stage, "high_risk_post_review_gate");
+            assert!(decision.mandatory_cross_family_review);
+            assert_eq!(decision.post_review_risk_group, Some(expected_group));
+            assert_eq!(decision.post_review_matched_source, Some(expected_source));
             assert!(decision.reason.contains(expected_group));
             assert!(decision.reason.contains(expected_source));
+
+            let legacy = classify_council_tier_with_policy(
+                None,
+                title,
+                desc,
+                &[],
+                PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                    true,
+                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+                ),
+            );
+            assert!(
+                !legacy.skip,
+                "expected legacy council high-risk when auto_pre_council=on: {legacy}"
+            );
+            assert_eq!(legacy.stage, "high_risk");
         }
 
         let post_gate_cases = [
@@ -12748,10 +13030,26 @@ mod tests {
             ("브랜치 처리", "git push 실행해 줘"),
             ("원격 반영", "push해 줘"),
         ] {
-            let decision = classify_council_skip(title, desc);
-            assert!(!decision.skip, "miss: {title} / {desc}");
-            assert_eq!(decision.stage, "high_risk");
+            let decision = classify_council_tier(title, desc);
+            assert!(decision.skip, "expected post-review gate: {decision}");
+            assert_eq!(decision.stage, "high_risk_post_review_gate");
+            assert!(decision.mandatory_cross_family_review);
+            assert_eq!(decision.post_review_risk_group, Some("deployment"));
             assert!(decision.reason.contains("deployment"));
+
+            let legacy_push = classify_council_tier_with_policy(
+                None,
+                title,
+                desc,
+                &[],
+                PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                    true,
+                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+                ),
+            );
+            assert!(!legacy_push.skip, "miss: {title} / {desc}");
+            assert_eq!(legacy_push.stage, "high_risk");
+            assert!(legacy_push.reason.contains("deployment"));
         }
         for (title, desc) in [
             ("DB 정리", "테이블 확인"),
@@ -12919,14 +13217,15 @@ mod tests {
             assert_eq!(detail["classifier_stage"], "manual_advisory");
         }
 
-        // 1b) Direct autopilot + MoA on a Tier 3 high-risk task runs full 3-way council (0 MoA)
-        //     and records `high_risk` on started & finished.
+        // 1b) Direct autopilot + MoA on a manual `[회의]` Tier 3 task runs full 3-way council (0 MoA)
+        //     and records `manual_council` on started & finished, while untagged `payments` task records
+        //     `high_risk_post_review_gate` (`tier1_direct`, `elvin_solo`) + `task_post_review_policies`.
         let risky_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 정산 오류 수정".to_string(),
+                title: "[회의] 결제 정산 오류 수정".to_string(),
                 description: "환불 계산 보정".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -12967,12 +13266,52 @@ mod tests {
         for detail in [risky_started, risky_finished] {
             assert_eq!(detail["council_tier"], "tier3_full_council");
             assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "high_risk");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("payments"));
+            assert_eq!(detail["classifier_stage"], "manual_council");
         }
+
+        let pay_direct_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 정산 오류 수정".to_string(),
+                description: "환불 계산 보정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("pay direct task");
+        let pay_direct_steps = MoaMockSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_result: Ok(Some("must not run moa".to_string())),
+            moa_calls: RefCell::new(0),
+        };
+        let last_pay_direct = run_job_with_config(
+            &mut ledger,
+            &job(&pay_direct_task.id, None),
+            &pay_direct_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            0,
+        )
+        .expect("pay direct job");
+        assert_eq!(last_pay_direct, EVENT_FINISHED);
+        assert_eq!(*pay_direct_steps.moa_calls.borrow(), 0);
+        let pay_fin = &events(&ledger, &pay_direct_task.id)
+            .into_iter()
+            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
+            .expect("pay council finished")
+            .1;
+        assert_eq!(pay_fin["council_tier"], "tier1_direct");
+        assert_eq!(pay_fin["classifier_skip"], true);
+        assert_eq!(pay_fin["classifier_stage"], "high_risk_post_review_gate");
+        assert!(pay_fin["classifier_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("payments"));
 
         // 2) Direct autopilot + MoA skipping a simple copy task records `simple_copy_or_ui`.
         let copy_task = ledger
@@ -13961,9 +14300,23 @@ mod tests {
         ));
 
         let t3_risk = classify_council_tier("결제 정산 로직 수정", "환불 금액 검증 추가");
-        assert_eq!(t3_risk.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(t3_risk.tier_number, 3);
-        assert_eq!(t3_risk.stage, "high_risk");
+        assert_eq!(t3_risk.tier, CouncilTier::Tier1Direct);
+        assert_eq!(t3_risk.tier_number, 1);
+        assert_eq!(t3_risk.stage, "high_risk_post_review_gate");
+        assert!(t3_risk.mandatory_cross_family_review);
+        let t3_risk_legacy = classify_council_tier_with_policy(
+            None,
+            "결제 정산 로직 수정",
+            "환불 금액 검증 추가",
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert_eq!(t3_risk_legacy.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(t3_risk_legacy.tier_number, 3);
+        assert_eq!(t3_risk_legacy.stage, "high_risk");
 
         // End-to-end 3-tier routing with `direct_autopilot = false` and `moa_advisory = true`:
         // Tier 1 skips council & MoA, Tier 2 runs MoA advisory, Tier 3 runs full 3-way council.
@@ -14085,13 +14438,13 @@ mod tests {
         assert_eq!(fin2["council_tier"], "tier2_advisory");
         assert_eq!(fin2["council_tier_number"], 2);
 
-        // Tier 3 -> full 3-way council (0 MoA, 1 Council).
+        // Tier 3 (manual `[회의]`) -> full 3-way council (0 MoA, 1 Council).
         let tier3_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 정산 트랜잭션 보강".to_string(),
+                title: "[회의] 결제 정산 트랜잭션 보강".to_string(),
                 description: "환불 계산 오류 수정".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -14206,7 +14559,7 @@ mod tests {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "운영 서버 배포 및 권한 변경".to_string(),
+                title: "[회의] 운영 서버 배포 및 권한 변경".to_string(),
                 description: "실서버 반영 전 점검".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -14236,6 +14589,50 @@ mod tests {
         assert_eq!(*prod_probe3_blocked.moa_calls.borrow(), 0);
         assert_eq!(*prod_probe3_blocked.council_calls.borrow(), 1);
         assert!(prod_probe3_blocked.inner.worked.borrow().is_empty());
+
+        let prod_deploy_post = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "운영 서버 배포 및 권한 변경".to_string(),
+                description: "실서버 반영 전 점검".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("prod deploy post");
+        let prod_probe_deploy = ThreeTierProbeSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            moa_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        assert_eq!(
+            run_job_with_config(
+                &mut ledger,
+                &job(&prod_deploy_post.id, None),
+                &prod_probe_deploy,
+                &Unlimited,
+                &|_, _| {},
+                true,
+                true,
+                true,
+                false,
+                0,
+            )
+            .expect("prod deploy direct with post-review"),
+            EVENT_FINISHED
+        );
+        assert_eq!(*prod_probe_deploy.moa_calls.borrow(), 0);
+        assert_eq!(*prod_probe_deploy.council_calls.borrow(), 0);
+        assert_eq!(prod_probe_deploy.inner.worked.borrow().len(), 1);
+        assert_eq!(
+            ledger
+                .get_task_post_review_policy(&prod_deploy_post.id)
+                .expect("policy")
+                .expect("some")
+                .risk_group,
+            "deployment"
+        );
 
         let prod_t3_manual_ok = ledger
             .create_task(TaskInput {
@@ -14697,10 +15094,25 @@ mod tests {
         assert_eq!(copy_tweak.tier, CouncilTier::Tier1Direct);
         assert_eq!(copy_tweak.stage, "simple_copy_or_ui");
 
-        // Actual deployment wording on 셀프배포 still hits Tier 3 deployment high-risk.
+        // Actual deployment wording on 셀프배포 hits `high_risk_post_review_gate` (mandatory cross-family
+        // review) under default `V2_AUTO_PRE_COUNCIL=off`, and `Tier3FullCouncil` when `auto_pre_council=on`.
         let real_deploy = classify_council_tier("셀프배포 운영 배포 진행", "실서버 반영");
-        assert_eq!(real_deploy.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(real_deploy.stage, "high_risk");
+        assert_eq!(real_deploy.tier, CouncilTier::Tier1Direct);
+        assert_eq!(real_deploy.stage, "high_risk_post_review_gate");
+        assert!(real_deploy.mandatory_cross_family_review);
+        assert_eq!(real_deploy.post_review_risk_group, Some("deployment"));
+        let real_deploy_legacy = classify_council_tier_with_policy(
+            None,
+            "셀프배포 운영 배포 진행",
+            "실서버 반영",
+            &[],
+            PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                true,
+                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+            ),
+        );
+        assert_eq!(real_deploy_legacy.tier, CouncilTier::Tier3FullCouncil);
+        assert_eq!(real_deploy_legacy.stage, "high_risk");
 
         // 2) Manual `[회의]` in standard execution mode (direct_autopilot=false) runs full 3-way council even with fast_track=true.
         let (_dir, mut ledger, _t0) = setup();
@@ -15017,13 +15429,13 @@ mod tests {
             }
         }
 
-        // 1) solo=true + automatic Tier 3 high-risk (security/payment/DB) -> must enter full 3-way council.
+        // 1a) solo=true + manual `[회의]` Tier 3 -> must enter full 3-way council.
         let risky_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
                 goal_version_id: None,
                 origin: "web".to_string(),
-                title: "결제 보안 모듈 수정".to_string(),
+                title: "[회의] 결제 보안 모듈 수정".to_string(),
                 description: "결제 토큰 검증과 DB 스키마 마이그레이션을 수정해 줘".to_string(),
                 policy_state: "auto_allowed".to_string(),
                 request_hash: None,
@@ -15051,12 +15463,63 @@ mod tests {
             true,
             1,
         )
-        .expect("solo high-risk");
+        .expect("solo manual council");
         assert_eq!(ev1, EVENT_FINISHED);
         assert_eq!(
             *steps1.council_calls.borrow(),
             1,
-            "solo=true must never bypass automatic Tier 3 full 3-way council"
+            "solo=true must never bypass manual `[회의]` Tier 3 full 3-way council"
+        );
+
+        // 1b) solo=true + untagged `payments` task under `V2_AUTO_PRE_COUNCIL=off` -> skips pre-coding
+        //     council (`0` council calls) and still persists `task_post_review_policies` (`review_failed`).
+        let untagged_solo_risky = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "결제 보안 모듈 수정".to_string(),
+                description: "결제 토큰 검증과 DB 스키마 마이그레이션을 수정해 줘".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("untagged solo risky");
+        let steps1b = SoloGuardSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            consult_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let ev1b = run_job_with_config(
+            &mut ledger,
+            &AutopilotJob {
+                task_id: untagged_solo_risky.id.clone(),
+                assign_to: None,
+                solo: true,
+                plan_only: false,
+            },
+            &steps1b,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            false,
+            true,
+            1,
+        )
+        .expect("solo untagged risky");
+        assert_eq!(ev1b, EVENT_FINISHED);
+        assert_eq!(*steps1b.council_calls.borrow(), 0);
+        assert_eq!(
+            ledger
+                .get_task_post_review_policy(&untagged_solo_risky.id)
+                .expect("policy")
+                .expect("some")
+                .risk_group,
+            "payments"
+        );
+        assert_eq!(
+            last_detail(&ledger, &untagged_solo_risky.id)["merge"]["kind"],
+            "review_failed"
         );
 
         // 2) solo=true + plan_only=true -> must still generate consult_completed report cleanly.
@@ -15489,12 +15952,30 @@ mod tests {
             ),
         ] {
             let d = classify_council_tier_for_project(Some(proj), title, desc, &defaults);
-            assert_eq!(
-                d.tier,
-                CouncilTier::Tier3FullCouncil,
-                "hard guardrail must stay Tier3FullCouncil for ({proj}, {title})"
+            assert_ne!(
+                d.stage, "special_automation_bypass",
+                "hard guardrail must NEVER fall into special_automation_bypass for ({proj}, {title})"
             );
-            assert_ne!(d.stage, "special_automation_bypass");
+            assert_eq!(d.stage, "high_risk_post_review_gate");
+            assert!(
+                d.mandatory_cross_family_review,
+                "hard guardrail inside bypass project must enforce cross-family review for ({proj}, {title})"
+            );
+            let d_legacy = classify_council_tier_with_policy(
+                Some(proj),
+                title,
+                desc,
+                &defaults,
+                PreCodingClassifierPolicy::legacy_d042_with_stage3(
+                    true,
+                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
+                ),
+            );
+            assert_eq!(
+                d_legacy.tier,
+                CouncilTier::Tier3FullCouncil,
+                "hard guardrail must open Tier3FullCouncil when auto_pre_council=on for ({proj}, {title})"
+            );
         }
 
         // 3) Manual `[회의]` tag always overrides bypass project and bypass keywords.
@@ -15963,8 +16444,9 @@ mod tests {
             .unwrap_or("")
             .contains("아키텍처·구조 개편"));
 
-        // 2) Combined security + database ("보안 인증 및 DB 스키마") or manual `[회의]` MUST STILL
-        //    run 3-way pre-coding council (`Tier3FullCouncil`).
+        // 2a) Combined security + database ("보안 인증 및 DB 스키마") under `V2_AUTO_PRE_COUNCIL=off`
+        //     skips pre-coding council (`0` council calls), records `database` in `task_post_review_policies`,
+        //     and holds unreviewed auto-merge (`review_failed`).
         let combined_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -15995,8 +16477,54 @@ mod tests {
             1,
         )
         .expect("combined autopilot");
-        assert_eq!(last_comb, EVENT_STOPPED);
-        assert_eq!(*combined_steps.council_calls.borrow(), 1);
+        assert_eq!(last_comb, EVENT_FINISHED);
+        assert_eq!(*combined_steps.council_calls.borrow(), 0);
+        assert_eq!(
+            ledger
+                .get_task_post_review_policy(&combined_task.id)
+                .expect("policy")
+                .expect("some")
+                .risk_group,
+            "database"
+        );
+        assert_eq!(
+            last_detail(&ledger, &combined_task.id)["merge"]["kind"],
+            "review_failed"
+        );
+
+        // 2b) Manual `[회의]` STILL runs 3-way pre-coding council (`Tier3FullCouncil`).
+        let manual_comb_task = ledger
+            .create_task(TaskInput {
+                project_id: "proj".to_string(),
+                goal_version_id: None,
+                origin: "web".to_string(),
+                title: "[회의] 보안 인증 및 DB 스키마 변경".to_string(),
+                description: "토큰 테이블 마이그레이션".to_string(),
+                policy_state: "auto_allowed".to_string(),
+                request_hash: None,
+            })
+            .expect("manual combined task");
+        let manual_comb_steps = BriefingSteps {
+            inner: FakeSteps::new(FixtureMode::Unresolved),
+            briefing: Err("should not run".to_string()),
+            briefing_calls: RefCell::new(0),
+            council_calls: RefCell::new(0),
+        };
+        let last_manual_comb = run_job_with_config(
+            &mut ledger,
+            &job(&manual_comb_task.id, None),
+            &manual_comb_steps,
+            &Unlimited,
+            &|_, _| {},
+            true,
+            true,
+            true,
+            false,
+            1,
+        )
+        .expect("manual combined autopilot");
+        assert_eq!(last_manual_comb, EVENT_STOPPED);
+        assert_eq!(*manual_comb_steps.council_calls.borrow(), 1);
 
         // 3) Innocent prompt ("주석 정리") whose Run actually touched a migration/secret file
         //    (recorded in `run_diff_guardrails`) blocks automatic merge with `kind == "diff_guardrail"`.

@@ -346,22 +346,21 @@ pub fn build_security_arch_policy_explanation_ko_for_mode(
     hold_mode: AutoMergeHoldMode,
 ) -> String {
     let label_ko = match risk_group {
+        "payments" => "결제·과금",
+        "database" => "DB 스키마·삭제",
+        "deployment" => "운영 배포·교체",
         "security" => "보안·인증",
         "architecture" => "아키텍처·구조 개편",
-        "no_blueprint" => "도면 미생성 직행",
         _ => "고주의",
     };
     let safe_kw = mask_secret_text(keyword, 40);
-    if risk_group == "no_blueprint" {
-        return "사전 도면 생성 상한 시간 초과·실패로 대표님 원문으로 직행했으며, 합병 전 다른 계열 AI의 독립 검수를 필수로 거칩니다.".to_string();
-    }
     if hold_mode == AutoMergeHoldMode::Strict {
         format!(
-            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 거치고 자동 합병에서 제외했습니다. 검수 요약과 바뀐 파일을 확인한 뒤 직접 합병해 주세요."
+            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 3인 원탁회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 거치고 자동 합병에서 제외했습니다. 검수 요약과 바뀐 파일을 확인한 뒤 직접 합병해 주세요."
         )
     } else {
         format!(
-            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 통과할 때만 자동 합병합니다."
+            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 3인 원탁회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 통과할 때만 자동 합병합니다."
         )
     }
 }
@@ -1832,7 +1831,10 @@ impl Ledger {
         if let Some(existing) = self.get_task_post_review_policy(&input.task_id)? {
             return Ok(existing);
         }
-        if !matches!(input.risk_group.as_str(), "security" | "architecture") {
+        if !matches!(
+            input.risk_group.as_str(),
+            "security" | "architecture" | "payments" | "database" | "deployment"
+        ) {
             return Err(CoreError::InvalidState(format!(
                 "invalid post-review risk_group `{}`",
                 input.risk_group
