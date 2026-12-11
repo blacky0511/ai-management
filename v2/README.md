@@ -4,14 +4,38 @@ V2의 구현 정본은 `v2/` 디렉터리의 문서와 Rust 코드다. 루트 `C
 `V2_ARCHITECTURE_PROPOSAL.md`는 역사적 참고 자료이며 V2 계약을 덮어쓰지 않는다.
 
 - 신규 V2 실행 코드는 Rust-first로 시작한다.
-- Core MVP는 단일 사용자·단일 PC의 SQLite-first 모듈형 모놀리스다.
+- 단일 사용자·단일 PC의 SQLite-first 모듈형 모놀리스다.
 - 상태 변경은 하나의 append-only Event Ledger로 남기고 명령은 하나의 Gateway를 통과한다.
-- Provider adapter는 최소 계약만 구현하며 모델 ID를 자동 fallback하거나 교체하지 않는다.
-- 기존 Python 레거시와 V2는 DB를 공유하지 않는다.
-- Phase 0 문서·Probe 검증과 Gate A Rust Core MVP를 마쳤고, 현재 Gate B-0 Provider Adapter 계약을 검증한다.
-- Gate A는 기존 `apps/**`, `hq/**`, `state/**`, Telegram, 운영 서비스, 외부 모델 업무를 연결하지 않는다.
+- Provider adapter 자체는 최소 계약만 구현하며 모델 ID를 바꾸지 않는다. 다른 프로바이더로의 전환은 adapter가 아니라 코어의 정해진 경로(자가 수정 소진 뒤 1회 전환, 독립 검수 후보 순차 전환)에서만 일어난다.
+- 구 V1 구조(`apps/`, `hq/`, `state/`)는 삭제됐고 V2는 그 코드·DB를 쓰지 않는다.
 
-## 범위
+## 현재 상태 (2026-12-11)
+
+Phase 0~5(Gate A~F)를 모두 마쳤다(`PROGRESS.md` "Gate 이력"). 운영 서버(`127.0.0.1:8787`의 인증 API + 조사병단 지휘소 PWA), 텔레그램 봇, 자동 진행(autopilot)이 실제로 돈다.
+
+지금 기본 흐름은 단일 오케스트레이터다(D-043~D-046, 2026-12-11 운영 반영).
+
+1. 대표가 지휘소 화면이나 텔레그램에서 엘빈에게 일을 맡긴다.
+2. 코딩 전 모델 회의는 기본으로 없다. 엘빈 단독 승인으로 담당 직원의 워커가 격리된 git worktree에서 바로 코딩한다. 3인 원탁회의는 `[회의]`, 자문은 `[자문]` 태그를 붙였을 때만 열린다.
+3. 코어가 결과를 기계로 검증한다(게이트 기본 `tests`: 컴파일과 테스트). 테스트·검사 약화와 실제 변경분의 위험 흔적을 찾고, 작성 모델과 계열이 다른 모델이 독립 검수한다.
+4. 통과하면 대표의 상시 승인으로 기준 브랜치에 자동 합병한다. 충돌·합병 후 게이트 실패, 검수 미통과·약화, 치명적 흔적(비밀값, `DROP`/`TRUNCATE`)이면 멈추고 대표 확인을 기다린다. 원격 push는 자동으로 하지 않는다.
+
+스위치와 기본값의 정본은 `ops/load-v2-env.ps1`과 `DECISIONS.md` D-043~D-046의 표다. 진행 현황은 `PROGRESS.md`, 작업 방식 층은 `WORKCRAFT_LAYER.md`를 본다.
+
+실행과 검증(`v2/`에서):
+
+```text
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo run -- --db-path v2-core.sqlite3 serve --bind 127.0.0.1:8787
+```
+
+운영은 `ops/load-v2-env.ps1`로 환경변수를 읽은 뒤 `bin/v2-core.exe`를 Windows 예약 작업(`V2-ScoutHQ-Server`, `V2-ScoutHQ-Telegram`)으로 띄운다. 운영 exe 교체·서버 재시작·운영 원장 쓰기는 대표 승인 뒤에만 한다.
+
+아래 "범위", "Gate A CLI", "Gate B-0 Provider Adapter", "Rust Probe 실행", "Gate A 경계", "Gate B-0 경계" 절은 각 Gate를 만들 때의 기록이다. 그 안의 "현재", "후속 Gate", "main 자동 병합 차단", "자동 retry·fallback 없음", 원탁 모델 고정값(`gpt-6.1-sol` 등)은 당시 기준이고 지금 동작이 아니다.
+
+## 범위 (Core MVP 당시 기록)
 
 V2는 먼저 로컬 CLI와 SQLite 원장으로 최소 업무 흐름을 검증한다. Core MVP와 전체 제품 구조를 구분한다.
 

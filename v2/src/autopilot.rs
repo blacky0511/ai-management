@@ -1,20 +1,31 @@
 //! Autopilot: the chain that runs by itself after the CEO hands Elvin a task (D-032).
 //!
-//! received task -> live council (Elvin and Levi independently, Hange only when they disagree,
-//! Elvin's final decision) -> when the decision lets the work go ahead, Elvin hands it to the
-//! project's assigned employee -> that employee's coding worker runs in an isolated worktree.
+//! Default flow since the single-orchestrator switch (D-043..D-046): received task -> tier
+//! classifier (`classify_council_tier`) -> Elvin approves alone and hands the task to the
+//! project's assigned employee -> that employee's coding worker runs in an isolated worktree ->
+//! the core's verification gate, test-weakening scan, diff guardrails and a cross-family
+//! independent review -> automatic merge into the base branch.
 //!
-//! Every gate that already exists still applies: the worker only starts on a task the council
-//! left `ready`, its result is verified and kept on a work branch, and merging into the base
-//! branch stays a human approval (`merge_queue`). Autopilot only removes the manual button
-//! presses between those steps.
+//! No model meeting runs before coding by default. The live three-person council (Elvin and
+//! Levi independently, Hange only when they disagree, Elvin's final decision) opens only when
+//! the CEO tags the task `[회의]`, and the MoA advisory only on `[자문]`. The earlier automatic
+//! triggers (risk keywords, 180+ characters) stay behind `V2_AUTO_PRE_COUNCIL`,
+//! `V2_AUTO_MOA_180` and `V2_MOA_ADVISORY` as the way back to the old behaviour.
 //!
-//! Up to five tasks move at the same time and each employee works on up to three at once (both
-//! set by environment variables). Elvin and Levi never see each other's opinion: the council
-//! gives both the same frozen packet and compares the answers afterwards. Every council call
-//! and every worker is its own CLI process that does one thing, and every worker gets its own
-//! git worktree, which is removed when the Run ends (the verified commit stays on its work
-//! branch for the human merge). Each stage is written to
+//! The worker only starts on a task left `ready`, and its result is verified and kept on a
+//! work branch. A verified Run then merges by itself under the standing approval
+//! (`V2_AUTO_MERGE`, D-034). It is held for the CEO (`merge.status = "needs_ceo"`) when the
+//! merge conflicts or the post-merge gate fails, when the independent review did not pass,
+//! when tests or checks were weakened (D-031), or when the diff guardrails find one of the
+//! traces selected by `V2_AUTO_MERGE_HOLD_MODE` (default `critical_only`, D-046).
+//!
+//! The code defaults are five tasks at once and three per employee (`V2_AUTOPILOT_PARALLEL`,
+//! `V2_AUTOPILOT_PER_EMPLOYEE`); `ops/load-v2-env.ps1` runs production with no global cap and
+//! five per employee. When the council does run, Elvin and Levi never see each other's
+//! opinion: it gives both the same frozen packet and compares the answers afterwards. Every
+//! council call and every worker is its own CLI process that does one thing, and every worker
+//! gets its own git worktree, which is removed when the Run ends (the verified commit stays on
+//! its work branch until the merge). Each stage is written to
 //! the task's event stream (`autopilot_*`) so the UI and people can see where a task is and why
 //! it stopped. On the next start, unfinished jobs left mid-flight when the server stopped
 //! are automatically resumed (up to `MAX_AUTO_RESUME_ATTEMPTS` = 2 times) unless disabled via
@@ -84,8 +95,10 @@ pub struct AutopilotJob {
     pub assign_to: Option<String>,
     /// Skip Levi/Hange council and record a direct Elvin solo approval before executing work.
     pub solo: bool,
-    /// Consult / plan / checklist mode: run the live Council (Elvin + Levi + Hange) and report
-    /// the plan/answer directly to the CEO without dispatching a coding worker or editing files.
+    /// Consult / plan / checklist mode: Elvin alone inspects the repository read-only
+    /// (`AutopilotSteps::consult`) and reports the plan/answer directly to the CEO without
+    /// dispatching a coding worker or editing files. The live Council (Elvin + Levi + Hange)
+    /// answers instead only when the task carries a manual `[회의]` tag.
     pub plan_only: bool,
 }
 
@@ -106,7 +119,8 @@ pub struct AutopilotStatus {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CurrentJob {
     pub task_id: String,
-    /// `council`, `waiting` (for a free slot of the employee) or `work`.
+    /// `council`, `waiting` (for a free slot of the employee) or `work`. `council` is also
+    /// reported while Elvin works alone before coding (MoA advisory, solo briefing, consult).
     pub stage: String,
     pub employee_id: Option<String>,
 }
@@ -122,8 +136,10 @@ pub struct CouncilStep {
     pub reason: Option<String>,
 }
 
-/// Actionable diagnosis from Attempt 1 (either core verification failure or cross-model
-/// independent review failure) used to drive at most 1 automated Worker self-repair attempt.
+/// Actionable diagnosis from a failed attempt (either core verification failure or cross-model
+/// independent review failure) used to drive the next automated Worker self-repair attempt.
+/// How many attempts follow is set by `RepairBudgets` (default: 3 for gate failures, 1 for
+/// review rejections).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRepairFeedback {
     /// `"verification_failed"` or `"independent_review_failed"`.
@@ -196,7 +212,8 @@ pub trait AutopilotSteps {
     fn moa_advisory(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
-    /// Pre-council read-only codebase scout for 500+ char / high-risk tasks: Elvin inspects the
+    /// Pre-council read-only codebase scout, run only when the full Council opens (manual `[회의]`
+    /// or the legacy automatic triggers) and `V2_ELVIN_SOLO_BRIEFING` is on: Elvin inspects the
     /// real repository before the 3-way Council so all three Council members see verified file
     /// paths, functions, and root causes (and Elvin can push back or ask 1 clarification before
     /// spending Council/Worker tokens), and the resulting blueprint is handed to the Worker once
@@ -926,14 +943,16 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
         // D-045: diff-based guardrail findings refuse automatic approvers until a person confirms.
         "diff_guardrail"
     } else if reason.contains("security/architecture manual merge required") {
-        // D-045: security/architecture tasks require cross-family review and exclude automatic merge.
+        // D-045: post-review-gated tasks are excluded from automatic merge only under
+        // `V2_AUTO_MERGE_HOLD_MODE=strict`; the default `critical_only` (D-046) does not raise this.
         "security_arch_manual_merge"
     } else {
         "other"
     }
 }
 
-/// Real steps: the live three-person council and the employee's own CLI worker.
+/// Real steps: Elvin's own pre-coding calls, the live three-person council (when it opens) and
+/// the employee's own CLI worker.
 pub struct LiveSteps;
 
 /// Verifies everything needed to run a coding task before the Council starts:
@@ -1855,8 +1874,9 @@ fn stop(
     Ok(EVENT_STOPPED)
 }
 
-/// Enables at most 1 automated Worker self-repair attempt when Attempt 1 fails verification
-/// or fails cross-model independent review (on by default unless `V2_WORKER_SELF_REPAIR=off`).
+/// Enables automated Worker self-repair when an attempt fails verification or fails cross-model
+/// independent review (on by default unless `V2_WORKER_SELF_REPAIR=off`). The number of repair
+/// attempts comes from `RepairBudgets`, not from this switch.
 pub fn worker_self_repair_enabled_from_env() -> bool {
     match std::env::var("V2_WORKER_SELF_REPAIR") {
         Ok(v) => switch_is_on(&v),
@@ -2671,8 +2691,8 @@ fn execute_live_worker_attempt_with_override(
     })
 }
 
-/// Builds actionable 1-shot self-repair instructions when Attempt 1 either failed automated
-/// verification (compile/lint/test error) or failed cross-model independent review (`fail`),
+/// Builds actionable self-repair instructions for the next attempt when a Run either failed
+/// automated verification (compile/lint/test error) or failed cross-model independent review (`fail`),
 /// while strictly refusing auto-repair whenever test/check weakenings were detected (D-031).
 pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRepairFeedback> {
     if !report.check_weakenings.is_empty() {
@@ -2858,10 +2878,12 @@ pub fn auto_moa_180_enabled_from_env() -> bool {
     }
 }
 
-/// Stage 4 (D-046): when `true` (default, `V2_STRICT_THREE_HARD_COUNCIL=on`), automatic 3-person
-/// pre-coding Council (`Tier3FullCouncil`) opens ONLY on `[회의]` or the 3 hard guardrails
-/// (결제·과금·환불 / DB 삭제·스키마·마이그레이션 / 운영 배포·운영 교체·main 병합·push), excluding
-/// routine mentions of `"정산"`, `"sqlite"`, `"postgres"`, or `"db"`.
+/// Stage 4 (D-046): when `true` (default, `V2_STRICT_THREE_HARD_COUNCIL=on`), the high-risk
+/// keyword set is narrowed to the 3 hard guardrails (결제·과금·환불 / DB 삭제·스키마·마이그레이션 /
+/// 운영 배포·운영 교체·main 병합·push), excluding routine mentions of `"정산"`, `"sqlite"`,
+/// `"postgres"`, or `"db"`. What a match then does is decided by `V2_AUTO_PRE_COUNCIL`: `off`
+/// (default) goes straight to coding with mandatory post-coding cross-family review, `on` opens
+/// the automatic 3-person pre-coding Council (`Tier3FullCouncil`).
 pub fn strict_three_hard_council_enabled_from_env() -> bool {
     match std::env::var("V2_STRICT_THREE_HARD_COUNCIL") {
         Ok(v) => !matches!(
@@ -2933,10 +2955,13 @@ pub fn moa_timeout_seconds_from_env() -> u64 {
 /// Unicode character threshold on the CEO's own raw text for Stage 5 of the 3-tier council classifier.
 pub const CEO_RAW_COUNCIL_CHAR_THRESHOLD: usize = 180;
 
-/// 3-tier council routing level (D-042):
-/// - `Tier1Direct`: Skip multi-model council/MoA and proceed straight to execution.
-/// - `Tier2Advisory`: Lightweight MoA advisory briefing (medium/long non-high-risk work or `[자문]`).
-/// - `Tier3FullCouncil`: Full 3-way council review (5 high-risk categories or manual `[회의]`).
+/// 3-tier council routing level (D-042, defaults changed by D-046):
+/// - `Tier1Direct`: Skip multi-model council/MoA and proceed straight to execution. The default
+///   for everything without a manual tag, including long and high-risk requests.
+/// - `Tier2Advisory`: Lightweight MoA advisory briefing. Manual `[자문]` only by default; 180+
+///   char non-high-risk requests land here only with `V2_AUTO_MOA_180=on`.
+/// - `Tier3FullCouncil`: Full 3-way council review. Manual `[회의]` only by default; risk
+///   keywords open it only with `V2_AUTO_PRE_COUNCIL=on`.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CouncilTier {
@@ -3111,8 +3136,10 @@ fn match_high_risk_groups(
     None
 }
 
-/// Council-mandatory high-risk groups (`payments`, `database`, `deployment`) that continue to
-/// require a full 3-way pre-coding Council (`Tier3FullCouncil`).
+/// Legacy wider keyword set for the `payments`, `database` and `deployment` groups, used only
+/// with `V2_STRICT_THREE_HARD_COUNCIL=off`. A match opens the full 3-way pre-coding Council
+/// (`Tier3FullCouncil`) only with `V2_AUTO_PRE_COUNCIL=on`; by default (D-046) it goes straight
+/// to coding with mandatory post-coding cross-family review (`high_risk_post_review_gate`).
 fn find_council_mandatory_high_risk_match(
     text_lower: &str,
 ) -> Option<(&'static str, &'static str)> {
@@ -3148,7 +3175,10 @@ fn find_council_mandatory_high_risk_match(
 
 /// Post-review gated high-risk groups (`security`, `architecture`): under Stage 3 (`D-045`,
 /// `V2_SECURITY_ARCH_POST_REVIEW_GATE=on` default), these skip pre-coding 3-way Council and
-/// instead enforce mandatory cross-family independent review + exclusion from automatic merge.
+/// instead enforce mandatory cross-family independent review. They are excluded from automatic
+/// merge only under `V2_AUTO_MERGE_HOLD_MODE=strict` (the default `critical_only` merges them
+/// once the review passes). The old pre-coding Council returns for them only when
+/// `V2_SECURITY_ARCH_POST_REVIEW_GATE=off` and `V2_AUTO_PRE_COUNCIL=on` are both set.
 fn find_post_review_gated_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)> {
     const POST_REVIEW_GATED_GROUPS: &[HighRiskGroup] = &[
         HighRiskGroup {
@@ -3382,10 +3412,11 @@ pub fn is_special_automation_bypass_task(ledger: &Ledger, task: &TaskRecord) -> 
         == "special_automation_bypass"
 }
 
-/// 3-tier council classifier (D-042) mapping every task deterministically to:
-/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, special automation bypass (non-hard-guardrail), video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars).
-/// - **Tier 2 (`Tier2Advisory`)**: `[자문]`, or long non-high-risk CEO requests (`>= 180` chars).
-/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`), hard guardrails (payments/database/deployment), or 5 high-risk categories (payments, security, database, deployment, architecture).
+/// 3-tier council classifier (D-042, defaults changed by D-045 / D-046) mapping every task
+/// deterministically to:
+/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, special automation bypass (non-hard-guardrail), video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars), and by default also long requests (`long_direct_default`) and the 5 high-risk categories (`high_risk_post_review_gate` / `security_or_architecture_post_gate`, which additionally set `mandatory_cross_family_review`).
+/// - **Tier 2 (`Tier2Advisory`)**: `[자문]`. Long non-high-risk CEO requests (`>= 180` chars) only with `V2_AUTO_MOA_180=on`.
+/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`). The high-risk categories only with `V2_AUTO_PRE_COUNCIL=on` (for security/architecture also `V2_SECURITY_ARCH_POST_REVIEW_GATE=off`).
 ///
 /// Always inspects `title` and `extract_ceo_raw_text(description)` separately so Elvin-expanded
 /// work orders and carried-over context never skew classification.
@@ -3531,11 +3562,11 @@ pub fn classify_council_tier_with_policy(
         }
     }
 
-    // Pre-compute high-risk matches:
+    // Pre-compute high-risk matches (what a match does is decided at Stage 4a below):
     // - Under Stage 4 default (`strict_three_hard_council == true`), ONLY the 3 hard guardrails
-    //   open `Tier3FullCouncil`.
+    //   count as `payments` / `database` / `deployment` matches.
     // - Under `V2_STRICT_THREE_HARD_COUNCIL=off`, legacy keywords (`정산`, `sqlite`, `postgres`, `db`)
-    //   also open `Tier3FullCouncil`.
+    //   also count.
     let council_high_risk_hit = if policy.strict_three_hard_council {
         hard_guardrail_hit
     } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&title_lower) {
@@ -3806,9 +3837,10 @@ pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
     classify_council_tier(title, description).tier == CouncilTier::Tier2Advisory
 }
 
-/// Enables direct autonomous execution (worktree isolation + CEO merge approval only):
-/// skips pre-coding multi-model council, scout, and Elvin briefing so coding tasks start
-/// immediately in an isolated worktree. `plan_only` consultation requests still go to Elvin.
+/// Enables direct autonomous execution: skips pre-coding multi-model council, scout, and Elvin
+/// briefing so coding tasks start immediately in an isolated worktree (the post-coding gates
+/// and the automatic-merge hold rules still apply). `Tier3FullCouncil` tasks are never
+/// bypassed, and `plan_only` consultation requests still go to Elvin.
 pub fn direct_autopilot_enabled_from_env() -> bool {
     match std::env::var("V2_DIRECT_AUTOPILOT") {
         Ok(v) => !matches!(
@@ -3819,8 +3851,9 @@ pub fn direct_autopilot_enabled_from_env() -> bool {
     }
 }
 
-/// Enables single-orchestrator (Elvin Neon) fast-track for simple/standard tasks while
-/// preserving multi-model council consultation for high-risk or complex tasks.
+/// Enables single-orchestrator (Elvin Neon) fast-track for `Tier1Direct` tasks when direct
+/// autopilot is off. Tasks the classifier sends to `Tier2Advisory` / `Tier3FullCouncil`
+/// (manual `[자문]` / `[회의]` by default) keep their multi-model step.
 pub fn elvin_fast_track_enabled_from_env() -> bool {
     match std::env::var("V2_ELVIN_FAST_TRACK") {
         Ok(v) => !matches!(
@@ -4119,17 +4152,19 @@ fn run_job_with_repair_budgets(
         );
     }
 
-    // 0. Pre-flight check before spending tokens on the Council.
+    // 0. Pre-flight check before spending tokens on any model call.
     if manual_conflict_run_id.is_none() {
         if let Some(reason) = steps.preflight(ledger, task_id, job)? {
             return stop(ledger, task_id, project_id, "preflight", reason);
         }
     }
 
-    // 1. Council (3-Tier Classifier, D-042 + Special Automation Bypass).
-    // - Tier 1 (`Tier1Direct`): `[바로]`, special automation bypass, video/research, simple copy/UI, short default -> fast-track/direct.
-    // - Tier 2 (`Tier2Advisory`): `[자문]` or long (>=180 chars) non-high-risk -> lightweight MoA advisory.
-    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`), hard guardrails, or 5 high-risk groups -> full 3-way council.
+    // 1. Pre-coding step (3-Tier Classifier, D-042 + Special Automation Bypass; defaults per D-046).
+    // - Tier 1 (`Tier1Direct`): everything without a manual tag by default (`[바로]`, special automation
+    //   bypass, video/research, simple copy/UI, short and long requests, high-risk keyword groups) -> fast-track/direct.
+    // - Tier 2 (`Tier2Advisory`): `[자문]` (or >=180 chars with `V2_AUTO_MOA_180=on`) -> lightweight MoA advisory.
+    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`), or high-risk
+    //   keyword groups with `V2_AUTO_PRE_COUNCIL=on` -> full 3-way council.
     let bypass_projects = load_special_bypass_projects(ledger);
     let final_tier_decision = classify_council_tier_for_project(
         Some(project_id),
@@ -4153,12 +4188,13 @@ fn run_job_with_repair_budgets(
         let manual_council = tier_decision.stage == "manual_council";
         let manual_advisory = tier_decision.stage == "manual_advisory";
         let is_tier3_full_council = tier_decision.tier == CouncilTier::Tier3FullCouncil;
-        // Never allow `job.solo` to bypass Tier 3 full 3-way council (manual `[회의]` or automatic
-        // 5 high-risk categories), manual `[자문]`, or `plan_only` consultation report generation.
+        // Never allow `job.solo` to bypass Tier 3 full 3-way council (manual `[회의]`, or the
+        // high-risk categories when `V2_AUTO_PRE_COUNCIL=on`), manual `[자문]`, or `plan_only`
+        // consultation report generation.
         let effective_solo =
             job.solo && !is_tier3_full_council && !manual_advisory && !job.plan_only;
-        // Tier 3 (manual `[회의]` or 5 high-risk categories) must never be bypassed by
-        // `direct_autopilot` or downgraded into non-blocking MoA advisory under production config.
+        // Tier 3 (manual `[회의]`, or the high-risk categories when `V2_AUTO_PRE_COUNCIL=on`) must
+        // never be bypassed by `direct_autopilot` or downgraded into non-blocking MoA advisory.
         let direct_bypass = direct_autopilot && !job.plan_only && !is_tier3_full_council;
         let tier2_advisory_route = !effective_solo
             && !direct_bypass
@@ -6059,9 +6095,11 @@ fn acquire_aside_slot_if_needed<'a>(
 
 // ---- background runner ---------------------------------------------------------------
 
-/// Tasks Elvin runs at the same time (council or work).
+/// Tasks Elvin runs at the same time (pre-coding step or work) when `V2_AUTOPILOT_PARALLEL` is
+/// unset. `ops/load-v2-env.ps1` sets it to `unlimited` in production.
 pub const DEFAULT_PARALLEL: usize = 5;
-/// Tasks one employee works on at the same time.
+/// Tasks one employee works on at the same time when `V2_AUTOPILOT_PER_EMPLOYEE` is unset.
+/// `ops/load-v2-env.ps1` sets it to 5 in production.
 pub const DEFAULT_PER_EMPLOYEE: usize = 3;
 
 #[derive(Default)]

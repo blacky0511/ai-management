@@ -33,8 +33,8 @@ Run은 특정 Task의 실행 시도와 담당 직원의 독립 실행 단위다.
 - `queued`: 실행 대기
 - `running`: 직원 또는 모델 실행 중
 - `review_pending`: Artifact와 테스트가 제출되어 검수 대기
-- `ready_for_human_merge`: 검수 통과 후 사람의 병합 대기
-- `merged`: 사람이 병합한 뒤 receipt 기록
+- `ready_for_human_merge`: 검증 통과 후 병합 대기열에서 합병 대기(이름은 처음 계약 그대로지만 지금은 자동 합병도 이 상태에서 시작한다. 7절)
+- `merged`: 기준 브랜치에 합병되고 receipt가 기록됨(자동 합병 또는 사람의 합병)
 - `failed`: 실행 또는 검증 실패
 - `blocked`: 승인·인증·충돌·정보 부족으로 정지
 - `cancelled_superseded`: 새 Run이 기존 Run을 대체해 취소
@@ -68,13 +68,17 @@ Elvin Gateway만 사용자에게 승인 요청 또는 추가 질문을 보낼 �
 
 ## 4. 접수와 triage
 
-Gateway는 로컬 CLI command를 task로 변환한다. `project_id`, `origin`, `source`, `actor`, `received_at`, `request_hash`를 저장한다. 같은 origin과 request hash는 기존 Task를 반환한다.
+Gateway는 지휘소 화면(PWA)·텔레그램·로컬 CLI의 요청을 task로 변환한다. `project_id`, `origin`, `source`, `actor`, `received_at`, `request_hash`를 저장한다. 같은 origin과 request hash는 기존 Task를 반환한다.
 
 triage는 Project, Goal Version 존재 여부, requested scope, 위험 trigger와 필요한 acceptance check를 결정한다. 정보가 부족하면 정책 상태를 `ask_user`로 두고 Task를 `blocked`로 유지한다.
 
-## 5. Council과 ready
+## 5. 코딩 전 단계와 ready
 
-`council_review`에서 frozen packet을 만들고 Council Protocol에 따라 deterministic fixture 의견을 수집한다. 일치하면 Elvin이 결정을 기록하고 `ready`로 이동한다. 불일치가 한 라운드 안에 수렴하지 않으면 `ask_user`와 `blocked`로 남긴다.
+기본 흐름(D-046, 2026-12-11 운영 반영)에서는 3인 Council을 열지 않는다. 판정기(`classify_council_tier`)가 과제를 분류하고, 엘빈 단독 승인이 Council 세션(`mode = elvin_solo`)으로 기록되면서 Task가 `ready`가 된다. 결제·DB·배포·보안·아키텍처 과제는 이때 `task_post_review_policies`에 등록되어 코딩 뒤 다른 계열 독립 검수가 필수가 된다.
+
+`[회의]` 태그가 붙은 과제만 `council_review`에서 frozen packet을 만들고 Council Protocol에 따라 의견을 수집한다. 일치하면 Elvin이 결정을 기록하고 `ready`로 이동한다. 불일치가 한 라운드 안에 수렴하지 않으면 `ask_user`와 `blocked`로 남긴다. `[자문]` 태그는 작업을 막지 않는 MoA 자문을 거친 뒤 `ready`로 간다.
+
+위험 낱말·요청 길이로 Council과 자문을 자동으로 열던 예전 흐름은 `V2_AUTO_PRE_COUNCIL`, `V2_AUTO_MOA_180`, `V2_MOA_ADVISORY` 스위치로 되살릴 수 있다.
 
 ## 6. Run 생성과 active
 
@@ -84,14 +88,20 @@ Elvin 결정이 담당 직원, reviewer, scope, acceptance check, model snapshot
 
 ## 7. 검수와 병합
 
-reviewer가 원문 Goal, acceptance check, Artifact hash와 테스트 결과를 대조한다.
+코어가 워커 결과를 기계로 검증하고(게이트 기본 `tests`: 컴파일과 테스트), 테스트·검사 약화와 변경분 위험 흔적을 찾은 뒤, 작성 모델과 계열이 다른 검수자가 대표 원문, 합격 기준, 실제 변경분과 테스트 결과를 대조한다.
 
-- 통과하면 `ready_for_human_merge`
-- 수정이 필요하면 새 Run을 만들고 기존 Run은 `rejected`
+- 통과하면 `ready_for_human_merge`(병합 대기열 등록)
+- 기계 검증 실패는 최대 3회, 검수 반려는 최대 1회까지 새 Run으로 자동 재수정한다(D-044). 검수 반려가 한도를 넘으면 대표 확인으로 넘기고, 기계 검증 실패가 한도를 넘으면 다른 프로바이더로 1회 전환해 본 뒤(D-042) 그래도 실패하면 실패로 멈춘다.
 - 승인·인증·정보 부족이면 `blocked`
-- 사람이 병합하고 receipt를 남기면 `merged`
+- 기준 브랜치에 합병되고 receipt가 남으면 `merged`
 
-main 자동 병합은 금지한다. Core MVP의 merge gate는 자동 병합 시도를 차단하는 deterministic check다.
+기준 브랜치 합병은 자동이 기본이다(D-034, `V2_AUTO_MERGE=on`). 기계 검증과 독립 검수를 통과한 Run은 대표의 상시 승인(`ceo-standing-approval`)으로 합병된다. 다음 경우에는 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다(D-046, `V2_AUTO_MERGE_HOLD_MODE=critical_only`).
+
+- 자동 리베이스로 풀리지 않는 충돌, 합병 후 게이트 재검증 실패
+- 독립 검수 미통과(반려 한도 소진, 사람 확인 필요, 검수 못 함)와 기존 테스트·검사 약화(D-031)
+- 변경분의 치명적 흔적: 비밀값 파일·실토큰, `DROP`/`TRUNCATE` SQL, 변경분 판독 불완전
+
+`V2_AUTO_MERGE=off`면 전부 대표 승인으로, `V2_AUTO_MERGE_HOLD_MODE=strict`면 변경분 흔적 5종 전부와 보안·아키텍처 과제를 대표 확인으로 돌린다. 원격 push는 자동으로 하지 않는다. 처음 계약(Core MVP)의 "main 자동 병합 금지"는 D-033·D-034에서 바뀌었다.
 
 ## 8. 완료와 복구
 

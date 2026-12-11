@@ -4,9 +4,13 @@
 
 Elvin, Levi, Hange는 고정 부서가 없는 올인원 판단자다. 세 명 모두 Goal, 범위, 자료, 실행 계획, 개발 검토, 테스트 검수 관점을 수행한다. Council은 같은 안건의 판단 계약이지 업무를 부서별로 나누는 구조가 아니다.
 
-모델 고정값은 Elvin=`GPT-6.1 Sol`, Levi=`InferHub DeepSeek 4.1 Flash`,
-Hange=`InferHub Kimi 3.1 Pro`다. 각 이름은 display name이고, 실제 provider model ID는
-Probe에서 확인된 값만 실행 snapshot에 넣는다.
+세 명의 모델은 원장의 직원 프로필(`employees`)이 정본이다. 2026-12-11 운영 원장 기준 기본 모델은
+Elvin=`gemini-4-neon`, Levi=`claude-opus-5-5`, Hange=`gpt-6.2-astra`다(처음 계약의 GPT-6.1 Sol /
+DeepSeek 4.1 Flash / Kimi 3.1 Pro에서 바뀌었다). 실제 provider model ID는 확인된 값만 실행
+snapshot에 넣는다.
+
+이 문서는 Council이 열렸을 때의 판단 계약이다. Council이 언제 열리는지는 7절을 본다
+(기본값에서는 `[회의]` 태그가 있을 때만 열린다).
 
 ## 2. 독립 입력
 
@@ -92,9 +96,11 @@ Elvin의 최종 결정은 새 stateless context에서 수행한다. 최종 결�
 
 ## 7. Council 적용 범위
 
-사전 Council은 Goal, 업무 범위, 아키텍처, 고위험 결정을 확정하는 데 사용한다. 이미 승인된 계획 안의 작은 구현 단계마다 Council을 반복하지 않는다.
+사전 Council은 기본으로 열리지 않는다(D-046, 2026-12-11 운영 반영). 대표가 과제에 `[회의]` 태그를 붙였을 때만 코딩 전에 3인 Council을 연다. `[자문]` 태그는 Council이 아니라 작업을 막지 않는 MoA 자문을 연다. 태그가 없으면 결제·DB·배포·보안·아키텍처 과제도 Council 없이 엘빈 단독 승인으로 바로 코딩하고, 코딩 뒤 다른 계열 독립 검수를 반드시 거친다.
 
-실행 후 diff·테스트·artifact 기반 Review는 별도의 품질 gate로 유지한다. Review는 Council opinion을 대신하지 않고 실제 결과를 검증한다.
+위험 낱말이나 요청 길이로 Council·자문을 자동으로 열던 예전 동작(D-042)은 스위치로 남아 있다: `V2_AUTO_PRE_COUNCIL=on`(위험 낱말 → 사전 Council), `V2_AUTO_MOA_180=on` + `V2_MOA_ADVISORY=on`(180자 이상 → 자문). 이미 승인된 계획 안의 작은 구현 단계마다 Council을 반복하지 않는다.
+
+실행 후 diff·테스트·artifact 기반 Review는 별도의 품질 gate로 유지한다. Review는 Council opinion을 대신하지 않고 실제 결과를 검증한다. 지금 기본 흐름에서 품질을 지키는 것은 이 사후 gate다: 기계 검증 게이트, 테스트·검사 약화 감지(D-031), 변경분 가드레일(D-045), 다른 계열 독립 검수(D-036·D-044).
 
 ## 8. 실패와 보존
 

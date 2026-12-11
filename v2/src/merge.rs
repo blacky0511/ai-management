@@ -5,9 +5,12 @@
 //! hand and type the commit back. Here one approval does the rest: the core merges the work
 //! branch into the project's base branch, records the merge commit, and deletes the work branch.
 //!
-//! What stays the same: nothing merges without a named human actor (`approve_merge_queue_item`
+//! What stays the same: nothing merges without a named approver (`approve_merge_queue_item`
 //! refuses `worker`/`auto`/empty), nothing is pushed, and repository hooks do not run (as with
-//! the preserved commit). What it refuses, leaving the repository as it was:
+//! the preserved commit). Since D-034 the approver is usually the CEO's standing approval
+//! (`ceo-standing-approval`, used by autopilot while `V2_AUTO_MERGE` is on); that actor is
+//! refused where a person is required (test weakening D-031, a review that did not pass D-036,
+//! held diff-guardrail findings D-045/D-046). What it refuses, leaving the repository as it was:
 //! - the work branch is missing or its tip is not the commit the verification passed on;
 //! - the base branch is missing;
 //! - git cannot merge cleanly (conflict, or uncommitted changes in the checkout that the merge

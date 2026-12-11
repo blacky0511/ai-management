@@ -6,7 +6,8 @@
 - 확인: `v2-core project show-worker --project-id <id>` (`guide.guide_sha256`)
 - 해제: `v2-core project clear-worker-guide --project-id <id> --actor <누가>`
 - 한도 4,000자. 넘으면 등록이 거부된다(실행 때 자르지 않는다).
-- 파일을 고친 뒤에는 다시 등록해야 원장에 반영된다. 원장이 정본이고 이 파일은 원고다.
+- 파일을 고친 뒤에는 다시 등록해야 원장에 반영된다. 원장이 정본이고 이 파일은 원고다. 워커는 원장에 등록된 사본만 받는다.
+- 화면의 [프로젝트] 칸에서도 지침을 고칠 수 있어서 원장과 원고가 어긋날 수 있다. 다시 등록하기 전에 `project show-worker`로 원장 본문을 원고와 대조한다(2026-12-11: `ai-management`는 원장에만 있던 "디자인 시스템" 절을 원고에 옮겨 적었고, 원고의 규칙 수정분은 아직 원장에 등록하지 않았다).
 - 코어 규칙(허용 경로만 수정, 셸 금지, 커밋 금지)이 지침보다 우선한다. 지침에 테스트 실행 명령을 적지 않는다. 검증 명령은 `project set-worker --verify-json`으로 따로 둔다.
 - 저장소의 `AGENTS.md`·`CLAUDE.md`는 워커 실행 중 계속 숨긴다. 그 규칙 중 워커에 맞는 것만 골라 여기에 옮긴다.
 
@@ -17,7 +18,7 @@
 - 등록: `v2-core worker set-common-guide --file v2/ops/worker-guides/_common.md --actor <누가>`
 - 확인: `v2-core worker show-common-guide` (또는 `project show-worker`의 `common_guide`)
 - 해제: `v2-core worker clear-common-guide --actor <누가>`
-- 한도 2,000자. 넘으면 등록이 거부된다. D-030이 들어간 바이너리에서만 동작한다.
+- 한도 2,000자. 넘으면 등록이 거부된다. 2026-12-03부터 운영 바이너리에 들어 있고 운영 원장에 등록돼 있다.
 - 출처: `COMMON-DRAFT.md`의 W 초안 6줄(1~6번) 그대로 + 워크스페이스 `AGENTS.md`·`STACK_STANDARD.md` 요약 1줄. 프로젝트 지침에는 공통 지침과 겹치는 줄을 적지 않는다.
 
 ## 파일별 출처

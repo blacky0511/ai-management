@@ -9,13 +9,18 @@
 //! 1. **Mechanical Diff Guardrails (`run_diff_guardrails`)**: Scans the actual git diff
 //!    (`base_commit..recorded_commit`) for 5 risk categories (migration files, destructive SQL
 //!    `DROP` / `ALTER` / `TRUNCATE` / `DELETE FROM`, per-project or default payment/billing paths,
-//!    deploy/CI configs, and secret files/material). Findings never fail a verified Run; instead,
-//!    they refuse automatic merge approvers (`ceo-standing-approval`, models, workers, system)
-//!    using the D-031 `Ledger::is_person_actor` rule and attach a plain-Korean explanation for
-//!    the CEO.
-//! 2. **Security & Architecture Post-Review Gate (`task_post_review_policies`)**: Tasks classified
-//!    as `security` or `architecture` skip the 3-way pre-coding Council and instead enforce
-//!    mandatory cross-family independent review + exclusion from automatic merge.
+//!    deploy/CI configs, and secret files/material). Findings never fail a verified Run and are
+//!    always recorded with a plain-Korean explanation for the CEO. Which findings refuse automatic
+//!    merge approvers (`ceo-standing-approval`, models, workers, system; D-031
+//!    `Ledger::is_person_actor` rule) depends on `AutoMergeHoldMode`: under the default
+//!    `critical_only` (D-046) only `secret_file`, `DROP` / `TRUNCATE` SQL and `scan_incomplete`
+//!    do; under `strict` all 5 categories do.
+//! 2. **Post-Review Gate (`task_post_review_policies`)**: Tasks classified as `security` or
+//!    `architecture` skip the 3-way pre-coding Council and instead enforce mandatory cross-family
+//!    independent review. Since D-046 (`V2_AUTO_PRE_COUNCIL=off`) the `payments`, `database` and
+//!    `deployment` keyword groups are registered here the same way. These tasks are excluded from
+//!    automatic merge only under `strict`; under `critical_only` they merge automatically once
+//!    the mandatory review passes.
 
 use crate::core::{append_event, new_id, normalize_allowed_path, now, path_is_allowed, Ledger};
 use crate::errors::{CoreError, CoreResult};

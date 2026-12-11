@@ -692,10 +692,12 @@ pub struct Ledger {
     conn: Connection,
 }
 
-/// Maximum automated self-repair child runs allowed per task (legacy shared cap).
-/// Production defaults to 4 (up to 5 total attempts including Attempt 1) so coding workers
-/// can iteratively fix compiler/test failures inside the isolated worktree without stopping;
-/// `cfg!(test)` defaults to 1 to preserve existing 1-shot ledger tests unless overridden.
+/// Maximum automated self-repair child runs allowed per task (legacy shared cap,
+/// `V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS`). With the separated budgets that are on by default
+/// (`V2_SEPARATE_REPAIR_BUDGETS`, D-044) live runs do not use this value: the gate and review
+/// budgets apply instead (see `total_worker_repair_cap_from_env`). It applies only with
+/// `V2_SEPARATE_REPAIR_BUDGETS=off`, where it defaults to 4 (up to 5 total attempts including
+/// Attempt 1); `cfg!(test)` defaults to 1 to preserve existing 1-shot ledger tests unless overridden.
 pub fn max_worker_self_repair_runs_from_env() -> usize {
     match std::env::var("V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS") {
         Ok(raw) => raw
@@ -3350,7 +3352,7 @@ impl Ledger {
             .map(str::to_string))
     }
 
-    /// Supersedes an unmerged `queued` Run before a 1-shot automated self-repair Run starts
+    /// Supersedes an unmerged `queued` Run before an automated self-repair Run starts
     /// (for example, when build/tests passed on Run 1 but independent cross-model review failed).
     /// Never supersedes a Run that has test/check weakening findings (D-031) or an already merged item.
     pub fn supersede_queued_run_for_repair(

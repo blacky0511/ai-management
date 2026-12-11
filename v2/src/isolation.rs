@@ -1056,7 +1056,9 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("merge queue item {id}")))
     }
 
-    /// Explicit human approval gate. Does NOT auto-merge `main`; marks item `approved_for_human_merge`.
+    /// Explicit approval gate (a person, or the standing approval `ceo-standing-approval` that
+    /// autopilot uses for automatic merge, D-034). This call itself does not merge anything; it
+    /// marks the item `approved_for_human_merge`, and `merge.rs` performs the merge afterwards.
     pub fn approve_merge_queue_item(
         &mut self,
         queue_id: &str,
@@ -1084,7 +1086,8 @@ impl Ledger {
         self.require_person_when_review_did_not_pass(&item.run_id, actor)?;
         // A Run with diff-based guardrail findings or a security/architecture manual-merge
         // policy refuses automatic approvers (`ceo-standing-approval`, models, workers) and
-        // requires an explicit human actor (D-045 Stage 3).
+        // requires an explicit human actor (D-045 Stage 3). Which findings and policies hold the
+        // merge depends on `V2_AUTO_MERGE_HOLD_MODE` (default `critical_only`, D-046).
         let implicit_diff_guardrail_ack =
             self.require_person_or_ack_for_diff_guardrails(&item.run_id, actor)?;
         let approved_security_arch_manual_merge =

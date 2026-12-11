@@ -152,6 +152,8 @@ if ([string]::IsNullOrWhiteSpace($env:V2_GATE_REPAIR_MAX_ATTEMPTS)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_REPAIR_MAX_ATTEMPTS)) {
   $env:V2_REVIEW_REPAIR_MAX_ATTEMPTS = "1"
 }
+# Legacy shared repair cap. Not used while V2_SEPARATE_REPAIR_BUDGETS=on (the gate/review budgets
+# above apply instead); it is the cap that takes effect when that switch is turned off.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS)) {
   $env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS = "4"
 }

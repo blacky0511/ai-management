@@ -1158,8 +1158,8 @@ pub struct WorkerRunReport {
     /// When non-empty, automatic approvers (`ceo-standing-approval`, models, workers) are refused.
     pub diff_guardrails: Vec<DiffGuardrailFinding>,
     /// Bounded, secret-redacted `git show --stat --patch` excerpt of this Run's recorded commit,
-    /// captured before any failed worktree is cleaned up so 1-shot automated self-repair can see
-    /// what Attempt 1 tried.
+    /// captured before any failed worktree is cleaned up so the next automated self-repair
+    /// attempt can see what this attempt tried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempted_diff_excerpt: Option<String>,
     /// Distinct verification outcome (`tests_passed`, `no_tests_executed`, `compile_only_passed`,
@@ -3677,8 +3677,8 @@ fn execute_run_with_gate_review_and_stage3_policy(
     }
 
     // Workers are forbidden from running shell commands like `cargo fmt` themselves (_common.md).
-    // Auto-formatting changed V2 Rust files before recording the commit prevents burning the
-    // single self-repair slot on trivial whitespace while still running `cargo fmt --check` in the gate.
+    // Auto-formatting changed V2 Rust files before recording the commit prevents burning a
+    // gate self-repair attempt on trivial whitespace while still running `cargo fmt --check` in the gate.
     if request.run_cargo_checks
         && !policy.mode.is_fast()
         && verification_tool_name == "cargo_verification_gate"
@@ -4010,7 +4010,8 @@ fn execute_run_with_gate_review_and_stage3_policy(
     let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "verified");
 
     // Remove only the worktree directory. A verified Run keeps its work branch (it holds the
-    // preserved commit) until a human merges or discards it; an unverified one keeps nothing.
+    // preserved commit) until it is merged (automatically or by a person) or discarded; an
+    // unverified one keeps nothing.
     drop(worktree_guard);
     if request.cleanup_worktree {
         let _ = ledger.update_worktree_state(&worktree_id, Some(&run.id), "cleaned");

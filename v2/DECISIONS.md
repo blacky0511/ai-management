@@ -803,6 +803,8 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 ## D-041 지휘소 상단 `사용법` 탭과 전체 매뉴얼·PC 스킬 자동 스캔 API (2026-12-03, 대표 요청)
 
+현재 상태(2026-12-11 확인): `main`에 병합(`a103f6d`)되어 있고, 2026-12-11 18:33 운영 서버가 `main`(`ae3890f`) 빌드로 재시작되어 운영에 들어 있다. 아래 "상태" 줄은 작성 당시 기록이다.
+
 상태: **구현·검증 완료 (미배포·미푸시, 대표 승인 대기)**. 지휘소 화면 상단(`병단 마을 | 프로젝트 | 병단 명부 | 설정`) 옆에 **`사용법`** 탭을 추가해 전체 화면·상황별 초보 매뉴얼, 안전선 표, AI 3종 용도표, V2 엔진 5단계 원리, 실시간 본부 현황·성적표, 텔레그램 명령, 복사 프롬프트, PC 3곳 설치 스킬을 한 화면에서 바로 보고 복사할 수 있게 했다. 기존 테이블 변경과 새 외부 라이브러리는 없다.
 
 1. **읽기 전용 API (`src/guide.rs`, `GET /api/v1/guide/overview`)**:
@@ -819,6 +821,8 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 ## D-042 V2 지휘소 1단계 엔진 개편 및 23자리 최종 편제·3단계 기술 상태 지침 확정 (2026-12-10, 대표 확정)
 
+현재 상태(2026-12-11 확인): `main`에 병합(`e17196e`)되어 있고, 2026-12-11 18:33 운영 서버가 `main`(`ae3890f`) 빌드로 재시작되어 운영에 들어 있다. 아래 "상태" 줄은 작성 당시 기록이다.
+
 상태: **구현 완료 (미배포·미푸시, 코어 검증 대기)**. 대표가 확정한 23자리 최종 편제(1본부 11명 파이썬 유지보수 1자리 복원·자바 미신설, 2본부 브랜드·화면 디자인 전담 즉시 활성화)와 1단계 엔진 개편 4대 과제를 V2 코어에 반영했다. 기존 SQLite 테이블·컬럼 변경과 새 외부 라이브러리 추가는 없다.
 
 1. **3단계 원탁회의 판정기 (`src/autopilot.rs`, `POST /api/v1/council/classify`)**:
@@ -827,6 +831,7 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    - 2단계(`tier2_advisory`): `[자문]` 또는 180자 이상 비고위험 요청 → 경량 MoA 자문 분기(`tier2_advisory_route`).
    - 3단계(`tier3_full_council`): `[회의]`(최우선, `[자문]`/`[바로]`·`solo` 상회) 또는 5대 고위험(결제·보안·DB·배포·아키텍처) → 정식 3자 원탁회의.
    - 모든 `autopilot_council_started` / `autopilot_council_finished` 이벤트에 `council_tier`, `council_tier_number`, `council_tier_label_ko`를 함께 기록한다.
+   - **(기본값은 D-045·D-046으로 대체됨, 2026-12-11)** 판정기와 세 단계 이름은 그대로 쓰지만 자동으로 2·3단계가 열리는 조건은 기본값에서 꺼졌다. 지금은 `[자문]`을 붙였을 때만 2단계, `[회의]`를 붙였을 때만 3단계이고, 180자 이상 요청과 5대 고위험 요청도 1단계로 바로 코딩한 뒤 사후 검수를 받는다. 위의 "180자 이상 → 자문", "5대 고위험 → 정식 3자 원탁회의"는 `V2_AUTO_MOA_180=on` + `V2_MOA_ADVISORY=on`, `V2_AUTO_PRE_COUNCIL=on`으로 되살릴 수 있다.
 
 2. **자가 수정 재시도 버그 수정 및 타사 모델 1회 전환(폴백) (`src/autopilot.rs`, `src/routing.rs`, `src/worker.rs`, `src/core.rs`)**:
    - **재시도 버그 수정**: `execute_live_worker_attempt`가 `parent_run_id.is_none()`일 때만 `repair_feedback`을 생성하던 버그를 제거해, 2차 이상 자가 수정 루프(`1..=max_repair_attempts`)가 실제로 끝까지 동작하도록 수정했다(상한은 `run_job_with_aside_queue`와 원장 `max_repairs`가 강제).
@@ -845,7 +850,7 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 ## D-043 단일 오케스트레이터 전환 1단계: 합병 전 기계 검증 복구 (2026-12-11)
 
-상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 4단계 「단일 오케스트레이터」 전환 중 사전 자문(MoA) 제거(4단계)에 앞서 합병 전 기계 검증을 먼저 복구하는 **1단계**만 분리 구현했다. 기존 SQLite 테이블·컬럼 변경과 새 외부 크레이트 추가는 없다.
+상태: **구현·검증 완료, 운영 반영됨 (2026-12-11 `main` 병합 `ae3890f`·`origin/main` push, 18:33 운영 서버 재시작)**. 4단계 「단일 오케스트레이터」 전환 중 사전 자문(MoA) 제거(4단계)에 앞서 합병 전 기계 검증을 먼저 복구하는 **1단계**만 분리 구현했다. 기존 SQLite 테이블·컬럼 변경과 새 외부 크레이트 추가는 없다.
 
 1. **테스트·검사 약화 감지(D-031)와 게이트 모드의 분리 (`src/worker.rs`)**:
    - 기존 `compile_only`에서 약화 검사(`scan_commit`)가 통째로 생략되어 테스트 삭제·단언 수정이 사람 확인 없이 자동 합병(D-034)으로 넘어갈 수 있던 구멍을 막았다.
@@ -897,7 +902,7 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 ## D-044 단일 오케스트레이터 전환 2단계: 다른 계열 독립 검수(D-036) 재가동과 보강 (2026-12-11)
 
-상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 1단계(합병 전 기계 검증 복구, `D-043`) 위에 다른 모델 계열 독립 검수(`D-036`)를 게이트 모드와 분리해 재가동하고, 후보 순차 폴백·증거 문서 6종 보강(보조 자료 별도 상한)·합격 기준별 인용 검증·`needs_context` 1회 파일 첨부 재호출·반려 분류 3종·기계 검증/검수 반려 재수정 횟수 분리·증분 재검수를 구현했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 수정과 새 외부 크레이트 추가는 없다.
+상태: **구현·검증 완료, 운영 반영됨 (2026-12-11 `main` 병합 `ae3890f`·`origin/main` push, 18:33 운영 서버 재시작)**. 1단계(합병 전 기계 검증 복구, `D-043`) 위에 다른 모델 계열 독립 검수(`D-036`)를 게이트 모드와 분리해 재가동하고, 후보 순차 폴백·증거 문서 6종 보강(보조 자료 별도 상한)·합격 기준별 인용 검증·`needs_context` 1회 파일 첨부 재호출·반려 분류 3종·기계 검증/검수 반려 재수정 횟수 분리·증분 재검수를 구현했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 수정과 새 외부 크레이트 추가는 없다.
 
 1. **게이트 모드와 독립 검수의 분리 및 교차 계열 후보 순차 폴백 (`src/worker.rs`, `src/review.rs`, `ops/load-v2-env.ps1`)**:
    - `execute_single_worker_run_reviewed_by_with_policy`에서 `FastGateMode`(`Tests` · `CompileOnly` · `NoGate`)가 독립 검수자를 끄던 결합을 제거해 오직 `V2_INDEPENDENT_REVIEW` 스위치만 따르게 했고, 작업 브랜치의 `ops/load-v2-env.ps1` 운영 기본값을 `V2_INDEPENDENT_REVIEW="on"`으로 전환했다.
@@ -938,7 +943,9 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 
 ## D-045 단일 오케스트레이터 전환 3단계: 변경분 기반 가드레일과 보안·아키텍처 사후 검문 전환 (2026-12-11)
 
-상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 지시문 낱말이 아니라 워커가 실제로 남긴 코드 변경분(`base_commit..recorded_commit`)에서 위험 흔적 5종을 기계로 찾아 자동 합병 승인을 멈추고, 보안(`security`)·아키텍처(`architecture`) 과제는 사전 3인 원탁회의 대기 대신 **타 계열 독립 검수 필수 + 자동 합병 제외**로 전환했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 새 외부 크레이트 추가는 없다.
+상태: **구현·검증 완료, 운영 반영됨 (2026-12-11 `main` 병합 `ae3890f`·`origin/main` push, 18:33 운영 서버 재시작)**. 지시문 낱말이 아니라 워커가 실제로 남긴 코드 변경분(`base_commit..recorded_commit`)에서 위험 흔적 5종을 기계로 찾아 자동 합병 승인을 멈추고, 보안(`security`)·아키텍처(`architecture`) 과제는 사전 3인 원탁회의 대기 대신 **타 계열 독립 검수 필수 + 자동 합병 제외**로 전환했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 새 외부 크레이트 추가는 없다.
+
+**D-046 1·2항으로 일부 대체됨**: 이 항목에서 ① "흔적이 1건이라도 있으면 자동 승인 거부"(2항) ② "3대 하드 가드레일은 사전 3인 원탁회의 유지"(3항) ③ 보안·아키텍처 과제의 "자동 합병 제외"(위 상태 줄, 3항)는 지금 기본 동작이 아니다. 기본값(`V2_AUTO_PRE_COUNCIL=off`, `V2_AUTO_MERGE_HOLD_MODE=critical_only`)에서는 결제·DB·배포 과제도 사전 회의 없이 코딩한 뒤 타 계열 검수를 필수로 거치고, 자동 합병은 치명적 흔적(`secret_file`, `DROP`/`TRUNCATE`, `scan_incomplete`)에서만 멈추며, 보안·아키텍처 과제도 검수를 통과하면 자동 합병된다. 이 항목의 동작은 `V2_AUTO_MERGE_HOLD_MODE=strict`, `V2_AUTO_PRE_COUNCIL=on`으로 되살릴 수 있다.
 
 1. **실제 변경분 기반 기계 가드레일 5종 (`src/diff_guardrail.rs`, `src/worker.rs`)**:
    - 지시문이 `"주석·공백 정리"`처럼 평범해 보여도 보존 커밋의 실제 `git diff`에서 아래 5종 흔적을 결정론적으로 검출한다:
@@ -950,22 +957,22 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
    - 발견된 흔적은 워커 Run 자체를 실패시키지 않고 추가 전용 테이블(`run_diff_guardrail_scans`, `run_diff_guardrails`, `run_diff_guardrail_acks`)과 `diff_guardrail_detected` 이벤트에 기록한다.
 
 2. **D-031 방식의 사람 확인 병합 관문 및 대표용 한국어 설명 (`src/isolation.rs`, `src/merge.rs`, `src/receipt.rs`, `src/autopilot.rs`)**:
-   - 미확인 변경분 가드레일 흔적이 1건이라도 있으면 자동 승인자(`ceo-standing-approval`, `v2-core`, 모델, 워커, `elvin`/`levi`/`hange` 및 등록 AI 대원)의 병합 승인을 `CoreError::PolicyBlocked`로 거부하고, 대표가 읽을 쉬운 한국어 설명(`explanation_ko` · `summary_ko` · 3줄 영수증 `③ 남은 위험`)을 붙인다.
+   - (D-046 2항으로 대체됨: 기본 `critical_only`에서는 치명적 흔적만 해당. 아래는 `strict`일 때의 동작) 미확인 변경분 가드레일 흔적이 1건이라도 있으면 자동 승인자(`ceo-standing-approval`, `v2-core`, 모델, 워커, `elvin`/`levi`/`hange` 및 등록 AI 대원)의 병합 승인을 `CoreError::PolicyBlocked`로 거부하고, 대표가 읽을 쉬운 한국어 설명(`explanation_ko` · `summary_ko` · 3줄 영수증 `③ 남은 위험`)을 붙인다.
    - 실제 사람 행위자(`is_verified_human_actor`)가 `acknowledge_diff_guardrails`(`merge acknowledge-diff-guardrail` / `POST /api/v1/runs/{id}/acknowledge-diff-guardrail`)로 확인 사유를 남기거나 직접 병합을 승인(`approve_merge_queue_item`)할 때만 통과된다.
 
 3. **보안·아키텍처 과제 사후 검문 전환 (`src/autopilot.rs`, `src/worker.rs`, `src/diff_guardrail.rs`)**:
-   - 수동 `[회의]` 태그와 3대 하드 가드레일(`payments` 결제·과금 / `database` DB 스키마·삭제 / `deployment` 배포·운영 교체·push)은 계속 사전 3인 원탁회의(`Tier3FullCouncil`)를 유지하며, 복합 요청(`"보안 인증 및 DB 스키마 변경"`)에서도 3대 하드 가드레일이 우선한다.
-   - 순수 `security`·`architecture` 과제는 사전 3인 회의와 MoA 대기를 생략(`stage = "security_or_architecture_post_gate"`, `Tier1Direct`)하고 즉시 워커를 실행하되, 추가 전용 테이블 `task_post_review_policies`에 정책을 고정해 ① 전역 `V2_INDEPENDENT_REVIEW=off` 또는 `request.independent_review = false`여도 **타 계열 독립 검수를 강제 실행**(검수자 미연결 시 `unavailable` 기록으로 무검수 통과 원천 차단)하고 ② 검수가 `pass`하더라도 **자동 합병에서 제외**해 대표 직접 확인(`merge.status = "needs_ceo"`, `kind = "security_arch_manual_merge"`) 뒤에만 합병되게 했다.
+   - (D-046 1항으로 대체됨: 기본값에서는 `[회의]` 태그만 사전 회의를 연다. 아래는 `V2_AUTO_PRE_COUNCIL=on`일 때의 동작) 수동 `[회의]` 태그와 3대 하드 가드레일(`payments` 결제·과금 / `database` DB 스키마·삭제 / `deployment` 배포·운영 교체·push)은 계속 사전 3인 원탁회의(`Tier3FullCouncil`)를 유지하며, 복합 요청(`"보안 인증 및 DB 스키마 변경"`)에서도 3대 하드 가드레일이 우선한다.
+   - 순수 `security`·`architecture` 과제는 사전 3인 회의와 MoA 대기를 생략(`stage = "security_or_architecture_post_gate"`, `Tier1Direct`)하고 즉시 워커를 실행하되, 추가 전용 테이블 `task_post_review_policies`에 정책을 고정해 ① 전역 `V2_INDEPENDENT_REVIEW=off` 또는 `request.independent_review = false`여도 **타 계열 독립 검수를 강제 실행**(검수자 미연결 시 `unavailable` 기록으로 무검수 통과 원천 차단)하고 ② 검수가 `pass`하더라도 **자동 합병에서 제외**해 대표 직접 확인(`merge.status = "needs_ceo"`, `kind = "security_arch_manual_merge"`) 뒤에만 합병되게 했다. (②는 D-046 2항으로 대체됨: 기본 `critical_only`에서는 검수를 통과하면 자동 합병되고, 자동 합병 제외는 `strict`일 때만 적용된다.)
 
 4. **3단계 환경변수 스위치 및 기본값 정본 (`src/diff_guardrail.rs`, `ops/load-v2-env.ps1`)**:
    | 환경변수 | 코드 기본값 | `ops/load-v2-env.ps1` 기본값 | 설명 및 끄는 법 |
    |---|---|---|---|
    | `V2_DIFF_GUARDRAILS` | `on` (`true`) | `on` | 실제 변경분 5종 위험 흔적 스캔 및 자동 합병 승인 차단 (`off` 설정 시 비활성화) |
-   | `V2_SECURITY_ARCH_POST_REVIEW_GATE` | `on` (`true`) | `on` | 보안·아키텍처 과제를 사전 회의 대신 타 계열 검수 필수로 처리 (`off`면 기존 사전 3인 원탁회의 복원) |
+   | `V2_SECURITY_ARCH_POST_REVIEW_GATE` | `on` (`true`) | `on` | 보안·아키텍처 과제를 사전 회의 대신 타 계열 검수 필수로 처리 (`off`이면서 `V2_AUTO_PRE_COUNCIL=on`일 때만 기존 사전 3인 원탁회의 복원. D-046 기본값 `V2_AUTO_PRE_COUNCIL=off`에서는 `off`로 바꿔도 사후 검수 경로 그대로다) |
 
 ## D-046 단일 오케스트레이터 전환 4단계: 사전 단계 개편·구속/참고 도면 체계·병렬 작업 보호 및 실속형 무인 합병 확정 (2026-12-11)
 
-상태: **구현·검증 완료 (`feat/single-orchestrator` 격리 워크트리 커밋, 운영 미반영·대표 승인 대기)**. 1~3단계 합병 전 사후 검증(기계 테스트 게이트 + 타 계열 독립 검수 + 실제 변경분 가드레일)이 완비된 상태에서 마지막으로 앞단 사전 자문 대기를 걷어내고, 구속/참고 도면(Blueprint) 체계와 동일 저장소 병렬 안전장치, 대표가 확정한 **1번 실속형 무인 합병(`critical_only`)** 기준을 적용했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 외부 크레이트 추가는 없다.
+상태: **구현·검증 완료, 운영 반영됨 (2026-12-11 `main` 병합 `ae3890f`·`origin/main` push, 18:33 운영 서버 재시작)**. 1~3단계 합병 전 사후 검증(기계 테스트 게이트 + 타 계열 독립 검수 + 실제 변경분 가드레일)이 완비된 상태에서 마지막으로 앞단 사전 자문 대기를 걷어내고, 구속/참고 도면(Blueprint) 체계와 동일 저장소 병렬 안전장치, 대표가 확정한 **1번 실속형 무인 합병(`critical_only`)** 기준을 적용했다. 기존 SQLite 테이블·컬럼·`CHECK` 제약 변경과 외부 크레이트 추가는 없다.
 
 1. **180자 기준 자동 MoA 및 키워드 자동 사전 원탁회의 기본 `off` — 100% 단일 오케스트레이터 전환 (`src/autopilot.rs`, `src/core.rs`, `src/diff_guardrail.rs`, `ops/load-v2-env.ps1`)**:
    - `V2_MOA_ADVISORY` 및 `V2_AUTO_MOA_180` 기본값을 모두 `off`(`false`)로 전환해, 180자 이상 장문 과제도 코딩 전 3인 자문 대기 없이 단일 오케스트레이터(엘빈) 직행(`Tier1Direct`, `stage = "long_direct_default"`)으로 처리한다(수동 `[자문]` 태그 또는 `V2_AUTO_MOA_180=on` + `V2_MOA_ADVISORY=on` 설정 시 복원 가능).
