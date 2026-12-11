@@ -3439,30 +3439,30 @@
     "eld": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "elvin": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "eren": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "falco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "floch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "falco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
+    "floch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "hange": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "historia": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "hitch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "hitch": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "jean": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "kenny": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "kenny": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "levi": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "marlo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "marlo": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "miche": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "mikasa": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "moblit": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "nile": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "nile": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "oluo": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "onyankopon": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "onyankopon": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "petra": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "pieck": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "pixis": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
-    "porco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "pieck": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
+    "pixis": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
+    "porco": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "reiner": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
     "sasha": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "yelena": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "yelena": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
     "ymir": ["idle", "idleB", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "habit", "habitB", "relax", "salute"],
-    "zeke": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash"],
+    "zeke": ["idle", "walkA", "walkB", "raise", "sleep", "cheer", "fly", "slash", "salute"],
   };
   // CAST-ATLAS:END
   // 거인 그림 수(titans.webp 가로 칸 수). 0이면 임시 실루엣을 쓴다.
@@ -13955,6 +13955,18 @@
     annie: ["…심장을 바쳐라.", "…임무는 완수한다."],
     reiner: ["심장을 바쳐라!!", "병사로서 끝까지, 심장을 바쳐라!!"],
     bertholdt: ["심장을 바치겠습니다!", "최선을 다해… 심장을 바치겠습니다."],
+    falco: ["저도 끝까지— 심장을 바치겠습니다!", "포기하지 않겠습니다! 심장을 바쳐라!"],
+    floch: ["심장을 바쳐라!! 타협은 없다!!", "우리가 해낸다! 심장을 바쳐라!!"],
+    hitch: ["에이, 알았어~ 심장을 바쳐라!", "할 땐 제대로 한다고! 심장을 바쳐라!"],
+    kenny: ["헤헤, 한번 맞춰 주지. 심장을 바쳐라!", "재밌군… 심장을 바쳐라!"],
+    marlo: ["원칙과 신념으로— 심장을 바치겠습니다!", "정의의 이름으로! 심장을 바쳐라!"],
+    nile: ["질서와 책임으로, 심장을 바쳐라.", "지켜야 할 것을 위해. 심장을 바쳐라."],
+    onyankopon: ["모두 함께 날아오릅시다! 심장을 바쳐라!", "믿음으로 돌파합니다! 심장을 바쳐라!"],
+    pieck: ["차분하게 끝까지~ 심장을 바쳐라.", "내 판단대로, 심장을 바쳐라~"],
+    pixis: ["허허, 노병도 빠질 수 없지! 심장을 바쳐라!", "자네들과 함께라면야! 심장을 바쳐라!"],
+    porco: ["기다렸다고! 심장을 바쳐라!!", "제일 먼저 돌파한다! 심장을 바쳐라!!"],
+    yelena: ["경의를 표하죠. 심장을 바쳐라.", "완벽한 계획을 위해. 심장을 바쳐라."],
+    zeke: ["흠, 꽤 근사한 구호군. 심장을 바쳐라.", "계산대로 끝내지. 심장을 바쳐라."],
   };
   const ST_RALLY_CHIEF_LINES = [
     "전원, 심장을 바쳐라!!",
@@ -13975,6 +13987,18 @@
     historia: "심장을 바쳐라!",
     eld: "심장을 바쳐라!",
     miche: "심장을 바쳐라!",
+    falco: "예! 심장을 바치겠습니다!",
+    floch: "심장을 바쳐라!!",
+    hitch: "알았어~ 심장을 바쳐라!",
+    kenny: "헤헤, 심장을 바쳐라!",
+    marlo: "심장을 바치겠습니다!",
+    nile: "심장을 바쳐라.",
+    onyankopon: "함께 갑니다! 심장을 바쳐라!",
+    pieck: "심장을 바쳐라~",
+    pixis: "허허, 심장을 바쳐라!",
+    porco: "심장을 바쳐라!!",
+    yelena: "심장을 바쳐라.",
+    zeke: "심장을 바쳐라.",
   };
 
   function stTriggerSaluteRally(manual) {
@@ -14010,7 +14034,7 @@
     });
 
     // 화면이 말풍선으로 뒤덮이지 않게, 서로 거리가 떨어진 대원 4명만 대표로 외치고 나머지는 조사병단 문장을 띄운다.
-    const priority = ["levi", "mikasa", "eren", "hange", "armin", "sasha", "jean", "reiner", "historia", "petra", "connie"];
+    const priority = ["levi", "mikasa", "eren", "hange", "armin", "sasha", "jean", "reiner", "historia", "petra", "connie", "pieck", "zeke", "pixis", "onyankopon", "porco", "falco", "marlo", "hitch"];
     const pool = eligible.slice().sort((a, b) => {
       const ia = priority.indexOf(a.id);
       const ib = priority.indexOf(b.id);

@@ -921,7 +921,7 @@ main.stage-mode {
 .actor-sprite.hd {
   height: 10.0cqh;
   aspect-ratio: 4 / 3;
-  background-image: url("/sprites/cast.webp?v=cast31-1");
+  background-image: url("/sprites/cast.webp?v=cast31-salute2");
   background-repeat: no-repeat;
   image-rendering: auto;
 }
@@ -931,7 +931,7 @@ main.stage-mode {
 .st-row-av.hd, .st-emp-av.hd, .emp-avatar-hd.hd, .roster-modal-av.hd, .st-council-av.hd, .st-face-av.hd, .st-cd-av.hd, .st-cb-av.hd {
   display: inline-block;
   flex: none;
-  background-image: url("/sprites/cast.webp?v=cast31-1");
+  background-image: url("/sprites/cast.webp?v=cast31-salute2");
   background-repeat: no-repeat;
   image-rendering: auto;
   vertical-align: middle;
@@ -1729,7 +1729,7 @@ main.stage-mode {
 }
 .st-ghost.hd {
   height: 12.4cqh;
-  background-image: url("/sprites/cast.webp?v=cast31-1");
+  background-image: url("/sprites/cast.webp?v=cast31-salute2");
   background-repeat: no-repeat;
   image-rendering: auto;
 }
