@@ -687,7 +687,7 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
     if autopilot::enabled_from_env() {
         autopilot::start(config.db_path.clone())?;
         println!(
-            "AUTOPILOT=on (tasks go to Elvin and the assigned employee by themselves; a council sits only for [회의])"
+            "AUTOPILOT=on (tasks go to Elvin and the assigned employee by themselves; a council sits only when the task carries the council tag)"
         );
     } else {
         println!("AUTOPILOT=off (V2_AUTOPILOT)");
