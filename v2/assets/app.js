@@ -117,7 +117,8 @@
 
   const PROVIDER_MODELS = {
     "openai-codex": [
-      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (최신 플래그십)" },
+      { id: "gpt-6.3-astra", label: "GPT-6.3 Astra (아스트라 6.3 · 최신 플래그십)" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
       { id: "gpt-6.2-astra", label: "GPT-6.2 Astra (아스트라 6.2)" },
       { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
       { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },

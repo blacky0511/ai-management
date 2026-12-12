@@ -26,7 +26,7 @@ pub const QUOTA_COOLDOWN_SECONDS: i64 = 15 * 60;
 const GEMINI_API_KEY_COOLDOWN_KEY: &str = "gemini-api-key";
 
 pub const DESIGN_PROVIDER: &str = "openai-codex";
-pub const DESIGN_MODEL: &str = "gpt-6.2-astra";
+pub const DESIGN_MODEL: &str = "gpt-6.3-astra";
 
 pub const FALLBACK_CODEX_MODEL: &str = "gpt-6.2-sol";
 pub const FALLBACK_CLAUDE_MODEL: &str = "claude-opus-5-5";
@@ -1383,7 +1383,7 @@ pub fn resolve_worker_route_hybrid(
         model = DESIGN_MODEL.to_string();
         effort = design_eff.to_string();
         reasons_ko.push(format!(
-            "{} 감지 → GPT 6.2 Astra ({}) 자동 배정",
+            "{} 감지 → GPT 6.3 Astra ({}) 자동 배정",
             if design_tier == DesignTier::MajorRedesign {
                 "전면 디자인/리디자인"
             } else {
@@ -1809,7 +1809,7 @@ mod tests {
             1_000,
         );
         assert_eq!(std_route.provider_id, "openai-codex");
-        assert_eq!(std_route.model_id, "gpt-6.2-astra");
+        assert_eq!(std_route.model_id, DESIGN_MODEL);
         assert_eq!(std_route.effort, "xhigh");
 
         let major_route = resolve_worker_route_pure(
@@ -1825,7 +1825,7 @@ mod tests {
             1_000,
         );
         assert_eq!(major_route.provider_id, "openai-codex");
-        assert_eq!(major_route.model_id, "gpt-6.2-astra");
+        assert_eq!(major_route.model_id, DESIGN_MODEL);
         assert_eq!(major_route.effort, "max");
     }
 
@@ -2146,7 +2146,7 @@ mod tests {
             true,
         );
         assert_eq!(kept_design.provider_id, "openai-codex");
-        assert_eq!(kept_design.model_id, "gpt-6.2-astra");
+        assert_eq!(kept_design.model_id, DESIGN_MODEL);
         assert_eq!(kept_design.quota_fallback_from, None);
 
         // If Codex actually fails at runtime (e.g. credits genuinely out), cooldown switches safely.

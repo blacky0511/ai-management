@@ -1528,6 +1528,7 @@ pub fn normalize_omp_model_name(omp_prefix: &str, raw_model: &str) -> String {
     ) {
         ("openai-codex", "gpt-6.0-astra" | "astra-6.0" | "astra-6") => "gpt-6-astra".to_string(),
         ("openai-codex", "astra-6.2") => "gpt-6.2-astra".to_string(),
+        ("openai-codex", "astra-6.3") => "gpt-6.3-astra".to_string(),
         ("openai-codex", "gpt-6.0-sol" | "sol-6.0" | "sol-6") => "gpt-6-sol".to_string(),
         ("openai-codex", "sol-6.1") => "gpt-6.1-sol".to_string(),
         ("openai-codex", "sol-6.2") => "gpt-6.2-sol".to_string(),
@@ -1672,6 +1673,7 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
             label: "Codex CLI (GPT 구독)".to_string(),
             transport: "codex_cli".to_string(),
             recommended_models: vec![
+                "gpt-6.3-astra".to_string(),
                 "gpt-6.2-sol".to_string(),
                 "gpt-6.2-astra".to_string(),
                 "gpt-6.1-sol".to_string(),
@@ -1721,6 +1723,7 @@ pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
             label: "Oh My Pi CLI (OMP 통합 하네스)".to_string(),
             transport: "omp_cli".to_string(),
             recommended_models: vec![
+                "openai-codex/gpt-6.3-astra".to_string(),
                 "openai-codex/gpt-6.2-sol".to_string(),
                 "openai-codex/gpt-6.2-astra".to_string(),
                 "openai-codex/gpt-6.1-sol".to_string(),
@@ -2153,6 +2156,10 @@ mod tests {
         assert_eq!(
             omp_routed_model_for("openai-codex", "astra-6.2", spec).as_deref(),
             Some("openai-codex/gpt-6.2-astra")
+        );
+        assert_eq!(
+            omp_routed_model_for("openai-codex", "astra-6.3", spec).as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
         );
         assert_eq!(
             omp_routed_model_for("openai-codex", "gpt-6.0-sol", spec).as_deref(),

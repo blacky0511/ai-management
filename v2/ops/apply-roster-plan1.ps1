@@ -46,23 +46,23 @@ $plan1Roster = @(
     # Council Leads (3)
     @{ id = "elvin";      group = "Council";  provider = "gemini-cli";   model = "gemini-4-neon";           effort = "high"   },
     @{ id = "levi";       group = "Council";  provider = "claude-cli";   model = "claude-fable-5-2";        effort = "xhigh"  },
-    @{ id = "hange";      group = "Council";  provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "xhigh"  },
+    @{ id = "hange";      group = "Council";  provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "xhigh"  },
 
     # Division 1: Engineering (11)
-    @{ id = "sasha";      group = "Div1";     provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
-    @{ id = "armin";      group = "Div1";     provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
-    @{ id = "bertholdt";  group = "Div1";     provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
+    @{ id = "sasha";      group = "Div1";     provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
+    @{ id = "armin";      group = "Div1";     provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
+    @{ id = "bertholdt";  group = "Div1";     provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
     @{ id = "jean";       group = "Div1";     provider = "gemini-cli";   model = "gemini-4-neon";           effort = "high"   },
     @{ id = "eld";        group = "Div1";     provider = "claude-cli";   model = "claude-opus-5-5";         effort = "high"   },
     @{ id = "connie";     group = "Div1";     provider = "openai-codex"; model = "gpt-6.1-sol";             effort = "xhigh"  },
-    @{ id = "onyankopon"; group = "Div1";     provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
+    @{ id = "onyankopon"; group = "Div1";     provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
     @{ id = "mikasa";     group = "Div1";     provider = "claude-cli";   model = "claude-opus-5-5";         effort = "high"   },
     @{ id = "marlo";      group = "Div1";     provider = "claude-cli";   model = "claude-fable-5-2";        effort = "xhigh"  },
     @{ id = "reiner";     group = "Div1";     provider = "gemini-cli";   model = "gemini-4-neon";           effort = "medium" },
     @{ id = "annie";      group = "Div1";     provider = "gemini-cli";   model = "gemini-4-neon";           effort = "medium" },
 
     # Division 2: Design / Content / Marketing (6)
-    @{ id = "moblit";     group = "Div2";     provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
+    @{ id = "moblit";     group = "Div2";     provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
     @{ id = "petra";      group = "Div2";     provider = "claude-cli";   model = "claude-opus-5-5";         effort = "medium" },
     @{ id = "eren";       group = "Div2";     provider = "claude-cli";   model = "claude-opus-5-5";         effort = "high"   },
     @{ id = "ymir";       group = "Div2";     provider = "gemini-cli";   model = "gemini-4-neon";           effort = "high"   },
@@ -79,7 +79,7 @@ $plan1Roster = @(
 
     # Reserve & Special Automation Specialists (5)
     @{ id = "porco";      group = "Reserve";  provider = "inferhub";     model = "deepseek-v4.1-flash-1017"; effort = "max"   },
-    @{ id = "kenny";      group = "Reserve";  provider = "openai-codex"; model = "gpt-6.2-astra";           effort = "high"   },
+    @{ id = "kenny";      group = "Reserve";  provider = "openai-codex"; model = "gpt-6.3-astra";           effort = "high"   },
     @{ id = "yelena";     group = "Reserve";  provider = "claude-cli";   model = "claude-opus-5-5";         effort = "high"   },
     @{ id = "floch";      group = "Reserve";  provider = "gemini-cli";   model = "gemini-4-neon";           effort = "medium" },
     @{ id = "nile";       group = "Reserve";  provider = "gemini-cli";   model = "gemini-4-neon";           effort = "medium" }

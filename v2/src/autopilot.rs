@@ -3440,6 +3440,7 @@ fn is_safety_sensitive_provider_or_model(provider_id: &str, model_id: &str) -> b
         || model.contains("sonnet")
         || model.contains("fable")
         || model.contains("gpt-6.2")
+        || model.contains("gpt-6.3")
 }
 
 /// Resolves direct employee routing for `special_automation_bypass` tasks when the CEO did not
