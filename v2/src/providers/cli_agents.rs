@@ -242,6 +242,24 @@ fn is_agy_command_name(command: &str) -> bool {
     )
 }
 
+/// `agy --output-format stream-json` echoes the composed `--model` (e.g. `gemini-4-neon-xhigh`)
+/// inside its `init` event even when the caller requested base model `gemini-4-neon` with
+/// `reasoning_effort = "xhigh"`. Normalize that exact composed match back to the requested base
+/// model so valid effort-suffixed runs pass identity verification without masking genuine drift.
+fn normalize_agy_observed_model_id(
+    requested_model_id: &str,
+    reasoning_effort: Option<&str>,
+    observed_model_id: Option<String>,
+) -> Option<String> {
+    let obs = observed_model_id?;
+    let expected_composed = compose_agy_model_id(requested_model_id, reasoning_effort);
+    if obs.trim().eq_ignore_ascii_case(expected_composed.trim()) {
+        Some(requested_model_id.trim().to_string())
+    } else {
+        Some(obs)
+    }
+}
+
 struct AgyOrphanGuardConfig {
     user_home: PathBuf,
     sentinel_grace: Duration,
@@ -2339,8 +2357,18 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             return resp;
         }
 
-        let (output_text, observed_model_id, request_id, usage) =
+        let (output_text, raw_observed_model_id, request_id, usage) =
             parse_cli_output(self.config.kind, trimmed);
+        let observed_model_id =
+            if self.config.kind == SubscriptionCliKind::Gemini && is_agy_command_name(command) {
+                normalize_agy_observed_model_id(
+                    requested_model_id,
+                    reasoning_effort,
+                    raw_observed_model_id,
+                )
+            } else {
+                raw_observed_model_id
+            };
         if output_text.trim().is_empty() {
             // agy reports tools it auto-denied in headless mode and then ends the turn with an
             // empty answer. Say so, instead of a generic "empty text" (D-027 step 3).
@@ -4176,5 +4204,72 @@ mod tests {
         assert!(read_agy_completed_final_reply(&temp_home, cid).is_none());
 
         let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn agy_stream_json_effort_suffix_model_does_not_trigger_false_drift() {
+        let ok_runner = FakeCliRunner::new(CliCommandResult {
+            exit_success: true,
+            exit_code: Some(0),
+            stdout: concat!(
+                "{\"event\":\"init\",\"conversation_id\":\"conv-eff\",\"init\":{\"model\":\"gemini-4-neon-xhigh\"}}\n",
+                "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-eff\",\"status\":\"SUCCESS\",\"response\":\"정상 응답\"}}\n"
+            )
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        });
+        let adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            ok_runner,
+        );
+        let resp = adapter.complete(&ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Consult".to_string(),
+            user_prompt: "Check".to_string(),
+            frozen_packet_hash: "h-eff-ok".to_string(),
+            timeout_seconds: 60,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({ "reasoning_effort": "xhigh" }),
+        });
+        assert_eq!(resp.status, ModelResponseStatus::Succeeded);
+        assert_eq!(resp.text, "정상 응답");
+
+        // Genuine downgrade to another model must still be caught as Drift.
+        let drift_runner = FakeCliRunner::new(CliCommandResult {
+            exit_success: true,
+            exit_code: Some(0),
+            stdout: concat!(
+                "{\"event\":\"init\",\"conversation_id\":\"conv-drift\",\"init\":{\"model\":\"gemini-2.5-flash\"}}\n",
+                "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-drift\",\"status\":\"SUCCESS\",\"response\":\"다른 모델\"}}\n"
+            )
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        });
+        let drift_adapter = GeminiCliAdapter::with_runner(
+            SubscriptionCliConfig::for_test(
+                SubscriptionCliKind::Gemini,
+                Some("agy.exe".to_string()),
+                Some("gemini-4-neon".to_string()),
+            ),
+            drift_runner,
+        );
+        let drift_resp = drift_adapter.complete(&ModelRequest {
+            provider_id: GEMINI_PROVIDER_ID.to_string(),
+            model_id: "gemini-4-neon".to_string(),
+            system_prompt: "Consult".to_string(),
+            user_prompt: "Check".to_string(),
+            frozen_packet_hash: "h-eff-drift".to_string(),
+            timeout_seconds: 60,
+            execution_mode: ExecutionMode::CouncilReview,
+            metadata: json!({ "reasoning_effort": "xhigh" }),
+        });
+        assert_eq!(drift_resp.status, ModelResponseStatus::Drift);
     }
 }

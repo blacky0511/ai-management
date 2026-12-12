@@ -15823,8 +15823,13 @@
         if (!ok) btn.disabled = false;
         return;
       } else if (act === "resend") {
+        if (st.acked.has(j.id)) {
+          st.acked.delete(j.id);
+          await stSaveAcked(j.id, false);
+        }
         await api(`/api/v1/tasks/${stEnc(j.id)}/autopilot`, { method: "POST", body: "{}" });
-        st.tab = "given";
+        st.tab = "working";
+        st.threadFilter = "working";
         st.tabTouched = true;
         showToast(`${stName(ST_CHIEF)}에게 다시 보냈습니다.`);
       } else {
@@ -16570,20 +16575,25 @@
         (fromJob && (fromJob.status === "done" || fromJob.stuck || stBucket(fromJob) === "approval")) ||
         (fromRoom && fromRoom.bucket === "approval")
       );
+      // 새 작업이 실제로 접수되기 전에는 기존 확인 대기 턴을 미리 '완료(acked)'로 저장하지 않는다.
+      // (분류 중 새로고침·clarify·오류 시 대화방이 엉뚱하게 '완료' 탭으로 떨어지는 버그 방지)
+      const pendingAckIds = [];
       if (fromWasApproval) {
-        if (fromJob) {
-          st.acked.add(fromJob.id);
-          stSaveAcked(fromJob.id, true);
-        }
+        if (fromJob && !st.acked.has(fromJob.id)) pendingAckIds.push(fromJob.id);
         if (fromRoom) {
           for (const turn of fromRoom.turns) {
-            if (stBucket(turn) === "approval" && !st.acked.has(turn.id)) {
-              st.acked.add(turn.id);
-              stSaveAcked(turn.id, true);
+            if (stBucket(turn) === "approval" && !st.acked.has(turn.id) && !pendingAckIds.includes(turn.id)) {
+              pendingAckIds.push(turn.id);
             }
           }
         }
       }
+      const commitPendingAcks = () => {
+        for (const id of pendingAckIds) {
+          st.acked.add(id);
+          stSaveAcked(id, true);
+        }
+      };
       st.sending = false;
       if (btn) {
         btn.disabled = false;
@@ -16596,10 +16606,11 @@
         st.tab = "given";
         st.tabTouched = true;
       }
-      stRefresh();
-      stRenderPanel(true);
 
       if (st.demo) {
+        commitPendingAcks();
+        stRefresh();
+        stRenderPanel(true);
         const demoPid = projectId === "__auto__"
           ? ((st.projects.find((p) => text.includes(p.name)) || st.projects[0] || {}).id || "")
           : projectId;
@@ -16843,7 +16854,10 @@
             showToast(autoRes.summary_ko || `${stName(ST_CHIEF)}이 자동 분류해 접수했습니다.`);
             const createdIdsAll = ((autoRes && autoRes.tasks) || []).map((t) => t && t.id).filter(Boolean);
             const firstCreatedId = (autoRes && autoRes.master_task_id) || createdIdsAll[0];
-            if (firstCreatedId) stLinkPendingToRealTask(pendingId, firstCreatedId);
+            if (firstCreatedId) {
+              commitPendingAcks();
+              stLinkPendingToRealTask(pendingId, firstCreatedId);
+            }
             await stLoad();
             if (firstCreatedId && st.openJobId === pendingId) {
               st.openJobId = firstCreatedId;
@@ -16978,7 +16992,10 @@
             await stLoad();
             return;
           }
-          if (createdTask && createdTask.id) stLinkPendingToRealTask(pendingId, createdTask.id);
+          if (createdTask && createdTask.id) {
+            commitPendingAcks();
+            stLinkPendingToRealTask(pendingId, createdTask.id);
+          }
           await stLoad();
           if (createdTask && createdTask.id && st.openJobId === pendingId) {
             st.openJobId = createdTask.id;
