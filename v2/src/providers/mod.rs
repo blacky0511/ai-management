@@ -7,7 +7,6 @@
 
 pub mod cli_agents;
 pub mod codex;
-pub mod codex_app_server;
 pub mod fixture;
 pub mod inferhub;
 
@@ -1786,7 +1785,6 @@ mod tests {
     fn provider_adapters_use_the_common_contract() {
         accepts_provider(&FixtureProvider);
         accepts_provider(&CodexAdapter::from_env());
-        accepts_provider(&codex_app_server::CodexAppServerAdapter::from_env());
         accepts_provider(&InferHubAdapter::deepseek_from_env());
     }
 

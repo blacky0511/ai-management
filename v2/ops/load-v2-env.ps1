@@ -88,7 +88,7 @@ if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMM
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
   $env:V2_OMP_ROUTING = "openai-codex,inferhub"
 }
-# Generous worker timeout while keeping optional council/briefing waits short.
+# Generous worker timeout while keeping chat/consult waits bounded.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
   $env:V2_WORKER_TIMEOUT_SECONDS = "3600"
 }
@@ -96,17 +96,11 @@ if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_IDLE_TIMEOUT_SECONDS)) {
   $env:V2_WORKER_IDLE_TIMEOUT_SECONDS = "900"
 }
-if ([string]::IsNullOrWhiteSpace($env:V2_COUNCIL_TIMEOUT_SECONDS)) {
-  $env:V2_COUNCIL_TIMEOUT_SECONDS = "300"
-}
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CHAT_TIMEOUT_SECONDS)) {
   $env:V2_ELVIN_CHAT_TIMEOUT_SECONDS = "600"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS)) {
   $env:V2_ELVIN_CONSULT_TIMEOUT_SECONDS = "1200"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS)) {
-  $env:V2_ELVIN_BRIEFING_TIMEOUT_SECONDS = "300"
 }
 # Switch to another provider only when remaining quota is actually 0% (not while 1-5% remains).
 if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
@@ -116,35 +110,19 @@ if ([string]::IsNullOrWhiteSpace($env:V2_QUOTA_FALLBACK_MIN_REMAINING_PCT)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS)) {
   $env:V2_CODEX_KEEP_RUNNING_WITH_CREDITS = "on"
 }
-# Single-orchestrator autonomous mode (Stage 4 D-046 — 100% 1-person orchestrator):
-# Pre-coding 180-char automatic MoA AND automatic pre-coding 3-person Council are BOTH OFF by default
-# (`V2_MOA_ADVISORY=off`, `V2_AUTO_MOA_180=off`, `V2_AUTO_PRE_COUNCIL=off`).
-# 3-person Council opens ONLY when the CEO explicitly writes `[회의]`; high-risk groups
-# (`payments`, `database`, `deployment`, `security`, `architecture`) go straight to coding
-# and enforce mandatory post-coding cross-family AI diff review + mechanical diff guardrails.
-if ([string]::IsNullOrWhiteSpace($env:V2_DIRECT_AUTOPILOT)) {
-  $env:V2_DIRECT_AUTOPILOT = "on"
+# 100% Elvin single-orchestrator master switches & active operational knobs (D-047 / D-048):
+# Master kill-switches: V2_AUTOPILOT, V2_INDEPENDENT_REVIEW, V2_AUTO_MERGE, V2_FAST_NO_GATE.
+if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
+  $env:V2_INDEPENDENT_REVIEW = "on"
 }
-if ([string]::IsNullOrWhiteSpace($env:V2_MOA_ADVISORY)) {
-  $env:V2_MOA_ADVISORY = "off"
+if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
+  $env:V2_AUTO_MERGE = "on"
 }
-if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MOA_180)) {
-  $env:V2_AUTO_MOA_180 = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_PRE_COUNCIL)) {
-  $env:V2_AUTO_PRE_COUNCIL = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_STRICT_THREE_HARD_COUNCIL)) {
-  $env:V2_STRICT_THREE_HARD_COUNCIL = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_MOA_TIMEOUT_SECONDS)) {
-  $env:V2_MOA_TIMEOUT_SECONDS = "300"
+if ([string]::IsNullOrWhiteSpace($env:V2_FAST_NO_GATE)) {
+  $env:V2_FAST_NO_GATE = "tests"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR)) {
   $env:V2_WORKER_SELF_REPAIR = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_SEPARATE_REPAIR_BUDGETS)) {
-  $env:V2_SEPARATE_REPAIR_BUDGETS = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_GATE_REPAIR_MAX_ATTEMPTS)) {
   $env:V2_GATE_REPAIR_MAX_ATTEMPTS = "3"
@@ -152,104 +130,17 @@ if ([string]::IsNullOrWhiteSpace($env:V2_GATE_REPAIR_MAX_ATTEMPTS)) {
 if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_REPAIR_MAX_ATTEMPTS)) {
   $env:V2_REVIEW_REPAIR_MAX_ATTEMPTS = "1"
 }
-# Legacy shared repair cap. Not used while V2_SEPARATE_REPAIR_BUDGETS=on (the gate/review budgets
-# above apply instead); it is the cap that takes effect when that switch is turned off.
-if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS)) {
-  $env:V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS = "4"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_FAST_TRACK)) {
-  $env:V2_ELVIN_FAST_TRACK = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_SOLO_BRIEFING)) {
-  $env:V2_ELVIN_SOLO_BRIEFING = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_INDEPENDENT_REVIEW)) {
-  $env:V2_INDEPENDENT_REVIEW = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_DISABLE_REVIEW_IN_FAST_GATE)) {
-  $env:V2_DISABLE_REVIEW_IN_FAST_GATE = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_CANDIDATE_FALLBACK)) {
-  $env:V2_REVIEW_CANDIDATE_FALLBACK = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_RICH_EVIDENCE)) {
-  $env:V2_REVIEW_RICH_EVIDENCE = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_REQUIRE_CRITERIA_CITATIONS)) {
-  $env:V2_REVIEW_REQUIRE_CRITERIA_CITATIONS = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_REVIEW_NEEDS_CONTEXT_RECALL)) {
-  $env:V2_REVIEW_NEEDS_CONTEXT_RECALL = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_INCREMENTAL_REREVIEW)) {
-  $env:V2_INCREMENTAL_REREVIEW = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_FAST_NO_GATE)) {
-  $env:V2_FAST_NO_GATE = "tests"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_CHECK_WEAKENING_SCAN)) {
-  $env:V2_CHECK_WEAKENING_SCAN = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_ALLOW_FAST_ZERO_CHANGES)) {
-  $env:V2_ALLOW_FAST_ZERO_CHANGES = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_DISTINGUISH_ZERO_TESTS)) {
-  $env:V2_DISTINGUISH_ZERO_TESTS = "on"
-}
-# Stage 3/4 (D-045 / D-046): Mechanical diff-based guardrails + Stage 4 blueprint system & same-repo
-# parallel safeguards. Auto-merge hold mode is `off` since 2026-12-11 (D-047, CEO: "merge everything
-# that does not conflict"): diff guardrail findings and security/architecture tasks no longer hold the
-# automatic merge (findings are still scanned and recorded). Conflicts, a failing post-merge gate,
-# a non-passing independent review and D-031 test weakening still hold. `critical_only` / `strict`
-# restore the earlier holds.
-if ([string]::IsNullOrWhiteSpace($env:V2_DIFF_GUARDRAILS)) {
-  $env:V2_DIFF_GUARDRAILS = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_SECURITY_ARCH_POST_REVIEW_GATE)) {
-  $env:V2_SECURITY_ARCH_POST_REVIEW_GATE = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE_HOLD_MODE)) {
-  $env:V2_AUTO_MERGE_HOLD_MODE = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_STAGE4_BLUEPRINT)) {
-  $env:V2_STAGE4_BLUEPRINT = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_VERIFY_SYMBOLS)) {
-  $env:V2_BLUEPRINT_VERIFY_SYMBOLS = "on"
-}
 if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_TIMEOUT_SECONDS)) {
   $env:V2_BLUEPRINT_TIMEOUT_SECONDS = "40"
 }
-if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_MISMATCH_RETURN)) {
-  $env:V2_BLUEPRINT_MISMATCH_RETURN = "on"
-}
 if ([string]::IsNullOrWhiteSpace($env:V2_BLUEPRINT_MISMATCH_MAX_ROUNDS)) {
   $env:V2_BLUEPRINT_MISMATCH_MAX_ROUNDS = "1"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_SHARED_FILE_OWNERSHIP)) {
-  $env:V2_SHARED_FILE_OWNERSHIP = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_POST_MERGE_GATE_REVERIFY)) {
-  $env:V2_POST_MERGE_GATE_REVERIFY = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_AUTO_MERGE)) {
-  $env:V2_AUTO_MERGE = "on"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_CONFLICT_REBASE)) {
-  $env:V2_CONFLICT_REBASE = "on"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_CONFLICT_REBASE_MAX_ATTEMPTS)) {
   $env:V2_CONFLICT_REBASE_MAX_ATTEMPTS = "2"
 }
 if ([string]::IsNullOrWhiteSpace($env:V2_ELVIN_NEXT_CHIPS)) {
   $env:V2_ELVIN_NEXT_CHIPS = "on"
-}
-# Honor the CEO's UI-selected employee models strictly (disable silent model overrides).
-if ([string]::IsNullOrWhiteSpace($env:V2_SPECIALIST_ROUTING)) {
-  $env:V2_SPECIALIST_ROUTING = "off"
-}
-if ([string]::IsNullOrWhiteSpace($env:V2_DESIGN_AUTO_OVERRIDE)) {
-  $env:V2_DESIGN_AUTO_OVERRIDE = "off"
 }
 # Unlimited global parallelism; cap only per employee (5 concurrent jobs per employee).
 if ([string]::IsNullOrWhiteSpace($env:V2_AUTOPILOT_PARALLEL)) {
@@ -306,8 +197,17 @@ if ([string]::IsNullOrWhiteSpace($env:V2_TELEGRAM_ALLOWED_CHAT_IDS)) {
   $env:V2_TELEGRAM_ALLOWED_CHAT_IDS = "6803453507"
 }
 
-# Load Telegram bot token directly from Windows Credential Manager into process memory
-if ([string]::IsNullOrWhiteSpace($env:V2_TELEGRAM_BOT_TOKEN)) {
+# Load runtime secrets directly from Windows Credential Manager into process memory.
+# Each secret is checked independently so pre-setting V2_TELEGRAM_BOT_TOKEN never skips admin/session/tunnel secrets.
+$needWinCred =
+  [string]::IsNullOrWhiteSpace($env:V2_TELEGRAM_BOT_TOKEN) -or
+  [string]::IsNullOrWhiteSpace($env:V2_ADMIN_USERNAME) -or
+  ([string]::IsNullOrWhiteSpace($env:V2_ADMIN_PASSWORD) -and [string]::IsNullOrWhiteSpace($env:V2_ADMIN_PASSWORD_SHA256)) -or
+  [string]::IsNullOrWhiteSpace($env:V2_SESSION_SECRET) -or
+  [string]::IsNullOrWhiteSpace($env:V2_GEMINI_API_KEY) -or
+  [string]::IsNullOrWhiteSpace($env:V2_CLOUDFLARE_TUNNEL_TOKEN)
+
+if ($needWinCred) {
   if (-not ("V2WinCred" -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
@@ -357,9 +257,11 @@ public static class V2WinCred {
 }
 "@
   }
-  $tok = [V2WinCred]::ReadGeneric("ScoutOffice/Telegram/ElvinBot")
-  if (-not [string]::IsNullOrWhiteSpace($tok)) {
-    $env:V2_TELEGRAM_BOT_TOKEN = $tok.Trim()
+  if ([string]::IsNullOrWhiteSpace($env:V2_TELEGRAM_BOT_TOKEN)) {
+    $tok = [V2WinCred]::ReadGeneric("ScoutOffice/Telegram/ElvinBot")
+    if (-not [string]::IsNullOrWhiteSpace($tok)) {
+      $env:V2_TELEGRAM_BOT_TOKEN = $tok.Trim()
+    }
   }
   if ([string]::IsNullOrWhiteSpace($env:V2_ADMIN_USERNAME)) {
     $adminUser = [V2WinCred]::ReadGeneric("ScoutOffice/V2AdminUser")

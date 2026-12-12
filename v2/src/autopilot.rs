@@ -35,9 +35,6 @@ use crate::core::{
     append_event, hash_text, ElvinSuggestedReply, EmployeeRecord, Ledger, ProjectRecord, RunRecord,
     TaskElvinSuggestionsRecord, TaskInput, TaskRecord,
 };
-use crate::council::{
-    run_dynamic_live_council, run_dynamic_live_council_with_investigation, CouncilDecision,
-};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::ProjectAssignmentRecord;
 use crate::providers::cli_agents::{
@@ -82,20 +79,11 @@ pub const EVENT_FINISHED: &str = "autopilot_finished";
 pub const EVENT_STOPPED: &str = "autopilot_stopped";
 
 /// Pre-coding stage names, shown on the screen (`CurrentJob.stage`) and recorded as the `stage`
-/// of a stop event. Only `STAGE_COUNCIL` means the 3-way Council actually sat. Stop events
-/// written before this split carry `council` for every pre-coding stop.
+/// of a stop event.
 pub const STAGE_PREPARE: &str = "prepare";
 pub const STAGE_CONSULT: &str = "consult";
-pub const STAGE_ADVISORY: &str = "advisory";
-pub const STAGE_BRIEFING: &str = "briefing";
-pub const STAGE_COUNCIL: &str = "council";
-/// Written into every stop event so the screen can tell a `council` stop recorded after the
-/// split (a real Council) from an older one (any pre-coding step).
+/// Written into every stop event so the screen can tell stops recorded after the stage split.
 pub const STOP_STAGE_SCHEMA: u32 = 2;
-
-/// Prefix Elvin uses when pausing before coding to push back on a risky/flawed idea or ask
-/// at most 1 round of high-leverage clarification questions.
-pub const ASK_CEO_MARKER: &str = "[[V2_ASK_CEO]]";
 
 const AUTO_REROUTE_TAG_PREFIX: &str = "[타 프로젝트 자율 인계 #1:";
 
@@ -150,17 +138,6 @@ impl CurrentJob {
             employee_id,
         }
     }
-}
-
-/// Outcome of the council step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CouncilStep {
-    pub session_id: Option<String>,
-    /// `proceed`, `revise`, `ask_user`, `block`, or empty when no final decision was written.
-    pub decision: String,
-    /// The task is `ready` for a worker.
-    pub proceed: bool,
-    pub reason: Option<String>,
 }
 
 /// Actionable diagnosis from a failed attempt (either core verification failure or cross-model
@@ -221,31 +198,7 @@ pub trait AutopilotSteps {
     }
     /// Consult / plan / checklist mode (`plan_only`): runs Elvin directly with read-only
     /// repository inspection tools and returns a plain-Korean CEO report in Markdown.
-    /// Returns `Ok(None)` in unit tests that do not override this step so they fall through
-    /// to the council fixture.
     fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
-        Ok(None)
-    }
-    /// Single-orchestrator (Elvin) read-only work-order briefing for fast-track tasks: inspects
-    /// the repository and writes grounded direction, target files, guardrails, and verification
-    /// criteria for the assigned employee before coding starts.
-    /// Returns `Ok(None)` in unit tests that do not override this step.
-    fn solo_briefing(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
-        Ok(None)
-    }
-    /// Non-blocking parallel MoA advisory (Levi/Claude || Hange/Codex -> Elvin/Neon 4-section
-    /// structured engineering brief) for debugging, feature additions/edits, and architecture tasks.
-    /// Failures or timeouts never block the worker from starting.
-    fn moa_advisory(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
-        Ok(None)
-    }
-    /// Pre-council read-only codebase scout, run only when the full Council opens (manual `[회의]`
-    /// or the legacy automatic triggers) and `V2_ELVIN_SOLO_BRIEFING` is on: Elvin inspects the
-    /// real repository before the 3-way Council so all three Council members see verified file
-    /// paths, functions, and root causes (and Elvin can push back or ask 1 clarification before
-    /// spending Council/Worker tokens), and the resulting blueprint is handed to the Worker once
-    /// the Council approves.
-    fn council_scout(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
         Ok(None)
     }
     /// Stage 4 Path B (`D-046`): generates a read-only binding/advisory blueprint within a
@@ -268,15 +221,6 @@ pub trait AutopilotSteps {
         _timeout_seconds: u64,
     ) -> CoreResult<BlueprintStepOutcome> {
         Ok(BlueprintStepOutcome::NotConfigured)
-    }
-    fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep>;
-    fn council_with_investigation(
-        &self,
-        ledger: &mut Ledger,
-        task_id: &str,
-        _investigation: Option<&str>,
-    ) -> CoreResult<CouncilStep> {
-        self.council(ledger, task_id)
     }
     fn work(
         &self,
@@ -357,16 +301,7 @@ pub fn set_auto_merge_setting(ledger: &mut Ledger, enabled: bool) -> CoreResult<
     Ok(enabled)
 }
 
-/// Enables automated AI conflict-rebase + re-verification when an auto-merge hits a git
-/// `CONFLICT` against newer commits on the base branch (on by default unless `V2_CONFLICT_REBASE=off`).
-pub fn conflict_rebase_enabled_from_env() -> bool {
-    match std::env::var("V2_CONFLICT_REBASE") {
-        Ok(v) => switch_is_on(&v),
-        Err(_) => true,
-    }
-}
-
-/// Maximum automated conflict-rebase attempts per task (default 2, clamped 0..=4).
+/// Maximum automated conflict-rebase attempts per task (default 2, clamped 0..=4; 0 disables).
 pub fn conflict_rebase_max_attempts_from_env() -> usize {
     std::env::var("V2_CONFLICT_REBASE_MAX_ATTEMPTS")
         .ok()
@@ -967,12 +902,8 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
         // D-036 / D-046: only a person can approve after a review that did not pass or is missing.
         "review_failed"
     } else if reason.contains("diff guardrail blocked automatic merge") {
-        // D-045: diff-based guardrail findings refuse automatic approvers until a person confirms.
+        // Historical D-045 events (before D-047 unified diff guardrails as informational notices).
         "diff_guardrail"
-    } else if reason.contains("security/architecture manual merge required") {
-        // D-045: post-review-gated tasks are excluded from automatic merge only under
-        // `V2_AUTO_MERGE_HOLD_MODE=strict`; the default `critical_only` (D-046) does not raise this.
-        "security_arch_manual_merge"
     } else {
         "other"
     }
@@ -980,8 +911,8 @@ pub(crate) fn merge_problem_kind(reason: &str) -> &'static str {
 
 /// Merge holds that are not a plain "press merge": the work has to be redone, fixed, or looked
 /// at by a person first. A held child of a master order is labelled as needing attention.
-/// `auto_merge_off` and `security_arch_manual_merge` only wait for the person's own merge, and
-/// `uncommitted_changes` is about the project folder, so they are not counted here.
+/// `auto_merge_off` only waits for the person's own merge, and `uncommitted_changes` is about
+/// the project folder, so they are not counted here.
 pub(crate) fn merge_kind_needs_attention(kind: &str) -> bool {
     merge_kind_counts_as_error(kind) || kind == "diff_guardrail"
 }
@@ -997,8 +928,7 @@ pub(crate) fn merge_kind_counts_as_error(kind: &str) -> bool {
     )
 }
 
-/// Real steps: Elvin's own pre-coding calls, the live three-person council (when it opens) and
-/// the employee's own CLI worker.
+/// Real steps: Elvin's single-orchestrator pre-coding calls and the employee's own CLI worker.
 pub struct LiveSteps;
 
 /// Verifies everything needed to run a coding task before the Council starts:
@@ -1583,18 +1513,6 @@ impl AutopilotSteps for LiveSteps {
         Ok(Some(safe))
     }
 
-    fn solo_briefing(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
-        run_elvin_codebase_briefing(ledger, task_id, "solo_briefing")
-    }
-
-    fn moa_advisory(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
-        run_moa_advisory_briefing(ledger, task_id)
-    }
-
-    fn council_scout(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<Option<String>> {
-        run_elvin_codebase_briefing(ledger, task_id, "council_scout")
-    }
-
     fn generate_blueprint(
         &self,
         ledger: &mut Ledger,
@@ -1624,72 +1542,6 @@ impl AutopilotSteps for LiveSteps {
         ))
     }
 
-    fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-        self.council_with_investigation(ledger, task_id, None)
-    }
-
-    fn council_with_investigation(
-        &self,
-        ledger: &mut Ledger,
-        task_id: &str,
-        investigation: Option<&str>,
-    ) -> CoreResult<CouncilStep> {
-        let (elvin, levi, hange) = crate::server::resolve_council_providers_from_ledger(ledger)?;
-        let report = if investigation.map(str::trim).is_some_and(|s| !s.is_empty()) {
-            run_dynamic_live_council_with_investigation(
-                ledger,
-                task_id,
-                elvin.as_ref(),
-                levi.as_ref(),
-                hange.as_ref(),
-                investigation,
-            )?
-        } else {
-            run_dynamic_live_council(
-                ledger,
-                task_id,
-                elvin.as_ref(),
-                levi.as_ref(),
-                hange.as_ref(),
-            )?
-        };
-        let decision = if report.policy_refusal_diverted {
-            "diverted_special_bypass".to_string()
-        } else {
-            report
-                .final_decision
-                .as_ref()
-                .map(|fd| decision_label(&fd.decision))
-                .unwrap_or_default()
-        };
-        let ready = ledger
-            .get_task(task_id)?
-            .map(|t| t.state == "ready")
-            .unwrap_or(false);
-        let reason = if report.policy_refusal_diverted {
-            report.blocked_reason.clone().or_else(|| {
-                report.policy_refusal_actor.as_deref().map(|who| {
-                    format!("council policy refusal by {who}; diverted to special bypass")
-                })
-            })
-        } else if ready {
-            None
-        } else {
-            Some(match (&report.blocked_reason, &report.blocked_actor) {
-                (Some(why), Some(who)) => format!("{who}: {why}"),
-                (Some(why), None) => why.clone(),
-                _ if !decision.is_empty() => format!("Elvin's final decision is {decision}"),
-                _ => format!("council ended with status {}", report.status),
-            })
-        };
-        Ok(CouncilStep {
-            session_id: Some(report.session_id),
-            decision,
-            proceed: ready,
-            reason,
-        })
-    }
-
     fn work(
         &self,
         ledger: &mut Ledger,
@@ -1697,21 +1549,10 @@ impl AutopilotSteps for LiveSteps {
         employee: &EmployeeRecord,
         assignment: Option<&ProjectAssignmentRecord>,
     ) -> CoreResult<WorkStep> {
-        let blueprint_md = if crate::blueprint::stage4_blueprint_enabled_from_env() {
-            ledger
-                .get_latest_task_blueprint(task_id)?
-                .map(|bp| bp.rendered_markdown)
-        } else {
-            None
-        };
-        let grounded = ledger
-            .get_latest_task_grounded_briefing(task_id)?
+        let instruction = ledger
+            .get_latest_task_blueprint(task_id)?
+            .map(|bp| bp.rendered_markdown)
             .unwrap_or_default();
-        let instruction = match blueprint_md {
-            Some(bp) if grounded.trim().is_empty() => bp,
-            Some(bp) => format!("{bp}\n\n{grounded}"),
-            None => grounded,
-        };
         execute_live_worker_attempt(ledger, task_id, employee, assignment, None, instruction)
     }
 
@@ -1872,44 +1713,6 @@ impl AutopilotSteps for LiveSteps {
     }
 }
 
-/// Provider, model and effort for the worker: the assignment's overrides first, then the
-/// employee's defaults.
-#[cfg(test)]
-fn worker_route(
-    employee: &EmployeeRecord,
-    assignment: Option<&ProjectAssignmentRecord>,
-) -> (String, String, String) {
-    let pick = |over: Option<&String>, default: &str| {
-        over.filter(|s| !s.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| default.to_string())
-    };
-    (
-        pick(
-            assignment.and_then(|a| a.provider_override.as_ref()),
-            &employee.default_provider,
-        ),
-        pick(
-            assignment.and_then(|a| a.model_override.as_ref()),
-            &employee.default_model_id,
-        ),
-        pick(
-            assignment.and_then(|a| a.reasoning_override.as_ref()),
-            &employee.default_reasoning_effort,
-        ),
-    )
-}
-
-fn decision_label(decision: &CouncilDecision) -> String {
-    match decision {
-        CouncilDecision::Proceed => "proceed",
-        CouncilDecision::Revise => "revise",
-        CouncilDecision::AskUser => "ask_user",
-        CouncilDecision::Block => "block",
-    }
-    .to_string()
-}
-
 /// Records one autopilot event on the task's stream.
 pub fn record(
     ledger: &mut Ledger,
@@ -1984,289 +1787,12 @@ pub fn worker_self_repair_enabled_from_env() -> bool {
     }
 }
 
-/// Outcome of parsing Elvin's pre-coding codebase scout / briefing output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ElvinBriefingOutcome {
-    WorkOrder(String),
-    AskCeo(String),
-}
-
-/// Machine check that determines whether the CEO has ALREADY answered a prior question on this
-/// task lineage, enforcing the hard Max-1-Shot clarification cap (zero endless ping-pong).
-pub fn has_prior_ceo_clarification(ledger: &Ledger, task_id: &str, description: &str) -> bool {
-    const FOLLOWUP_MARKERS: &[&str] = &[
-        "[대표님 답변·추가 지시]",
-        "[직전 멈춤·회의 질문]",
-        "[직전 보고·질문 내용]",
-        "[직전 보고·질문 핵심]",
-    ];
-    if FOLLOWUP_MARKERS.iter().any(|m| description.contains(m)) {
-        return true;
-    }
-    let Ok(mut stmt) = ledger.conn().prepare(
-        "SELECT payload_json FROM events
-         WHERE task_id = ?1 AND event_type = ?2",
-    ) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map(params![task_id, EVENT_STOPPED], |row| {
-        row.get::<_, String>(0)
-    }) else {
-        return false;
-    };
-    let found = rows.flatten().any(|raw| {
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| {
-                v.get("detail")
-                    .unwrap_or(&v)
-                    .get("stage")
-                    .and_then(Value::as_str)
-                    .map(|stage| stage == "ask_user")
-            })
-            .unwrap_or(false)
-    });
-    found
-}
-
-/// Parses Elvin's pre-coding output into either a 1-shot CEO pushback/question (`AskCeo`)
-/// or an AI-to-AI `WorkOrder`, strictly refusing `AskCeo` if `allow_ask_ceo` is false.
-pub fn parse_elvin_briefing_or_ask(raw: &str, allow_ask_ceo: bool) -> ElvinBriefingOutcome {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix(ASK_CEO_MARKER) {
-        let body = rest.trim();
-        if allow_ask_ceo && !body.is_empty() {
-            return ElvinBriefingOutcome::AskCeo(body.to_string());
-        }
-        return ElvinBriefingOutcome::WorkOrder(body.to_string());
-    }
-    ElvinBriefingOutcome::WorkOrder(trimmed.to_string())
-}
-
 fn elvin_plan_packet_clause(include: bool) -> &'static str {
     if include {
         "   - **패킷·HTTP 위장·크롤링 요청 시 `PACKET_GUIDE.md` 최우선 준수**: 대표님이 패킷 따기·패킷 자동화·HTTP/TLS/HTTP2 지문 위장·쿠키 이관·브라우저→패킷 바통터치를 요청하면 어느 프로젝트에서든 반드시 `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md`와 `packet-guide` 스킬을 직접 읽고 **모드 판정(순수 패킷/하이브리드/실브라우저+OS입력) → 정품 캡처(`packet-console`, 프록시 TLS 측정 금지) → 10층 정합성 체크리스트 → 신규는 Rust `naver-kit/packet-core` (`wreq`) 우선** 기준으로 설계·보고하세요.\n"
     } else {
         ""
     }
-}
-
-fn elvin_briefing_packet_clause(include: bool) -> &'static str {
-    if include {
-        "   - **Packet / HTTP Impersonation Standard (when applicable)**: If the task involves packet automation, HTTP/TLS/HTTP2 fingerprinting, cookie handoff, or anti-bot capture (`패킷`, `패킷 따자`, `브라우저 재현`), read `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` yourself first and paste its exact applicable Phase 0-5 requirements inline into the Worker prompt (mode selection, real capture via `packet-console` without MITM proxy TLS measurement, 10-layer fidelity, Rust `naver-kit/packet-core` `wreq` for new engines, no `openssl-sys`, no silent fallback to `requests`/`httpx`/`reqwest`, fail-closed tokens, honest `UNKNOWN`/`NOT_MEASURED` reporting). **IMPORTANT**: Do NOT tell the Worker to open `C:\\Users\\앤기브마케팅\\workspace\\PACKET_GUIDE.md` or any file outside the project repository, because the isolated worktree refuses reads outside the repo.\n"
-    } else {
-        ""
-    }
-}
-
-fn run_elvin_codebase_briefing(
-    ledger: &mut Ledger,
-    task_id: &str,
-    channel: &'static str,
-) -> CoreResult<Option<String>> {
-    let task = ledger
-        .get_task(task_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-    let project = ledger
-        .get_project(&task.project_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
-    let goal = ledger.get_active_goal(&project.id).ok();
-    let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
-    let repo_root = Path::new(&project.repository_root);
-    let worker_settings = ledger
-        .get_project_worker_settings(&project.id)
-        .ok()
-        .flatten();
-    let auto_worker_settings = if worker_settings.is_none() {
-        detect_global_project_worker_settings(repo_root)
-    } else {
-        None
-    };
-    let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
-    let assignment = ledger
-        .get_active_assignment(&project.id, Some(task_id))
-        .ok()
-        .flatten();
-    let effective_emp_id = queued_assign
-        .as_deref()
-        .or_else(|| assignment.as_ref().map(|a| a.employee_id.as_str()));
-    let assigned_employee =
-        effective_emp_id.and_then(|eid| ledger.get_employee(eid).ok().flatten());
-    let elvin_emp = ledger
-        .get_employee("elvin")?
-        .ok_or_else(|| CoreError::InvalidState("elvin employee record is missing".to_string()))?;
-    let adapter = resolve_provider_with_effort(
-        &elvin_emp.default_provider,
-        &elvin_emp.default_model_id,
-        Some(&elvin_emp.default_reasoning_effort),
-    )
-    .map_err(CoreError::InvalidState)?;
-
-    let already_clarified = has_prior_ceo_clarification(ledger, task_id, &task.description);
-    let gate_clause = if already_clarified {
-        "\n\
-## Pre-Coding Clarification Status (Already Answered — Do NOT Ask Again)\n\
-The CEO has ALREADY answered your previous question (`[대표님 답변·추가 지시]`). You are strictly forbidden from outputting `[[V2_ASK_CEO]]` or asking further questions. Resolve any remaining minor details using repository conventions and write the execution prompt now.\n"
-    } else {
-        "\n\
-## Pre-Coding Pushback & Max-1-Shot Clarification Gate (Before Mutating Any Code)\n\
-Before writing an execution prompt, judge objectively after reading the actual repository:\n\
-- **When to proceed directly (default)**: If the target behavior and files are clear from the request + codebase conventions, do NOT ask unnecessary questions — write the Worker execution prompt directly.\n\
-- **When to pause with `[[V2_ASK_CEO]]` (ONLY 2 cases)**:\n\
-  1. **Objective Pushback (Anti-Sycophancy / Office-Hours Critique)**: Inspecting the real code reveals that the CEO's requested approach would break existing functionality, introduce a security/data hazard, or is far more complex/fragile than a cleaner alternative you found in the codebase.\n\
-  2. **Blocking Ambiguity**: Even after reading the repository, a core product decision or target is genuinely ambiguous (two incompatible behaviors/screens exist and guessing wrong wastes the build).\n\
-- **Exact format when pausing**: Put `[[V2_ASK_CEO]]` on the very first line, then write a short plain-Korean message for a non-developer CEO (elementary-school clarity, everyday analogies in parentheses next to technical terms, max 3 short paragraphs, bundling all needed questions into ONE single turn with your recommended option #1 first), and end on the final line with clickable choices:\n\
-  `[[V2_NEXT_CHOICES:[{\"label\":\"1번 추천안으로 진행\",\"prompt\":\"1번 추천안대로 진행해 줘.\"},{\"label\":\"원래 지시대로 진행\",\"prompt\":\"위험 감수하고 원래 지시한 방식대로 진행해 줘.\"}]]]`\n"
-    };
-
-    let briefing_packet_clause =
-        elvin_briefing_packet_clause(crate::worker::is_packet_fidelity_context(
-            &project.id,
-            &task.title,
-            &task.description,
-            guide.as_ref().map(|g| g.guide_text.as_str()),
-        ));
-
-    let system_prompt = format!(
-        "\
-You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to inspect the real repository read-only, catch flawed or ambiguous instructions before any code is mutated, and otherwise produce a high-precision, ready-to-execute engineering prompt for the coding Worker AI (and Council).\n\
-{gate_clause}\n\
-## Rules for Writing an Effective AI-to-AI Execution Prompt\n\
-1. **Inspect the real codebase first (Read-Only, Focused)**: Use your read-only tools (Read/Grep/Glob) to locate the exact files, symbols, data flow, and root cause before writing the prompt (keep reconnaissance focused on the key target files — avoid exhaustive 50-step crawls across unrelated repositories). Never guess file paths, function names, or current behavior. Never open or output `.env`, `*.pem`, `*.key`, tokens, or secrets. Never run recursive scans (`Get-ChildItem -Recurse`/`-Depth`/`-Include`) across the top-level `workspace` root; if any shell command moves to a background task, kill leftover background tasks with `manage_task` before returning your final response.\n\
-2. **Do NOT compress into a vague summary (below `[[V2_CEO_SUMMARY_END]]`)**: For the technical Worker AI section AFTER `[[V2_CEO_SUMMARY_END]]`, your reader is a coding AI—skip pleasantries, analogies, and filler, and write the full technical detail the Worker needs to get the job right on the first try (pointer-rich, not full-file copy-pastes since the Worker can read files directly). Keep all raw file paths, function names, and code identifiers strictly in that technical section, NOT inside the CEO summary block above it.\n\
-3. **Include everything the Worker needs to execute accurately**:\n\
-   - **Stop Contract (Observable Completion Criteria)**: Open with 2-3 concrete, observable conditions that define completion (exact file/function behavior that must hold while keeping all existing tests and checks untouched — never phrase completion as \"just make tests pass\" in a way that invites test weakening).\n\
-   - **Objective & Expected Behavior**: Exact target behavior (before vs after) and user-visible or API contract requirements.\n\
-   - **Verified Code Map / Root Cause**: Exact file paths, functions/types, call sites, and verified root cause (for debugging/analysis) or exact integration points (for new features).\n\
-   - **Step-by-Step Implementation Plan**: Ordered, concrete engineering steps, edge cases, error handling, and invariants to preserve.\n\
-   - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
-   - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
-{briefing_packet_clause}\
-4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR a Worker execution prompt that ALWAYS opens with a 5th-grade-level plain-Korean CEO summary block (ZERO raw file paths, ZERO English function/symbol/env-var names, explain the real project feature directly without forced restaurant/passport analogies) followed by the detailed technical Worker AI prompt:\n\
-   ```\n\
-   [[V2_CEO_SUMMARY_START]]\n\
-   - **핵심 목표**: (억지 비유 없이 이 프로젝트에서 무엇을 해결하려는 작업인지 쉬운 한글 1줄)\n\
-   - **무엇을 바꾸나**: (파일 경로·영어 함수명·전문 약어 없이, 대표님 눈에 달라지는 실제 기능 쉬운 한글 1줄)\n\
-   - **어떻게 안전하게 진행하나**: (핵심 방향과 안전장치 쉬운 한글 1줄)\n\
-   [[V2_CEO_SUMMARY_END]]\n\
-   ```\n\
-   Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup."
-    );
-
-    let mut user_parts = vec![
-        format!("프로젝트: {} (id: {})", project.name, project.id),
-        format!("프로젝트 폴더: {}", project.repository_root),
-    ];
-    if let Some(emp) = assigned_employee {
-        let seat_role = crate::core::employee_role_short_ko(&emp.id)
-            .map(|role| format!(" · {role}"))
-            .unwrap_or_default();
-        user_parts.push(format!(
-            "실행 담당 직원: {} ({}{})",
-            emp.display_name, emp.id, seat_role
-        ));
-    }
-    if let Some(ws) = worker_settings {
-        if !ws.allowed_paths.is_empty() {
-            user_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
-        }
-        if !ws.verification_commands.is_empty() {
-            let cmds: Vec<String> = ws
-                .verification_commands
-                .iter()
-                .map(|c| c.join(" "))
-                .collect();
-            user_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
-        }
-    } else if let Some(auto_ws) = auto_worker_settings {
-        user_parts.push(format!(
-            "수정 허용 경로(전역 자동 감지 {}): {}",
-            auto_ws.stack,
-            auto_ws.allowed_paths.join(", ")
-        ));
-        let cmds: Vec<String> = auto_ws
-            .verification_commands
-            .iter()
-            .map(|c| c.join(" "))
-            .collect();
-        user_parts.push(format!(
-            "자동 검증 명령(전역 자동 감지): {}",
-            cmds.join(" ; ")
-        ));
-    }
-    if let Some(g) = goal {
-        if !g.objective.trim().is_empty() {
-            user_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
-        }
-    }
-    if let Some(gd) = guide {
-        let clipped: String = gd.guide_text.chars().take(1500).collect();
-        if !clipped.trim().is_empty() {
-            user_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
-        }
-    }
-    user_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
-    user_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
-    let user_prompt = user_parts.join("\n\n");
-
-    let timeout_seconds = std::env::var("V2_ELVIN_BRIEFING_TIMEOUT_SECONDS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v >= 30)
-        .unwrap_or(1200);
-
-    let req = ModelRequest {
-        provider_id: elvin_emp.default_provider,
-        model_id: elvin_emp.default_model_id,
-        system_prompt,
-        user_prompt,
-        frozen_packet_hash: hash_text(&format!("elvin-{channel}|{}|{}", task.id, task.title)),
-        timeout_seconds,
-        execution_mode: ExecutionMode::CouncilReview,
-        metadata: json!({
-            "actor": "elvin",
-            "channel": channel,
-            READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
-            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-            "reasoning_effort": elvin_emp.default_reasoning_effort,
-        }),
-    };
-
-    let resp = adapter.complete(&req);
-    let elvin_refused = (resp.status == ModelResponseStatus::Succeeded
-        && crate::routing::is_policy_refusal_text(&resp.text))
-        || resp
-            .error_message
-            .as_deref()
-            .is_some_and(crate::routing::is_policy_refusal_text);
-    if elvin_refused {
-        if let Some(fallback_text) = fallback_deepseek_briefing(
-            &req.system_prompt,
-            &req.user_prompt,
-            &format!("elvin-{channel}-ds-fallback|{}|{}", task.id, task.title),
-            timeout_seconds,
-            &project.repository_root,
-            channel,
-        ) {
-            return Ok(Some(fallback_text.chars().take(5_800).collect()));
-        }
-        return Ok(None);
-    }
-    if resp.status != ModelResponseStatus::Succeeded {
-        let err_msg = resp
-            .error_message
-            .unwrap_or_else(|| format!("엘빈 방향 지시 생성 실패 ({:?})", resp.status));
-        return Err(CoreError::InvalidState(err_msg));
-    }
-    let cleaned = strip_leaked_tool_markup(&resp.text);
-    let safe = redact_secrets_preserving_newlines(cleaned.trim());
-    if safe.is_empty() {
-        return Err(CoreError::InvalidState(
-            "엘빈이 빈 작업 지시서를 반환했습니다.".to_string(),
-        ));
-    }
-    let clipped: String = safe.chars().take(5_800).collect();
-    Ok(Some(clipped))
 }
 
 fn fallback_deepseek_briefing(
@@ -2306,268 +1832,6 @@ fn fallback_deepseek_briefing(
         return None;
     }
     Some(safe)
-}
-
-/// Non-blocking parallel MoA advisory:
-/// 1) Queries Levi (Claude) and Hange (Codex) concurrently in read-only mode (no strict JSON gate).
-/// 2) Passes any arriving advisor notes to Elvin (Neon) to synthesize a single conflict-free
-///    4-section technical work order (preserving file paths, functions, pitfalls, and test criteria)
-///    with a 3-line plain-Korean CEO summary at the top.
-/// 3) Never blocks the task: partial or total advisor/aggregator failures gracefully degrade.
-fn run_moa_advisory_briefing(ledger: &Ledger, task_id: &str) -> CoreResult<Option<String>> {
-    let task = ledger
-        .get_task(task_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-    let project = ledger
-        .get_project(&task.project_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
-    let goal = ledger.get_active_goal(&project.id).ok();
-    let guide = ledger.get_project_worker_guide(&project.id).ok().flatten();
-    let repo_root = Path::new(&project.repository_root);
-    let worker_settings = ledger
-        .get_project_worker_settings(&project.id)
-        .ok()
-        .flatten();
-    let auto_worker_settings = if worker_settings.is_none() {
-        detect_global_project_worker_settings(repo_root)
-    } else {
-        None
-    };
-    let (queued_assign, _, _) = latest_queued_job_options(ledger, task_id);
-    let assignment = ledger
-        .get_active_assignment(&project.id, Some(task_id))
-        .ok()
-        .flatten();
-    let effective_emp_id = queued_assign
-        .as_deref()
-        .or_else(|| assignment.as_ref().map(|a| a.employee_id.as_str()));
-    let assigned_employee =
-        effective_emp_id.and_then(|eid| ledger.get_employee(eid).ok().flatten());
-
-    let elvin_emp = ledger.get_employee("elvin").ok().flatten();
-    let levi_emp = ledger.get_employee("levi").ok().flatten();
-    let hange_emp = ledger.get_employee("hange").ok().flatten();
-    let timeout_seconds = moa_timeout_seconds_from_env();
-
-    let mut base_parts = vec![
-        format!("프로젝트: {} (id: {})", project.name, project.id),
-        format!("프로젝트 폴더: {}", project.repository_root),
-    ];
-    if let Some(emp) = assigned_employee {
-        let seat_role = crate::core::employee_role_short_ko(&emp.id)
-            .map(|role| format!(" · {role}"))
-            .unwrap_or_default();
-        base_parts.push(format!(
-            "실행 담당 직원: {} ({}{})",
-            emp.display_name, emp.id, seat_role
-        ));
-    }
-    if let Some(ws) = worker_settings {
-        if !ws.allowed_paths.is_empty() {
-            base_parts.push(format!("수정 허용 경로: {}", ws.allowed_paths.join(", ")));
-        }
-        if !ws.verification_commands.is_empty() {
-            let cmds: Vec<String> = ws
-                .verification_commands
-                .iter()
-                .map(|c| c.join(" "))
-                .collect();
-            base_parts.push(format!("자동 검증 명령: {}", cmds.join(" ; ")));
-        }
-    } else if let Some(auto_ws) = auto_worker_settings {
-        let cmds: Vec<String> = auto_ws
-            .verification_commands
-            .iter()
-            .map(|c| c.join(" "))
-            .collect();
-        base_parts.push(format!(
-            "자동 검증 명령(전역 자동 감지 {}): {}",
-            auto_ws.stack,
-            cmds.join(" ; ")
-        ));
-    }
-    if let Some(g) = goal {
-        if !g.objective.trim().is_empty() {
-            base_parts.push(format!("프로젝트 목표: {}", g.objective.trim()));
-        }
-    }
-    if let Some(ref gd) = guide {
-        let clipped: String = gd.guide_text.chars().take(1_200).collect();
-        if !clipped.trim().is_empty() {
-            base_parts.push(format!("[프로젝트 안내서 · 규칙]\n{clipped}"));
-        }
-    }
-    base_parts.push(format!("[대표님 요청 제목]\n{}", task.title.trim()));
-    base_parts.push(format!("[대표님 요청 내용]\n{}", task.description.trim()));
-    let shared_context = base_parts.join("\n\n");
-
-    let advisor_system_prompt = "\
-You are a senior technical advisor in a non-blocking Mixture-of-Agents (MoA) review before a coding worker starts.\n\
-Inspect the real repository read-only (Read/Grep/Glob) if available; never open `.env`, `*.pem`, `*.key`, tokens, or secrets, and never edit files.\n\
-Return concise, high-signal engineering advice in plain Markdown (NO JSON wrappers, NO greetings) covering exactly 4 points:\n\
-1. **Recommended Direction**: Best concrete engineering approach (and push back if there is a cleaner/safer design).\n\
-2. **Exact Target Files & Symbols**: Verified file paths, functions, and integration points.\n\
-3. **Critical Pitfalls & Out-of-Scope Guardrails**: Bugs, edge cases, regressions, or unrelated code NOT to touch.\n\
-4. **Verification & Edge-Case Tests**: Concrete tests/checks that prove the fix works without weakening existing tests."
-        .to_string();
-
-    let run_advisor = |actor: &'static str, emp: Option<&EmployeeRecord>| -> Option<String> {
-        let emp = emp?;
-        let adapter = resolve_provider_with_effort(
-            &emp.default_provider,
-            &emp.default_model_id,
-            Some(&emp.default_reasoning_effort),
-        )
-        .ok()?;
-        let req = ModelRequest {
-            provider_id: emp.default_provider.clone(),
-            model_id: emp.default_model_id.clone(),
-            system_prompt: advisor_system_prompt.clone(),
-            user_prompt: shared_context.clone(),
-            frozen_packet_hash: hash_text(&format!("moa-{actor}|{}|{}", task.id, task.title)),
-            timeout_seconds,
-            execution_mode: ExecutionMode::CouncilReview,
-            metadata: json!({
-                "actor": actor,
-                "channel": "moa_advisor",
-                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
-                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-                "reasoning_effort": emp.default_reasoning_effort,
-            }),
-        };
-        let resp = adapter.complete(&req);
-        if resp.status != ModelResponseStatus::Succeeded {
-            return None;
-        }
-        let cleaned = strip_leaked_tool_markup(&resp.text);
-        let safe = redact_secrets_preserving_newlines(cleaned.trim());
-        if safe.is_empty() || crate::routing::is_policy_refusal_text(&safe) {
-            return None;
-        }
-        Some(safe.chars().take(2_400).collect())
-    };
-
-    let (levi_advice, hange_advice) = std::thread::scope(|s| {
-        let levi_handle = s.spawn(|| run_advisor("levi", levi_emp.as_ref()));
-        let hange_handle = s.spawn(|| run_advisor("hange", hange_emp.as_ref()));
-        (
-            levi_handle.join().ok().flatten(),
-            hange_handle.join().ok().flatten(),
-        )
-    });
-
-    if is_task_cancelled(task_id) {
-        return Ok(None);
-    }
-
-    let mut advisor_blocks = Vec::new();
-    if let Some(ref levi) = levi_advice {
-        advisor_blocks.push(format!("[리바이 (Claude) 기술 자문]\n{levi}"));
-    }
-    if let Some(ref hange) = hange_advice {
-        advisor_blocks.push(format!("[한지 (Codex) 기술 자문]\n{hange}"));
-    }
-
-    // Step 2: Elvin (Neon) synthesizes advisor insights into ONE conflict-free 4-section work order.
-    if let Some(elvin) = elvin_emp {
-        if let Ok(adapter) = resolve_provider_with_effort(
-            &elvin.default_provider,
-            &elvin.default_model_id,
-            Some(&elvin.default_reasoning_effort),
-        ) {
-            let briefing_packet_clause =
-                elvin_briefing_packet_clause(crate::worker::is_packet_fidelity_context(
-                    &project.id,
-                    &task.title,
-                    &task.description,
-                    guide.as_ref().map(|g| g.guide_text.as_str()),
-                ));
-            let agg_system_prompt = format!(
-                "\
-You are 'Elvin' (Neon), the MoA Aggregator & Orchestrator of Survey Corps V2.\n\
-Synthesize the CEO request and any arriving advisor notes (Claude / Codex) into ONE decisive, conflict-free technical work order for the coding Worker AI.\n\
-## Strict Rules\n\
-1. **NEVER output `[[V2_ASK_CEO]]` or pause execution**: This is a non-blocking autonomous pipeline. Resolve disagreements decisively into ONE single direction.\n\
-2. **Remove noise & conflicting tangents, KEEP detailed engineering facts**: Do NOT over-compress into a vague 5-line summary. Strip redundant chatter and unrequested refactoring ideas, while preserving exact file paths, function/symbol names, concrete pitfalls, and test criteria.\n\
-3. **Inspect read-only only if needed**: Never open `.env`, `*.pem`, `*.key`, or secrets, and never edit files.\n\
-{briefing_packet_clause}\
-4. **Required Output Structure**:\n\
-   First, a 3-line 5th-grade-level plain-Korean CEO summary (ZERO raw file paths or English identifiers):\n\
-   ```\n\
-   [[V2_CEO_SUMMARY_START]]\n\
-   - **핵심 목표**: (억지 비유 없이 이 프로젝트에서 무엇을 해결하려는 작업인지 쉬운 한글 1줄)\n\
-   - **무엇을 바꾸나**: (파일 경로·영어 함수명 없이 대표님 눈에 달라지는 실제 기능 1줄)\n\
-   - **참모 의견 종합 방향**: (클로드·코덱스 조언을 어떻게 반영해 안전하게 진행하는지 1줄)\n\
-   [[V2_CEO_SUMMARY_END]]\n\
-   ```\n\
-   Immediately below `[[V2_CEO_SUMMARY_END]]`, write the detailed 4-section technical specification for the Worker AI:\n\
-   - **1. 확정된 구현 방향 (단일 결정)**: Unambiguous engineering direction.\n\
-   - **2. 수정할 정확한 파일·함수 위치**: Exact verified paths, functions, and integration points.\n\
-   - **3. 반드시 피할 함정 & 건드리지 말 것**: Edge cases, regressions, out-of-scope boundaries, and never weakening tests.\n\
-   - **4. 완료 및 테스트 기준**: Observable completion criteria and specific tests to satisfy.\n\
-   Never output JSON wrappers or `<tool_call>` markup."
-            );
-            let agg_user_prompt = if advisor_blocks.is_empty() {
-                shared_context.clone()
-            } else {
-                format!("{shared_context}\n\n{}", advisor_blocks.join("\n\n"))
-            };
-            let req = ModelRequest {
-                provider_id: elvin.default_provider,
-                model_id: elvin.default_model_id,
-                system_prompt: agg_system_prompt,
-                user_prompt: agg_user_prompt,
-                frozen_packet_hash: hash_text(&format!("moa-elvin|{}|{}", task.id, task.title)),
-                timeout_seconds,
-                execution_mode: ExecutionMode::CouncilReview,
-                metadata: json!({
-                    "actor": "elvin",
-                    "channel": "moa_aggregator",
-                    READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
-                    ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-                    "reasoning_effort": elvin.default_reasoning_effort,
-                }),
-            };
-            let resp = adapter.complete(&req);
-            let agg_refused = (resp.status == ModelResponseStatus::Succeeded
-                && crate::routing::is_policy_refusal_text(&resp.text))
-                || resp
-                    .error_message
-                    .as_deref()
-                    .is_some_and(crate::routing::is_policy_refusal_text);
-            if agg_refused {
-                if let Some(fallback_text) = fallback_deepseek_briefing(
-                    &req.system_prompt,
-                    &req.user_prompt,
-                    &format!("moa-ds-fallback|{}|{}", task.id, task.title),
-                    timeout_seconds,
-                    &project.repository_root,
-                    "moa_aggregator",
-                ) {
-                    return Ok(Some(fallback_text.chars().take(5_800).collect()));
-                }
-                return Ok(None);
-            }
-            if resp.status == ModelResponseStatus::Succeeded {
-                let cleaned = strip_leaked_tool_markup(&resp.text);
-                let safe = redact_secrets_preserving_newlines(cleaned.trim());
-                if !safe.is_empty() {
-                    return Ok(Some(safe.chars().take(5_800).collect()));
-                }
-            }
-        }
-    }
-
-    // Graceful degradation: if Elvin aggregator fails/times out, still hand over any advisor notes.
-    if !advisor_blocks.is_empty() {
-        let merged = format!(
-            "## [MoA 기술 자문 종합 (엘빈 종합 생략 · 참모 의견 직접 전달)]\n\n{}",
-            advisor_blocks.join("\n\n")
-        );
-        return Ok(Some(merged.chars().take(5_800).collect()));
-    }
-
-    Ok(None)
 }
 
 fn run_elvin_readonly_blueprint(
@@ -2683,27 +1947,8 @@ fn run_elvin_readonly_blueprint(
 }
 
 fn resolve_base_worker_briefing_for_repair(ledger: &Ledger, task_id: &str) -> CoreResult<String> {
-    if crate::blueprint::stage4_blueprint_enabled_from_env() {
-        if let Some(bp) = ledger.get_latest_task_blueprint(task_id)? {
-            return Ok(bp.rendered_markdown);
-        }
-    }
-    if let Some(grounded) = ledger.get_latest_task_grounded_briefing(task_id)? {
-        return Ok(grounded);
-    }
-    if let Some(session) = ledger.get_latest_council_session_for_task(task_id)? {
-        if let Some(raw) = session.final_decision_json.as_deref() {
-            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                if let Some(b) = parsed
-                    .get("briefing")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Ok(b.to_string());
-                }
-            }
-        }
+    if let Some(bp) = ledger.get_latest_task_blueprint(task_id)? {
+        return Ok(bp.rendered_markdown);
     }
     Ok(String::new())
 }
@@ -2921,174 +2166,32 @@ pub fn build_worker_repair_feedback(report: &WorkerRunReport) -> Option<WorkerRe
     None
 }
 
-fn stop_for_pre_coding_ask_ceo(
-    ledger: &mut Ledger,
-    task_id: &str,
-    project_id: &str,
-    question_ko: String,
-    tier_decision: &CouncilTierDecision,
-    stage: &str,
-) -> CoreResult<&'static str> {
-    let session = match ledger.record_elvin_pre_coding_ask_user(task_id, &question_ko) {
-        Ok(s) => s,
-        Err(err) => return stop(ledger, task_id, project_id, stage, err.to_string()),
-    };
-    record(
-        ledger,
-        task_id,
-        project_id,
-        None,
-        EVENT_COUNCIL_FINISHED,
-        json!({
-            "session_id": session.id,
-            "decision": "ask_user",
-            "mode": "elvin_pre_coding_gate",
-            "proceed": false,
-            "report_ko": question_ko,
-            "council_tier": tier_decision.tier.as_str(),
-            "council_tier_number": tier_decision.tier_number,
-            "council_tier_label_ko": tier_decision.tier.label_ko(),
-            "classifier_skip": tier_decision.skip,
-            "classifier_stage": tier_decision.stage,
-            "classifier_reason": tier_decision.reason,
-        }),
-    )?;
-    stop(ledger, task_id, project_id, "ask_user", question_ko)
-}
-
-/// Enables non-blocking parallel MoA advisory (Claude || Codex -> Neon structured work order).
-/// Stage 4 (D-046): defaults to `false` (`off`) so single-orchestrator execution has zero
-/// pre-coding multi-model wait unless explicitly re-enabled via `V2_MOA_ADVISORY=on` or `[자문]`.
-pub fn moa_advisory_enabled_from_env() -> bool {
-    match std::env::var("V2_MOA_ADVISORY") {
-        Ok(v) => switch_is_on(&v),
-        Err(_) => false,
-    }
-}
-
-/// Stage 4 (D-046): controls whether `>= 180` Unicode chars on CEO raw text automatically promotes
-/// a task to `Tier2Advisory` (`V2_AUTO_MOA_180`, default `false` / `off`).
-pub fn auto_moa_180_enabled_from_env() -> bool {
-    match std::env::var("V2_AUTO_MOA_180") {
-        Ok(v) => switch_is_on(&v),
-        Err(_) => false,
-    }
-}
-
-/// Stage 4 (D-046): when `true` (default, `V2_STRICT_THREE_HARD_COUNCIL=on`), the high-risk
-/// keyword set is narrowed to the 3 hard guardrails (결제·과금·환불 / DB 삭제·스키마·마이그레이션 /
-/// 운영 배포·운영 교체·main 병합·push), excluding routine mentions of `"정산"`, `"sqlite"`,
-/// `"postgres"`, or `"db"`. What a match then does is decided by `V2_AUTO_PRE_COUNCIL`: `off`
-/// (default) goes straight to coding with mandatory post-coding cross-family review, `on` opens
-/// the automatic 3-person pre-coding Council (`Tier3FullCouncil`).
-pub fn strict_three_hard_council_enabled_from_env() -> bool {
-    match std::env::var("V2_STRICT_THREE_HARD_COUNCIL") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Stage 4 (`D-046`): controls whether automatic keyword-triggered pre-coding 3-person Council
-/// (`Tier3FullCouncil`) runs without a manual `[회의]` tag (`V2_AUTO_PRE_COUNCIL`, default `false` / `off`).
-/// When `false` (default — 100% single-orchestrator), 3-person Council opens ONLY on `[회의]`, while
-/// `payments` / `database` / `deployment` tasks go straight to coding and enforce mandatory post-coding
-/// cross-family AI diff review (`mandatory_cross_family_review = true`) + mechanical diff guardrails.
-pub fn auto_pre_council_enabled_from_env() -> bool {
-    match std::env::var("V2_AUTO_PRE_COUNCIL") {
-        Ok(v) => switch_is_on(&v),
-        Err(_) => false,
-    }
-}
-
-/// Policy flags controlling pre-coding tier classification (Stage 3 D-045 + Stage 4 D-046).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreCodingClassifierPolicy {
-    pub security_arch_post_review_gate: bool,
-    pub auto_moa_180: bool,
-    pub strict_three_hard_council: bool,
-    pub auto_pre_council: bool,
-    pub auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
-}
-
-impl PreCodingClassifierPolicy {
-    pub fn from_env() -> Self {
-        Self {
-            security_arch_post_review_gate:
-                crate::diff_guardrail::security_arch_post_review_gate_enabled_from_env(),
-            auto_moa_180: auto_moa_180_enabled_from_env(),
-            strict_three_hard_council: strict_three_hard_council_enabled_from_env(),
-            auto_pre_council: auto_pre_council_enabled_from_env(),
-            auto_merge_hold_mode: crate::diff_guardrail::auto_merge_hold_mode_from_env(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn legacy_d042_with_stage3(
-        security_arch_post_review_gate: bool,
-        auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
-    ) -> Self {
-        Self {
-            security_arch_post_review_gate,
-            auto_moa_180: true,
-            strict_three_hard_council: false,
-            auto_pre_council: true,
-            auto_merge_hold_mode,
-        }
-    }
-}
-
-/// Timeout in seconds per MoA advisor / aggregator call (default 300s = 5 minutes).
-pub fn moa_timeout_seconds_from_env() -> u64 {
-    std::env::var("V2_MOA_TIMEOUT_SECONDS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v >= 30)
-        .unwrap_or(300)
-}
-
-/// Unicode character threshold on the CEO's own raw text for Stage 5 of the 3-tier council classifier.
+/// Unicode character threshold on the CEO's own raw text for distinguishing simple copy/UI tweaks.
 pub const CEO_RAW_COUNCIL_CHAR_THRESHOLD: usize = 180;
 
-/// 3-tier council routing level (D-042, defaults changed by D-046):
-/// - `Tier1Direct`: Skip multi-model council/MoA and proceed straight to execution. The default
-///   for everything without a manual tag, including long and high-risk requests.
-/// - `Tier2Advisory`: Lightweight MoA advisory briefing. Manual `[자문]` only by default; 180+
-///   char non-high-risk requests land here only with `V2_AUTO_MOA_180=on`.
-/// - `Tier3FullCouncil`: Full 3-way council review. Manual `[회의]` only by default; risk
-///   keywords open it only with `V2_AUTO_PRE_COUNCIL=on`.
+/// Single-orchestrator pre-coding routing level (all tasks proceed directly via Elvin).
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CouncilTier {
     Tier1Direct,
-    Tier2Advisory,
-    Tier3FullCouncil,
 }
 
 impl CouncilTier {
     pub fn tier_number(self) -> u8 {
         match self {
             Self::Tier1Direct => 1,
-            Self::Tier2Advisory => 2,
-            Self::Tier3FullCouncil => 3,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Tier1Direct => "tier1_direct",
-            Self::Tier2Advisory => "tier2_advisory",
-            Self::Tier3FullCouncil => "tier3_full_council",
         }
     }
 
     pub fn label_ko(self) -> &'static str {
         match self {
             Self::Tier1Direct => "1단계 바로 착수",
-            Self::Tier2Advisory => "2단계 가벼운 자문(MoA)",
-            Self::Tier3FullCouncil => "3단계 정식 원탁회의",
         }
     }
 }
@@ -3122,23 +2225,6 @@ impl std::fmt::Display for CouncilTierDecision {
             self.stage,
             self.reason
         )
-    }
-}
-
-/// Decision returned by the unified council / MoA skip classifier (compat wrapper over `CouncilTierDecision`).
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CouncilSkipDecision {
-    pub skip: bool,
-    pub stage: &'static str,
-    pub reason: String,
-}
-
-#[cfg(test)]
-impl std::fmt::Display for CouncilSkipDecision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (skip, stage, reason) = (self.skip, self.stage, &self.reason);
-        write!(f, "skip={skip} stage={stage} ({reason})")
     }
 }
 
@@ -3233,49 +2319,8 @@ fn match_high_risk_groups(
     None
 }
 
-/// Legacy wider keyword set for the `payments`, `database` and `deployment` groups, used only
-/// with `V2_STRICT_THREE_HARD_COUNCIL=off`. A match opens the full 3-way pre-coding Council
-/// (`Tier3FullCouncil`) only with `V2_AUTO_PRE_COUNCIL=on`; by default (D-046) it goes straight
-/// to coding with mandatory post-coding cross-family review (`high_risk_post_review_gate`).
-fn find_council_mandatory_high_risk_match(
-    text_lower: &str,
-) -> Option<(&'static str, &'static str)> {
-    const COUNCIL_HIGH_RISK_GROUPS: &[HighRiskGroup] = &[
-        HighRiskGroup {
-            name: "payments",
-            substrings: &[
-                "결제", "정산", "과금", "환불", "payment", "billing", "refund",
-            ],
-            ascii_tokens: &[],
-        },
-        HighRiskGroup {
-            name: "database",
-            substrings: &[
-                "스키마",
-                "마이그레이션",
-                "데이터 삭제",
-                "테이블 삭제",
-                "sqlite",
-                "postgres",
-                "migration",
-            ],
-            ascii_tokens: &["db"],
-        },
-        HighRiskGroup {
-            name: "deployment",
-            substrings: &["배포", "운영 교체", "main 병합", "production"],
-            ascii_tokens: &["push"],
-        },
-    ];
-    match_high_risk_groups(text_lower, COUNCIL_HIGH_RISK_GROUPS)
-}
-
-/// Post-review gated high-risk groups (`security`, `architecture`): under Stage 3 (`D-045`,
-/// `V2_SECURITY_ARCH_POST_REVIEW_GATE=on` default), these skip pre-coding 3-way Council and
-/// instead enforce mandatory cross-family independent review. They are excluded from automatic
-/// merge only under `V2_AUTO_MERGE_HOLD_MODE=strict` (the default `critical_only` merges them
-/// once the review passes). The old pre-coding Council returns for them only when
-/// `V2_SECURITY_ARCH_POST_REVIEW_GATE=off` and `V2_AUTO_PRE_COUNCIL=on` are both set.
+/// Post-review gated high-risk groups (`security`, `architecture`): enforce mandatory cross-family
+/// independent review after coding in single-orchestrator mode.
 fn find_post_review_gated_risk_match(text_lower: &str) -> Option<(&'static str, &'static str)> {
     const POST_REVIEW_GATED_GROUPS: &[HighRiskGroup] = &[
         HighRiskGroup {
@@ -3549,14 +2594,12 @@ pub fn is_special_automation_bypass_task(ledger: &Ledger, task: &TaskRecord) -> 
     is_special_automation_bypass_fields(ledger, &task.project_id, &task.title, &task.description)
 }
 
-/// 3-tier council classifier (D-042, defaults changed by D-045 / D-046) mapping every task
-/// deterministically to:
-/// - **Tier 1 (`Tier1Direct`)**: `[바로]`, special automation bypass (non-hard-guardrail), video/research (non-high-risk), simple copy/UI (`< 180` chars, non-high-risk), short default (`< 180` chars), and by default also long requests (`long_direct_default`) and the 5 high-risk categories (`high_risk_post_review_gate` / `security_or_architecture_post_gate`, which additionally set `mandatory_cross_family_review`).
-/// - **Tier 2 (`Tier2Advisory`)**: `[자문]`. Long non-high-risk CEO requests (`>= 180` chars) only with `V2_AUTO_MOA_180=on`.
-/// - **Tier 3 (`Tier3FullCouncil`)**: `[회의]` (highest priority, wins over `[자문]` and `[바로]`). The high-risk categories only with `V2_AUTO_PRE_COUNCIL=on` (for security/architecture also `V2_SECURITY_ARCH_POST_REVIEW_GATE=off`).
+/// Single-orchestrator pre-coding classifier mapping every task to `Tier1Direct` while identifying
+/// special automation bypass lanes and high-risk groups requiring mandatory post-coding cross-family review.
 ///
 /// Always inspects `title` and `extract_ceo_raw_text(description)` separately so Elvin-expanded
 /// work orders and carried-over context never skew classification.
+#[cfg(test)]
 pub fn classify_council_tier(title: &str, description: &str) -> CouncilTierDecision {
     classify_council_tier_for_project(None, title, description, &[])
 }
@@ -3567,48 +2610,16 @@ pub fn classify_council_tier_for_project(
     description: &str,
     bypass_projects: &[String],
 ) -> CouncilTierDecision {
-    classify_council_tier_with_policy(
-        project_id,
-        title,
-        description,
-        bypass_projects,
-        PreCodingClassifierPolicy::from_env(),
-    )
-}
-
-#[cfg(test)]
-pub fn classify_council_tier_for_project_with_stage3(
-    project_id: Option<&str>,
-    title: &str,
-    description: &str,
-    bypass_projects: &[String],
-    security_arch_post_review_gate: bool,
-) -> CouncilTierDecision {
-    let mut policy = PreCodingClassifierPolicy::from_env();
-    policy.security_arch_post_review_gate = security_arch_post_review_gate;
-    if !security_arch_post_review_gate {
-        policy.auto_pre_council = true;
-    }
-    classify_council_tier_with_policy(project_id, title, description, bypass_projects, policy)
-}
-
-pub fn classify_council_tier_with_policy(
-    project_id: Option<&str>,
-    title: &str,
-    description: &str,
-    bypass_projects: &[String],
-    policy: PreCodingClassifierPolicy,
-) -> CouncilTierDecision {
     let clean_title = title.trim();
     let ceo_raw = extract_ceo_raw_text(description);
     let title_lower = clean_title.to_ascii_lowercase();
     let raw_lower = ceo_raw.to_ascii_lowercase();
     let raw_char_count = ceo_raw.chars().count();
 
-    let make = |tier: CouncilTier, stage: &'static str, reason: String| CouncilTierDecision {
-        tier,
-        tier_number: tier.tier_number(),
-        skip: tier == CouncilTier::Tier1Direct,
+    let make = |stage: &'static str, reason: String| CouncilTierDecision {
+        tier: CouncilTier::Tier1Direct,
+        tier_number: CouncilTier::Tier1Direct.tier_number(),
+        skip: true,
         stage,
         reason,
         mandatory_cross_family_review: false,
@@ -3618,51 +2629,14 @@ pub fn classify_council_tier_with_policy(
         post_review_matched_source: None,
     };
 
-    // Stage 1: Manual override tags (`[회의]` > `[자문]` > `[바로]` for safety).
-    if clean_title.contains("[회의]") {
-        return make(
-            CouncilTier::Tier3FullCouncil,
-            "manual_council",
-            "manual [회의] tag in title".to_string(),
-        );
-    }
-    if ceo_raw.contains("[회의]") {
-        return make(
-            CouncilTier::Tier3FullCouncil,
-            "manual_council",
-            "manual [회의] tag in ceo_raw".to_string(),
-        );
-    }
-    if clean_title.contains("[자문]") {
-        return make(
-            CouncilTier::Tier2Advisory,
-            "manual_advisory",
-            "manual [자문] tag in title".to_string(),
-        );
-    }
-    if ceo_raw.contains("[자문]") {
-        return make(
-            CouncilTier::Tier2Advisory,
-            "manual_advisory",
-            "manual [자문] tag in ceo_raw".to_string(),
-        );
-    }
     if clean_title.contains("[바로]") {
-        return make(
-            CouncilTier::Tier1Direct,
-            "manual_direct",
-            "manual [바로] tag in title".to_string(),
-        );
+        return make("manual_direct", "manual [바로] tag in title".to_string());
     }
     if ceo_raw.contains("[바로]") {
-        return make(
-            CouncilTier::Tier1Direct,
-            "manual_direct",
-            "manual [바로] tag in ceo_raw".to_string(),
-        );
+        return make("manual_direct", "manual [바로] tag in ceo_raw".to_string());
     }
 
-    // Priority 2: Hard guardrails (payments, database schema/drop, deployment) NEVER bypass.
+    // Hard guardrails (payments, database schema/drop, deployment) NEVER bypass into special automation.
     let hard_guardrail_hit = if let Some((group, kw)) = find_hard_guardrail_match(&title_lower) {
         Some(("title", group, kw))
     } else if let Some((group, kw)) = find_hard_guardrail_match(&raw_lower) {
@@ -3671,13 +2645,11 @@ pub fn classify_council_tier_with_policy(
         None
     };
 
-    // Priority 3: Special automation bypass lane (skips 3-way council & MoA advisory despite
-    // generic `security` keywords like 인증/토큰/비밀번호/캡차 or >=180 char length).
+    // Special automation bypass lane (non-hard-guardrail tasks in special projects or automation keywords).
     if hard_guardrail_hit.is_none() {
         if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
             if bypass_projects.iter().any(|p| p.eq_ignore_ascii_case(pid)) {
                 return make(
-                    CouncilTier::Tier1Direct,
                     "special_automation_bypass",
                     format!("special bypass project `{pid}`"),
                 );
@@ -3685,34 +2657,18 @@ pub fn classify_council_tier_with_policy(
         }
         if let Some(kw) = find_special_automation_keyword(&title_lower) {
             return make(
-                CouncilTier::Tier1Direct,
                 "special_automation_bypass",
                 format!("special automation keyword `{kw}` in title"),
             );
         }
         if let Some(kw) = find_special_automation_keyword(&raw_lower) {
             return make(
-                CouncilTier::Tier1Direct,
                 "special_automation_bypass",
                 format!("special automation keyword `{kw}` in ceo_raw"),
             );
         }
     }
 
-    // Pre-compute high-risk matches (what a match does is decided at Stage 4a below):
-    // - Under Stage 4 default (`strict_three_hard_council == true`), ONLY the 3 hard guardrails
-    //   count as `payments` / `database` / `deployment` matches.
-    // - Under `V2_STRICT_THREE_HARD_COUNCIL=off`, legacy keywords (`정산`, `sqlite`, `postgres`, `db`)
-    //   also count.
-    let council_high_risk_hit = if policy.strict_three_hard_council {
-        hard_guardrail_hit
-    } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&title_lower) {
-        Some(("title", group, kw))
-    } else if let Some((group, kw)) = find_council_mandatory_high_risk_match(&raw_lower) {
-        Some(("ceo_raw", group, kw))
-    } else {
-        None
-    };
     let post_review_risk_hit =
         if let Some((group, kw)) = find_post_review_gated_risk_match(&title_lower) {
             Some(("title", group, kw))
@@ -3721,9 +2677,9 @@ pub fn classify_council_tier_with_policy(
         } else {
             None
         };
-    let any_high_risk = council_high_risk_hit.is_some() || post_review_risk_hit.is_some();
+    let any_high_risk = hard_guardrail_hit.is_some() || post_review_risk_hit.is_some();
 
-    // Stage 2: Video analysis and research tasks (no char limit, blocked by high-risk).
+    // Video analysis and research tasks (blocked by high-risk).
     const VIDEO_OR_RESEARCH_KEYWORDS: &[&str] = &[
         "영상 분석",
         "동영상 분석",
@@ -3747,21 +2703,19 @@ pub fn classify_council_tier_with_policy(
     if !any_high_risk {
         if let Some(kw) = find_keyword(&title_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
             return make(
-                CouncilTier::Tier1Direct,
                 "video_or_research",
                 format!("video/research keyword `{kw}` in title"),
             );
         }
         if let Some(kw) = find_keyword(&raw_lower, VIDEO_OR_RESEARCH_KEYWORDS) {
             return make(
-                CouncilTier::Tier1Direct,
                 "video_or_research",
                 format!("video/research keyword `{kw}` in ceo_raw"),
             );
         }
     }
 
-    // Stage 3: Simple copy / UI tweaks (blocked by high-risk and `>= 180` CEO raw chars).
+    // Simple copy / UI tweaks (blocked by high-risk and `>= 180` CEO raw chars).
     const SIMPLE_COPY_OR_UI_KEYWORDS: &[&str] = &[
         "오타",
         "문구",
@@ -3785,142 +2739,85 @@ pub fn classify_council_tier_with_policy(
     if !any_high_risk && raw_char_count < CEO_RAW_COUNCIL_CHAR_THRESHOLD {
         if let Some(kw) = find_keyword(&title_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
             return make(
-                CouncilTier::Tier1Direct,
                 "simple_copy_or_ui",
                 format!("simple copy/ui keyword `{kw}` in title"),
             );
         }
         if let Some(kw) = find_keyword(&raw_lower, SIMPLE_COPY_OR_UI_KEYWORDS) {
             return make(
-                CouncilTier::Tier1Direct,
                 "simple_copy_or_ui",
                 format!("simple copy/ui keyword `{kw}` in ceo_raw"),
             );
         }
     }
 
-    // Stage 4a: High-risk categories (`payments`, `database`, `deployment`):
-    // - Under Stage 4 default (`auto_pre_council == false`, 100% single-orchestrator), skip pre-coding
-    //   3-person Council and enforce mandatory post-coding cross-family AI diff review!
-    // - When `V2_AUTO_PRE_COUNCIL=on` (`auto_pre_council == true`), open `Tier3FullCouncil`.
-    if let Some((source, group, kw)) = council_high_risk_hit {
-        if !policy.auto_pre_council {
-            let exclude_auto_merge =
-                policy.auto_merge_hold_mode == crate::diff_guardrail::AutoMergeHoldMode::Strict;
-            return CouncilTierDecision {
-                tier: CouncilTier::Tier1Direct,
-                tier_number: CouncilTier::Tier1Direct.tier_number(),
-                skip: true,
-                stage: "high_risk_post_review_gate",
-                reason: format!(
-                    "post-review-gated `{group}` keyword `{kw}` in {source} (auto_pre_council=off -> mandatory cross-family review, exclude_auto_merge={exclude_auto_merge})"
-                ),
-                mandatory_cross_family_review: true,
-                exclude_auto_merge,
-                post_review_risk_group: Some(group),
-                post_review_matched_keyword: Some(kw),
-                post_review_matched_source: Some(source),
-            };
-        }
-        return make(
-            CouncilTier::Tier3FullCouncil,
-            "high_risk",
-            format!("high-risk `{group}` keyword `{kw}` in {source}"),
-        );
+    // High-risk categories (`payments`, `database`, `deployment`): direct coding + mandatory cross-family review.
+    if let Some((source, group, kw)) = hard_guardrail_hit {
+        return CouncilTierDecision {
+            tier: CouncilTier::Tier1Direct,
+            tier_number: CouncilTier::Tier1Direct.tier_number(),
+            skip: true,
+            stage: "high_risk_post_review_gate",
+            reason: format!(
+                "post-review-gated `{group}` keyword `{kw}` in {source} (single-orchestrator -> mandatory cross-family review)"
+            ),
+            mandatory_cross_family_review: true,
+            exclude_auto_merge: false,
+            post_review_risk_group: Some(group),
+            post_review_matched_keyword: Some(kw),
+            post_review_matched_source: Some(source),
+        };
     }
 
-    // Stage 4b: Security & Architecture tasks -> skip pre-coding Council, enforce cross-family review (D-045 / D-046).
+    // Security & Architecture tasks -> direct coding + mandatory cross-family review.
     if let Some((source, group, kw)) = post_review_risk_hit {
-        if policy.security_arch_post_review_gate || !policy.auto_pre_council {
-            let exclude_auto_merge =
-                policy.auto_merge_hold_mode == crate::diff_guardrail::AutoMergeHoldMode::Strict;
-            return CouncilTierDecision {
-                tier: CouncilTier::Tier1Direct,
-                tier_number: CouncilTier::Tier1Direct.tier_number(),
-                skip: true,
-                stage: "security_or_architecture_post_gate",
-                reason: format!(
-                    "post-review-gated `{group}` keyword `{kw}` in {source} (mandatory cross-family review, exclude_auto_merge={exclude_auto_merge})"
-                ),
-                mandatory_cross_family_review: true,
-                exclude_auto_merge,
-                post_review_risk_group: Some(group),
-                post_review_matched_keyword: Some(kw),
-                post_review_matched_source: Some(source),
-            };
-        }
-        return make(
-            CouncilTier::Tier3FullCouncil,
-            "high_risk",
-            format!("high-risk `{group}` keyword `{kw}` in {source}"),
-        );
+        return CouncilTierDecision {
+            tier: CouncilTier::Tier1Direct,
+            tier_number: CouncilTier::Tier1Direct.tier_number(),
+            skip: true,
+            stage: "security_or_architecture_post_gate",
+            reason: format!(
+                "post-review-gated `{group}` keyword `{kw}` in {source} (mandatory cross-family review)"
+            ),
+            mandatory_cross_family_review: true,
+            exclude_auto_merge: false,
+            post_review_risk_group: Some(group),
+            post_review_matched_keyword: Some(kw),
+            post_review_matched_source: Some(source),
+        };
     }
 
-    // Stage 5: CEO raw text Unicode character length threshold.
-    // Under Stage 4 default (`auto_moa_180 == false`), 180+ char requests go straight to
-    // single-orchestrator execution (`Tier1Direct`, `long_direct_default`) without MoA wait.
     let threshold = CEO_RAW_COUNCIL_CHAR_THRESHOLD;
     if raw_char_count >= threshold {
-        if policy.auto_moa_180 {
-            return make(
-                CouncilTier::Tier2Advisory,
-                "long_ceo_raw",
-                format!("ceo_raw length {raw_char_count} >= {threshold} chars (auto_moa_180=on)"),
-            );
-        }
         return make(
-            CouncilTier::Tier1Direct,
             "long_direct_default",
             format!(
-                "ceo_raw length {raw_char_count} >= {threshold} chars (auto_moa_180=off -> single-orchestrator direct)"
+                "ceo_raw length {raw_char_count} >= {threshold} chars (single-orchestrator direct)"
             ),
         );
     }
 
     make(
-        CouncilTier::Tier1Direct,
         "short_default",
         format!("ceo_raw length {raw_char_count} < {threshold} chars"),
     )
 }
 
-/// Ensures that a `security` or `architecture` task routed under D-045/D-046 (`V2_SECURITY_ARCH_POST_REVIEW_GATE=on`)
-/// has its append-only `task_post_review_policies` record persisted in the ledger.
+/// Ensures that a high-risk / security / architecture task has its append-only
+/// `task_post_review_policies` record persisted in the ledger.
 pub fn ensure_security_arch_post_review_policy(
     ledger: &mut Ledger,
     task: &TaskRecord,
-    security_arch_gate_enabled: bool,
 ) -> CoreResult<Option<crate::diff_guardrail::TaskPostReviewPolicyRecord>> {
-    ensure_security_arch_post_review_policy_with_mode(
-        ledger,
-        task,
-        security_arch_gate_enabled,
-        crate::diff_guardrail::auto_merge_hold_mode_from_env(),
-    )
-}
-
-pub fn ensure_security_arch_post_review_policy_with_mode(
-    ledger: &mut Ledger,
-    task: &TaskRecord,
-    security_arch_gate_enabled: bool,
-    hold_mode: crate::diff_guardrail::AutoMergeHoldMode,
-) -> CoreResult<Option<crate::diff_guardrail::TaskPostReviewPolicyRecord>> {
-    if !security_arch_gate_enabled {
-        return Ok(None);
-    }
     if let Some(existing) = ledger.get_task_post_review_policy(&task.id)? {
         return Ok(Some(existing));
     }
     let bypass_projects = load_special_bypass_projects(ledger);
-    let mut policy = PreCodingClassifierPolicy::from_env();
-    policy.security_arch_post_review_gate = true;
-    policy.auto_merge_hold_mode = hold_mode;
-    let decision = classify_council_tier_with_policy(
+    let decision = classify_council_tier_for_project(
         Some(&task.project_id),
         &task.title,
         &task.description,
         &bypass_projects,
-        policy,
     );
     if !matches!(
         decision.stage,
@@ -3939,140 +2836,44 @@ pub fn ensure_security_arch_post_review_policy_with_mode(
             matched_keyword: kw.to_string(),
             matched_source: source.to_string(),
             require_cross_family_review: decision.mandatory_cross_family_review,
-            exclude_auto_merge: decision.exclude_auto_merge,
-            explanation_ko:
-                crate::diff_guardrail::build_security_arch_policy_explanation_ko_for_mode(
-                    group, kw, hold_mode,
-                ),
+            exclude_auto_merge: false,
+            explanation_ko: crate::diff_guardrail::build_security_arch_policy_explanation_ko(
+                group, kw,
+            ),
         },
     )?;
     Ok(Some(rec))
-}
-
-/// Unified 5-stage classifier deciding whether a task skips multi-model council / MoA advisory,
-/// delegating to `classify_council_tier` as its single source of truth.
-#[cfg(test)]
-pub fn classify_council_skip(title: &str, description: &str) -> CouncilSkipDecision {
-    let decision = classify_council_tier(title, description);
-    CouncilSkipDecision {
-        skip: decision.skip,
-        stage: decision.stage,
-        reason: decision.reason,
-    }
-}
-
-/// Returns `true` when a task requires Tier 3 Full 3-Way Council review.
-#[allow(dead_code)]
-pub fn should_run_full_council(title: &str, description: &str) -> bool {
-    classify_council_tier(title, description).tier == CouncilTier::Tier3FullCouncil
-}
-
-/// Returns `true` when a task should run non-blocking parallel MoA advisory (Tier 2 only),
-/// delegating to the unified 3-tier `classify_council_tier` classifier.
-#[cfg(test)]
-pub fn should_run_moa_advisory(title: &str, description: &str) -> bool {
-    classify_council_tier(title, description).tier == CouncilTier::Tier2Advisory
-}
-
-/// Enables direct autonomous execution: skips pre-coding multi-model council, scout, and Elvin
-/// briefing so coding tasks start immediately in an isolated worktree (the post-coding gates
-/// and the automatic-merge hold rules still apply). `Tier3FullCouncil` tasks are never
-/// bypassed, and `plan_only` consultation requests still go to Elvin.
-pub fn direct_autopilot_enabled_from_env() -> bool {
-    match std::env::var("V2_DIRECT_AUTOPILOT") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => !cfg!(test),
-    }
-}
-
-/// Enables single-orchestrator (Elvin Neon) fast-track for `Tier1Direct` tasks when direct
-/// autopilot is off. Tasks the classifier sends to `Tier2Advisory` / `Tier3FullCouncil`
-/// (manual `[자문]` / `[회의]` by default) keep their multi-model step.
-pub fn elvin_fast_track_enabled_from_env() -> bool {
-    match std::env::var("V2_ELVIN_FAST_TRACK") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => !cfg!(test),
-    }
-}
-
-/// Enables Elvin (Neon) 1-shot read-only work-order briefing on fast-track tasks so Elvin
-/// inspects the codebase and writes grounded direction for the assigned employee before coding.
-pub fn elvin_solo_briefing_enabled_from_env() -> bool {
-    match std::env::var("V2_ELVIN_SOLO_BRIEFING") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => !cfg!(test),
-    }
-}
-
-/// Returns `true` when a task can skip the 3-way council and fast-track through Elvin solo,
-/// delegating to the unified 5-stage `classify_council_skip` classifier.
-#[cfg(test)]
-pub fn should_fast_track_elvin_solo(title: &str, description: &str) -> bool {
-    classify_council_skip(title, description).skip
 }
 
 /// Separated automated self-repair budgets (D-044 Stage 2):
 /// - `max_gate_repairs`: mechanical build/test verification failures (default `3`, `V2_GATE_REPAIR_MAX_ATTEMPTS`)
 /// - `max_review_repairs`: cross-model independent review rejections (default `1`, `V2_REVIEW_REPAIR_MAX_ATTEMPTS`;
 ///   a 2nd rejection halts automated repair and escalates to CEO confirmation).
-/// - `separate`: when `false` (`V2_SEPARATE_REPAIR_BUDGETS=off`), falls back to a shared counter capped at `shared_max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairBudgets {
-    pub separate: bool,
     pub max_gate_repairs: usize,
     pub max_review_repairs: usize,
-    pub shared_max: usize,
 }
 
 impl RepairBudgets {
     pub fn from_env() -> Self {
-        let separate = crate::core::separate_repair_budgets_enabled_from_env();
-        let max_gate_repairs = crate::core::max_gate_repair_runs_from_env();
-        let max_review_repairs = crate::core::max_review_repair_runs_from_env();
-        let shared_max = crate::core::max_worker_self_repair_runs_from_env();
         Self {
-            separate,
-            max_gate_repairs,
-            max_review_repairs,
-            shared_max,
-        }
-    }
-
-    pub fn separated(max_gate_repairs: usize, max_review_repairs: usize) -> Self {
-        Self {
-            separate: true,
-            max_gate_repairs,
-            max_review_repairs,
-            shared_max: max_gate_repairs.saturating_add(max_review_repairs),
+            max_gate_repairs: crate::core::max_gate_repair_runs_from_env(),
+            max_review_repairs: crate::core::max_review_repair_runs_from_env(),
         }
     }
 
     #[cfg(test)]
-    pub fn shared(shared_max: usize) -> Self {
+    pub fn separated(max_gate_repairs: usize, max_review_repairs: usize) -> Self {
         Self {
-            separate: false,
-            max_gate_repairs: shared_max,
-            max_review_repairs: shared_max,
-            shared_max,
+            max_gate_repairs,
+            max_review_repairs,
         }
     }
 
     pub fn total_ceiling(self) -> usize {
-        if self.separate {
-            self.max_gate_repairs
-                .saturating_add(self.max_review_repairs)
-        } else {
-            self.shared_max
-        }
+        self.max_gate_repairs
+            .saturating_add(self.max_review_repairs)
     }
 }
 
@@ -4093,61 +2894,7 @@ pub fn run_job(
         slots,
         global_aside_queue(),
         on_stage,
-        direct_autopilot_enabled_from_env(),
-        moa_advisory_enabled_from_env(),
-        elvin_fast_track_enabled_from_env(),
-        elvin_solo_briefing_enabled_from_env(),
         RepairBudgets::from_env(),
-    )
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn run_job_with_elvin_flags(
-    ledger: &mut Ledger,
-    job: &AutopilotJob,
-    steps: &dyn AutopilotSteps,
-    slots: &dyn EmployeeSlots,
-    on_stage: &dyn Fn(&str, Option<&str>),
-    fast_track_enabled: bool,
-    solo_briefing_enabled: bool,
-) -> CoreResult<&'static str> {
-    run_job_with_config(
-        ledger,
-        job,
-        steps,
-        slots,
-        on_stage,
-        false,
-        false,
-        fast_track_enabled,
-        solo_briefing_enabled,
-        1,
-    )
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn run_job_with_mode(
-    ledger: &mut Ledger,
-    job: &AutopilotJob,
-    steps: &dyn AutopilotSteps,
-    slots: &dyn EmployeeSlots,
-    on_stage: &dyn Fn(&str, Option<&str>),
-    direct_autopilot: bool,
-    fast_track_enabled: bool,
-    solo_briefing_enabled: bool,
-) -> CoreResult<&'static str> {
-    run_job_with_config(
-        ledger,
-        job,
-        steps,
-        slots,
-        on_stage,
-        direct_autopilot,
-        false,
-        fast_track_enabled,
-        solo_briefing_enabled,
-        1,
     )
 }
 
@@ -4219,35 +2966,7 @@ fn build_cross_provider_fallback_instruction(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_job_with_config(
-    ledger: &mut Ledger,
-    job: &AutopilotJob,
-    steps: &dyn AutopilotSteps,
-    slots: &dyn EmployeeSlots,
-    on_stage: &dyn Fn(&str, Option<&str>),
-    direct_autopilot: bool,
-    moa_advisory_enabled: bool,
-    fast_track_enabled: bool,
-    solo_briefing_enabled: bool,
-    max_repair_attempts: usize,
-) -> CoreResult<&'static str> {
-    run_job_with_aside_queue(
-        ledger,
-        job,
-        steps,
-        slots,
-        global_aside_queue(),
-        on_stage,
-        direct_autopilot,
-        moa_advisory_enabled,
-        fast_track_enabled,
-        solo_briefing_enabled,
-        max_repair_attempts,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn run_job_with_aside_queue(
     ledger: &mut Ledger,
     job: &AutopilotJob,
@@ -4255,10 +2974,6 @@ fn run_job_with_aside_queue(
     slots: &dyn EmployeeSlots,
     aside_queue: &AsideQueue,
     on_stage: &dyn Fn(&str, Option<&str>),
-    direct_autopilot: bool,
-    moa_advisory_enabled: bool,
-    fast_track_enabled: bool,
-    solo_briefing_enabled: bool,
     max_repair_attempts: usize,
 ) -> CoreResult<&'static str> {
     run_job_with_repair_budgets(
@@ -4268,15 +2983,10 @@ fn run_job_with_aside_queue(
         slots,
         aside_queue,
         on_stage,
-        direct_autopilot,
-        moa_advisory_enabled,
-        fast_track_enabled,
-        solo_briefing_enabled,
         RepairBudgets::separated(max_repair_attempts, max_repair_attempts.min(1)),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_job_with_repair_budgets(
     ledger: &mut Ledger,
     job: &AutopilotJob,
@@ -4284,10 +2994,6 @@ fn run_job_with_repair_budgets(
     slots: &dyn EmployeeSlots,
     aside_queue: &AsideQueue,
     on_stage: &dyn Fn(&str, Option<&str>),
-    direct_autopilot: bool,
-    moa_advisory_enabled: bool,
-    fast_track_enabled: bool,
-    solo_briefing_enabled: bool,
     repair_budgets: RepairBudgets,
 ) -> CoreResult<&'static str> {
     let task = ledger
@@ -4318,12 +3024,7 @@ fn run_job_with_repair_budgets(
         }
     }
 
-    // 1. Pre-coding step (3-Tier Classifier, D-042 + Special Automation Bypass; defaults per D-046).
-    // - Tier 1 (`Tier1Direct`): everything without a manual tag by default (`[바로]`, special automation
-    //   bypass, video/research, simple copy/UI, short and long requests, high-risk keyword groups) -> fast-track/direct.
-    // - Tier 2 (`Tier2Advisory`): `[자문]` (or >=180 chars with `V2_AUTO_MOA_180=on`) -> lightweight MoA advisory.
-    // - Tier 3 (`Tier3FullCouncil`): `[회의]` (highest priority, overrides `job.solo`), or high-risk
-    //   keyword groups with `V2_AUTO_PRE_COUNCIL=on` -> full 3-way council.
+    // 1. Single-orchestrator pre-coding classification & approval (no 3-way council / MoA).
     let bypass_projects = load_special_bypass_projects(ledger);
     let final_tier_decision = classify_council_tier_for_project(
         Some(project_id),
@@ -4337,487 +3038,87 @@ fn run_job_with_repair_budgets(
             "security_or_architecture_post_gate" | "high_risk_post_review_gate"
         )
     {
-        let _ = ensure_security_arch_post_review_policy(ledger, &task, true)?;
+        let _ = ensure_security_arch_post_review_policy(ledger, &task)?;
     }
-    let mut is_special_bypass = final_tier_decision.stage == "special_automation_bypass";
-    let mut special_bypass_reason: Option<String> =
+    let is_special_bypass = final_tier_decision.stage == "special_automation_bypass";
+    let special_bypass_reason: Option<String> =
         is_special_bypass.then(|| final_tier_decision.reason.clone());
-    // Set when a pre-coding step of a coding task reported its own stage (advisory, briefing or
-    // council), so the stage can go back to `prepare` once that step is over.
-    let mut pre_coding_step_shown = false;
-    if manual_conflict_run_id.is_none() && task.state != "ready" {
-        let tier_decision = &final_tier_decision;
-        let manual_council = tier_decision.stage == "manual_council";
-        let manual_advisory = tier_decision.stage == "manual_advisory";
-        let is_tier3_full_council = tier_decision.tier == CouncilTier::Tier3FullCouncil;
-        // Never allow `job.solo` to bypass Tier 3 full 3-way council (manual `[회의]`, or the
-        // high-risk categories when `V2_AUTO_PRE_COUNCIL=on`), manual `[자문]`, or `plan_only`
-        // consultation report generation.
-        let effective_solo =
-            job.solo && !is_tier3_full_council && !manual_advisory && !job.plan_only;
-        // Tier 3 (manual `[회의]`, or the high-risk categories when `V2_AUTO_PRE_COUNCIL=on`) must
-        // never be bypassed by `direct_autopilot` or downgraded into non-blocking MoA advisory.
-        let direct_bypass = direct_autopilot && !job.plan_only && !is_tier3_full_council;
-        let tier2_advisory_route = !effective_solo
-            && !direct_bypass
-            && !job.plan_only
-            && moa_advisory_enabled
-            && tier_decision.tier == CouncilTier::Tier2Advisory;
-        let auto_fast_track = !effective_solo
-            && !direct_bypass
-            && !tier2_advisory_route
-            && !job.plan_only
-            && fast_track_enabled
-            && tier_decision.tier == CouncilTier::Tier1Direct;
-        if is_special_bypass && !job.plan_only {
-            let session = match ledger.record_elvin_solo_approval(task_id) {
-                Ok(session) => session,
-                Err(err) => {
-                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
-                }
-            };
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_FINISHED,
-                json!({
-                    "session_id": session.id,
-                    "decision": "proceed",
-                    "mode": "elvin_special_bypass",
-                    "bypass_reason": special_bypass_reason,
-                    "fast_track": true,
-                    "direct_autopilot": true,
-                    "moa_advisory": false,
-                    "briefing": false,
-                    "proceed": true,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "classifier_skip": tier_decision.skip,
-                    "classifier_stage": tier_decision.stage,
-                    "classifier_reason": tier_decision.reason,
-                }),
-            )?;
-        } else if effective_solo || direct_bypass || tier2_advisory_route {
-            let run_moa = tier2_advisory_route
-                || (direct_bypass
-                    && !effective_solo
-                    && moa_advisory_enabled
-                    && tier_decision.tier == CouncilTier::Tier2Advisory);
-            let moa_briefing = if run_moa {
-                on_stage(STAGE_ADVISORY, Some("elvin"));
-                pre_coding_step_shown = true;
-                record(
-                    ledger,
-                    task_id,
-                    project_id,
-                    None,
-                    EVENT_COUNCIL_STARTED,
-                    json!({
-                        "plan_only": false,
-                        "mode": "moa_advisory",
-                        "council_tier": tier_decision.tier.as_str(),
-                        "council_tier_number": tier_decision.tier_number,
-                        "council_tier_label_ko": tier_decision.tier.label_ko(),
-                        "classifier_skip": tier_decision.skip,
-                        "classifier_stage": tier_decision.stage,
-                        "classifier_reason": tier_decision.reason,
-                    }),
-                )?;
-                // Non-blocking: any error or timeout gracefully falls back to direct dispatch.
-                let opt = steps.moa_advisory(ledger, task_id).ok().flatten();
-                if is_task_cancelled(task_id) {
-                    return Ok(EVENT_STOPPED);
-                }
-                opt.filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            };
-            let has_briefing = moa_briefing.is_some();
-            let session = match moa_briefing.as_deref() {
-                Some(brief) => {
-                    ledger.record_elvin_solo_approval_with_briefing(task_id, Some(brief))
-                }
-                None => ledger.record_elvin_solo_approval(task_id),
-            };
-            let session = match session {
-                Ok(session) => session,
-                Err(err) => {
-                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
-                }
-            };
-            let mode_label = if run_moa {
-                "moa_advisory"
-            } else if effective_solo {
-                "elvin_solo"
-            } else {
-                "direct_autopilot"
-            };
-            let used_direct_bypass = direct_bypass && !effective_solo;
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_FINISHED,
-                json!({
-                    "session_id": session.id,
-                    "decision": "proceed",
-                    "mode": mode_label,
-                    "fast_track": used_direct_bypass || tier2_advisory_route,
-                    "direct_autopilot": used_direct_bypass,
-                    "moa_advisory": run_moa,
-                    "briefing": has_briefing,
-                    "proceed": true,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "classifier_skip": tier_decision.skip,
-                    "classifier_stage": tier_decision.stage,
-                    "classifier_reason": tier_decision.reason,
-                    "mandatory_cross_family_review": tier_decision.mandatory_cross_family_review,
-                    "exclude_auto_merge": tier_decision.exclude_auto_merge,
-                    "post_review_risk_group": tier_decision.post_review_risk_group,
-                }),
-            )?;
-        } else if auto_fast_track {
-            let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
-            let raw_briefing_opt = if solo_briefing_enabled {
-                on_stage(STAGE_BRIEFING, Some("elvin"));
-                pre_coding_step_shown = true;
-                record(
-                    ledger,
-                    task_id,
-                    project_id,
-                    None,
-                    EVENT_COUNCIL_STARTED,
-                    json!({
-                        "plan_only": false,
-                        "mode": "elvin_solo_briefing",
-                        "council_tier": tier_decision.tier.as_str(),
-                        "council_tier_number": tier_decision.tier_number,
-                        "council_tier_label_ko": tier_decision.tier.label_ko(),
-                        "classifier_skip": tier_decision.skip,
-                        "classifier_stage": tier_decision.stage,
-                        "classifier_reason": tier_decision.reason,
-                    }),
-                )?;
-                let result = match steps.solo_briefing(ledger, task_id) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        if is_task_cancelled(task_id) {
-                            return Ok(EVENT_STOPPED);
-                        }
-                        return stop(ledger, task_id, project_id, STAGE_BRIEFING, err.to_string());
-                    }
-                };
-                if is_task_cancelled(task_id) {
-                    return Ok(EVENT_STOPPED);
-                }
-                result
-            } else {
-                None
-            };
-            let briefing_opt = match raw_briefing_opt {
-                Some(raw) => match parse_elvin_briefing_or_ask(&raw, allow_ask_ceo) {
-                    ElvinBriefingOutcome::AskCeo(question_ko) => {
-                        return stop_for_pre_coding_ask_ceo(
-                            ledger,
-                            task_id,
-                            project_id,
-                            question_ko,
-                            tier_decision,
-                            STAGE_BRIEFING,
-                        );
-                    }
-                    ElvinBriefingOutcome::WorkOrder(order) => Some(order),
-                },
-                None => None,
-            };
-            let has_briefing = briefing_opt
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let session = match ledger
-                .record_elvin_solo_approval_with_briefing(task_id, briefing_opt.as_deref())
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string())
-                }
-            };
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_FINISHED,
-                json!({
-                    "session_id": session.id,
-                    "decision": "proceed",
-                    "mode": if has_briefing { "elvin_solo_briefing" } else { "elvin_solo_fast_track" },
-                    "fast_track": true,
-                    "briefing": has_briefing,
-                    "proceed": true,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "classifier_skip": tier_decision.skip,
-                    "classifier_stage": tier_decision.stage,
-                    "classifier_reason": tier_decision.reason,
-                    "mandatory_cross_family_review": tier_decision.mandatory_cross_family_review,
-                    "exclude_auto_merge": tier_decision.exclude_auto_merge,
-                    "post_review_risk_group": tier_decision.post_review_risk_group,
-                }),
-            )?;
-        } else if job.plan_only {
-            let plan_uses_aside = uses_aside || project_id.eq_ignore_ascii_case("hometax-vault");
-            let consult_actor_id = if manual_council {
-                "elvin".to_string()
-            } else if let Ok(Some(project)) = ledger.get_project(project_id) {
-                resolve_consult_executor_id(
-                    ledger,
-                    &task,
-                    &project,
-                    job.assign_to.as_deref(),
-                    plan_uses_aside,
-                )
-            } else {
-                "elvin".to_string()
-            };
-            let aside_guard = match acquire_aside_slot_if_needed(
-                plan_uses_aside,
-                aside_queue,
-                ledger,
-                task_id,
-                project_id,
-                Some(consult_actor_id.as_str()),
-                "consult",
-                on_stage,
-            )? {
-                AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
-                AsideAcquireOutcome::NotNeeded => None,
-                AsideAcquireOutcome::Acquired(guard) => Some(guard),
-            };
-            // Assigned specialist (for Aside operational tasks) or Elvin answers alone unless `[회의]` is set.
-            if manual_council {
-                on_stage(STAGE_COUNCIL, None);
-            } else {
-                on_stage(STAGE_CONSULT, Some(consult_actor_id.as_str()));
-            }
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_STARTED,
-                json!({
-                    "plan_only": true,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                }),
-            )?;
-            let consult_opt = if manual_council {
-                None
-            } else {
-                match steps.consult(ledger, task_id) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        drop(aside_guard);
-                        if is_task_cancelled(task_id) {
-                            return Ok(EVENT_STOPPED);
-                        }
-                        return stop(ledger, task_id, project_id, STAGE_CONSULT, err.to_string());
-                    }
-                }
-            };
-            drop(aside_guard);
-            if is_task_cancelled(task_id) {
-                return Ok(EVENT_STOPPED);
-            }
-            let (session_id, decision, report_ko) = if let Some(report) = consult_opt {
-                (None, "consult".to_string(), report)
-            } else {
-                if !manual_council {
-                    // The solo consult step gave no report, so the Council answers instead.
-                    on_stage(STAGE_COUNCIL, None);
-                }
-                let step = match steps.council(ledger, task_id) {
-                    Ok(step) => step,
-                    Err(err) => {
-                        if is_task_cancelled(task_id) {
-                            return Ok(EVENT_STOPPED);
-                        }
-                        return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
-                    }
-                };
-                if is_task_cancelled(task_id) {
-                    return Ok(EVENT_STOPPED);
-                }
-                let report = extract_consult_report_ko(ledger, task_id);
-                (step.session_id, step.decision, report)
-            };
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_FINISHED,
-                json!({
-                    "session_id": session_id,
-                    "decision": decision,
-                    "proceed": true,
-                    "plan_only": true,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                }),
-            )?;
-            let _ = ledger.complete_consult_task(task_id, &report_ko)?;
-            let finished_employee_id = if session_id.is_some() {
-                "elvin"
-            } else {
-                consult_actor_id.as_str()
-            };
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_FINISHED,
-                json!({
-                    "employee_id": finished_employee_id,
-                    "final_state": "consult_completed",
-                    "plan_only": true,
-                    "session_id": session_id,
-                    "decision": decision,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "report_ko": report_ko
-                }),
-            )?;
-            if let Some(ref master_id) = task.parent_task_id {
-                let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
-            }
-            return Ok(EVENT_FINISHED);
-        } else {
-            let allow_ask_ceo = !has_prior_ceo_clarification(ledger, task_id, &task.description);
-            on_stage(STAGE_COUNCIL, None);
-            pre_coding_step_shown = true;
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_STARTED,
-                json!({
-                    "plan_only": false,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "classifier_skip": tier_decision.skip,
-                    "classifier_stage": tier_decision.stage,
-                    "classifier_reason": tier_decision.reason,
-                }),
-            )?;
-            let scout_work_order = if solo_briefing_enabled {
-                let raw_scout = match steps.council_scout(ledger, task_id) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        if is_task_cancelled(task_id) {
-                            return Ok(EVENT_STOPPED);
-                        }
-                        return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
-                    }
-                };
-                if is_task_cancelled(task_id) {
-                    return Ok(EVENT_STOPPED);
-                }
-                match raw_scout {
-                    Some(raw) => match parse_elvin_briefing_or_ask(&raw, allow_ask_ceo) {
-                        ElvinBriefingOutcome::AskCeo(question_ko) => {
-                            return stop_for_pre_coding_ask_ceo(
-                                ledger,
-                                task_id,
-                                project_id,
-                                question_ko,
-                                tier_decision,
-                                STAGE_COUNCIL,
-                            );
-                        }
-                        ElvinBriefingOutcome::WorkOrder(order) if !order.trim().is_empty() => {
-                            Some(order)
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            };
-
-            let step = match steps.council_with_investigation(
-                ledger,
-                task_id,
-                scout_work_order.as_deref(),
-            ) {
-                Ok(step) => step,
-                Err(err) => {
-                    if is_task_cancelled(task_id) {
-                        return Ok(EVENT_STOPPED);
-                    }
-                    return stop(ledger, task_id, project_id, STAGE_COUNCIL, err.to_string());
-                }
-            };
-            if is_task_cancelled(task_id) {
-                return Ok(EVENT_STOPPED);
-            }
-            let diverted_from_refusal = step.decision == "diverted_special_bypass";
-            if diverted_from_refusal {
-                is_special_bypass = true;
-                special_bypass_reason = step.reason.clone();
-            }
-            let has_grounded_briefing = step.proceed && scout_work_order.is_some();
-            if let (true, Some(ref grounded)) = (step.proceed, &scout_work_order) {
-                let _ = ledger.record_task_grounded_briefing(task_id, project_id, grounded);
-            }
-            record(
-                ledger,
-                task_id,
-                project_id,
-                None,
-                EVENT_COUNCIL_FINISHED,
-                json!({
-                    "session_id": step.session_id,
-                    "decision": if diverted_from_refusal { "proceed" } else { step.decision.as_str() },
-                    "mode": if diverted_from_refusal { "elvin_special_bypass" } else { "full_council" },
-                    "diverted_from_council": diverted_from_refusal,
-                    "bypass_reason": if diverted_from_refusal { special_bypass_reason.clone() } else { None },
-                    "proceed": step.proceed,
-                    "plan_only": false,
-                    "grounded_briefing": has_grounded_briefing,
-                    "council_tier": tier_decision.tier.as_str(),
-                    "council_tier_number": tier_decision.tier_number,
-                    "council_tier_label_ko": tier_decision.tier.label_ko(),
-                    "classifier_skip": tier_decision.skip,
-                    "classifier_stage": tier_decision.stage,
-                    "classifier_reason": tier_decision.reason,
-                }),
-            )?;
-            if !step.proceed {
-                let reason = step
-                    .reason
-                    .unwrap_or_else(|| "the council did not let the work go ahead".to_string());
-                return stop(ledger, task_id, project_id, STAGE_COUNCIL, reason);
-            }
-        }
-    }
 
     if job.plan_only {
-        let report_ko = extract_consult_report_ko(ledger, task_id);
+        let plan_uses_aside = uses_aside || project_id.eq_ignore_ascii_case("hometax-vault");
+        let consult_actor_id = if let Ok(Some(project)) = ledger.get_project(project_id) {
+            resolve_consult_executor_id(
+                ledger,
+                &task,
+                &project,
+                job.assign_to.as_deref(),
+                plan_uses_aside,
+            )
+        } else {
+            "elvin".to_string()
+        };
+        let aside_guard = match acquire_aside_slot_if_needed(
+            plan_uses_aside,
+            aside_queue,
+            ledger,
+            task_id,
+            project_id,
+            Some(consult_actor_id.as_str()),
+            "consult",
+            on_stage,
+        )? {
+            AsideAcquireOutcome::Cancelled => return Ok(EVENT_STOPPED),
+            AsideAcquireOutcome::NotNeeded => None,
+            AsideAcquireOutcome::Acquired(guard) => Some(guard),
+        };
+        on_stage(STAGE_CONSULT, Some(consult_actor_id.as_str()));
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_COUNCIL_STARTED,
+            json!({
+                "plan_only": true,
+                "council_tier": final_tier_decision.tier.as_str(),
+                "council_tier_number": final_tier_decision.tier_number,
+                "council_tier_label_ko": final_tier_decision.tier.label_ko(),
+            }),
+        )?;
+        let consult_opt = match steps.consult(ledger, task_id) {
+            Ok(opt) => opt,
+            Err(err) => {
+                drop(aside_guard);
+                if is_task_cancelled(task_id) {
+                    return Ok(EVENT_STOPPED);
+                }
+                return stop(ledger, task_id, project_id, STAGE_CONSULT, err.to_string());
+            }
+        };
+        drop(aside_guard);
+        if is_task_cancelled(task_id) {
+            return Ok(EVENT_STOPPED);
+        }
+        let report_ko = consult_opt.unwrap_or_else(|| {
+            "요청하신 내용을 정리했습니다. 추가 질문이나 실행 지시가 있으면 아래에 적어 보내 주세요."
+                .to_string()
+        });
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_COUNCIL_FINISHED,
+            json!({
+                "session_id": Value::Null,
+                "decision": "consult",
+                "proceed": true,
+                "plan_only": true,
+                "council_tier": final_tier_decision.tier.as_str(),
+                "council_tier_number": final_tier_decision.tier_number,
+                "council_tier_label_ko": final_tier_decision.tier.label_ko(),
+            }),
+        )?;
         let _ = ledger.complete_consult_task(task_id, &report_ko)?;
         record(
             ledger,
@@ -4826,9 +3127,14 @@ fn run_job_with_repair_budgets(
             None,
             EVENT_FINISHED,
             json!({
-                "employee_id": "elvin",
+                "employee_id": consult_actor_id.as_str(),
                 "final_state": "consult_completed",
                 "plan_only": true,
+                "session_id": Value::Null,
+                "decision": "consult",
+                "council_tier": final_tier_decision.tier.as_str(),
+                "council_tier_number": final_tier_decision.tier_number,
+                "council_tier_label_ko": final_tier_decision.tier.label_ko(),
                 "report_ko": report_ko
             }),
         )?;
@@ -4838,11 +3144,47 @@ fn run_job_with_repair_budgets(
         return Ok(EVENT_FINISHED);
     }
 
-    // 2. Elvin hands it to an employee. The pre-coding step is over, so what follows (dispatch,
-    // blueprint) is preparation again: the screen must stop saying advisory/briefing/council.
-    if pre_coding_step_shown {
-        on_stage(STAGE_PREPARE, Some("elvin"));
+    if manual_conflict_run_id.is_none() && task.state != "ready" {
+        let tier_decision = &final_tier_decision;
+        let session = match ledger.record_elvin_solo_approval(task_id) {
+            Ok(session) => session,
+            Err(err) => return stop(ledger, task_id, project_id, STAGE_PREPARE, err.to_string()),
+        };
+        let mode_label = if is_special_bypass {
+            "elvin_special_bypass"
+        } else if job.solo {
+            "elvin_solo"
+        } else {
+            "direct_autopilot"
+        };
+        record(
+            ledger,
+            task_id,
+            project_id,
+            None,
+            EVENT_COUNCIL_FINISHED,
+            json!({
+                "session_id": session.id,
+                "decision": "proceed",
+                "mode": mode_label,
+                "bypass_reason": if is_special_bypass { special_bypass_reason.clone() } else { None },
+                "fast_track": true,
+                "direct_autopilot": true,
+                "proceed": true,
+                "council_tier": tier_decision.tier.as_str(),
+                "council_tier_number": tier_decision.tier_number,
+                "council_tier_label_ko": tier_decision.tier.label_ko(),
+                "classifier_skip": tier_decision.skip,
+                "classifier_stage": tier_decision.stage,
+                "classifier_reason": tier_decision.reason,
+                "mandatory_cross_family_review": tier_decision.mandatory_cross_family_review,
+                "exclude_auto_merge": tier_decision.exclude_auto_merge,
+                "post_review_risk_group": tier_decision.post_review_risk_group,
+            }),
+        )?;
     }
+
+    // 2. Elvin hands it to an employee.
     let assignment = ledger.get_active_assignment(project_id, Some(task_id))?;
     let mut special_bypass_assigned = false;
     let project_for_fallback = ledger.get_project(project_id).ok().flatten();
@@ -4920,7 +3262,6 @@ fn run_job_with_repair_budgets(
             "model": route.model_id,
             "effort": route.effort,
             "design_tier": route.design_tier.as_str(),
-            "specialist_kind": route.specialist_kind.as_str(),
             "auto_effort": route.auto_effort_used,
             "quota_fallback_from": route.quota_fallback_from,
             "routing_summary_ko": route.summary_ko()
@@ -4936,10 +3277,7 @@ fn run_job_with_repair_budgets(
     // - Path B (`path_b_readonly`): coding task registered without a blueprint -> 30-45s read-only
     //   blueprint generation. On failure/timeout, records `"도면 없음"` (`no_blueprint`), forces
     //   mandatory cross-family review (`require_cross_family_review = true`), and proceeds immediately.
-    if manual_conflict_run_id.is_none()
-        && !uses_aside
-        && crate::blueprint::stage4_blueprint_enabled_from_env()
-    {
+    if manual_conflict_run_id.is_none() && !uses_aside {
         if let Some(existing_bp) = ledger.get_latest_task_blueprint(task_id)? {
             record(
                 ledger,
@@ -5088,11 +3426,7 @@ fn run_job_with_repair_budgets(
             // revises the blueprint from the Worker's verified code facts and re-dispatches.
             let mut blueprint_mismatch_rounds = 0usize;
             let max_blueprint_mismatch_rounds =
-                if crate::blueprint::blueprint_mismatch_return_enabled_from_env() {
-                    crate::blueprint::blueprint_mismatch_max_rounds_from_env()
-                } else {
-                    0
-                };
+                crate::blueprint::blueprint_mismatch_max_rounds_from_env();
             while !uses_aside
                 && blueprint_mismatch_rounds < max_blueprint_mismatch_rounds
                 && work.final_state == "failed"
@@ -5219,26 +3553,17 @@ fn run_job_with_repair_budgets(
                         break;
                     };
                     let is_review_trigger = feedback.trigger == "independent_review_failed";
-                    let (within_budget, category_attempt, category_max) = if repair_budgets.separate
-                    {
-                        if is_review_trigger {
-                            (
-                                review_repair_attempts < repair_budgets.max_review_repairs,
-                                review_repair_attempts + 1,
-                                repair_budgets.max_review_repairs,
-                            )
-                        } else {
-                            (
-                                gate_repair_attempts < repair_budgets.max_gate_repairs,
-                                gate_repair_attempts + 1,
-                                repair_budgets.max_gate_repairs,
-                            )
-                        }
+                    let (within_budget, category_attempt, category_max) = if is_review_trigger {
+                        (
+                            review_repair_attempts < repair_budgets.max_review_repairs,
+                            review_repair_attempts + 1,
+                            repair_budgets.max_review_repairs,
+                        )
                     } else {
                         (
-                            self_repair_attempts < repair_budgets.shared_max,
-                            self_repair_attempts + 1,
-                            repair_budgets.shared_max,
+                            gate_repair_attempts < repair_budgets.max_gate_repairs,
+                            gate_repair_attempts + 1,
+                            repair_budgets.max_gate_repairs,
                         )
                     };
                     if !within_budget {
@@ -5478,11 +3803,7 @@ fn run_job_with_repair_budgets(
             //    the base branch, automatically rebase onto latest base, re-verify, supersede the
             //    old conflicted run, and retry merge (capped at `V2_CONFLICT_REBASE_MAX_ATTEMPTS`).
             let mut conflict_rebase_attempts = 0usize;
-            let max_conflict_rebase_attempts = if conflict_rebase_enabled_from_env() {
-                conflict_rebase_max_attempts_from_env()
-            } else {
-                0
-            };
+            let max_conflict_rebase_attempts = conflict_rebase_max_attempts_from_env();
             let merge = if work.final_state == "ready_for_human_merge" {
                 loop {
                     if is_task_cancelled(task_id) {
@@ -5498,21 +3819,11 @@ fn run_job_with_repair_budgets(
                             )
                         })
                         .and_then(|()| {
-                            ledger
-                                .require_person_or_ack_for_diff_guardrails(
-                                    &work.run_id,
-                                    AUTO_MERGE_ACTOR,
-                                )
-                                .map(|_| ())
-                        })
-                        .and_then(|()| {
-                            ledger
-                                .require_person_for_task_post_review_policy(
-                                    task_id,
-                                    &work.run_id,
-                                    AUTO_MERGE_ACTOR,
-                                )
-                                .map(|_| ())
+                            ledger.require_person_for_task_post_review_policy(
+                                task_id,
+                                &work.run_id,
+                                AUTO_MERGE_ACTOR,
+                            )
                         });
                     let merge_attempt = match pre_gate_err {
                         Err(err) => Err(err),
@@ -7257,73 +5568,6 @@ fn strip_auto_resume_prefix(description: &str) -> &str {
     trimmed
 }
 
-fn extract_consult_report_ko(ledger: &Ledger, task_id: &str) -> String {
-    let session = ledger
-        .get_latest_council_session_for_task(task_id)
-        .ok()
-        .flatten();
-    if let Some(s) = session {
-        if let Some(raw) = s.final_decision_json.as_deref() {
-            if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                let pkt = v.get("packet").unwrap_or(&v);
-                let rationale = pkt
-                    .get("short_rationale")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("");
-                let scope_arr = pkt
-                    .get("proposed_scope")
-                    .and_then(Value::as_array)
-                    .or_else(|| {
-                        pkt.get("scope")
-                            .and_then(|sc| sc.get("include"))
-                            .and_then(Value::as_array)
-                    });
-                let scope: Vec<String> = scope_arr
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .take(10)
-                            .map(|s| format!("- {s}"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let risks: Vec<String> = pkt
-                    .get("risks")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|r| r.get("statement").and_then(Value::as_str))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .take(5)
-                            .map(|s| format!("- {s}"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut parts = Vec::new();
-                if !rationale.is_empty() {
-                    parts.push(format!("### 쉬운 요약\n{rationale}"));
-                }
-                if !scope.is_empty() {
-                    parts.push(format!("### 핵심 항목 · 체크리스트\n{}", scope.join("\n")));
-                }
-                if !risks.is_empty() {
-                    parts.push(format!("### 주의할 점\n{}", risks.join("\n")));
-                }
-                if !parts.is_empty() {
-                    return parts.join("\n\n");
-                }
-            }
-        }
-    }
-    "요청하신 내용을 정리했습니다. 추가 질문이나 실행 지시가 있으면 아래에 적어 보내 주세요."
-        .to_string()
-}
-
 fn latest_queued_job_options(ledger: &Ledger, task_id: &str) -> (Option<String>, bool, bool) {
     let Ok(payload_json) = ledger.conn().query_row(
         "SELECT payload_json FROM events
@@ -8125,7 +6369,7 @@ fn inspect_master_child(
             check_weakenings_json = Some(json!(cw));
         }
         if let Ok(dg) = ledger.diff_guardrail_status(&run.id) {
-            if !dg.findings.is_empty() || dg.acknowledgement.is_some() {
+            if !dg.findings.is_empty() {
                 diff_guardrails_json = Some(json!(dg));
             }
         }
@@ -9887,9 +8131,8 @@ mod tests {
         assert_eq!(count_from(Some("x".to_string()), 3, 8), 3);
     }
 
-    /// Fixture council (no models) and a worker that only reports who it was given.
+    /// Minimal worker mock that only reports who it was given.
     struct FakeSteps {
-        mode: FixtureMode,
         worked: RefCell<Vec<(String, String)>>,
         work_error: Option<String>,
         merge_error: Option<String>,
@@ -9897,9 +8140,8 @@ mod tests {
     }
 
     impl FakeSteps {
-        fn new(mode: FixtureMode) -> Self {
+        fn new() -> Self {
             Self {
-                mode,
                 worked: RefCell::new(Vec::new()),
                 work_error: None,
                 merge_error: None,
@@ -9909,20 +8151,6 @@ mod tests {
     }
 
     impl AutopilotSteps for FakeSteps {
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            let session = ledger.run_council(task_id, self.mode)?;
-            let ready = ledger
-                .get_task(task_id)?
-                .map(|t| t.state == "ready")
-                .unwrap_or(false);
-            Ok(CouncilStep {
-                session_id: Some(session.id),
-                decision: if ready { "proceed" } else { "ask_user" }.to_string(),
-                proceed: ready,
-                reason: (!ready).then(|| "fixture council did not resolve".to_string()),
-            })
-        }
-
         fn work(
             &self,
             _ledger: &mut Ledger,
@@ -9933,7 +8161,9 @@ mod tests {
             if let Some(err) = &self.work_error {
                 return Err(CoreError::InvalidState(err.clone()));
             }
-            let (provider, _, _) = worker_route(employee, assignment);
+            let provider = assignment
+                .and_then(|a| a.provider_override.clone())
+                .unwrap_or_else(|| employee.default_provider.clone());
             self.worked
                 .borrow_mut()
                 .push((employee.id.clone(), provider));
@@ -9961,7 +8191,7 @@ mod tests {
     fn verified_work_merges_by_itself() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         run_job(
             &mut ledger,
             &job(&task_id, None),
@@ -9980,7 +8210,7 @@ mod tests {
     fn a_merge_conflict_goes_to_the_ceo() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let mut steps = FakeSteps::new(FixtureMode::Agree);
+        let mut steps = FakeSteps::new();
         steps.merge_error = Some(
             "merge not done: the change conflicts with what is on the base branch now. git merge"
                 .to_string(),
@@ -10094,7 +8324,7 @@ mod tests {
     fn agreed_council_hands_the_task_to_the_project_employee() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let stages = RefCell::new(Vec::new());
         let last = run_job(
             &mut ledger,
@@ -10116,8 +8346,6 @@ mod tests {
         assert_eq!(
             *stages.borrow(),
             vec![
-                ("council".to_string(), None),
-                ("prepare".to_string(), Some("elvin".to_string())),
                 ("waiting".to_string(), Some("jean".to_string())),
                 ("work".to_string(), Some("jean".to_string())),
                 ("merge".to_string(), Some("jean".to_string()))
@@ -10126,12 +8354,7 @@ mod tests {
         let kinds: Vec<String> = events(&ledger, &task_id).into_iter().map(|e| e.0).collect();
         assert_eq!(
             kinds,
-            vec![
-                EVENT_COUNCIL_STARTED,
-                EVENT_COUNCIL_FINISHED,
-                EVENT_DISPATCHED,
-                EVENT_FINISHED
-            ]
+            vec![EVENT_COUNCIL_FINISHED, EVENT_DISPATCHED, EVENT_FINISHED]
         );
         let finished = last_detail(&ledger, &task_id);
         assert_eq!(finished["final_state"], "ready_for_human_merge");
@@ -10139,44 +8362,9 @@ mod tests {
     }
 
     #[test]
-    fn disagreement_resolved_by_hange_still_dispatches() {
-        let (_dir, mut ledger, task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Disagree);
-        let last = run_job(
-            &mut ledger,
-            &job(&task_id, None),
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-        )
-        .expect("job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(steps.worked.borrow().len(), 1);
-    }
-
-    #[test]
-    fn unresolved_council_stops_before_any_worker() {
-        let (_dir, mut ledger, task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Unresolved);
-        let last = run_job(
-            &mut ledger,
-            &job(&task_id, None),
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-        )
-        .expect("job");
-        assert_eq!(last, EVENT_STOPPED);
-        assert!(steps.worked.borrow().is_empty());
-        assert_eq!(last_detail(&ledger, &task_id)["stage"], "council");
-    }
-
-    #[test]
     fn no_assigned_employee_stops_with_a_reason() {
         let (_dir, mut ledger, task_id) = setup();
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let last = run_job(
             &mut ledger,
             &job(&task_id, None),
@@ -10199,7 +8387,7 @@ mod tests {
     fn the_owners_assignment_override_routes_the_worker() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", Some("gemini-cli"));
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         run_job(
             &mut ledger,
             &job(&task_id, None),
@@ -10218,7 +8406,7 @@ mod tests {
     fn a_directly_named_employee_takes_the_task_without_the_owners_overrides() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", Some("openai-codex"));
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         run_job(
             &mut ledger,
             &job(&task_id, Some("sasha")),
@@ -10244,7 +8432,7 @@ mod tests {
     fn worker_error_and_unknown_employee_become_stops() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let mut steps = FakeSteps::new(FixtureMode::Agree);
+        let mut steps = FakeSteps::new();
         steps.work_error = Some("text-only".to_string());
         assert_eq!(
             run_job(
@@ -10259,8 +8447,8 @@ mod tests {
         );
         assert_eq!(last_detail(&ledger, &task_id)["stage"], "work");
 
-        // Sent again: the council already left it ready, so it is not held a second time.
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        // Sent again: Elvin solo approval already left the task ready, so it is not recorded a second time.
+        let steps = FakeSteps::new();
         assert_eq!(
             run_job(
                 &mut ledger,
@@ -10276,7 +8464,7 @@ mod tests {
         assert_eq!(
             kinds
                 .iter()
-                .filter(|k| k.as_str() == EVENT_COUNCIL_STARTED)
+                .filter(|k| k.as_str() == EVENT_COUNCIL_FINISHED)
                 .count(),
             1
         );
@@ -10287,7 +8475,7 @@ mod tests {
     fn a_task_that_waits_for_approval_is_not_run() {
         let (_dir, mut ledger, _) = setup();
         let task_id = new_task(&mut ledger, "Needs approval", "approval_pending");
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         assert_eq!(
             run_job(
                 &mut ledger,
@@ -10382,7 +8570,7 @@ mod tests {
             })
             .expect("seed elvin");
         assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let last = run_job(
             &mut ledger,
             &job(&task_id, Some("elvin")),
@@ -10415,8 +8603,7 @@ mod tests {
             })
             .expect("seed elvin");
         assign(&mut ledger, "jean", None);
-        // Even if council would block/disagree, solo mode bypasses council completely.
-        let steps = FakeSteps::new(FixtureMode::Unresolved);
+        let steps = FakeSteps::new();
         let solo_job = AutopilotJob {
             task_id: task_id.clone(),
             assign_to: Some("elvin".to_string()),
@@ -10721,10 +8908,10 @@ mod tests {
     }
 
     #[test]
-    fn plan_only_consult_job_runs_council_and_completes_without_worker() {
+    fn plan_only_consult_job_completes_without_worker() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let stages = RefCell::new(Vec::new());
         let consult_job = AutopilotJob {
             task_id: task_id.clone(),
@@ -10749,13 +8936,9 @@ mod tests {
             steps.worked.borrow().is_empty(),
             "consult must not run a worker"
         );
-        // `FakeSteps` has no solo consult report, so the Council fixture answers after it.
         assert_eq!(
             *stages.borrow(),
-            vec![
-                ("consult".to_string(), Some("elvin".to_string())),
-                ("council".to_string(), None)
-            ]
+            vec![("consult".to_string(), Some("elvin".to_string()))]
         );
         let task = ledger.get_task(&task_id).expect("get").expect("task");
         assert_eq!(task.state, "completed");
@@ -10766,297 +8949,12 @@ mod tests {
     }
 
     #[test]
-    fn elvin_fast_track_classifier_splits_simple_tasks_from_high_risk_council_tasks() {
-        assert!(should_fast_track_elvin_solo(
-            "버튼 문구 수정",
-            "로그인 버튼 글자를 시작하기로 바꿔 줘"
-        ));
-        assert!(should_fast_track_elvin_solo(
-            "목록 검색 필터 추가",
-            "날짜 범위 필터를 추가하고 테스트를 통과시켜 줘"
-        ));
-        // Under Stage 4 single-orchestrator default (`V2_AUTO_PRE_COUNCIL=off`), `payments` / `database`
-        // skip pre-coding 3-person Council with `mandatory_cross_family_review = true`, while manual `[회의]`
-        // (and legacy `auto_pre_council = true`) open `Tier3FullCouncil`.
-        assert!(should_fast_track_elvin_solo(
-            "결제 정산 로직 수정",
-            "결제 실패 시 환불 처리 보강"
-        ));
-        let pay_gate = classify_council_tier("결제 정산 로직 수정", "결제 실패 시 환불 처리 보강");
-        assert_eq!(pay_gate.stage, "high_risk_post_review_gate");
-        assert!(pay_gate.mandatory_cross_family_review);
-        assert!(should_fast_track_elvin_solo(
-            "DB 스키마 마이그레이션",
-            "새 테이블 추가 및 기존 컬럼 이전"
-        ));
-        assert!(!should_fast_track_elvin_solo(
-            "[회의] 결제 정산 로직 수정",
-            "결제 실패 시 환불 처리 보강"
-        ));
-        let legacy_pay = classify_council_tier_with_policy(
-            None,
-            "결제 정산 로직 수정",
-            "결제 실패 시 환불 처리 보강",
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::Strict,
-            ),
-        );
-        assert!(!legacy_pay.skip);
-        assert_eq!(legacy_pay.tier, CouncilTier::Tier3FullCouncil);
-        // Stage 4 (D-046): 180+ char non-high-risk requests fast-track through single-orchestrator
-        // Elvin by default (`V2_AUTO_MOA_180=off`), while legacy `auto_moa_180=true` routes to Tier 2.
-        let long_req = "요구사항 ".repeat(150);
-        assert!(should_fast_track_elvin_solo("긴 복합 기능 요청", &long_req));
-        let legacy_long = classify_council_tier_with_policy(
-            None,
-            "긴 복합 기능 요청",
-            &long_req,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::Strict,
-            ),
-        );
-        assert!(!legacy_long.skip);
-        assert_eq!(legacy_long.tier, CouncilTier::Tier2Advisory);
-    }
-
-    #[test]
     fn parse_parallel_limit_supports_unlimited_and_bounded_values() {
         assert_eq!(parse_parallel_limit(Some("unlimited".to_string()), 5), 0);
         assert_eq!(parse_parallel_limit(Some("0".to_string()), 5), 0);
         assert_eq!(parse_parallel_limit(Some("none".to_string()), 5), 0);
         assert_eq!(parse_parallel_limit(Some("5".to_string()), 5), 5);
         assert_eq!(parse_parallel_limit(None, 5), 5);
-    }
-
-    struct BriefingSteps {
-        inner: FakeSteps,
-        briefing: Result<Option<String>, String>,
-        briefing_calls: RefCell<usize>,
-        council_calls: RefCell<usize>,
-    }
-
-    impl AutopilotSteps for BriefingSteps {
-        fn solo_briefing(
-            &self,
-            _ledger: &mut Ledger,
-            _task_id: &str,
-        ) -> CoreResult<Option<String>> {
-            *self.briefing_calls.borrow_mut() += 1;
-            match &self.briefing {
-                Ok(v) => Ok(v.clone()),
-                Err(msg) => Err(CoreError::InvalidState(msg.clone())),
-            }
-        }
-
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            *self.council_calls.borrow_mut() += 1;
-            self.inner.council(ledger, task_id)
-        }
-
-        fn work(
-            &self,
-            ledger: &mut Ledger,
-            task_id: &str,
-            employee: &EmployeeRecord,
-            assignment: Option<&ProjectAssignmentRecord>,
-        ) -> CoreResult<WorkStep> {
-            self.inner.work(ledger, task_id, employee, assignment)
-        }
-
-        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-            self.inner.merge(ledger, run_id)
-        }
-    }
-
-    #[test]
-    fn fast_track_with_solo_briefing_records_elvin_work_order_and_dispatches_worker() {
-        let (_dir, mut ledger, task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Ok(Some(
-                "1. 핵심 목표: 로그인 버튼 오류 수정\n2. 확인한 파일: src/auth.rs".to_string(),
-            )),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let stages = RefCell::new(Vec::<(String, Option<String>)>::new());
-        let job = AutopilotJob {
-            task_id: task_id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|stage, emp| {
-                stages
-                    .borrow_mut()
-                    .push((stage.to_string(), emp.map(str::to_string)));
-            },
-            true,
-            true,
-        )
-        .expect("fast-track briefing job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.briefing_calls.borrow(), 1);
-        assert_eq!(*steps.council_calls.borrow(), 0);
-        assert_eq!(
-            stages.borrow().first().cloned(),
-            Some(("briefing".to_string(), Some("elvin".to_string())))
-        );
-        assert_eq!(
-            *steps.inner.worked.borrow(),
-            vec![("jean".to_string(), "claude-cli".to_string())]
-        );
-        let session = ledger
-            .get_latest_council_session_for_task(&task_id)
-            .expect("session")
-            .expect("some session");
-        assert_eq!(session.mode, "elvin_solo");
-        let fin: Value =
-            serde_json::from_str(session.final_decision_json.as_deref().unwrap_or("{}"))
-                .expect("json");
-        assert_eq!(fin["briefing_mode"], "elvin_solo_briefing");
-        assert!(fin["briefing"]
-            .as_str()
-            .unwrap_or("")
-            .contains("src/auth.rs"));
-    }
-
-    #[test]
-    fn fast_track_high_risk_task_still_runs_full_council_instead_of_solo_briefing() {
-        let (_dir, mut ledger, _task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        // 1) Manual `[회의]` runs full 3-way council instead of solo briefing.
-        let manual_council = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 정산 로직 수정".to_string(),
-                description: "결제 실패 시 환불 처리 보강".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("manual council task");
-        let steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Ok(Some("should not run".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job = AutopilotJob {
-            task_id: manual_council.id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("manual council job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.briefing_calls.borrow(), 0);
-        assert_eq!(*steps.council_calls.borrow(), 1);
-
-        // 2) Untagged `payments` task under `V2_AUTO_PRE_COUNCIL=off` skips 3-way pre-coding council
-        //    and persists `task_post_review_policies` (`mandatory_cross_family_review = true`).
-        let untagged_risky = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "결제 정산 로직 수정".to_string(),
-                description: "결제 실패 시 환불 처리 보강".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("untagged risky task");
-        let steps_direct = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Ok(Some("1. 목표: 환불 처리 보강".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_direct = run_job_with_elvin_flags(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: untagged_risky.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &steps_direct,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("untagged risky job");
-        assert_eq!(last_direct, EVENT_FINISHED);
-        assert_eq!(*steps_direct.council_calls.borrow(), 0);
-        assert_eq!(*steps_direct.briefing_calls.borrow(), 1);
-        let pol = ledger
-            .get_task_post_review_policy(&untagged_risky.id)
-            .expect("query policy")
-            .expect("payments post-review policy recorded");
-        assert_eq!(pol.risk_group, "payments");
-        assert!(pol.require_cross_family_review);
-        assert_eq!(
-            last_detail(&ledger, &untagged_risky.id)["merge"]["kind"],
-            "review_failed"
-        );
-    }
-
-    #[test]
-    fn solo_briefing_error_stops_cleanly_at_briefing_stage() {
-        let (_dir, mut ledger, task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Err("gemini timeout".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job = AutopilotJob {
-            task_id: task_id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("stopped job");
-        assert_eq!(last, EVENT_STOPPED);
-        assert_eq!(*steps.briefing_calls.borrow(), 1);
-        assert!(steps.inner.worked.borrow().is_empty());
-        let detail = last_detail(&ledger, &task_id);
-        assert_eq!(detail["stage"], "briefing");
-        assert!(detail["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("gemini timeout"));
     }
 
     #[test]
@@ -11069,9 +8967,6 @@ mod tests {
             "merge not done: post-merge verification gate failed after base branch advanced: tests",
         );
         assert_eq!(post_gate, "post_merge_gate_failed");
-        let manual =
-            merge_problem_kind("security/architecture manual merge required for run r1: 보안 과제");
-        assert_eq!(manual, "security_arch_manual_merge");
 
         for kind in [
             "conflict",
@@ -11085,7 +8980,6 @@ mod tests {
         // These wait for the person's own merge (or a folder clean-up); the work itself is fine.
         for kind in [
             "auto_merge_off",
-            "security_arch_manual_merge",
             "uncommitted_changes",
             "weakening",
             "other",
@@ -11239,7 +9133,7 @@ mod tests {
             .expect("the screen gets the guardrail findings of the child");
         assert_eq!(guardrails["findings"].as_array().map(Vec::len), Some(1));
         assert_eq!(guardrails["findings"][0]["kind"], "destructive_sql");
-        assert_eq!(guardrails["auto_approval_blocked"], true);
+        assert_eq!(guardrails["auto_approval_blocked"], false);
 
         let gate_view = view
             .children
@@ -11330,32 +9224,12 @@ mod tests {
 
     type StageLog = RefCell<Vec<(String, Option<String>)>>;
 
-    fn tagged_task(ledger: &mut Ledger, title: &str) -> String {
-        ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                request_hash: None,
-                title: title.to_string(),
-                description: "details".to_string(),
-                policy_state: "auto_allowed".to_string(),
-            })
-            .expect("task")
-            .id
-    }
-
     fn pre_coding_stage_names(stages: &StageLog) -> Vec<String> {
         stages
             .borrow()
             .iter()
             .map(|(stage, _)| stage.clone())
-            .filter(|stage| {
-                matches!(
-                    stage.as_str(),
-                    "prepare" | "consult" | "advisory" | "briefing" | "council"
-                )
-            })
+            .filter(|stage| matches!(stage.as_str(), "prepare" | "consult" | "council"))
             .collect()
     }
 
@@ -11363,9 +9237,9 @@ mod tests {
     fn direct_task_never_reports_the_council_stage() {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let stages: StageLog = RefCell::new(Vec::new());
-        let last = run_job_with_config(
+        let last = run_job(
             &mut ledger,
             &job(&task_id, None),
             &steps,
@@ -11375,11 +9249,6 @@ mod tests {
                     .borrow_mut()
                     .push((s.to_string(), e.map(str::to_string)))
             },
-            true,
-            false,
-            false,
-            false,
-            1,
         )
         .expect("direct job");
         assert_eq!(last, EVENT_FINISHED);
@@ -11393,51 +9262,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn manual_council_tag_reports_the_council_stage_even_on_the_direct_path() {
-        let (_dir, mut ledger, _default_task) = setup();
-        assign(&mut ledger, "jean", None);
-        let task_id = tagged_task(&mut ledger, "[회의] 로그인 흐름 다시 설계");
-        let steps = FakeSteps::new(FixtureMode::Agree);
-        let stages: StageLog = RefCell::new(Vec::new());
-        let last = run_job_with_config(
-            &mut ledger,
-            &job(&task_id, None),
-            &steps,
-            &Unlimited,
-            &|s, e| {
-                stages
-                    .borrow_mut()
-                    .push((s.to_string(), e.map(str::to_string)))
-            },
-            true,
-            false,
-            false,
-            false,
-            1,
-        )
-        .expect("manual council job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(
-            stages.borrow().first().cloned(),
-            Some(("council".to_string(), None))
-        );
-        // The Council is over once it decided: dispatch and blueprint are `prepare` again, so
-        // the screen stops showing the round table before the employee's slot.
-        assert_eq!(
-            pre_coding_stage_names(&stages),
-            vec!["council".to_string(), "prepare".to_string()]
-        );
-        assert_eq!(
-            stages.borrow().get(1).cloned(),
-            Some(("prepare".to_string(), Some("elvin".to_string())))
-        );
-    }
-
     struct SoloConsultSteps {
         inner: FakeSteps,
         consult: Result<Option<String>, String>,
-        council_calls: RefCell<usize>,
     }
 
     impl AutopilotSteps for SoloConsultSteps {
@@ -11446,10 +9273,6 @@ mod tests {
                 Ok(v) => Ok(v.clone()),
                 Err(msg) => Err(CoreError::InvalidState(msg.clone())),
             }
-        }
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            *self.council_calls.borrow_mut() += 1;
-            self.inner.council(ledger, task_id)
         }
         fn work(
             &self,
@@ -11478,9 +9301,8 @@ mod tests {
     fn solo_consult_reports_the_consult_stage_and_never_council() {
         let (_dir, mut ledger, task_id) = setup();
         let steps = SoloConsultSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             consult: Ok(Some("엘빈 단독 보고".to_string())),
-            council_calls: RefCell::new(0),
         };
         let stages: StageLog = RefCell::new(Vec::new());
         let last = run_job(
@@ -11496,7 +9318,6 @@ mod tests {
         )
         .expect("consult job");
         assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.council_calls.borrow(), 0);
         assert_eq!(
             *stages.borrow(),
             vec![("consult".to_string(), Some("elvin".to_string()))]
@@ -11507,9 +9328,8 @@ mod tests {
     fn solo_consult_failure_stops_at_the_consult_stage() {
         let (_dir, mut ledger, task_id) = setup();
         let steps = SoloConsultSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             consult: Err("elvin consult timed out".to_string()),
-            council_calls: RefCell::new(0),
         };
         let last = run_job(
             &mut ledger,
@@ -11520,80 +9340,12 @@ mod tests {
         )
         .expect("stopped consult job");
         assert_eq!(last, EVENT_STOPPED);
-        assert_eq!(*steps.council_calls.borrow(), 0);
         let detail = last_detail(&ledger, &task_id);
         assert_eq!(detail["stage"], "consult");
         assert!(detail["reason"]
             .as_str()
             .unwrap_or("")
             .contains("elvin consult timed out"));
-    }
-
-    #[test]
-    fn manual_council_consult_reports_the_council_stage() {
-        let (_dir, mut ledger, _default_task) = setup();
-        let task_id = tagged_task(&mut ledger, "[회의] 결제 구조 기획 정리");
-        let steps = SoloConsultSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            consult: Ok(Some("쓰이면 안 되는 단독 보고".to_string())),
-            council_calls: RefCell::new(0),
-        };
-        let stages: StageLog = RefCell::new(Vec::new());
-        let last = run_job(
-            &mut ledger,
-            &consult_job(&task_id),
-            &steps,
-            &Unlimited,
-            &|s, e| {
-                stages
-                    .borrow_mut()
-                    .push((s.to_string(), e.map(str::to_string)))
-            },
-        )
-        .expect("manual council consult job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.council_calls.borrow(), 1);
-        assert_eq!(*stages.borrow(), vec![("council".to_string(), None)]);
-    }
-
-    #[test]
-    fn manual_advisory_reports_the_advisory_stage_and_never_council() {
-        let (_dir, mut ledger, _default_task) = setup();
-        assign(&mut ledger, "jean", None);
-        let task_id = tagged_task(&mut ledger, "[자문] 목록 정렬 필터 추가");
-        let steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            moa_result: Ok(Some("자문 요약".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let stages: StageLog = RefCell::new(Vec::new());
-        let last = run_job_with_config(
-            &mut ledger,
-            &job(&task_id, None),
-            &steps,
-            &Unlimited,
-            &|s, e| {
-                stages
-                    .borrow_mut()
-                    .push((s.to_string(), e.map(str::to_string)))
-            },
-            true,
-            true,
-            true,
-            false,
-            1,
-        )
-        .expect("advisory job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*steps.moa_calls.borrow(), 1);
-        assert_eq!(
-            stages.borrow().first().cloned(),
-            Some(("advisory".to_string(), Some("elvin".to_string())))
-        );
-        assert_eq!(
-            pre_coding_stage_names(&stages),
-            vec!["advisory".to_string(), "prepare".to_string()]
-        );
     }
 
     #[test]
@@ -11608,9 +9360,9 @@ mod tests {
         )
         .expect("trigger");
         drop(side);
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let stages: StageLog = RefCell::new(Vec::new());
-        let last = run_job_with_config(
+        let last = run_job(
             &mut ledger,
             &job(&task_id, None),
             &steps,
@@ -11620,11 +9372,6 @@ mod tests {
                     .borrow_mut()
                     .push((s.to_string(), e.map(str::to_string)))
             },
-            true,
-            false,
-            false,
-            false,
-            1,
         )
         .expect("stopped job");
         assert_eq!(last, EVENT_STOPPED);
@@ -11644,16 +9391,6 @@ mod tests {
     }
 
     impl AutopilotSteps for RerouteFakeSteps {
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            let s = ledger.run_council(task_id, FixtureMode::Agree)?;
-            Ok(CouncilStep {
-                session_id: Some(s.id),
-                decision: "proceed".to_string(),
-                proceed: true,
-                reason: None,
-            })
-        }
-
         fn work(
             &self,
             ledger: &mut Ledger,
@@ -11770,16 +9507,8 @@ mod tests {
             solo: false,
             plan_only: false,
         };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            false,
-        )
-        .expect("rerouted job");
+        let last =
+            run_job(&mut ledger, &job, &steps, &Unlimited, &|_, _| {}).expect("rerouted job");
         assert_eq!(last, EVENT_FINISHED);
 
         let detail = last_detail(&ledger, &task_id);
@@ -11813,16 +9542,8 @@ mod tests {
             solo: false,
             plan_only: false,
         };
-        let second_last = run_job_with_elvin_flags(
-            &mut ledger,
-            &second_job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            false,
-        )
-        .expect("second job");
+        let second_last =
+            run_job(&mut ledger, &second_job, &steps, &Unlimited, &|_, _| {}).expect("second job");
         assert_eq!(second_last, EVENT_FINISHED);
         let second_detail = last_detail(&ledger, &new_task_id);
         assert_eq!(second_detail["employee_id"], "armin");
@@ -11878,16 +9599,7 @@ mod tests {
             solo: false,
             plan_only: false,
         };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            false,
-        )
-        .expect("capped job");
+        let last = run_job(&mut ledger, &job, &steps, &Unlimited, &|_, _| {}).expect("capped job");
         assert_eq!(last, EVENT_FINISHED);
         let detail = last_detail(&ledger, &already_rerouted.id);
         assert_eq!(detail["final_state"], "failed");
@@ -12027,182 +9739,6 @@ mod tests {
         );
     }
 
-    struct GroundedCouncilSteps {
-        inner: FakeSteps,
-        scout_output: Option<String>,
-        observed_investigation: RefCell<Option<String>>,
-    }
-
-    impl AutopilotSteps for GroundedCouncilSteps {
-        fn council_scout(
-            &self,
-            _ledger: &mut Ledger,
-            _task_id: &str,
-        ) -> CoreResult<Option<String>> {
-            Ok(self.scout_output.clone())
-        }
-
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            self.inner.council(ledger, task_id)
-        }
-
-        fn council_with_investigation(
-            &self,
-            ledger: &mut Ledger,
-            task_id: &str,
-            investigation: Option<&str>,
-        ) -> CoreResult<CouncilStep> {
-            *self.observed_investigation.borrow_mut() = investigation.map(str::to_string);
-            self.inner.council(ledger, task_id)
-        }
-
-        fn work(
-            &self,
-            ledger: &mut Ledger,
-            task_id: &str,
-            employee: &EmployeeRecord,
-            assignment: Option<&ProjectAssignmentRecord>,
-        ) -> CoreResult<WorkStep> {
-            self.inner.work(ledger, task_id, employee, assignment)
-        }
-
-        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-            self.inner.merge(ledger, run_id)
-        }
-    }
-
-    #[test]
-    fn high_risk_or_long_council_task_runs_codebase_scout_and_stores_grounded_worker_briefing() {
-        let (_dir, mut ledger, _task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let big_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 정산 트랜잭션 보강".to_string(),
-                description: format!("결제 실패 시 환불 정산 무결성 보장 {}", "상세 ".repeat(180)),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("big task");
-        let blueprint =
-            "## Verified Code Map\n- `src/billing/settle.rs`: `refund_tx` 누락 분기 보강"
-                .to_string();
-        let steps = GroundedCouncilSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            scout_output: Some(blueprint.clone()),
-            observed_investigation: RefCell::new(None),
-        };
-        let job = AutopilotJob {
-            task_id: big_task.id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let last = run_job_with_elvin_flags(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("grounded council job");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(
-            steps.observed_investigation.borrow().as_deref(),
-            Some(blueprint.as_str()),
-            "3-way council must receive Elvin's verified codebase scout summary"
-        );
-        let stored = ledger
-            .get_latest_task_grounded_briefing(&big_task.id)
-            .expect("get grounded briefing");
-        assert_eq!(stored.as_deref(), Some(blueprint.as_str()));
-    }
-
-    #[test]
-    fn pre_coding_pushback_pauses_once_as_ask_user_and_never_loops_after_ceo_reply() {
-        let (_dir, mut ledger, task_id) = setup();
-        assign(&mut ledger, "jean", None);
-        let question_msg = format!(
-            "{ASK_CEO_MARKER}\n### 쉬운 비유로 먼저 확인하기\n기존 로그인 세션을 지우면 자동 로그인이 끊깁니다. 1번 안전 방식으로 진행할까요?\n[[V2_NEXT_CHOICES:[{{\"label\":\"1번 안전 방식 (추천)\",\"prompt\":\"1번 안전 방식으로 진행해 줘.\"}}]]]"
-        );
-        let steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Ok(Some(question_msg)),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job1 = AutopilotJob {
-            task_id: task_id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let first_outcome = run_job_with_elvin_flags(
-            &mut ledger,
-            &job1,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("first ask_user stop");
-        assert_eq!(first_outcome, EVENT_STOPPED);
-        assert!(
-            steps.inner.worked.borrow().is_empty(),
-            "worker must not run before CEO answers pre-coding pushback"
-        );
-        let paused_task = ledger.get_task(&task_id).expect("get").expect("task");
-        assert_eq!(paused_task.state, "blocked");
-        assert_eq!(paused_task.policy_state, "ask_user");
-        let stop_detail = last_detail(&ledger, &task_id);
-        assert_eq!(stop_detail["stage"], "ask_user");
-
-        // Turn 2: CEO replies (`[대표님 답변·추가 지시]`). Even if the model mistakenly emits
-        // `[[V2_ASK_CEO]]` again, the machine Max-1-Shot guard forbids a second ask_user stop!
-        let followup = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "로그인 세션 정리".to_string(),
-                description: "[대표님 답변·추가 지시]\n1번 안전 방식으로 진행해 줘.\n\n[이전 대화 맥락]\n- 직전 멈춤·회의 질문: 기존 로그인 세션을 지우면 끊깁니다.".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("followup task");
-        let second_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Ok(Some(format!(
-                "{ASK_CEO_MARKER}\n1. 수정 파일: src/session.rs 안전 만료 처리"
-            ))),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job2 = AutopilotJob {
-            task_id: followup.id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: false,
-        };
-        let second_outcome = run_job_with_elvin_flags(
-            &mut ledger,
-            &job2,
-            &second_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-        )
-        .expect("followup must execute without asking again");
-        assert_eq!(second_outcome, EVENT_FINISHED);
-        assert_eq!(second_steps.inner.worked.borrow().len(), 1);
-    }
-
     struct SelfRepairSteps {
         inner: FakeSteps,
         first_trigger: &'static str,
@@ -12211,10 +9747,6 @@ mod tests {
     }
 
     impl AutopilotSteps for SelfRepairSteps {
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            self.inner.council(ledger, task_id)
-        }
-
         fn work(
             &self,
             _ledger: &mut Ledger,
@@ -12296,19 +9828,19 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps = SelfRepairSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             first_trigger: "verification_failed",
             second_also_fails: false,
             repair_calls: RefCell::new(Vec::new()),
         };
-        let last = run_job_with_elvin_flags(
+        let last = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task_id, None),
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
+            RepairBudgets::separated(1, 1),
         )
         .expect("self repair job");
         assert_eq!(last, EVENT_FINISHED);
@@ -12323,19 +9855,19 @@ mod tests {
         // 2. Hard 1-shot cap: when Attempt 2 also fails, repair_work is called ONCE (never twice).
         let task2 = new_task(&mut ledger, "still broken", "auto_allowed");
         let failing_steps = SelfRepairSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             first_trigger: "verification_failed",
             second_also_fails: true,
             repair_calls: RefCell::new(Vec::new()),
         };
-        let last2 = run_job_with_elvin_flags(
+        let last2 = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task2, None),
             &failing_steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
+            RepairBudgets::separated(1, 1),
         )
         .expect("capped repair job");
         assert_eq!(last2, EVENT_FINISHED);
@@ -12472,503 +10004,25 @@ mod tests {
     fn elvin_packet_clauses_inject_only_for_packet_context() {
         assert!(elvin_plan_packet_clause(false).is_empty());
         assert!(elvin_plan_packet_clause(true).contains("PACKET_GUIDE.md"));
-        assert!(elvin_briefing_packet_clause(false).is_empty());
-        assert!(elvin_briefing_packet_clause(true).contains("PACKET_GUIDE.md"));
-    }
-
-    #[test]
-    fn direct_autopilot_skips_council_for_non_tier3_while_gating_tier3_high_risk() {
-        let (_dir, mut ledger, _task_id) = setup();
-        assign(&mut ledger, "jean", None);
-
-        // 1) Non-high-risk long task (Tier 2) skips council & briefing when direct autopilot is ON and MoA is OFF.
-        let normal_long = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "목록 필터 정렬 확장".to_string(),
-                description: "정렬 기준 확장 요구사항 ".repeat(40),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("normal long task");
-        let steps_normal = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("briefing should not be called".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_normal = run_job_with_mode(
-            &mut ledger,
-            &job(&normal_long.id, None),
-            &steps_normal,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-        )
-        .expect("direct autopilot run on tier2");
-        assert_eq!(last_normal, EVENT_FINISHED);
-        assert_eq!(*steps_normal.briefing_calls.borrow(), 0);
-        assert_eq!(*steps_normal.council_calls.borrow(), 0);
-        assert_eq!(steps_normal.inner.worked.borrow().len(), 1);
-
-        // 2) Manual `[회의]` Tier 3 task MUST NOT be bypassed by direct autopilot; formal 3-way council gates it.
-        let risky = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 보안 인증 및 DB 마이그레이션".to_string(),
-                description: "결제·보안·인증·배포 요구사항 ".repeat(60),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("risky task");
-        let steps_risky = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("briefing should not be called".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_risky = run_job_with_mode(
-            &mut ledger,
-            &job(&risky.id, None),
-            &steps_risky,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            false,
-        )
-        .expect("direct autopilot must gate tier3 manual council");
-        assert_eq!(last_risky, EVENT_STOPPED);
-        assert_eq!(*steps_risky.briefing_calls.borrow(), 0);
-        assert_eq!(*steps_risky.council_calls.borrow(), 1);
-        assert!(steps_risky.inner.worked.borrow().is_empty());
-
-        // 3) Untagged `payments`/`database` task under `V2_AUTO_PRE_COUNCIL=off` skips pre-coding
-        //    council (`0` council calls), records `task_post_review_policies`, and refuses unreviewed auto-merge.
-        let untagged_high_risk = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "결제 보안 인증 및 DB 마이그레이션".to_string(),
-                description: "결제·보안·인증·배포 요구사항 ".repeat(60),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("untagged high risk");
-        let steps_untagged = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("briefing should not be called".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_untagged = run_job_with_mode(
-            &mut ledger,
-            &job(&untagged_high_risk.id, None),
-            &steps_untagged,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            false,
-        )
-        .expect("untagged high risk runs direct with post-review gate");
-        assert_eq!(last_untagged, EVENT_FINISHED);
-        assert_eq!(*steps_untagged.council_calls.borrow(), 0);
-        assert_eq!(steps_untagged.inner.worked.borrow().len(), 1);
-        assert!(steps_untagged.inner.merged.borrow().is_empty());
-        assert_eq!(
-            last_detail(&ledger, &untagged_high_risk.id)["merge"]["kind"],
-            "review_failed"
-        );
     }
 
     #[test]
     fn direct_autopilot_still_keeps_plan_only_consult_mode() {
         let (_dir, mut ledger, task_id) = setup();
-        let steps = FakeSteps::new(FixtureMode::Agree);
+        let steps = FakeSteps::new();
         let job = AutopilotJob {
             task_id: task_id.clone(),
             assign_to: None,
             solo: false,
             plan_only: true,
         };
-        let last = run_job_with_mode(
-            &mut ledger,
-            &job,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-        )
-        .expect("plan only under direct autopilot");
+        let last = run_job(&mut ledger, &job, &steps, &Unlimited, &|_, _| {})
+            .expect("plan only under direct autopilot");
         assert_eq!(last, EVENT_FINISHED);
         assert!(steps.worked.borrow().is_empty());
         let detail = last_detail(&ledger, &task_id);
         assert_eq!(detail["final_state"], "consult_completed");
         assert_eq!(detail["plan_only"], true);
-    }
-
-    #[test]
-    fn moa_advisory_classifier_excludes_simple_video_research_and_includes_dev_work() {
-        // Excluded: video analysis, research, trivial copy/typo tweaks (even with long history).
-        assert!(!should_run_moa_advisory(
-            "유튜브 영상 분석 및 훅 정리",
-            "이 틱톡 릴스 영상 분석해서 핵심 포인트만 정리해 줘"
-        ));
-        assert!(!should_run_moa_advisory(
-            "커뮤니티 트렌드 리서칭",
-            "최근 30일 시장 조사 및 경쟁사 분석 리서치 부탁해"
-        ));
-        assert!(!should_run_moa_advisory(
-            "버튼 문구 오타 수정",
-            &format!(
-                "로그인 버튼 텍스트만 시작하기로 바꿔 줘\n[이전 대화 맥락 · 긴 이전 보고]\n{}",
-                "긴 이전 내용 ".repeat(200)
-            )
-        ));
-
-        // Under Stage 4 single-orchestrator default (`V2_AUTO_PRE_COUNCIL=off`), `payments`,
-        // `database`, `deployment`, `security`, and `architecture` ALL skip pre-coding council/MoA
-        // and enforce post-coding cross-family AI diff review; manual `[회의]` (or `auto_pre_council=on`)
-        // opens Full 3-Way Council.
-        assert!(!should_run_full_council(
-            "신규 결제 알림 기능 추가",
-            "텔레그램 결제 완료 알림 웹훅 연동 구현"
-        ));
-        assert!(!should_run_moa_advisory(
-            "신규 결제 알림 기능 추가",
-            "텔레그램 결제 완료 알림 웹훅 연동 구현"
-        ));
-        let pay_cls = classify_council_tier(
-            "신규 결제 알림 기능 추가",
-            "텔레그램 결제 완료 알림 웹훅 연동 구현",
-        );
-        assert_eq!(pay_cls.stage, "high_risk_post_review_gate");
-        assert!(pay_cls.mandatory_cross_family_review);
-        assert!(should_run_full_council(
-            "[회의] 신규 결제 알림 기능 추가",
-            "텔레그램 결제 완료 알림 웹훅 연동 구현"
-        ));
-        assert!(!should_run_moa_advisory(
-            "셀프배포 로그인 버그 디버깅",
-            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정"
-        ));
-        let sec_cls = classify_council_tier(
-            "셀프배포 로그인 버그 디버깅",
-            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정",
-        );
-        assert_eq!(sec_cls.stage, "security_or_architecture_post_gate");
-        assert!(sec_cls.mandatory_cross_family_review);
-        assert!(!sec_cls.exclude_auto_merge);
-        let sec_cls_strict = classify_council_tier_with_policy(
-            None,
-            "셀프배포 로그인 버그 디버깅",
-            "CAPTCHA_REQUIRED 발생 시 계정이 영구 강등되는 오류 수정",
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::Strict,
-            ),
-        );
-        assert!(sec_cls_strict.exclude_auto_merge);
-
-        let arch_cls = classify_council_tier(
-            "워커 파이프라인 아키텍처 개편",
-            "격리 작업실 구조 설계 변경 및 리팩터링",
-        );
-        assert_eq!(arch_cls.stage, "security_or_architecture_post_gate");
-        assert!(arch_cls.mandatory_cross_family_review);
-        assert!(!arch_cls.exclude_auto_merge);
-        assert!(!should_run_moa_advisory(
-            "워커 파이프라인 아키텍처 개편",
-            "격리 작업실 구조 설계 변경 및 리팩터링"
-        ));
-
-        // Tier 2 MoA advisory: explicit `[자문]` always runs MoA, whereas 180+ char feature work
-        // defaults to Tier 1 (`V2_AUTO_MOA_180=off`) unless `auto_moa_180` is enabled.
-        assert!(should_run_moa_advisory(
-            "[자문] 대시보드 정렬 필터 추가",
-            "목록 정렬 기준과 UX 흐름을 함께 검토해 줘"
-        ));
-        let long_feature =
-            "새 필터 조건을 목록 상단에 배치하고 선택 값을 저장하는 일반 화면 기능을 구현해 줘. "
-                .repeat(5);
-        assert!(!should_run_moa_advisory(
-            "목록 필터 기능 추가",
-            &long_feature
-        ));
-        let legacy_moa_long = classify_council_tier_with_policy(
-            None,
-            "목록 필터 기능 추가",
-            &long_feature,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert_eq!(legacy_moa_long.tier, CouncilTier::Tier2Advisory);
-    }
-
-    struct MoaMockSteps {
-        inner: FakeSteps,
-        moa_result: Result<Option<String>, String>,
-        moa_calls: RefCell<usize>,
-    }
-
-    impl AutopilotSteps for MoaMockSteps {
-        fn moa_advisory(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
-            *self.moa_calls.borrow_mut() += 1;
-            match &self.moa_result {
-                Ok(v) => Ok(v.clone()),
-                Err(msg) => Err(CoreError::InvalidState(msg.clone())),
-            }
-        }
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            self.inner.council(ledger, task_id)
-        }
-        fn work(
-            &self,
-            ledger: &mut Ledger,
-            task_id: &str,
-            employee: &EmployeeRecord,
-            assignment: Option<&ProjectAssignmentRecord>,
-        ) -> CoreResult<WorkStep> {
-            self.inner.work(ledger, task_id, employee, assignment)
-        }
-        fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-            self.inner.merge(ledger, run_id)
-        }
-    }
-
-    #[test]
-    fn direct_autopilot_with_moa_runs_for_dev_skips_simple_and_never_stops_on_moa_error() {
-        // 1) Tier 2 dev task with failing/timed-out MoA -> still runs worker without stopping!
-        let (_dir, mut ledger, _default_task) = setup();
-        assign(&mut ledger, "jean", None);
-        let dev_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[자문] 패킷 재시도 버그 디버깅 및 수정".to_string(),
-                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("dev task");
-        let failing_moa = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Err("timed out after 300s".to_string()),
-            moa_calls: RefCell::new(0),
-        };
-        let last = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: dev_task.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &failing_moa,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            4,
-        )
-        .expect("dev task with failing moa");
-        assert_eq!(last, EVENT_FINISHED);
-        assert_eq!(*failing_moa.moa_calls.borrow(), 1);
-        assert_eq!(failing_moa.inner.worked.borrow().len(), 1);
-
-        // 2) Video analysis / research / simple copy tweak -> skips MoA completely (0 calls).
-        let simple_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "버튼 문구 오타 수정".to_string(),
-                description: "확인 버튼 텍스트만 저장하기로 변경".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("simple task");
-        let skip_moa = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("should not be called".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last2 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: simple_task.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &skip_moa,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            4,
-        )
-        .expect("simple task skips moa");
-        assert_eq!(last2, EVENT_FINISHED);
-        assert_eq!(*skip_moa.moa_calls.borrow(), 0);
-        assert_eq!(skip_moa.inner.worked.borrow().len(), 1);
-
-        // 3) Manual `[회의]` Tier 3 task enters formal 3-way council (never downgraded to non-blocking MoA)
-        //    and blocks on Unresolved, while untagged `database` task skips pre-coding council & MoA
-        //    and enforces post-coding cross-family review.
-        let high_risk_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 패킷 DB 스키마 마이그레이션 및 수정".to_string(),
-                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("high risk task");
-        let tier3_moa = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not downgrade tier3 to moa".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last3 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: high_risk_task.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &tier3_moa,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            4,
-        )
-        .expect("tier3 manual council gated by formal council");
-        assert_eq!(last3, EVENT_STOPPED);
-        assert_eq!(*tier3_moa.moa_calls.borrow(), 0);
-        assert!(tier3_moa.inner.worked.borrow().is_empty());
-
-        let db_post_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "패킷 DB 스키마 마이그레이션 및 수정".to_string(),
-                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("db post-review task");
-        let db_post_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not run moa".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_db_post = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: db_post_task.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &db_post_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            4,
-        )
-        .expect("db task skips pre-council and enforces post-review");
-        assert_eq!(last_db_post, EVENT_FINISHED);
-        assert_eq!(*db_post_steps.moa_calls.borrow(), 0);
-        assert_eq!(db_post_steps.inner.worked.borrow().len(), 1);
-        assert!(db_post_steps.inner.merged.borrow().is_empty());
-        assert_eq!(
-            ledger
-                .get_task_post_review_policy(&db_post_task.id)
-                .expect("policy")
-                .expect("some")
-                .risk_group,
-            "database"
-        );
-        assert_eq!(
-            last_detail(&ledger, &db_post_task.id)["merge"]["kind"],
-            "review_failed"
-        );
-
-        // 3b) Pure `security` task skips pre-coding council & MoA, runs the worker, and excludes
-        //     automatic merge (`merge.status == "needs_ceo"`, `D-045` Stage 3).
-        let sec_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "패킷 인증 버그 디버깅 및 수정".to_string(),
-                description: "실패 원인을 찾아 수정하고 테스트 통과".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("security task");
-        let sec_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not run moa".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_sec = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: sec_task.id.clone(),
-                assign_to: None,
-                solo: false,
-                plan_only: false,
-            },
-            &sec_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            4,
-        )
-        .expect("security task skips pre-council and holds auto-merge");
-        assert_eq!(last_sec, EVENT_FINISHED);
-        assert_eq!(*sec_steps.moa_calls.borrow(), 0);
-        assert_eq!(sec_steps.inner.worked.borrow().len(), 1);
-        assert!(sec_steps.inner.merged.borrow().is_empty());
-        let sec_fin = last_detail(&ledger, &sec_task.id);
-        assert_eq!(sec_fin["merge"]["status"], "needs_ceo");
-        // Under Option 1 (`CriticalOnly`), `FakeSteps` has no cross-family `REVIEW_PASS` record,
-        // so auto-merge is still strictly blocked with `"review_failed"`.
-        assert_eq!(sec_fin["merge"]["kind"], "review_failed");
     }
 
     struct MultiRepairSteps {
@@ -12977,15 +10031,6 @@ mod tests {
     }
 
     impl AutopilotSteps for MultiRepairSteps {
-        fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-            let s = ledger.run_council(task_id, FixtureMode::Agree)?;
-            Ok(CouncilStep {
-                session_id: Some(s.id),
-                decision: "proceed".to_string(),
-                proceed: true,
-                reason: None,
-            })
-        }
         fn work(
             &self,
             _ledger: &mut Ledger,
@@ -13057,17 +10102,14 @@ mod tests {
             succeed_on_repair: Some(3),
             repair_calls: RefCell::new(0),
         };
-        let last = run_job_with_config(
+        let last = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task_id, None),
             &steps_pass,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            4,
+            RepairBudgets::separated(4, 1),
         )
         .expect("pass on 3rd repair");
         assert_eq!(last, EVENT_FINISHED);
@@ -13093,17 +10135,14 @@ mod tests {
             succeed_on_repair: None,
             repair_calls: RefCell::new(0),
         };
-        let last2 = run_job_with_config(
+        let last2 = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task2.id, None),
             &steps_cap,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            4,
+            RepairBudgets::separated(4, 1),
         )
         .expect("cap at 4 repairs");
         assert_eq!(last2, EVENT_FINISHED);
@@ -13297,15 +10336,6 @@ mod tests {
             fail_task_id: String,
         }
         impl AutopilotSteps for ScriptedSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                let s = ledger.record_elvin_solo_approval(task_id)?;
-                Ok(CouncilStep {
-                    session_id: Some(s.id),
-                    decision: "proceed".to_string(),
-                    proceed: true,
-                    reason: None,
-                })
-            }
             fn work(
                 &self,
                 _ledger: &mut Ledger,
@@ -13343,7 +10373,7 @@ mod tests {
         };
 
         // 1. Child A finishes first -> master records progress (1/2), does NOT finish yet.
-        let ev_a = run_job_with_config(
+        let ev_a = run_job_with_repair_budgets(
             &mut ledger,
             &AutopilotJob {
                 task_id: child_a.id.clone(),
@@ -13353,12 +10383,9 @@ mod tests {
             },
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            0,
+            RepairBudgets::separated(0, 0),
         )
         .expect("run child a");
         assert_eq!(ev_a, EVENT_FINISHED);
@@ -13371,7 +10398,7 @@ mod tests {
         assert_eq!(mid_detail["total_count"], 2);
 
         // 2. Child B fails -> master automatically aggregates as `master_partial_failed`.
-        let ev_b = run_job_with_config(
+        let ev_b = run_job_with_repair_budgets(
             &mut ledger,
             &AutopilotJob {
                 task_id: child_b.id.clone(),
@@ -13381,12 +10408,9 @@ mod tests {
             },
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            0,
+            RepairBudgets::separated(0, 0),
         )
         .expect("run child b");
         assert_eq!(ev_b, EVENT_FINISHED);
@@ -13430,7 +10454,7 @@ mod tests {
         assert!(child_b2.description.contains("GEMINI_API_KEY_FILE"));
 
         // 4. Retried Child B2 succeeds -> master re-aggregates as `master_completed` (2/2)!
-        let ev_b2 = run_job_with_config(
+        let ev_b2 = run_job_with_repair_budgets(
             &mut ledger,
             &AutopilotJob {
                 task_id: child_b2_id,
@@ -13440,12 +10464,9 @@ mod tests {
             },
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            0,
+            RepairBudgets::separated(0, 0),
         )
         .expect("run child b2");
         assert_eq!(ev_b2, EVENT_FINISHED);
@@ -13546,9 +10567,6 @@ mod tests {
         }
 
         impl AutopilotSteps for ConflictRebaseSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
-            }
             fn work(
                 &self,
                 ledger: &mut Ledger,
@@ -13595,7 +10613,7 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps = ConflictRebaseSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             first_merge_err:
                 "merge not done: the change conflicts with what is on the base branch now."
                     .to_string(),
@@ -13625,7 +10643,7 @@ mod tests {
         // 2. Dirty uncommitted changes in checkout NEVER trigger conflict-rebase (protecting CEO files).
         let task2 = new_task(&mut ledger, "dirty checkout guard", "auto_allowed");
         let dirty_steps = ConflictRebaseSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             first_merge_err:
                 "merge not done: uncommitted changes in the project folder touch the same files (login.rs)."
                     .to_string(),
@@ -13914,106 +10932,22 @@ mod tests {
     }
 
     #[test]
-    fn council_skip_stage1_manual_tags_override_all_and_council_wins_ties() {
-        // `[회의]` forces council even for tiny simple copy tweaks.
-        let t_council = "[회의] 버튼 오타 수정";
-        let r_council = "글자만 바꿔 줘";
-        let d_title = classify_council_skip(t_council, r_council);
-        assert!(!d_title.skip);
-        assert_eq!(d_title.stage, "manual_council");
-        assert!(d_title.reason.contains("title"));
-        assert!(!should_fast_track_elvin_solo(t_council, r_council));
-        assert!(should_run_full_council(t_council, r_council));
-        assert!(!should_run_moa_advisory(t_council, r_council));
-
-        let t_plain = "버튼 오타 수정";
-        let r_tagged = "[회의] 글자만 바꿔 줘";
-        let d_raw = classify_council_skip(t_plain, r_tagged);
-        assert!(!d_raw.skip);
-        assert_eq!(d_raw.stage, "manual_council");
-        assert!(d_raw.reason.contains("ceo_raw"));
-
-        // `[바로]` bypasses both Stage 4 high-risk keywords and Stage 5 180+ char threshold.
-        let pad = "상세 요구사항 ".repeat(40);
-        let long_risky = format!("결제 보안 DB 배포 아키텍처 {pad}");
-        let t_direct = "[바로] 결제 정산 개편";
-        let d_direct_title = classify_council_skip(t_direct, &long_risky);
-        assert!(d_direct_title.skip);
-        assert_eq!(d_direct_title.stage, "manual_direct");
-        assert!(d_direct_title.reason.contains("title"));
-        assert!(should_fast_track_elvin_solo(t_direct, &long_risky));
-        assert!(!should_run_moa_advisory(t_direct, &long_risky));
-
-        let r_direct = format!("[바로] {long_risky}");
-        let d_direct_raw = classify_council_skip("결제 정산 개편", &r_direct);
-        assert!(d_direct_raw.skip);
-        assert_eq!(d_direct_raw.stage, "manual_direct");
-        assert!(d_direct_raw.reason.contains("ceo_raw"));
-
-        // When both `[바로]` and `[회의]` appear (same field or split), `[회의]` always wins.
-        let t_both = "[바로] [회의] 문구 수정";
-        let d_both_same = classify_council_skip(t_both, "간단히 수정");
-        assert!(!d_both_same.skip);
-        assert_eq!(d_both_same.stage, "manual_council");
-
-        let t_split = "[바로] 문구 수정";
-        let r_split = "[회의] 검토 후 진행";
-        let d_both_split = classify_council_skip(t_split, r_split);
-        assert!(!d_both_split.skip);
-        assert_eq!(d_both_split.stage, "manual_council");
-
-        // Manual tags buried in Elvin's preamble or prior context are ignored.
-        let preamble_tag = "\
-            [바로] 엘빈이 부풀린 지시서\n\n\
-            [대표님 원문]\n\
-            결제 정산 오류 확인해 줘\n\n\
-            [이전 대화 맥락]\n\
-            - 직전 요청: [바로] 빠르게 처리";
-        let d_ignored = classify_council_tier("정산 확인", preamble_tag);
-        assert!(d_ignored.skip);
-        assert_eq!(d_ignored.stage, "high_risk_post_review_gate");
-        assert!(d_ignored.mandatory_cross_family_review);
-        let d_ignored_legacy = classify_council_tier_with_policy(
-            None,
-            "정산 확인",
-            preamble_tag,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert!(!d_ignored_legacy.skip);
-        assert_eq!(d_ignored_legacy.stage, "high_risk");
-
-        let preamble_council_tag = "\
-            [회의] 엘빈이 부풀린 지시서\n\n\
-            [대표님 원문]\n\
-            목록 순서 확인해 줘\n\n\
-            [이전 대화 맥락]\n\
-            - 직전 요청: [회의] 검토";
-        let d_ignored_council = classify_council_tier("목록 확인", preamble_council_tag);
-        assert!(d_ignored_council.skip);
-        assert_eq!(d_ignored_council.stage, "short_default");
-    }
-
-    #[test]
     fn council_skip_stage2_and_stage3_respect_high_risk_guard_and_length_rules() {
         // Stage 2: video/research skips even when CEO raw text exceeds 180 chars.
         let extra = "추가 참고 항목을 길게 적어 둡니다. ".repeat(15);
         let long_research = format!("최신 유튜브 분석과 시장 조사를 정리해 줘. {extra}");
         assert!(long_research.chars().count() >= CEO_RAW_COUNCIL_CHAR_THRESHOLD);
-        let d_video = classify_council_skip("콘텐츠 리서치", &long_research);
+        let d_video = classify_council_tier("콘텐츠 리서치", &long_research);
         assert!(d_video.skip);
         assert_eq!(d_video.stage, "video_or_research");
 
         let r_skill = "last30days 기준으로 research 요약해 줘";
-        let d_skill = classify_council_skip("경쟁 현황", r_skill);
+        let d_skill = classify_council_tier("경쟁 현황", r_skill);
         assert!(d_skill.skip);
         assert_eq!(d_skill.stage, "video_or_research");
 
-        // Stage 2 guarded by Stage 4: high-risk keyword prevents plain `video_or_research` skip
-        // and routes `security`/`architecture` to `security_or_architecture_post_gate` (or `high_risk` when Stage 3 toggle is off).
+        // Stage 2 guarded by high-risk check: `security`/`architecture` routes to
+        // `security_or_architecture_post_gate` with mandatory cross-family review.
         let t_risky_res = "보안 아키텍처 자료 조사";
         let r_risky_res = "경쟁사 보안 구조를 리서치해 줘";
         let d_risky_research = classify_council_tier(t_risky_res, r_risky_res);
@@ -14021,31 +10955,21 @@ mod tests {
         assert_eq!(d_risky_research.stage, "security_or_architecture_post_gate");
         assert!(d_risky_research.mandatory_cross_family_review);
         assert!(!d_risky_research.exclude_auto_merge);
-        let d_risky_research_legacy = classify_council_tier_for_project_with_stage3(
-            None,
-            t_risky_res,
-            r_risky_res,
-            &[],
-            false,
-        );
-        assert!(!d_risky_research_legacy.skip);
-        assert_eq!(d_risky_research_legacy.stage, "high_risk");
 
         // Stage 3: simple copy/UI tweaks skip when `< 180` chars and not high-risk.
         let t_simple = "모달 여백 조정";
         let r_simple = "버튼 색상과 간격만 간단히 다듬어 줘";
-        let d_simple = classify_council_skip(t_simple, r_simple);
+        let d_simple = classify_council_tier(t_simple, r_simple);
         assert!(d_simple.skip);
         assert_eq!(d_simple.stage, "simple_copy_or_ui");
 
         let r_typo = "Small copy tweak for label typo";
-        let d_typo_en = classify_council_skip("Header fix", r_typo);
+        let d_typo_en = classify_council_tier("Header fix", r_typo);
         assert!(d_typo_en.skip);
         assert_eq!(d_typo_en.stage, "simple_copy_or_ui");
 
-        // Stage 3 guarded by Stage 4 (safety rule): `"결제 버튼 문구 수정"` must NOT fall into unguarded
-        // `simple_copy_or_ui`; under `V2_AUTO_PRE_COUNCIL=off` it routes to `high_risk_post_review_gate`
-        // (`mandatory_cross_family_review = true`), and under `auto_pre_council=on` to `high_risk`.
+        // Stage 3 guarded by high-risk check: `"결제 버튼 문구 수정"` must NOT fall into unguarded
+        // `simple_copy_or_ui`; it routes to `high_risk_post_review_gate` (`mandatory_cross_family_review = true`).
         let t_pay_copy = "결제 버튼 문구 수정";
         let r_pay_copy = "환불 안내 글자만 바꿔 줘";
         let d_pay_copy = classify_council_tier(t_pay_copy, r_pay_copy);
@@ -14054,39 +10978,15 @@ mod tests {
         assert!(d_pay_copy.mandatory_cross_family_review);
         assert!(d_pay_copy.reason.contains("payments"));
         assert!(d_pay_copy.reason.contains("title"));
-        let d_pay_copy_legacy = classify_council_tier_with_policy(
-            None,
-            t_pay_copy,
-            r_pay_copy,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert!(!d_pay_copy_legacy.skip);
-        assert_eq!(d_pay_copy_legacy.stage, "high_risk");
 
         // Stage 3 guarded by `< 180` char limit: long request mentioning "문구" falls to Stage 5
-        // (`long_direct_default` under Stage 4 default `auto_moa_180=off`; `long_ceo_raw` when `auto_moa_180=on`).
+        // (`long_direct_default` under single-orchestrator Elvin).
         let filler = "가".repeat(175);
         let long_copy = format!("문구와 여백도 손보고 {filler}");
         assert!(long_copy.chars().count() >= CEO_RAW_COUNCIL_CHAR_THRESHOLD);
-        let d_long_copy = classify_council_skip("화면 손질", &long_copy);
+        let d_long_copy = classify_council_tier("화면 손질", &long_copy);
         assert!(d_long_copy.skip);
         assert_eq!(d_long_copy.stage, "long_direct_default");
-        let d_long_copy_legacy = classify_council_tier_with_policy(
-            None,
-            "화면 손질",
-            &long_copy,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert!(!d_long_copy_legacy.skip);
-        assert_eq!(d_long_copy_legacy.stage, "long_ceo_raw");
     }
 
     #[test]
@@ -14116,22 +11016,6 @@ mod tests {
             assert_eq!(decision.post_review_matched_source, Some(expected_source));
             assert!(decision.reason.contains(expected_group));
             assert!(decision.reason.contains(expected_source));
-
-            let legacy = classify_council_tier_with_policy(
-                None,
-                title,
-                desc,
-                &[],
-                PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                    true,
-                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-                ),
-            );
-            assert!(
-                !legacy.skip,
-                "expected legacy council high-risk when auto_pre_council=on: {legacy}"
-            );
-            assert_eq!(legacy.stage, "high_risk");
         }
 
         let post_gate_cases = [
@@ -14154,37 +11038,14 @@ mod tests {
             assert_eq!(decision.stage, "security_or_architecture_post_gate");
             assert!(decision.mandatory_cross_family_review);
             assert!(!decision.exclude_auto_merge);
-            let strict_decision = classify_council_tier_with_policy(
-                None,
-                title,
-                desc,
-                &[],
-                PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                    true,
-                    crate::diff_guardrail::AutoMergeHoldMode::Strict,
-                ),
-            );
-            assert!(strict_decision.exclude_auto_merge);
             assert_eq!(decision.post_review_risk_group, Some(expected_group));
             assert_eq!(decision.post_review_matched_source, Some(expected_source));
             assert!(decision.reason.contains(expected_group));
             assert!(decision.reason.contains(expected_source));
-
-            // With `security_arch_post_review_gate = false` (`V2_SECURITY_ARCH_POST_REVIEW_GATE=off`),
-            // legacy Tier 3 Full Council behavior is preserved identically.
-            let legacy =
-                classify_council_tier_for_project_with_stage3(None, title, desc, &[], false);
-            assert!(
-                !legacy.skip,
-                "expected legacy high-risk when toggle off: {legacy}"
-            );
-            assert_eq!(legacy.tier, CouncilTier::Tier3FullCouncil);
-            assert_eq!(legacy.stage, "high_risk");
         }
 
-        // ASCII boundary matching: under Stage 4 default (`strict_three_hard_council = true`),
-        // `push` (3rd hard guardrail) opens 3-way council while generic `"DB"` without schema/delete
-        // stays `Tier1Direct`; under `strict_three_hard_council = false`, generic `"DB"` also opens council.
+        // ASCII boundary matching: `push` triggers deployment post-review gate while generic `"DB"`
+        // without schema/delete stays direct without false-positive high-risk tagging.
         for (title, desc) in [
             ("브랜치 처리", "git push 실행해 줘"),
             ("원격 반영", "push해 줘"),
@@ -14195,43 +11056,17 @@ mod tests {
             assert!(decision.mandatory_cross_family_review);
             assert_eq!(decision.post_review_risk_group, Some("deployment"));
             assert!(decision.reason.contains("deployment"));
-
-            let legacy_push = classify_council_tier_with_policy(
-                None,
-                title,
-                desc,
-                &[],
-                PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                    true,
-                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-                ),
-            );
-            assert!(!legacy_push.skip, "miss: {title} / {desc}");
-            assert_eq!(legacy_push.stage, "high_risk");
-            assert!(legacy_push.reason.contains("deployment"));
         }
         for (title, desc) in [
             ("DB 정리", "테이블 확인"),
             ("저장 수정", "DB에 저장 로직 보강"),
         ] {
-            let stage4_default = classify_council_skip(title, desc);
+            let stage4_default = classify_council_tier(title, desc);
             assert!(
                 stage4_default.skip,
-                "generic DB should fast-track in Stage 4: {stage4_default}"
+                "generic DB should fast-track: {stage4_default}"
             );
-            let legacy_db = classify_council_tier_with_policy(
-                None,
-                title,
-                desc,
-                &[],
-                PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                    true,
-                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-                ),
-            );
-            assert!(!legacy_db.skip, "legacy db miss: {title} / {desc}");
-            assert_eq!(legacy_db.stage, "high_risk");
-            assert!(legacy_db.reason.contains("database"));
+            assert_eq!(stage4_default.stage, "short_default");
         }
 
         // ASCII boundary matching for `db` and `push`: false positives must NOT trigger high-risk.
@@ -14241,7 +11076,7 @@ mod tests {
             ("pushback 메시지", "pushback 안내 정리"),
             ("설정 키 표시", "my_db_name 및 db2 표시 보정"),
         ] {
-            let decision = classify_council_skip(title, desc);
+            let decision = classify_council_tier(title, desc);
             assert!(decision.skip, "false positive: {decision}");
             assert_eq!(decision.stage, "short_default");
         }
@@ -14250,32 +11085,20 @@ mod tests {
     #[test]
     fn council_skip_stage5_unicode_180_boundary_and_ceo_raw_extraction() {
         // Exact Unicode char boundary (3-byte Korean chars prove `.chars().count()`, not `.len()`).
-        let d_empty = classify_council_skip("빈 요청", "");
+        let d_empty = classify_council_tier("빈 요청", "");
         assert!(d_empty.skip);
         assert_eq!(d_empty.stage, "short_default");
 
         let exact_179 = "가".repeat(179);
         assert!(exact_179.len() > CEO_RAW_COUNCIL_CHAR_THRESHOLD);
-        let d_179 = classify_council_skip("일반 작업", &exact_179);
+        let d_179 = classify_council_tier("일반 작업", &exact_179);
         assert!(d_179.skip);
         assert_eq!(d_179.stage, "short_default");
 
         let exact_180 = "가".repeat(180);
-        let d_180 = classify_council_skip("일반 작업", &exact_180);
+        let d_180 = classify_council_tier("일반 작업", &exact_180);
         assert!(d_180.skip);
         assert_eq!(d_180.stage, "long_direct_default");
-        let d_180_legacy = classify_council_tier_with_policy(
-            None,
-            "일반 작업",
-            &exact_180,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert!(!d_180_legacy.skip);
-        assert_eq!(d_180_legacy.stage, "long_ceo_raw");
 
         // Elvin-expanded preamble (370+ chars with high-risk words) + stacked CEO raw markers +
         // quoted prior `[대표님 답변·추가 지시]` inside `[이전 대화 맥락]` must extract ONLY the
@@ -14299,11 +11122,9 @@ mod tests {
         let extracted = extract_ceo_raw_text(&inflated);
         assert_eq!(extracted, "목록 정렬 기준만 최신순으로 바꿔 줘");
         let t_sort = "목록 정렬 변경";
-        let d_inflated = classify_council_skip(t_sort, &inflated);
+        let d_inflated = classify_council_tier(t_sort, &inflated);
         assert!(d_inflated.skip);
         assert_eq!(d_inflated.stage, "short_default");
-        assert!(should_fast_track_elvin_solo(t_sort, &inflated));
-        assert!(!should_run_moa_advisory(t_sort, &inflated));
 
         // `[실시간 프로젝트 파일 점검 결과` cuts off before `rfind` runs.
         let with_live_probe = "\
@@ -14314,120 +11135,18 @@ mod tests {
             보안 인증 토큰 전면 개편";
         let extracted_probe = extract_ceo_raw_text(with_live_probe);
         assert_eq!(extracted_probe, "아이콘 간격만 조정해 줘");
-        let d_probe = classify_council_skip("아이콘 조정", with_live_probe);
+        let d_probe = classify_council_tier("아이콘 조정", with_live_probe);
         assert!(d_probe.skip);
         assert_eq!(d_probe.stage, "simple_copy_or_ui");
         assert!(d_probe.to_string().contains("simple_copy_or_ui"));
     }
 
     #[test]
-    fn council_events_record_five_stage_classifier_stage_and_reason_across_paths() {
+    fn council_events_record_classifier_stage_and_reason_across_direct_paths() {
         let (_dir, mut ledger, short_task_id) = setup();
         assign(&mut ledger, "jean", None);
 
-        // 1a) Direct autopilot + MoA on an explicit `[자문]` Tier 2 request runs `moa_advisory` and records `manual_advisory`,
-        //     while a 190-char untagged request skips MoA under Stage 4 default (`long_direct_default`).
-        let tier2_moa_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[자문] 대시보드 검색 필터 확장".to_string(),
-                description: "가".repeat(190),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("tier2 moa task");
-        let moa_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("## 1. 방향\n검색 필터 분기 보강".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_moa = run_job_with_config(
-            &mut ledger,
-            &job(&tier2_moa_task.id, None),
-            &moa_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("moa job");
-        assert_eq!(last_moa, EVENT_FINISHED);
-        assert_eq!(*moa_steps.moa_calls.borrow(), 1);
-        let moa_evs = events(&ledger, &tier2_moa_task.id);
-        let moa_started = &moa_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("moa started")
-            .1;
-        let moa_finished = &moa_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("moa finished")
-            .1;
-        for detail in [moa_started, moa_finished] {
-            assert_eq!(detail["mode"], "moa_advisory");
-            assert_eq!(detail["council_tier"], "tier2_advisory");
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "manual_advisory");
-        }
-
-        // 1b) Direct autopilot + MoA on a manual `[회의]` Tier 3 task runs full 3-way council (0 MoA)
-        //     and records `manual_council` on started & finished, while untagged `payments` task records
-        //     `high_risk_post_review_gate` (`tier1_direct`, `elvin_solo`) + `task_post_review_policies`.
-        let risky_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 정산 오류 수정".to_string(),
-                description: "환불 계산 보정".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("risky task");
-        let risky_moa_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not bypass tier3".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_risky = run_job_with_config(
-            &mut ledger,
-            &job(&risky_task.id, None),
-            &risky_moa_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("risky job");
-        assert_eq!(last_risky, EVENT_STOPPED);
-        assert_eq!(*risky_moa_steps.moa_calls.borrow(), 0);
-        assert!(risky_moa_steps.inner.worked.borrow().is_empty());
-        let risky_evs = events(&ledger, &risky_task.id);
-        let risky_started = &risky_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("risky started")
-            .1;
-        let risky_finished = &risky_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("risky finished")
-            .1;
-        for detail in [risky_started, risky_finished] {
-            assert_eq!(detail["council_tier"], "tier3_full_council");
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "manual_council");
-        }
-
+        // 1) Payments task records `high_risk_post_review_gate` (`tier1_direct`) + post-review policy.
         let pay_direct_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -14439,26 +11158,16 @@ mod tests {
                 request_hash: None,
             })
             .expect("pay direct task");
-        let pay_direct_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not run moa".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_pay_direct = run_job_with_config(
+        let pay_steps = FakeSteps::new();
+        let last_pay = run_job(
             &mut ledger,
             &job(&pay_direct_task.id, None),
-            &pay_direct_steps,
+            &pay_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
         )
         .expect("pay direct job");
-        assert_eq!(last_pay_direct, EVENT_FINISHED);
-        assert_eq!(*pay_direct_steps.moa_calls.borrow(), 0);
+        assert_eq!(last_pay, EVENT_FINISHED);
         let pay_fin = &events(&ledger, &pay_direct_task.id)
             .into_iter()
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
@@ -14472,7 +11181,7 @@ mod tests {
             .unwrap_or("")
             .contains("payments"));
 
-        // 2) Direct autopilot + MoA skipping a simple copy task records `simple_copy_or_ui`.
+        // 2) Simple copy task records `simple_copy_or_ui`.
         let copy_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -14484,26 +11193,16 @@ mod tests {
                 request_hash: None,
             })
             .expect("copy task");
-        let skip_moa_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("unused".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last_copy = run_job_with_config(
+        let copy_steps = FakeSteps::new();
+        let last_copy = run_job(
             &mut ledger,
             &job(&copy_task.id, None),
-            &skip_moa_steps,
+            &copy_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
         )
         .expect("copy job");
         assert_eq!(last_copy, EVENT_FINISHED);
-        assert_eq!(*skip_moa_steps.moa_calls.borrow(), 0);
         let copy_finished = events(&ledger, &copy_task.id)
             .into_iter()
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
@@ -14517,49 +11216,30 @@ mod tests {
             .unwrap_or("")
             .contains("오타"));
 
-        // 3) Fast-track solo briefing records `short_default` on started & finished.
-        let brief_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Ok(Some("1. 목표: 단순 수정".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_short = run_job_with_elvin_flags(
+        // 3) Short default task records `short_default`.
+        let short_steps = FakeSteps::new();
+        let last_short = run_job(
             &mut ledger,
             &job(&short_task_id, None),
-            &brief_steps,
+            &short_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
         )
-        .expect("short fast-track job");
+        .expect("short job");
         assert_eq!(last_short, EVENT_FINISHED);
-        assert_eq!(*brief_steps.briefing_calls.borrow(), 1);
-        assert_eq!(*brief_steps.council_calls.borrow(), 0);
-        let short_evs = events(&ledger, &short_task_id);
-        let short_started = &short_evs
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("short started")
-            .1;
-        let short_finished = &short_evs
-            .iter()
+        let short_finished = events(&ledger, &short_task_id)
+            .into_iter()
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
             .expect("short finished")
             .1;
-        for detail in [short_started, short_finished] {
-            assert_eq!(detail["mode"], "elvin_solo_briefing");
-            assert_eq!(detail["classifier_skip"], true);
-            assert_eq!(detail["classifier_stage"], "short_default");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("< 180"));
-        }
+        assert_eq!(short_finished["classifier_skip"], true);
+        assert_eq!(short_finished["classifier_stage"], "short_default");
+        assert!(short_finished["classifier_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("< 180"));
 
-        // 4) Under Stage 4 default (`auto_moa_180=off`), 180+ char non-high-risk CEO raw text
-        //    fast-tracks directly via Elvin without calling 3-way council (`long_direct_default`).
+        // 4) 180+ char non-high-risk CEO raw text records `long_direct_default`.
         let long_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -14571,28 +11251,18 @@ mod tests {
                 request_hash: None,
             })
             .expect("long task");
-        let council_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Ok(Some("unused".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_long = run_job_with_elvin_flags(
+        let long_steps = FakeSteps::new();
+        let last_long = run_job(
             &mut ledger,
             &job(&long_task.id, None),
-            &council_steps,
+            &long_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            false,
         )
-        .expect("long fast-track job");
+        .expect("long job");
         assert_eq!(last_long, EVENT_FINISHED);
-        assert_eq!(*council_steps.council_calls.borrow(), 0);
-        assert_eq!(*council_steps.briefing_calls.borrow(), 0);
-        let long_evs = events(&ledger, &long_task.id);
-        let long_finished = &long_evs
-            .iter()
+        let long_finished = events(&ledger, &long_task.id)
+            .into_iter()
             .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
             .expect("long finished")
             .1;
@@ -14602,293 +11272,6 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains(">= 180"));
-    }
-
-    #[test]
-    fn manual_council_tag_overrides_solo_across_council_and_moa_paths() {
-        let (_dir, mut ledger, _default_task) = setup();
-        assign(&mut ledger, "jean", None);
-
-        // 1) `solo: true` + `[회의]` in title with direct autopilot OFF runs 3-way council.
-        let solo_council_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 버튼 오타 수정".to_string(),
-                description: "글자만 바꿔 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("solo council task");
-        let council_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Ok(Some("should not run".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last1 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: solo_council_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &council_steps,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            false,
-            true,
-            false,
-            0,
-        )
-        .expect("solo overridden by [회의]");
-        assert_eq!(last1, EVENT_STOPPED);
-        assert_eq!(*council_steps.council_calls.borrow(), 1);
-        assert_eq!(*council_steps.briefing_calls.borrow(), 0);
-        assert!(council_steps.inner.worked.borrow().is_empty());
-        let evs1 = events(&ledger, &solo_council_task.id);
-        let started1 = &evs1
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("started1")
-            .1;
-        let finished1 = &evs1
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("finished1")
-            .1;
-        for detail in [started1, finished1] {
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "manual_council");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("title"));
-        }
-
-        // 2a) `solo: true` + `[바로] [회의]` in CEO raw text with production config (`direct=true, moa=true`)
-        //     MUST run formal 3-way council (never downgraded to non-blocking MoA).
-        let solo_council_prod_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "버튼 오타 수정".to_string(),
-                description: "[바로] [회의] 글자만 바꿔 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("solo council prod task");
-        let moa_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("must not bypass tier3".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last2 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: solo_council_prod_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &moa_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("solo prod overridden by [회의]");
-        assert_eq!(last2, EVENT_STOPPED);
-        assert_eq!(*moa_steps.moa_calls.borrow(), 0);
-        assert!(moa_steps.inner.worked.borrow().is_empty());
-        let evs2 = events(&ledger, &solo_council_prod_task.id);
-        let started2 = &evs2
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("started2")
-            .1;
-        let finished2 = &evs2
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("finished2")
-            .1;
-        assert_eq!(finished2["proceed"], false);
-        for detail in [started2, finished2] {
-            assert_eq!(detail["council_tier"], "tier3_full_council");
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "manual_council");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("ceo_raw"));
-        }
-
-        // 2b) `solo: true` + `[자문]` with production config (`direct=true, moa=true`) runs MoA advisory.
-        let solo_advisory_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "버튼 오타 수정".to_string(),
-                description: "[바로] [자문] 글자만 바꿔 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("solo advisory task");
-        let advisory_steps = MoaMockSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_result: Ok(Some("## 1. 방향\n검토 완료".to_string())),
-            moa_calls: RefCell::new(0),
-        };
-        let last2b = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: solo_advisory_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &advisory_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("solo prod overridden by [자문]");
-        assert_eq!(last2b, EVENT_FINISHED);
-        assert_eq!(*advisory_steps.moa_calls.borrow(), 1);
-        assert_eq!(advisory_steps.inner.worked.borrow().len(), 1);
-        let evs2b = events(&ledger, &solo_advisory_task.id);
-        let started2b = &evs2b
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_STARTED)
-            .expect("started2b")
-            .1;
-        let finished2b = &evs2b
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("finished2b")
-            .1;
-        assert_eq!(started2b["mode"], "moa_advisory");
-        assert_eq!(finished2b["mode"], "moa_advisory");
-        assert_eq!(finished2b["moa_advisory"], true);
-        for detail in [started2b, finished2b] {
-            assert_eq!(detail["council_tier"], "tier2_advisory");
-            assert_eq!(detail["classifier_skip"], false);
-            assert_eq!(detail["classifier_stage"], "manual_advisory");
-            assert!(detail["classifier_reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("ceo_raw"));
-        }
-
-        // 3) `solo: true` + `[회의]` with direct autopilot ON and MoA OFF still falls through to 3-way council.
-        let solo_direct_no_moa_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 버튼 색상 조정".to_string(),
-                description: "파란색으로 변경".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("solo direct no-moa task");
-        let direct_council_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            briefing: Ok(Some("unused".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last3 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: solo_direct_no_moa_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &direct_council_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            false,
-            true,
-            false,
-            0,
-        )
-        .expect("solo direct no-moa overridden by [회의]");
-        assert_eq!(last3, EVENT_FINISHED);
-        assert_eq!(*direct_council_steps.council_calls.borrow(), 1);
-        assert_eq!(direct_council_steps.inner.worked.borrow().len(), 1);
-        let evs3 = events(&ledger, &solo_direct_no_moa_task.id);
-        let finished3 = &evs3
-            .iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("finished3")
-            .1;
-        assert_eq!(finished3["classifier_skip"], false);
-        assert_eq!(finished3["classifier_stage"], "manual_council");
-
-        // 4) `[회의]` buried only inside prior conversation context does NOT override `solo: true`.
-        let solo_history_only_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "버튼 정렬 보정".to_string(),
-                description:
-                    "[대표님 원문]\n여백만 2px 줄여 줘\n\n[이전 대화 맥락]\n- 직전 요청: [회의] 구조 개편"
-                        .to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("solo history only task");
-        let history_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Ok(Some("unused".to_string())),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last4 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: solo_history_only_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &history_steps,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            false,
-            true,
-            false,
-            0,
-        )
-        .expect("history [회의] stays solo");
-        assert_eq!(last4, EVENT_FINISHED);
-        assert_eq!(*history_steps.council_calls.borrow(), 0);
-        assert_eq!(history_steps.inner.worked.borrow().len(), 1);
-        let finished4 = events(&ledger, &solo_history_only_task.id)
-            .into_iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("finished4")
-            .1;
-        assert_eq!(finished4["mode"], "elvin_solo");
-        assert_eq!(finished4["classifier_skip"], true);
-        assert_eq!(finished4["classifier_stage"], "simple_copy_or_ui");
     }
 
     #[test]
@@ -15402,436 +11785,6 @@ mod tests {
     }
 
     #[test]
-    fn three_tier_council_classifier_routes_tier1_tier2_and_tier3_deterministically() {
-        // Tier 1: short default, simple copy, video/research, `[바로]`.
-        let t1_short = classify_council_tier("버튼 색상 변경", "파란색으로 바꿔 줘");
-        assert_eq!(t1_short.tier, CouncilTier::Tier1Direct);
-        assert_eq!(t1_short.tier_number, 1);
-        assert!(t1_short.skip);
-        assert!(!should_run_full_council(
-            "버튼 색상 변경",
-            "파란색으로 바꿔 줘"
-        ));
-
-        // Tier 2: `[자문]` tag or >= 180 chars without high-risk keywords.
-        let t2_tag = classify_council_tier("[자문] 대시보드 필터 추가", "간단히 검토해 줘");
-        assert_eq!(t2_tag.tier, CouncilTier::Tier2Advisory);
-        assert_eq!(t2_tag.tier_number, 2);
-        assert_eq!(t2_tag.stage, "manual_advisory");
-        assert!(!t2_tag.skip);
-        assert!(should_run_moa_advisory(
-            "[자문] 대시보드 필터 추가",
-            "간단히 검토해 줘"
-        ));
-        assert!(!should_run_full_council(
-            "[자문] 대시보드 필터 추가",
-            "간단히 검토해 줘"
-        ));
-
-        let long_normal = "가".repeat(190);
-        let t1_long_default = classify_council_tier("목록 필터 개선", &long_normal);
-        assert_eq!(t1_long_default.tier, CouncilTier::Tier1Direct);
-        assert_eq!(t1_long_default.tier_number, 1);
-        assert_eq!(t1_long_default.stage, "long_direct_default");
-        assert!(t1_long_default.skip);
-        let t2_long_legacy = classify_council_tier_with_policy(
-            None,
-            "목록 필터 개선",
-            &long_normal,
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert_eq!(t2_long_legacy.tier, CouncilTier::Tier2Advisory);
-        assert_eq!(t2_long_legacy.tier_number, 2);
-        assert_eq!(t2_long_legacy.stage, "long_ceo_raw");
-        assert!(!t2_long_legacy.skip);
-
-        // Tier 3: `[회의]` beats `[자문]` and `[바로]`, and high-risk always routes to Tier 3.
-        let t3_precedence = classify_council_tier("[바로] [자문] [회의] 문구 수정", "글자 수정");
-        assert_eq!(t3_precedence.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(t3_precedence.tier_number, 3);
-        assert_eq!(t3_precedence.stage, "manual_council");
-        assert!(should_run_full_council(
-            "[바로] [자문] [회의] 문구 수정",
-            "글자 수정"
-        ));
-
-        let t3_risk = classify_council_tier("결제 정산 로직 수정", "환불 금액 검증 추가");
-        assert_eq!(t3_risk.tier, CouncilTier::Tier1Direct);
-        assert_eq!(t3_risk.tier_number, 1);
-        assert_eq!(t3_risk.stage, "high_risk_post_review_gate");
-        assert!(t3_risk.mandatory_cross_family_review);
-        let t3_risk_legacy = classify_council_tier_with_policy(
-            None,
-            "결제 정산 로직 수정",
-            "환불 금액 검증 추가",
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert_eq!(t3_risk_legacy.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(t3_risk_legacy.tier_number, 3);
-        assert_eq!(t3_risk_legacy.stage, "high_risk");
-
-        // End-to-end 3-tier routing with `direct_autopilot = false` and `moa_advisory = true`:
-        // Tier 1 skips council & MoA, Tier 2 runs MoA advisory, Tier 3 runs full 3-way council.
-        let (_dir, mut ledger, _default_task) = setup();
-        assign(&mut ledger, "jean", None);
-
-        struct ThreeTierProbeSteps {
-            inner: FakeSteps,
-            moa_calls: RefCell<usize>,
-            council_calls: RefCell<usize>,
-        }
-        impl AutopilotSteps for ThreeTierProbeSteps {
-            fn moa_advisory(
-                &self,
-                _ledger: &mut Ledger,
-                _task_id: &str,
-            ) -> CoreResult<Option<String>> {
-                *self.moa_calls.borrow_mut() += 1;
-                Ok(Some("## MoA Advisory\nProceed cleanly".to_string()))
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                *self.council_calls.borrow_mut() += 1;
-                self.inner.council(ledger, task_id)
-            }
-            fn work(
-                &self,
-                ledger: &mut Ledger,
-                task_id: &str,
-                employee: &EmployeeRecord,
-                assignment: Option<&ProjectAssignmentRecord>,
-            ) -> CoreResult<WorkStep> {
-                self.inner.work(ledger, task_id, employee, assignment)
-            }
-            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-                self.inner.merge(ledger, run_id)
-            }
-        }
-
-        // Tier 1 -> fast-track direct (0 MoA, 0 Council).
-        let tier1_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "버튼 여백 보정".to_string(),
-                description: "간격만 4px 늘려 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("t1 task");
-        let probe1 = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last1 = run_job_with_config(
-            &mut ledger,
-            &job(&tier1_task.id, None),
-            &probe1,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("tier1 run");
-        assert_eq!(last1, EVENT_FINISHED);
-        assert_eq!(*probe1.moa_calls.borrow(), 0);
-        assert_eq!(*probe1.council_calls.borrow(), 0);
-        let fin1 = events(&ledger, &tier1_task.id)
-            .into_iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("t1 council finished")
-            .1;
-        assert_eq!(fin1["council_tier"], "tier1_direct");
-        assert_eq!(fin1["council_tier_number"], 1);
-
-        // Tier 2 -> lightweight MoA advisory (1 MoA, 0 Council).
-        let tier2_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[자문] 검색 필터 개선".to_string(),
-                description: "필터 조건 3종을 추가하고 싶다".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("t2 task");
-        let probe2 = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last2 = run_job_with_config(
-            &mut ledger,
-            &job(&tier2_task.id, None),
-            &probe2,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("tier2 run");
-        assert_eq!(last2, EVENT_FINISHED);
-        assert_eq!(*probe2.moa_calls.borrow(), 1);
-        assert_eq!(*probe2.council_calls.borrow(), 0);
-        let fin2 = events(&ledger, &tier2_task.id)
-            .into_iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("t2 council finished")
-            .1;
-        assert_eq!(fin2["mode"], "moa_advisory");
-        assert_eq!(fin2["council_tier"], "tier2_advisory");
-        assert_eq!(fin2["council_tier_number"], 2);
-
-        // Tier 3 (manual `[회의]`) -> full 3-way council (0 MoA, 1 Council).
-        let tier3_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 정산 트랜잭션 보강".to_string(),
-                description: "환불 계산 오류 수정".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("t3 task");
-        let probe3 = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last3 = run_job_with_config(
-            &mut ledger,
-            &job(&tier3_task.id, None),
-            &probe3,
-            &Unlimited,
-            &|_, _| {},
-            false,
-            true,
-            true,
-            false,
-            0,
-        )
-        .expect("tier3 run");
-        assert_eq!(last3, EVENT_FINISHED);
-        assert_eq!(*probe3.moa_calls.borrow(), 0);
-        assert_eq!(*probe3.council_calls.borrow(), 1);
-        let fin3 = events(&ledger, &tier3_task.id)
-            .into_iter()
-            .find(|(k, _)| k == EVENT_COUNCIL_FINISHED)
-            .expect("t3 council finished")
-            .1;
-        assert_eq!(fin3["council_tier"], "tier3_full_council");
-        assert_eq!(fin3["council_tier_number"], 3);
-
-        // Production config (`direct_autopilot = true, moa_advisory = true, fast_track = true,
-        // solo_briefing = false`): Tier 1 -> direct, Tier 2 -> MoA, Tier 3 -> full 3-way council
-        // (and formal council Unresolved gate blocks execution instead of bypassing to MoA).
-        let prod_t1 = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "카드 여백 미세 조정".to_string(),
-                description: "4px만 늘려 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("prod t1");
-        let prod_probe1 = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        assert_eq!(
-            run_job_with_config(
-                &mut ledger,
-                &job(&prod_t1.id, None),
-                &prod_probe1,
-                &Unlimited,
-                &|_, _| {},
-                true,
-                true,
-                true,
-                false,
-                0,
-            )
-            .expect("prod t1 run"),
-            EVENT_FINISHED
-        );
-        assert_eq!(*prod_probe1.moa_calls.borrow(), 0);
-        assert_eq!(*prod_probe1.council_calls.borrow(), 0);
-        assert_eq!(prod_probe1.inner.worked.borrow().len(), 1);
-
-        let prod_t2 = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[자문] 목록 페이징 개선".to_string(),
-                description: "정렬 조건과 페이징을 깔끔하게 정리해 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("prod t2");
-        let prod_probe2 = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        assert_eq!(
-            run_job_with_config(
-                &mut ledger,
-                &job(&prod_t2.id, None),
-                &prod_probe2,
-                &Unlimited,
-                &|_, _| {},
-                true,
-                true,
-                true,
-                false,
-                0,
-            )
-            .expect("prod t2 run"),
-            EVENT_FINISHED
-        );
-        assert_eq!(*prod_probe2.moa_calls.borrow(), 1);
-        assert_eq!(*prod_probe2.council_calls.borrow(), 0);
-        assert_eq!(prod_probe2.inner.worked.borrow().len(), 1);
-
-        let prod_t3_blocked = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 운영 서버 배포 및 권한 변경".to_string(),
-                description: "실서버 반영 전 점검".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("prod t3 blocked");
-        let prod_probe3_blocked = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        assert_eq!(
-            run_job_with_config(
-                &mut ledger,
-                &job(&prod_t3_blocked.id, None),
-                &prod_probe3_blocked,
-                &Unlimited,
-                &|_, _| {},
-                true,
-                true,
-                true,
-                false,
-                0,
-            )
-            .expect("prod t3 blocked run"),
-            EVENT_STOPPED
-        );
-        assert_eq!(*prod_probe3_blocked.moa_calls.borrow(), 0);
-        assert_eq!(*prod_probe3_blocked.council_calls.borrow(), 1);
-        assert!(prod_probe3_blocked.inner.worked.borrow().is_empty());
-
-        let prod_deploy_post = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "운영 서버 배포 및 권한 변경".to_string(),
-                description: "실서버 반영 전 점검".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("prod deploy post");
-        let prod_probe_deploy = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        assert_eq!(
-            run_job_with_config(
-                &mut ledger,
-                &job(&prod_deploy_post.id, None),
-                &prod_probe_deploy,
-                &Unlimited,
-                &|_, _| {},
-                true,
-                true,
-                true,
-                false,
-                0,
-            )
-            .expect("prod deploy direct with post-review"),
-            EVENT_FINISHED
-        );
-        assert_eq!(*prod_probe_deploy.moa_calls.borrow(), 0);
-        assert_eq!(*prod_probe_deploy.council_calls.borrow(), 0);
-        assert_eq!(prod_probe_deploy.inner.worked.borrow().len(), 1);
-        assert_eq!(
-            ledger
-                .get_task_post_review_policy(&prod_deploy_post.id)
-                .expect("policy")
-                .expect("some")
-                .risk_group,
-            "deployment"
-        );
-
-        let prod_t3_manual_ok = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 문구 수정".to_string(),
-                description: "정식 회의로 합의 후 진행".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("prod t3 manual ok");
-        let prod_probe3_ok = ThreeTierProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            moa_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        assert_eq!(
-            run_job_with_config(
-                &mut ledger,
-                &job(&prod_t3_manual_ok.id, None),
-                &prod_probe3_ok,
-                &Unlimited,
-                &|_, _| {},
-                true,
-                true,
-                true,
-                false,
-                0,
-            )
-            .expect("prod t3 manual ok run"),
-            EVENT_FINISHED
-        );
-        assert_eq!(*prod_probe3_ok.moa_calls.borrow(), 0);
-        assert_eq!(*prod_probe3_ok.council_calls.borrow(), 1);
-        assert_eq!(prod_probe3_ok.inner.worked.borrow().len(), 1);
-    }
-
-    #[test]
     fn multi_attempt_self_repair_runs_past_attempt_one_and_cross_provider_fallback_runs_at_most_once(
     ) {
         struct MultiRetryFallbackSteps {
@@ -15842,9 +11795,6 @@ mod tests {
             fallback_calls: RefCell<Vec<(String, String, String)>>,
         }
         impl AutopilotSteps for MultiRetryFallbackSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
-            }
             fn work(
                 &self,
                 _ledger: &mut Ledger,
@@ -15953,23 +11903,20 @@ mod tests {
         let (_dir, mut ledger, task_id) = setup();
         assign(&mut ledger, "jean", None);
         let steps_multi = MultiRetryFallbackSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             succeed_on_repair_attempt: Some(3),
             fallback_succeeds: true,
             repair_calls: RefCell::new(0),
             fallback_calls: RefCell::new(Vec::new()),
         };
-        let last1 = run_job_with_config(
+        let last1 = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task_id, None),
             &steps_multi,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
-            false,
-            false,
-            3,
+            RepairBudgets::separated(3, 1),
         )
         .expect("multi repair");
         assert_eq!(last1, EVENT_FINISHED);
@@ -15984,23 +11931,20 @@ mod tests {
         // Case 2: Self-repair exhausts 2 attempts -> switches ONCE to a different provider family -> succeeds!
         let task2 = new_task(&mut ledger, "fallback rescue", "auto_allowed");
         let steps_fb_ok = MultiRetryFallbackSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             succeed_on_repair_attempt: None,
             fallback_succeeds: true,
             repair_calls: RefCell::new(0),
             fallback_calls: RefCell::new(Vec::new()),
         };
-        let last2 = run_job_with_config(
+        let last2 = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task2, None),
             &steps_fb_ok,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
-            false,
-            false,
-            2,
+            RepairBudgets::separated(2, 1),
         )
         .expect("fallback rescue");
         assert_eq!(last2, EVENT_FINISHED);
@@ -16020,23 +11964,20 @@ mod tests {
         // Case 3: Fallback also fails -> strictly capped at 1 fallback call (never loops).
         let task3 = new_task(&mut ledger, "fallback exhausted", "auto_allowed");
         let steps_fb_fail = MultiRetryFallbackSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             succeed_on_repair_attempt: None,
             fallback_succeeds: false,
             repair_calls: RefCell::new(0),
             fallback_calls: RefCell::new(Vec::new()),
         };
-        let last3 = run_job_with_config(
+        let last3 = run_job_with_repair_budgets(
             &mut ledger,
             &job(&task3, None),
             &steps_fb_fail,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
-            false,
-            false,
-            1,
+            RepairBudgets::separated(1, 1),
         )
         .expect("fallback fail capped");
         assert_eq!(last3, EVENT_FINISHED);
@@ -16149,7 +12090,7 @@ mod tests {
             let _active_holder = busy_queue
                 .acquire("other-live-aside-task", Some("sasha"), "work", |_| {})
                 .expect("holder owns aside");
-            let steps = FakeSteps::new(FixtureMode::Agree);
+            let steps = FakeSteps::new();
             let outcome = run_job_with_aside_queue(
                 &mut ledger,
                 &job(&ui_task.id, None),
@@ -16157,10 +12098,6 @@ mod tests {
                 &Unlimited,
                 &busy_queue,
                 &|_, _| {},
-                true,
-                true,
-                true,
-                false,
                 0,
             )
             .expect("non-aside task must not block on busy AsideQueue");
@@ -16247,150 +12184,18 @@ mod tests {
     }
 
     #[test]
-    fn selfpost_project_name_is_masked_from_deployment_high_risk_and_manual_council_overrides_bypass(
-    ) {
+    fn selfpost_project_name_is_masked_from_deployment_high_risk() {
         // 1) "셀프배포" project name must not false-positive as deployment high-risk.
         let copy_tweak = classify_council_tier("셀프배포 버튼 문구 수정", "오타만 고쳐 줘");
         assert_eq!(copy_tweak.tier, CouncilTier::Tier1Direct);
         assert_eq!(copy_tweak.stage, "simple_copy_or_ui");
 
-        // Actual deployment wording on 셀프배포 hits `high_risk_post_review_gate` (mandatory cross-family
-        // review) under default `V2_AUTO_PRE_COUNCIL=off`, and `Tier3FullCouncil` when `auto_pre_council=on`.
+        // Actual deployment wording on 셀프배포 hits `high_risk_post_review_gate` (mandatory cross-family review).
         let real_deploy = classify_council_tier("셀프배포 운영 배포 진행", "실서버 반영");
         assert_eq!(real_deploy.tier, CouncilTier::Tier1Direct);
         assert_eq!(real_deploy.stage, "high_risk_post_review_gate");
         assert!(real_deploy.mandatory_cross_family_review);
         assert_eq!(real_deploy.post_review_risk_group, Some("deployment"));
-        let real_deploy_legacy = classify_council_tier_with_policy(
-            None,
-            "셀프배포 운영 배포 진행",
-            "실서버 반영",
-            &[],
-            PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                true,
-                crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-            ),
-        );
-        assert_eq!(real_deploy_legacy.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(real_deploy_legacy.stage, "high_risk");
-
-        // 2) Manual `[회의]` in standard execution mode (direct_autopilot=false) runs full 3-way council even with fast_track=true.
-        let (_dir, mut ledger, _t0) = setup();
-        assign(&mut ledger, "jean", None);
-        let manual_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 신규 엔진 구조 결정".to_string(),
-                description: "3사 동일 안건 정식 회의 열어 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("manual council task");
-
-        struct CountingConsultSteps {
-            inner: FakeSteps,
-            consult_calls: RefCell<usize>,
-            council_calls: RefCell<usize>,
-        }
-        impl AutopilotSteps for CountingConsultSteps {
-            fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
-                *self.consult_calls.borrow_mut() += 1;
-                Ok(Some("elvin solo consult".to_string()))
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                *self.council_calls.borrow_mut() += 1;
-                self.inner.council(ledger, task_id)
-            }
-            fn work(
-                &self,
-                ledger: &mut Ledger,
-                task_id: &str,
-                employee: &EmployeeRecord,
-                assignment: Option<&ProjectAssignmentRecord>,
-            ) -> CoreResult<WorkStep> {
-                self.inner.work(ledger, task_id, employee, assignment)
-            }
-            fn merge(&self, ledger: &mut Ledger, run_id: &str) -> CoreResult<MergeStep> {
-                self.inner.merge(ledger, run_id)
-            }
-        }
-
-        let steps = CountingConsultSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            consult_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job_exec = AutopilotJob {
-            task_id: manual_task.id.clone(),
-            assign_to: None,
-            solo: true,
-            plan_only: false,
-        };
-        let ev = run_job_with_config(
-            &mut ledger,
-            &job_exec,
-            &steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            1,
-        )
-        .expect("manual council exec");
-        assert_eq!(ev, EVENT_FINISHED);
-        assert_eq!(
-            *steps.council_calls.borrow(),
-            1,
-            "[회의] must run full 3-way council overriding solo and fast_track"
-        );
-
-        // 3) Manual `[회의]` in `plan_only` consult mode skips Elvin solo and runs full 3-way council.
-        let manual_consult = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 사업 확장 방향 자문".to_string(),
-                description: "3사 독립 의견 비교해 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("manual council consult task");
-        let steps2 = CountingConsultSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            consult_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let job_plan = AutopilotJob {
-            task_id: manual_consult.id.clone(),
-            assign_to: None,
-            solo: false,
-            plan_only: true,
-        };
-        let ev2 = run_job_with_config(
-            &mut ledger,
-            &job_plan,
-            &steps2,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            false,
-            true,
-            1,
-        )
-        .expect("manual council plan_only");
-        assert_eq!(ev2, EVENT_FINISHED);
-        assert_eq!(*steps2.consult_calls.borrow(), 0);
-        assert_eq!(
-            *steps2.council_calls.borrow(),
-            1,
-            "[회의] in plan_only must route to full 3-way council instead of Elvin solo"
-        );
     }
 
     #[test]
@@ -16557,23 +12362,18 @@ mod tests {
     }
 
     #[test]
-    fn solo_job_never_bypasses_auto_tier3_high_risk_or_plan_only_consult() {
+    fn solo_job_keeps_post_review_policy_and_plan_only_consult() {
         let (_dir, mut ledger, _t0) = setup();
         assign(&mut ledger, "jean", None);
 
         struct SoloGuardSteps {
             inner: FakeSteps,
             consult_calls: RefCell<usize>,
-            council_calls: RefCell<usize>,
         }
         impl AutopilotSteps for SoloGuardSteps {
             fn consult(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<Option<String>> {
                 *self.consult_calls.borrow_mut() += 1;
                 Ok(Some("elvin consult report".to_string()))
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                *self.council_calls.borrow_mut() += 1;
-                self.inner.council(ledger, task_id)
             }
             fn work(
                 &self,
@@ -16589,50 +12389,7 @@ mod tests {
             }
         }
 
-        // 1a) solo=true + manual `[회의]` Tier 3 -> must enter full 3-way council.
-        let risky_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 결제 보안 모듈 수정".to_string(),
-                description: "결제 토큰 검증과 DB 스키마 마이그레이션을 수정해 줘".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("risky task");
-        let steps1 = SoloGuardSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            consult_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let ev1 = run_job_with_config(
-            &mut ledger,
-            &AutopilotJob {
-                task_id: risky_task.id.clone(),
-                assign_to: None,
-                solo: true,
-                plan_only: false,
-            },
-            &steps1,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            false,
-            true,
-            1,
-        )
-        .expect("solo manual council");
-        assert_eq!(ev1, EVENT_FINISHED);
-        assert_eq!(
-            *steps1.council_calls.borrow(),
-            1,
-            "solo=true must never bypass manual `[회의]` Tier 3 full 3-way council"
-        );
-
-        // 1b) solo=true + untagged `payments` task under `V2_AUTO_PRE_COUNCIL=off` -> skips pre-coding
-        //     council (`0` council calls) and still persists `task_post_review_policies` (`review_failed`).
+        // 1) solo=true + payments task still persists `task_post_review_policies` (`review_failed`).
         let untagged_solo_risky = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -16645,11 +12402,10 @@ mod tests {
             })
             .expect("untagged solo risky");
         let steps1b = SoloGuardSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
+            inner: FakeSteps::new(),
             consult_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
         };
-        let ev1b = run_job_with_config(
+        let ev1b = run_job(
             &mut ledger,
             &AutopilotJob {
                 task_id: untagged_solo_risky.id.clone(),
@@ -16660,15 +12416,9 @@ mod tests {
             &steps1b,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            false,
-            true,
-            1,
         )
         .expect("solo untagged risky");
         assert_eq!(ev1b, EVENT_FINISHED);
-        assert_eq!(*steps1b.council_calls.borrow(), 0);
         assert_eq!(
             ledger
                 .get_task_post_review_policy(&untagged_solo_risky.id)
@@ -16695,11 +12445,10 @@ mod tests {
             })
             .expect("consult task");
         let steps2 = SoloGuardSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             consult_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
         };
-        let ev2 = run_job_with_config(
+        let ev2 = run_job(
             &mut ledger,
             &AutopilotJob {
                 task_id: consult_task.id.clone(),
@@ -16710,11 +12459,6 @@ mod tests {
             &steps2,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            false,
-            true,
-            1,
         )
         .expect("solo plan_only");
         assert_eq!(ev2, EVENT_FINISHED);
@@ -16821,15 +12565,6 @@ mod tests {
             fallback_calls: RefCell<usize>,
         }
         impl AutopilotSteps for FailingAsideSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                let s = ledger.run_council(task_id, FixtureMode::Agree)?;
-                Ok(CouncilStep {
-                    session_id: Some(s.id),
-                    decision: "proceed".to_string(),
-                    proceed: true,
-                    reason: None,
-                })
-            }
             fn work(
                 &self,
                 _ledger: &mut Ledger,
@@ -16880,7 +12615,7 @@ mod tests {
             fallback_calls: RefCell::new(0),
         };
         let aside_task_id = aside_task.id.clone();
-        let ev = run_job_with_config(
+        let ev = run_job_with_repair_budgets(
             &mut ledger,
             &AutopilotJob {
                 task_id: aside_task.id,
@@ -16890,12 +12625,9 @@ mod tests {
             },
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            1,
+            RepairBudgets::separated(1, 1),
         )
         .expect("run aside job");
         assert_eq!(ev, EVENT_FINISHED);
@@ -16933,15 +12665,6 @@ mod tests {
             fallback_calls: RefCell<usize>,
         }
         impl AutopilotSteps for RepairableAsideSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                let s = ledger.run_council(task_id, FixtureMode::Agree)?;
-                Ok(CouncilStep {
-                    session_id: Some(s.id),
-                    decision: "proceed".to_string(),
-                    proceed: true,
-                    reason: None,
-                })
-            }
             fn work(
                 &self,
                 _ledger: &mut Ledger,
@@ -17015,7 +12738,7 @@ mod tests {
             fallback_calls: RefCell::new(0),
         };
         let aside_task_id = aside_task.id.clone();
-        let ev = run_job_with_config(
+        let ev = run_job_with_repair_budgets(
             &mut ledger,
             &AutopilotJob {
                 task_id: aside_task.id,
@@ -17025,12 +12748,9 @@ mod tests {
             },
             &steps,
             &Unlimited,
+            global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            false,
-            false,
-            4,
+            RepairBudgets::separated(4, 1),
         )
         .expect("run aside job");
         assert_eq!(ev, EVENT_FINISHED);
@@ -17121,36 +12841,11 @@ mod tests {
                 d.mandatory_cross_family_review,
                 "hard guardrail inside bypass project must enforce cross-family review for ({proj}, {title})"
             );
-            let d_legacy = classify_council_tier_with_policy(
-                Some(proj),
-                title,
-                desc,
-                &defaults,
-                PreCodingClassifierPolicy::legacy_d042_with_stage3(
-                    true,
-                    crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-                ),
-            );
-            assert_eq!(
-                d_legacy.tier,
-                CouncilTier::Tier3FullCouncil,
-                "hard guardrail must open Tier3FullCouncil when auto_pre_council=on for ({proj}, {title})"
-            );
         }
-
-        // 3) Manual `[회의]` tag always overrides bypass project and bypass keywords.
-        let d_manual = classify_council_tier_for_project(
-            Some("adspower-packet"),
-            "[회의] 계정 생성 스푸핑 구조 점검",
-            "대량 가입 및 트래픽 모듈 전면 점검",
-            &defaults,
-        );
-        assert_eq!(d_manual.tier, CouncilTier::Tier3FullCouncil);
-        assert_eq!(d_manual.stage, "manual_council");
     }
 
     #[test]
-    fn special_automation_bypass_skips_council_and_moa_and_dispatches_account_creation_to_porco() {
+    fn special_automation_bypass_dispatches_account_creation_to_porco() {
         let (_dir, mut ledger, _base_task) = setup();
         assign(&mut ledger, "jean", None);
         ledger
@@ -17170,28 +12865,9 @@ mod tests {
             .expect("create special bypass task");
 
         struct BypassRecordingSteps {
-            council_calls: RefCell<usize>,
-            moa_calls: RefCell<usize>,
             worked_employee: RefCell<Option<String>>,
         }
         impl AutopilotSteps for BypassRecordingSteps {
-            fn moa_advisory(
-                &self,
-                _ledger: &mut Ledger,
-                _task_id: &str,
-            ) -> CoreResult<Option<String>> {
-                *self.moa_calls.borrow_mut() += 1;
-                Ok(Some("should not be called".to_string()))
-            }
-            fn council(&self, _ledger: &mut Ledger, _task_id: &str) -> CoreResult<CouncilStep> {
-                *self.council_calls.borrow_mut() += 1;
-                Ok(CouncilStep {
-                    session_id: None,
-                    decision: "block".to_string(),
-                    proceed: false,
-                    reason: Some("should not be called".to_string()),
-                })
-            }
             fn work(
                 &self,
                 _ledger: &mut Ledger,
@@ -17216,11 +12892,9 @@ mod tests {
         }
 
         let steps = BypassRecordingSteps {
-            council_calls: RefCell::new(0),
-            moa_calls: RefCell::new(0),
             worked_employee: RefCell::new(None),
         };
-        let ev = run_job_with_config(
+        let ev = run_job(
             &mut ledger,
             &AutopilotJob {
                 task_id: task.id.clone(),
@@ -17231,20 +12905,9 @@ mod tests {
             &steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            true,
-            true,
-            1,
         )
         .expect("run special bypass job");
         assert_eq!(ev, EVENT_FINISHED);
-        assert_eq!(
-            *steps.council_calls.borrow(),
-            0,
-            "3-way council must be skipped"
-        );
-        assert_eq!(*steps.moa_calls.borrow(), 0, "MoA advisory must be skipped");
         assert_eq!(
             steps.worked_employee.borrow().as_deref(),
             Some("porco"),
@@ -17264,7 +12927,6 @@ mod tests {
     fn stage2_separated_repair_budgets_allow_three_gate_plus_one_review_and_halt_on_second_review_rejection(
     ) {
         struct BudgetProbeSteps {
-            inner: FakeSteps,
             outcomes: RefCell<Vec<(&'static str, Option<&'static str>)>>,
             repair_calls: RefCell<usize>,
             fallback_calls: RefCell<usize>,
@@ -17299,9 +12961,6 @@ mod tests {
         impl AutopilotSteps for BudgetProbeSteps {
             fn supports_cross_provider_fallback(&self) -> bool {
                 true
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
             }
             fn work(
                 &self,
@@ -17360,7 +13019,6 @@ mod tests {
 
         // Case A: 3 consecutive mechanical gate failures + 1 review rejection -> all 4 repairs run under separated(3, 1)!
         let steps_a = BudgetProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
             outcomes: RefCell::new(vec![
                 ("failed", Some("verification_failed")),
                 ("failed", Some("verification_failed")),
@@ -17378,10 +13036,6 @@ mod tests {
             &Unlimited,
             global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
-            false,
-            false,
             RepairBudgets::separated(3, 1),
         )
         .expect("case A");
@@ -17396,16 +13050,12 @@ mod tests {
         // Case B: 1st review rejection triggers 1 review repair; 2nd review rejection MUST stop
         // automatic repair immediately (`review_repair_attempts == 1`) and escalate to CEO (`needs_ceo`)!
         struct SecondRejectSteps {
-            inner: FakeSteps,
             repair_calls: RefCell<usize>,
             fallback_calls: RefCell<usize>,
         }
         impl AutopilotSteps for SecondRejectSteps {
             fn supports_cross_provider_fallback(&self) -> bool {
                 true
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
             }
             fn work(
                 &self,
@@ -17476,7 +13126,6 @@ mod tests {
             "auto_allowed",
         );
         let steps_b = SecondRejectSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
             repair_calls: RefCell::new(0),
             fallback_calls: RefCell::new(0),
         };
@@ -17487,10 +13136,6 @@ mod tests {
             &Unlimited,
             global_aside_queue(),
             &|_, _| {},
-            false,
-            false,
-            false,
-            false,
             RepairBudgets::separated(3, 1),
         )
         .expect("case B");
@@ -17510,50 +13155,15 @@ mod tests {
         assert_eq!(fin_b["review_repair_attempts"], 1);
         assert_eq!(fin_b["review_second_rejection_escalated"], true);
         assert_eq!(fin_b["merge"]["status"], "needs_ceo");
-
-        // Case C: Shared legacy mode (`RepairBudgets::shared(2)`, `V2_SEPARATE_REPAIR_BUDGETS=off`)
-        // caps combined gate + review repairs at 2 total.
-        let task_c = new_task(
-            &mut ledger,
-            "legacy shared budget off toggle",
-            "auto_allowed",
-        );
-        let steps_c = BudgetProbeSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
-            outcomes: RefCell::new(vec![
-                ("failed", Some("verification_failed")),
-                ("ready_for_human_merge", Some("independent_review_failed")),
-                ("failed", Some("verification_failed")),
-            ]),
-            repair_calls: RefCell::new(0),
-            fallback_calls: RefCell::new(0),
-        };
-        let ev_c = run_job_with_repair_budgets(
-            &mut ledger,
-            &job(&task_c, None),
-            &steps_c,
-            &Unlimited,
-            global_aside_queue(),
-            &|_, _| {},
-            false,
-            false,
-            false,
-            false,
-            RepairBudgets::shared(2),
-        )
-        .expect("case C");
-        assert_eq!(ev_c, EVENT_FINISHED);
-        assert_eq!(*steps_c.repair_calls.borrow(), 2);
     }
 
     #[test]
-    fn stage3_autopilot_holds_auto_merge_on_diff_guardrails_and_security_arch_while_preserving_combined_hard_council(
-    ) {
+    fn stage3_autopilot_holds_auto_merge_on_diff_guardrails_and_security_arch() {
         let (_dir, mut ledger, _t0) = setup();
         assign(&mut ledger, "jean", None);
 
-        // 1) Architecture task (even >180 chars) skips pre-coding council & MoA, runs worker,
-        //    records `task_post_review_policies`, and excludes automatic merge (`needs_ceo`).
+        // 1) Architecture task (even >180 chars) runs worker, records `task_post_review_policies`,
+        //    and holds unreviewed automatic merge (`needs_ceo` / `review_failed`).
         let arch_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -17565,29 +13175,18 @@ mod tests {
                 request_hash: None,
             })
             .expect("arch task");
-        let arch_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("solo briefing disabled".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_arch = run_job_with_config(
+        let arch_steps = FakeSteps::new();
+        let last_arch = run_job(
             &mut ledger,
             &job(&arch_task.id, None),
             &arch_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            1,
         )
         .expect("arch autopilot");
         assert_eq!(last_arch, EVENT_FINISHED);
-        assert_eq!(*arch_steps.council_calls.borrow(), 0);
-        assert_eq!(arch_steps.inner.worked.borrow().len(), 1);
-        assert!(arch_steps.inner.merged.borrow().is_empty());
+        assert_eq!(arch_steps.worked.borrow().len(), 1);
+        assert!(arch_steps.merged.borrow().is_empty());
         let arch_policy = ledger
             .get_task_post_review_policy(&arch_task.id)
             .expect("query policy")
@@ -17597,16 +13196,14 @@ mod tests {
         assert!(!arch_policy.exclude_auto_merge);
         let arch_detail = last_detail(&ledger, &arch_task.id);
         assert_eq!(arch_detail["merge"]["status"], "needs_ceo");
-        // Under Option 1 (`CriticalOnly`), missing cross-family `REVIEW_PASS` still holds auto-merge (`review_failed`).
         assert_eq!(arch_detail["merge"]["kind"], "review_failed");
         assert!(arch_detail["merge"]["reason"]
             .as_str()
             .unwrap_or("")
             .contains("아키텍처·구조 개편"));
 
-        // 2a) Combined security + database ("보안 인증 및 DB 스키마") under `V2_AUTO_PRE_COUNCIL=off`
-        //     skips pre-coding council (`0` council calls), records `database` in `task_post_review_policies`,
-        //     and holds unreviewed auto-merge (`review_failed`).
+        // 2) Combined security + database ("보안 인증 및 DB 스키마") records `database` in
+        //    `task_post_review_policies` and holds unreviewed auto-merge (`review_failed`).
         let combined_task = ledger
             .create_task(TaskInput {
                 project_id: "proj".to_string(),
@@ -17618,27 +13215,16 @@ mod tests {
                 request_hash: None,
             })
             .expect("combined task");
-        let combined_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("should not run".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_comb = run_job_with_config(
+        let combined_steps = FakeSteps::new();
+        let last_comb = run_job(
             &mut ledger,
             &job(&combined_task.id, None),
             &combined_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            1,
         )
         .expect("combined autopilot");
         assert_eq!(last_comb, EVENT_FINISHED);
-        assert_eq!(*combined_steps.council_calls.borrow(), 0);
         assert_eq!(
             ledger
                 .get_task_post_review_policy(&combined_task.id)
@@ -17652,49 +13238,13 @@ mod tests {
             "review_failed"
         );
 
-        // 2b) Manual `[회의]` STILL runs 3-way pre-coding council (`Tier3FullCouncil`).
-        let manual_comb_task = ledger
-            .create_task(TaskInput {
-                project_id: "proj".to_string(),
-                goal_version_id: None,
-                origin: "web".to_string(),
-                title: "[회의] 보안 인증 및 DB 스키마 변경".to_string(),
-                description: "토큰 테이블 마이그레이션".to_string(),
-                policy_state: "auto_allowed".to_string(),
-                request_hash: None,
-            })
-            .expect("manual combined task");
-        let manual_comb_steps = BriefingSteps {
-            inner: FakeSteps::new(FixtureMode::Unresolved),
-            briefing: Err("should not run".to_string()),
-            briefing_calls: RefCell::new(0),
-            council_calls: RefCell::new(0),
-        };
-        let last_manual_comb = run_job_with_config(
-            &mut ledger,
-            &job(&manual_comb_task.id, None),
-            &manual_comb_steps,
-            &Unlimited,
-            &|_, _| {},
-            true,
-            true,
-            true,
-            false,
-            1,
-        )
-        .expect("manual combined autopilot");
-        assert_eq!(last_manual_comb, EVENT_STOPPED);
-        assert_eq!(*manual_comb_steps.council_calls.borrow(), 1);
-
-        // 3) Innocent prompt ("주석 정리") whose Run actually touched a migration/secret file
-        //    (recorded in `run_diff_guardrails`) blocks automatic merge with `kind == "diff_guardrail"`.
+        // 3) Innocent prompt ("주석 정리") whose Run touched a migration/DROP SQL file records
+        //    informational diff-guardrail findings (`auto_approval_blocked == false`) and proceeds
+        //    with D-047 auto-merge without holding.
         struct DiffGuardrailSteps {
             inner: FakeSteps,
         }
         impl AutopilotSteps for DiffGuardrailSteps {
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
-            }
             fn work(
                 &self,
                 ledger: &mut Ledger,
@@ -17758,30 +13308,28 @@ mod tests {
             })
             .expect("innocent task");
         let dg_steps = DiffGuardrailSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
         };
-        let last_dg = run_job_with_config(
+        let last_dg = run_job(
             &mut ledger,
             &job(&innocent_task.id, None),
             &dg_steps,
             &Unlimited,
             &|_, _| {},
-            true,
-            false,
-            true,
-            false,
-            1,
         )
         .expect("diff guardrail autopilot");
         assert_eq!(last_dg, EVENT_FINISHED);
-        assert!(dg_steps.inner.merged.borrow().is_empty());
+        assert_eq!(dg_steps.inner.merged.borrow().len(), 1);
+        let merged_run_id = dg_steps.inner.merged.borrow()[0].clone();
+        let dg_status = ledger
+            .diff_guardrail_status(&merged_run_id)
+            .expect("dg status");
+        assert!(dg_status.scanned);
+        assert_eq!(dg_status.findings.len(), 2);
+        assert!(!dg_status.auto_approval_blocked);
+        assert!(dg_status.summary_ko.is_some());
         let dg_fin = last_detail(&ledger, &innocent_task.id);
-        assert_eq!(dg_fin["merge"]["status"], "needs_ceo");
-        assert_eq!(dg_fin["merge"]["kind"], "diff_guardrail");
-        assert!(dg_fin["merge"]["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("위험 SQL 구문"));
+        assert_eq!(dg_fin["merge"]["status"], "merged");
     }
 
     #[test]
@@ -17824,9 +13372,6 @@ mod tests {
                 *self.rev_calls.borrow_mut() += 1;
                 self.observed_timeouts.borrow_mut().push(timeout_seconds);
                 Ok(self.rev_outcome.clone())
-            }
-            fn council(&self, ledger: &mut Ledger, task_id: &str) -> CoreResult<CouncilStep> {
-                self.inner.council(ledger, task_id)
             }
             fn work(
                 &self,
@@ -17955,7 +13500,7 @@ mod tests {
             )
             .unwrap();
         let steps_a = Stage4BlueprintMockSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             gen_outcome: BlueprintStepOutcome::Failed("must not run".to_string()),
             rev_outcome: BlueprintStepOutcome::NotConfigured,
             gen_calls: RefCell::new(0),
@@ -17966,17 +13511,12 @@ mod tests {
             work_calls: RefCell::new(0),
             repair_calls: RefCell::new(0),
         };
-        let last_a = run_job_with_config(
+        let last_a = run_job(
             &mut ledger,
             &job(&path_a_task.id, None),
             &steps_a,
             &Unlimited,
             &|_, _| {},
-            true,
-            false,
-            true,
-            false,
-            1,
         )
         .unwrap();
         assert_eq!(last_a, EVENT_FINISHED);
@@ -18005,7 +13545,7 @@ mod tests {
             })
             .unwrap();
         let steps_b_fail = Stage4BlueprintMockSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             gen_outcome: BlueprintStepOutcome::Failed("timed out after 40s".to_string()),
             rev_outcome: BlueprintStepOutcome::NotConfigured,
             gen_calls: RefCell::new(0),
@@ -18016,17 +13556,12 @@ mod tests {
             work_calls: RefCell::new(0),
             repair_calls: RefCell::new(0),
         };
-        let last_b_fail = run_job_with_config(
+        let last_b_fail = run_job(
             &mut ledger,
             &job(&path_b_fail_task.id, None),
             &steps_b_fail,
             &Unlimited,
             &|_, _| {},
-            true,
-            false,
-            true,
-            false,
-            1,
         )
         .unwrap();
         assert_eq!(last_b_fail, EVENT_FINISHED);
@@ -18063,7 +13598,7 @@ mod tests {
             })
             .unwrap();
         let steps_mm = Stage4BlueprintMockSteps {
-            inner: FakeSteps::new(FixtureMode::Agree),
+            inner: FakeSteps::new(),
             gen_outcome: BlueprintStepOutcome::Generated(crate::blueprint::TaskBlueprintDraft {
                 goals: vec!["전: 엔드포인트 없음 -> 후: 응답 반환".to_string()],
                 prohibited: vec![],
@@ -18099,10 +13634,6 @@ mod tests {
             &Unlimited,
             global_aside_queue(),
             &|_, _| {},
-            true,
-            false,
-            true,
-            false,
             RepairBudgets::separated(1, 0),
         )
         .unwrap();

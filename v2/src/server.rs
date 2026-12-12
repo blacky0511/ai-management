@@ -12,10 +12,9 @@ use crate::channels::{
     TelegramIngressInput,
 };
 use crate::core::{
-    ArtifactInput, EmployeeInput, EmployeeUpdateInput, FixtureMode, GoalChangeKind,
-    GoalRevisionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
+    ArtifactInput, EmployeeInput, EmployeeUpdateInput, GoalChangeKind, GoalRevisionInput, Ledger,
+    ProjectInput, ReviewInput, RunInput, TaskInput,
 };
-use crate::council::run_dynamic_live_council;
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
 use crate::limits;
@@ -30,7 +29,7 @@ use crate::providers::{
     inferhub::InferHubAdapter,
     provider_catalog, redact_secrets_preserving_newlines, resolve_provider,
     resolve_provider_with_effort, strip_leaked_tool_markup, ExecutionMode, ModelProvider,
-    ModelRequest, ModelResponseStatus, TimeoutPolicy,
+    ModelRequest, ModelResponseStatus,
 };
 use crate::worker::{
     execute_single_worker_run, ProviderContractTestWorker, ProviderWorkerExecutor, WorkerRunRequest,
@@ -55,30 +54,6 @@ const ASSET_ROUTINES_JS: &str = include_str!("../assets/routines.js");
 const ASSET_MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
 const ASSET_SW_JS: &str = include_str!("../assets/sw.js");
 const ASSET_CREST_SVG: &str = include_str!("../assets/crest.svg");
-const ASSET_CONCEPTS_HTML: &str = include_str!("../assets/concepts.html");
-const SPRITE_ERWIN: &[u8] = include_bytes!("../assets/sprites/erwin.png");
-const SPRITE_LEVI: &[u8] = include_bytes!("../assets/sprites/levi.png");
-const SPRITE_PETRA: &[u8] = include_bytes!("../assets/sprites/petra.png");
-const SPRITE_JEAN: &[u8] = include_bytes!("../assets/sprites/jean.png");
-const SPRITE_SASHA: &[u8] = include_bytes!("../assets/sprites/sasha.png");
-const SPRITE_MOBLIT: &[u8] = include_bytes!("../assets/sprites/moblit.png");
-const SPRITE_EREN: &[u8] = include_bytes!("../assets/sprites/eren.png");
-const SPRITE_MIKASA: &[u8] = include_bytes!("../assets/sprites/mikasa.png");
-const SPRITE_CONNIE: &[u8] = include_bytes!("../assets/sprites/connie.png");
-const SPRITE_HISTORIA: &[u8] = include_bytes!("../assets/sprites/historia.png");
-const SPRITE_REINER: &[u8] = include_bytes!("../assets/sprites/reiner.png");
-const SPRITE_YMIR: &[u8] = include_bytes!("../assets/sprites/ymir.png");
-const SPRITE_HANGE: &[u8] = include_bytes!("../assets/sprites/hange.png");
-const SPRITE_ARMIN: &[u8] = include_bytes!("../assets/sprites/armin.png");
-const SPRITE_ELD: &[u8] = include_bytes!("../assets/sprites/eld.png");
-const SPRITE_MICHE: &[u8] = include_bytes!("../assets/sprites/miche.png");
-const SPRITE_OLUO: &[u8] = include_bytes!("../assets/sprites/oluo.png");
-const BG_VILLAGE: &[u8] = include_bytes!("../assets/sprites/village.webp");
-const BG_FOREST: &[u8] = include_bytes!("../assets/sprites/forest.png");
-const BG_SCOUT_YARD: &[u8] = include_bytes!("../assets/sprites/scout-yard.webp");
-const BG_CADET_FIELD: &[u8] = include_bytes!("../assets/sprites/cadet-field.webp");
-const BG_PLAZA_EMPTY: &[u8] = include_bytes!("../assets/sprites/plaza-empty.webp");
-const BG_FOREST_OUTPOST: &[u8] = include_bytes!("../assets/sprites/forest-outpost.webp");
 const BG_STAGE_VILLAGE: &[u8] = include_bytes!("../assets/sprites/bg-village.webp");
 const BG_STAGE_BATTLE: &[u8] = include_bytes!("../assets/sprites/bg-battle.webp");
 const CAST_ATLAS: &[u8] = include_bytes!("../assets/sprites/cast.webp");
@@ -450,16 +425,6 @@ fn default_policy_state() -> String {
 }
 
 #[derive(Debug, Deserialize)]
-struct CouncilRunBody {
-    #[serde(default = "default_council_mode")]
-    mode: String,
-}
-
-fn default_council_mode() -> String {
-    "agree".to_string()
-}
-
-#[derive(Debug, Deserialize)]
 struct EmployeeCreateBody {
     employee_id: String,
     display_name: String,
@@ -612,28 +577,6 @@ struct TelegramSentBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct LeaseAcquireBody {
-    #[serde(default = "default_holder_id")]
-    holder_id: String,
-    #[serde(default = "default_lease_ttl")]
-    ttl_seconds: u64,
-}
-
-fn default_holder_id() -> String {
-    "pwa-worker".to_string()
-}
-
-fn default_lease_ttl() -> u64 {
-    300
-}
-
-#[derive(Debug, Deserialize)]
-struct RecoverRunBody {
-    #[serde(default = "default_actor")]
-    actor: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct MemoryReviseBody {
     #[serde(alias = "content")]
     new_content: String,
@@ -679,7 +622,7 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
         }
         crate::worker::FastGateMode::NoGate => {
             println!(
-                "FAST_GATE=no_gate (verification commands and test-weakening blocks bypassed; zero-change check follows V2_ALLOW_FAST_ZERO_CHANGES)"
+                "FAST_GATE=no_gate (verification commands and test-weakening blocks bypassed; unjustified zero-change guard stays ON)"
             );
         }
         crate::worker::FastGateMode::Strict => {}
@@ -687,7 +630,7 @@ pub fn run_server(config: ServerConfig) -> CoreResult<()> {
     if autopilot::enabled_from_env() {
         autopilot::start(config.db_path.clone())?;
         println!(
-            "AUTOPILOT=on (tasks go to Elvin and the assigned employee by themselves; a council sits only when the task carries the council tag)"
+            "AUTOPILOT=on (single-orchestrator: Elvin directs assigned employees directly; post-coding gate and independent review apply)"
         );
     } else {
         println!("AUTOPILOT=off (V2_AUTOPILOT)");
@@ -861,52 +804,6 @@ pub fn route_request_with_config(
         ("GET", "/crest.svg") => {
             return HttpResponse::ok_static("image/svg+xml; charset=utf-8", ASSET_CREST_SVG);
         }
-        ("GET", "/concepts") | ("GET", "/concepts.html") => {
-            return HttpResponse::ok_static("text/html; charset=utf-8", ASSET_CONCEPTS_HTML);
-        }
-        ("GET", "/sprites/erwin.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ERWIN),
-        ("GET", "/sprites/levi.png") => return HttpResponse::ok_bytes("image/png", SPRITE_LEVI),
-        ("GET", "/sprites/petra.png") => return HttpResponse::ok_bytes("image/png", SPRITE_PETRA),
-        ("GET", "/sprites/jean.png") => return HttpResponse::ok_bytes("image/png", SPRITE_JEAN),
-        ("GET", "/sprites/sasha.png") => return HttpResponse::ok_bytes("image/png", SPRITE_SASHA),
-        ("GET", "/sprites/moblit.png") => {
-            return HttpResponse::ok_bytes("image/png", SPRITE_MOBLIT)
-        }
-        ("GET", "/sprites/eren.png") => return HttpResponse::ok_bytes("image/png", SPRITE_EREN),
-        ("GET", "/sprites/mikasa.png") => {
-            return HttpResponse::ok_bytes("image/png", SPRITE_MIKASA)
-        }
-        ("GET", "/sprites/connie.png") => {
-            return HttpResponse::ok_bytes("image/png", SPRITE_CONNIE)
-        }
-        ("GET", "/sprites/historia.png") => {
-            return HttpResponse::ok_bytes("image/png", SPRITE_HISTORIA)
-        }
-        ("GET", "/sprites/reiner.png") => {
-            return HttpResponse::ok_bytes("image/png", SPRITE_REINER)
-        }
-        ("GET", "/sprites/ymir.png") => return HttpResponse::ok_bytes("image/png", SPRITE_YMIR),
-        ("GET", "/sprites/hange.png") => return HttpResponse::ok_bytes("image/png", SPRITE_HANGE),
-        ("GET", "/sprites/armin.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ARMIN),
-        ("GET", "/sprites/eld.png") => return HttpResponse::ok_bytes("image/png", SPRITE_ELD),
-        ("GET", "/sprites/miche.png") => return HttpResponse::ok_bytes("image/png", SPRITE_MICHE),
-        ("GET", "/sprites/oluo.png") => return HttpResponse::ok_bytes("image/png", SPRITE_OLUO),
-        ("GET", "/sprites/village.webp") => {
-            return HttpResponse::ok_bytes("image/webp", BG_VILLAGE);
-        }
-        ("GET", "/sprites/forest.png") => return HttpResponse::ok_bytes("image/png", BG_FOREST),
-        ("GET", "/sprites/scout-yard.webp") => {
-            return HttpResponse::ok_bytes("image/webp", BG_SCOUT_YARD);
-        }
-        ("GET", "/sprites/cadet-field.webp") => {
-            return HttpResponse::ok_bytes("image/webp", BG_CADET_FIELD);
-        }
-        ("GET", "/sprites/plaza-empty.webp") => {
-            return HttpResponse::ok_bytes("image/webp", BG_PLAZA_EMPTY);
-        }
-        ("GET", "/sprites/forest-outpost.webp") => {
-            return HttpResponse::ok_bytes("image/webp", BG_FOREST_OUTPOST);
-        }
         ("GET", "/sprites/bg-village.webp") => {
             return HttpResponse::ok_bytes("image/webp", BG_STAGE_VILLAGE);
         }
@@ -938,15 +835,6 @@ pub fn route_request_with_config(
         }
         if !allow_loopback_bypass && !is_authorized_with_config(req, config) {
             return HttpResponse::error(401, "missing or invalid bearer token");
-        }
-        if req.method == "GET" && path == "/api/v1/browser/status" {
-            return handle_browser_status_route();
-        }
-        if req.method == "POST" && path == "/api/v1/browser/open" {
-            return handle_browser_open_route(req);
-        }
-        if path.starts_with("/api/v1/ego/") {
-            return handle_ego_remote_route(req, path, query);
         }
         if path.starts_with("/api/v1/aside/") {
             return handle_aside_remote_route(req, path, query);
@@ -1138,1170 +1026,6 @@ fn is_proxied_or_remote_host(req: &HttpRequest) -> bool {
         }
     }
     false
-}
-
-const DEFAULT_EGO_LITE_PROFILE: &str = "Profile 1";
-
-fn default_browser_dock_true() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct OpenBrowserBody {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    focus_only: bool,
-    #[serde(default = "default_browser_dock_true")]
-    dock: bool,
-}
-
-/// Computes the "in-app feel" side-dock rectangle for Ego Lite:
-/// sits over the left/center stage of the 지휘소 window while leaving the top bar and the
-/// right-hand Elvin chat dock uncovered so the user can operate Ego Lite and chat side-by-side.
-fn compute_ego_dock_rect(
-    hq_rect: Option<(i32, i32, i32, i32)>,
-    work_area: (i32, i32, i32, i32),
-) -> (i32, i32, i32, i32) {
-    let (wa_l, wa_t, wa_r, wa_b) = work_area;
-    let wa_w = (wa_r - wa_l).max(640);
-    let wa_h = (wa_b - wa_t).max(480);
-
-    let (raw_x, raw_y, raw_w, raw_h) = if let Some((hl, ht, hr, hb)) = hq_rect {
-        let hq_w = hr - hl;
-        let hq_h = hb - ht;
-        if hq_w >= 1060 && hq_h >= 580 {
-            let chat_reserve = ((hq_w * 28) / 100).clamp(380, 740);
-            let x = hl + 12;
-            let y = ht + 54;
-            let w = (hq_w - chat_reserve - 20).max(620);
-            let h = (hq_h - 66).max(520);
-            (x, y, w, h)
-        } else {
-            let w = ((wa_w * 68) / 100).clamp(720, 1780).min(wa_w - 24);
-            let h = (wa_h - 48).max(520);
-            (wa_l + 16, wa_t + 24, w, h)
-        }
-    } else {
-        let w = ((wa_w * 68) / 100).clamp(720, 1780).min(wa_w - 24);
-        let h = (wa_h - 48).max(520);
-        (wa_l + 16, wa_t + 24, w, h)
-    };
-
-    let w = raw_w.min(wa_w.max(400));
-    let h = raw_h.min(wa_h.max(360));
-    let x = raw_x.clamp(wa_l, (wa_r - w).max(wa_l));
-    let y = raw_y.clamp(wa_t, (wa_b - h).max(wa_t));
-    (x, y, w, h)
-}
-
-#[cfg(target_os = "windows")]
-mod win_ego_dock {
-    use super::compute_ego_dock_rect;
-    use serde::Serialize;
-
-    type Hwnd = isize;
-    type Hmonitor = isize;
-    type Handle = isize;
-    type Bool = i32;
-
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct Msg {
-        hwnd: Hwnd,
-        message: u32,
-        w_param: usize,
-        l_param: isize,
-        time: u32,
-        pt: Point,
-        l_private: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MonitorInfo {
-        cb_size: u32,
-        rc_monitor: Rect,
-        rc_work: Rect,
-        dw_flags: u32,
-    }
-
-    impl Default for MonitorInfo {
-        fn default() -> Self {
-            Self {
-                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                rc_monitor: Rect::default(),
-                rc_work: Rect::default(),
-                dw_flags: 0,
-            }
-        }
-    }
-
-    const GW_OWNER: u32 = 4;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
-    const HWND_TOP: Hwnd = 0;
-    const HWND_TOPMOST: Hwnd = -1;
-    const HWND_NOTOPMOST: Hwnd = -2;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_SHOWWINDOW: u32 = 0x0040;
-    const SPI_GETWORKAREA: u32 = 0x0030;
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
-    const PM_NOREMOVE: u32 = 0x0000;
-    const DWMWA_CLOAKED: u32 = 14;
-    const VK_MENU: u8 = 0x12;
-    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
-    const KEYEVENTF_KEYUP: u32 = 0x0002;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumWindows(
-            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
-            l_param: isize,
-        ) -> Bool;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-        fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn IsZoomed(hwnd: Hwnd) -> Bool;
-        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
-        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
-        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
-        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
-        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool;
-        fn SetWindowPos(
-            hwnd: Hwnd,
-            insert_after: Hwnd,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> Bool;
-        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
-        fn GetForegroundWindow() -> Hwnd;
-        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: Bool) -> Bool;
-        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
-        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
-        fn AllowSetForegroundWindow(process_id: u32) -> Bool;
-        fn SwitchToThisWindow(hwnd: Hwnd, alt_tab: Bool);
-        fn PeekMessageW(
-            lp_msg: *mut Msg,
-            hwnd: Hwnd,
-            msg_filter_min: u32,
-            msg_filter_max: u32,
-            remove_msg: u32,
-        ) -> Bool;
-        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
-        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
-        fn GetMonitorInfoW(monitor: Hmonitor, info: *mut MonitorInfo) -> Bool;
-        fn SystemParametersInfoW(
-            action: u32,
-            param: u32,
-            pv_param: *mut Rect,
-            win_ini: u32,
-        ) -> Bool;
-    }
-
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmGetWindowAttribute(
-            hwnd: Hwnd,
-            attribute: u32,
-            pv_attribute: *mut u32,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
-        fn OpenProcess(desired_access: u32, inherit: Bool, pid: u32) -> Handle;
-        fn QueryFullProcessImageNameW(
-            process: Handle,
-            flags: u32,
-            exe_name: *mut u16,
-            size: *mut u32,
-        ) -> Bool;
-        fn CloseHandle(object: Handle) -> Bool;
-    }
-
-    fn read_window_text(hwnd: Hwnd) -> String {
-        let mut buf = [0u16; 256];
-        // SAFETY: `buf` is valid writable memory with its exact element count.
-        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if len <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..len as usize])
-    }
-
-    fn read_class_name(hwnd: Hwnd) -> String {
-        let mut buf = [0u16; 128];
-        // SAFETY: `buf` is valid writable memory with its exact element count.
-        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if len <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..len as usize])
-    }
-
-    fn read_window_cloaked(hwnd: Hwnd) -> u32 {
-        let mut cloaked: u32 = 0;
-        // SAFETY: `cloaked` is a valid u32 buffer with size 4 bytes for DWMWA_CLOAKED.
-        let hr = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32,
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
-        if hr == 0 {
-            cloaked
-        } else {
-            0
-        }
-    }
-
-    fn process_is_ego_exe(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        // SAFETY: Win32 handle opened with query-only access and always closed before return.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle == 0 {
-            return false;
-        }
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        // SAFETY: `buf` and `size` match allocated capacity; handle is valid and closed next.
-        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
-        unsafe {
-            CloseHandle(handle);
-        }
-        if ok == 0 || size == 0 {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
-        path.ends_with("\\ego.exe")
-    }
-
-    pub type WindowRect = (i32, i32, i32, i32);
-
-    #[derive(Debug, Clone, Serialize)]
-    pub struct WindowProbe {
-        pub hwnd: isize,
-        pub pid: u32,
-        pub class_name: String,
-        pub title: String,
-        pub rect: WindowRect,
-        pub visible: bool,
-        pub iconic: bool,
-        pub zoomed: bool,
-        pub cloaked: u32,
-        pub eligible: bool,
-    }
-
-    #[derive(Debug, Clone, Serialize)]
-    pub struct DesktopWindowStatus {
-        pub foreground_hwnd: isize,
-        pub foreground_title: String,
-        pub primary_work_area: WindowRect,
-        pub hq_work_area: Option<WindowRect>,
-        pub hq_window: Option<WindowProbe>,
-        pub ego_windows: Vec<WindowProbe>,
-    }
-
-    struct EnumState {
-        hq_window: Option<WindowProbe>,
-        ego_windows: Vec<WindowProbe>,
-    }
-
-    unsafe extern "system" fn enum_windows_cb(hwnd: Hwnd, l_param: isize) -> Bool {
-        let state = &mut *(l_param as *mut EnumState);
-        if GetWindow(hwnd, GW_OWNER) != 0 {
-            return 1;
-        }
-        let visible = IsWindowVisible(hwnd) != 0;
-        let class_name = read_class_name(hwnd);
-        let title = read_window_text(hwnd);
-
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        let iconic = IsIconic(hwnd) != 0;
-        let zoomed = IsZoomed(hwnd) != 0;
-        let cloaked = read_window_cloaked(hwnd);
-        let mut r = Rect::default();
-        let rect = if GetWindowRect(hwnd, &mut r) != 0 {
-            (r.left, r.top, r.right, r.bottom)
-        } else {
-            (0, 0, 0, 0)
-        };
-        let w = rect.2 - rect.0;
-        let h = rect.3 - rect.1;
-
-        if state.hq_window.is_none()
-            && visible
-            && !iconic
-            && cloaked == 0
-            && (title.contains("조사병단") || title.contains("지휘소"))
-            && w >= 600
-        {
-            state.hq_window = Some(WindowProbe {
-                hwnd,
-                pid,
-                class_name: class_name.clone(),
-                title: title.clone(),
-                rect,
-                visible,
-                iconic,
-                zoomed,
-                cloaked,
-                eligible: true,
-            });
-        }
-
-        if class_name == "Chrome_WidgetWin_1" && !title.is_empty() && process_is_ego_exe(pid) {
-            let real_size = w >= 300 && h >= 220;
-            let eligible = visible && cloaked == 0 && (iconic || real_size);
-            state.ego_windows.push(WindowProbe {
-                hwnd,
-                pid,
-                class_name,
-                title,
-                rect,
-                visible,
-                iconic,
-                zoomed,
-                cloaked,
-                eligible,
-            });
-        }
-        1
-    }
-
-    fn scan_windows() -> EnumState {
-        let mut state = EnumState {
-            hq_window: None,
-            ego_windows: Vec::new(),
-        };
-        let ptr = (&mut state as *mut EnumState) as isize;
-        // SAFETY: `ptr` points to stack `state` alive for the entire synchronous EnumWindows call.
-        unsafe {
-            EnumWindows(enum_windows_cb, ptr);
-        }
-        state
-    }
-
-    fn primary_work_area_rect() -> WindowRect {
-        let mut r = Rect::default();
-        // SAFETY: `r` is a valid Rect struct for SPI_GETWORKAREA.
-        let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r, 0) };
-        if ok != 0 && r.right > r.left && r.bottom > r.top {
-            (r.left, r.top, r.right, r.bottom)
-        } else {
-            (0, 0, 1920, 1040)
-        }
-    }
-
-    fn work_area_for_window(hwnd: Option<Hwnd>) -> WindowRect {
-        if let Some(h) = hwnd {
-            // SAFETY: `MonitorFromWindow` and `GetMonitorInfoW` operate on valid stack structs.
-            unsafe {
-                let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-                if mon != 0 {
-                    let mut info = MonitorInfo::default();
-                    if GetMonitorInfoW(mon, &mut info) != 0
-                        && info.rc_work.right > info.rc_work.left
-                        && info.rc_work.bottom > info.rc_work.top
-                    {
-                        return (
-                            info.rc_work.left,
-                            info.rc_work.top,
-                            info.rc_work.right,
-                            info.rc_work.bottom,
-                        );
-                    }
-                }
-            }
-        }
-        primary_work_area_rect()
-    }
-
-    pub fn inspect_windows() -> DesktopWindowStatus {
-        let state = scan_windows();
-        // SAFETY: `GetForegroundWindow` is a side-effect-free Win32 query.
-        let fg_hwnd = unsafe { GetForegroundWindow() };
-        let fg_title = if fg_hwnd != 0 {
-            read_window_text(fg_hwnd)
-        } else {
-            String::new()
-        };
-        let hq_work_area = state
-            .hq_window
-            .as_ref()
-            .map(|w| work_area_for_window(Some(w.hwnd)));
-        DesktopWindowStatus {
-            foreground_hwnd: fg_hwnd,
-            foreground_title: fg_title,
-            primary_work_area: primary_work_area_rect(),
-            hq_work_area,
-            hq_window: state.hq_window,
-            ego_windows: state.ego_windows,
-        }
-    }
-
-    fn pick_best_ego_window(windows: &[WindowProbe]) -> Option<&WindowProbe> {
-        windows.iter().filter(|w| w.eligible).max_by_key(|w| {
-            let not_iconic = if w.iconic { 0i64 } else { 1i64 };
-            let area =
-                ((w.rect.2 - w.rect.0).max(0) as i64) * ((w.rect.3 - w.rect.1).max(0) as i64);
-            (not_iconic, area)
-        })
-    }
-
-    fn apply_dock_and_focus(
-        target: &WindowProbe,
-        hq_window: Option<&WindowProbe>,
-        dock: bool,
-    ) -> FocusedEgoWindow {
-        let hwnd = target.hwnd;
-        let hq_hwnd = hq_window.map(|w| w.hwnd);
-        let hq_rect = hq_window.map(|w| w.rect);
-        let work_area = work_area_for_window(hq_hwnd);
-
-        // SAFETY: `hwnd` was discovered by EnumWindows as an eligible Ego Lite top-level window.
-        unsafe {
-            // Ensure this worker thread owns a Win32 message queue so AttachThreadInput succeeds.
-            let mut msg = Msg::default();
-            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
-
-            let fg_hwnd = GetForegroundWindow();
-            let fg_tid = if fg_hwnd != 0 {
-                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
-            } else {
-                0
-            };
-            let mut target_pid: u32 = 0;
-            let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid);
-            let cur_tid = GetCurrentThreadId();
-            if target_pid != 0 {
-                AllowSetForegroundWindow(target_pid);
-            }
-            let attached_fg =
-                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-            let attached_target = target_tid != 0
-                && target_tid != cur_tid
-                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
-            let attached_pair = fg_tid != 0
-                && target_tid != 0
-                && fg_tid != target_tid
-                && AttachThreadInput(fg_tid, target_tid, 1) != 0;
-
-            if IsIconic(hwnd) != 0 || (dock && IsZoomed(hwnd) != 0) {
-                ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                ShowWindow(hwnd, SW_SHOW);
-            }
-
-            let (applied_rect, set_pos_ok) = if dock {
-                let (x, y, w, h) = compute_ego_dock_rect(hq_rect, work_area);
-                let ok1 = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW) != 0;
-                let ok2 = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                ) != 0;
-                (Some((x, y, w, h)), ok1 && ok2)
-            } else {
-                let ok1 = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                ) != 0;
-                let ok2 = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                ) != 0;
-                (None, ok1 && ok2)
-            };
-
-            BringWindowToTop(hwnd);
-            let mut set_fg_ok = SetForegroundWindow(hwnd) != 0;
-            SetActiveWindow(hwnd);
-
-            if GetForegroundWindow() != hwnd {
-                // Fallback 1: SwitchToThisWindow simulates Alt-Tab activation and restores/raises.
-                SwitchToThisWindow(hwnd, 1);
-                if let Some((x, y, w, h)) = applied_rect {
-                    SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
-                }
-                set_fg_ok = SetForegroundWindow(hwnd) != 0 || set_fg_ok;
-            }
-
-            if GetForegroundWindow() != hwnd {
-                // Fallback 2: brief Alt key tap unlocks Windows foreground lock for background servers.
-                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-                if let Some((x, y, w, h)) = applied_rect {
-                    SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
-                }
-                BringWindowToTop(hwnd);
-                set_fg_ok = SetForegroundWindow(hwnd) != 0 || set_fg_ok;
-                SetActiveWindow(hwnd);
-            }
-
-            if attached_pair {
-                AttachThreadInput(fg_tid, target_tid, 0);
-            }
-            if attached_target {
-                AttachThreadInput(cur_tid, target_tid, 0);
-            }
-            if attached_fg {
-                AttachThreadInput(cur_tid, fg_tid, 0);
-            }
-
-            let fg_after = GetForegroundWindow();
-            let mut actual_r = Rect::default();
-            let actual_rect = if GetWindowRect(hwnd, &mut actual_r) != 0 {
-                Some((actual_r.left, actual_r.top, actual_r.right, actual_r.bottom))
-            } else {
-                None
-            };
-            FocusedEgoWindow {
-                title: target.title.clone(),
-                dock_rect: applied_rect,
-                actual_rect,
-                hq_rect,
-                set_pos_ok,
-                set_fg_ok,
-                foreground_verified: fg_after == hwnd
-                    && read_window_cloaked(hwnd) == 0
-                    && IsIconic(hwnd) == 0,
-            }
-        }
-    }
-
-    pub struct FocusedEgoWindow {
-        pub title: String,
-        pub dock_rect: Option<WindowRect>,
-        pub actual_rect: Option<WindowRect>,
-        pub hq_rect: Option<WindowRect>,
-        pub set_pos_ok: bool,
-        pub set_fg_ok: bool,
-        pub foreground_verified: bool,
-    }
-
-    /// Brings an already-visible (or taskbar-minimized) Ego Lite window to the foreground and
-    /// optionally docks it right alongside the 지휘소 chat pane.
-    pub fn try_focus_existing(dock: bool) -> Option<FocusedEgoWindow> {
-        let state = scan_windows();
-        let target = pick_best_ego_window(&state.ego_windows)?;
-        Some(apply_dock_and_focus(target, state.hq_window.as_ref(), dock))
-    }
-
-    /// Polls briefly in the background after spawning `ego.exe` so the newly created/restored
-    /// browser window is docked alongside the 지휘소 chat pane and raised to the foreground.
-    pub fn schedule_dock_and_focus(dock: bool) {
-        std::thread::spawn(move || {
-            for _ in 0..45 {
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                let state = scan_windows();
-                if let Some(target) = pick_best_ego_window(&state.ego_windows) {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = apply_dock_and_focus(target, state.hq_window.as_ref(), dock);
-                    break;
-                }
-            }
-        });
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-mod win_ego_dock {
-    use serde::Serialize;
-
-    pub type WindowRect = (i32, i32, i32, i32);
-
-    #[derive(Debug, Clone, Serialize)]
-    pub struct DesktopWindowStatus {
-        pub foreground_hwnd: isize,
-        pub foreground_title: String,
-        pub primary_work_area: WindowRect,
-        pub hq_work_area: Option<WindowRect>,
-        pub hq_window: Option<()>,
-        pub ego_windows: Vec<()>,
-    }
-
-    pub struct FocusedEgoWindow {
-        pub title: String,
-        pub dock_rect: Option<WindowRect>,
-        pub actual_rect: Option<WindowRect>,
-        pub hq_rect: Option<WindowRect>,
-        pub set_pos_ok: bool,
-        pub set_fg_ok: bool,
-        pub foreground_verified: bool,
-    }
-
-    pub fn inspect_windows() -> DesktopWindowStatus {
-        DesktopWindowStatus {
-            foreground_hwnd: 0,
-            foreground_title: String::new(),
-            primary_work_area: (0, 0, 0, 0),
-            hq_work_area: None,
-            hq_window: None,
-            ego_windows: Vec::new(),
-        }
-    }
-
-    pub fn try_focus_existing(_dock: bool) -> Option<FocusedEgoWindow> {
-        None
-    }
-    pub fn schedule_dock_and_focus(_dock: bool) {}
-}
-
-fn validate_browser_open_url(raw: Option<&str>) -> Result<Option<String>, String> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if text.len() > 2048 {
-        return Err("열려는 웹 주소가 너무 깁니다 (최대 2048자).".to_string());
-    }
-    if text.chars().any(char::is_control) {
-        return Err("웹 주소에 허용되지 않는 제어 문자가 들어 있습니다.".to_string());
-    }
-    let lower = text.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err("http:// 또는 https:// 주소만 에고라이트로 열 수 있습니다.".to_string());
-    }
-    Ok(Some(text.to_string()))
-}
-
-fn validate_browser_profile_dir(raw: Option<&str>) -> Result<String, String> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_EGO_LITE_PROFILE.to_string());
-    };
-    if text.len() > 64 {
-        return Err("브라우저 프로필 이름이 너무 깁니다.".to_string());
-    }
-    if !text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-    {
-        return Err("허용되지 않는 브라우저 프로필 이름입니다.".to_string());
-    }
-    Ok(text.to_string())
-}
-
-fn find_ego_lite_executable() -> Option<std::path::PathBuf> {
-    if let Ok(explicit) = std::env::var("V2_EGO_LITE_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let candidate = std::path::PathBuf::from(trimmed);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let base = std::path::PathBuf::from(local_app_data)
-                .join("Citro Labs")
-                .join("ego lite")
-                .join("Application");
-            for rel in ["ego.exe", "Current\\ego.exe"] {
-                let candidate = base.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Automatically surfaces and side-docks Ego Lite whenever Elvin's finished report hands off
-/// a live browser page (e.g. Hometax login) to the CEO so it never stays hidden behind windows.
-pub fn auto_focus_ego_lite_if_handoff(report_md: &str) {
-    if cfg!(test) {
-        return;
-    }
-    let lower = report_md.to_ascii_lowercase();
-    let mentions_ego = report_md.contains("에고라이트")
-        || lower.contains("ego-browser")
-        || lower.contains("ego lite");
-    let mentions_handoff = [
-        "띄워",
-        "열려 있는",
-        "로그인",
-        "넘겨드렸",
-        "직접 진행",
-        "완료해 주세요",
-    ]
-    .iter()
-    .any(|kw| report_md.contains(kw));
-    if !mentions_ego || !mentions_handoff {
-        return;
-    }
-    if win_ego_dock::try_focus_existing(true).is_some_and(|f| f.foreground_verified) {
-        return;
-    }
-    if let Some(exe) = find_ego_lite_executable() {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg(format!("--profile-directory={DEFAULT_EGO_LITE_PROFILE}"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if cmd.spawn().is_ok() {
-            win_ego_dock::schedule_dock_and_focus(true);
-        }
-    }
-}
-
-fn handle_browser_status_route() -> HttpResponse {
-    let status = win_ego_dock::inspect_windows();
-    HttpResponse::json(200, &json!(status))
-}
-
-fn handle_browser_open_route(req: &HttpRequest) -> HttpResponse {
-    let parsed: OpenBrowserBody = if req.body.is_empty() {
-        OpenBrowserBody::default()
-    } else {
-        match serde_json::from_slice(&req.body) {
-            Ok(v) => v,
-            Err(err) => return HttpResponse::error(400, format!("잘못된 요청 형식입니다: {err}")),
-        }
-    };
-    let url = match validate_browser_open_url(parsed.url.as_deref()) {
-        Ok(u) => u,
-        Err(msg) => return HttpResponse::error(400, msg),
-    };
-    let profile = match validate_browser_profile_dir(parsed.profile.as_deref()) {
-        Ok(p) => p,
-        Err(msg) => return HttpResponse::error(400, msg),
-    };
-    let mut focus_fallback_reason: Option<String> = None;
-    if parsed.focus_only {
-        if let Some(focused) = win_ego_dock::try_focus_existing(parsed.dock) {
-            if focused.foreground_verified {
-                return HttpResponse::json(
-                    200,
-                    &json!({
-                        "ok": true,
-                        "browser": "ego-lite",
-                        "profile": profile,
-                        "url": url,
-                        "action": "focused_existing",
-                        "docked": parsed.dock,
-                        "window_title": focused.title,
-                        "dock_rect": focused.dock_rect,
-                        "actual_rect": focused.actual_rect,
-                        "hq_rect": focused.hq_rect,
-                        "set_pos_ok": focused.set_pos_ok,
-                        "set_fg_ok": focused.set_fg_ok,
-                        "foreground_verified": focused.foreground_verified,
-                    }),
-                );
-            }
-            focus_fallback_reason = Some(format!(
-                "existing window '{}' did not become foreground (set_pos_ok={}, set_fg_ok={})",
-                focused.title, focused.set_pos_ok, focused.set_fg_ok
-            ));
-        }
-    }
-    let Some(exe) = find_ego_lite_executable() else {
-        return HttpResponse::error(
-            404,
-            "에고라이트(ego.exe)를 찾지 못했습니다. 설치 상태를 확인해 주세요.",
-        );
-    };
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg(format!("--profile-directory={profile}"));
-    if focus_fallback_reason.is_some() && url.is_none() {
-        cmd.arg("--new-window");
-    }
-    if let Some(ref target_url) = url {
-        cmd.arg(target_url);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Err(err) = cmd.spawn() {
-        return HttpResponse::error(500, format!("에고라이트 실행에 실패했습니다: {err}"));
-    }
-    win_ego_dock::schedule_dock_and_focus(parsed.dock);
-    HttpResponse::json(
-        200,
-        &json!({
-            "ok": true,
-            "browser": "ego-lite",
-            "profile": profile,
-            "url": url,
-            "action": "launched",
-            "docked": parsed.dock,
-            "fallback_reason": focus_fallback_reason,
-        }),
-    )
-}
-
-mod ego_bridge {
-    use super::HttpResponse;
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    const EGO_BRIDGE_SCRIPT: &str = include_str!("../ops/ego-bridge.mjs");
-    static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct BridgeProcess {
-        child: Option<Child>,
-        port: u16,
-        token: String,
-    }
-
-    fn bridge_state() -> &'static Mutex<BridgeProcess> {
-        static STATE: OnceLock<Mutex<BridgeProcess>> = OnceLock::new();
-        STATE.get_or_init(|| {
-            Mutex::new(BridgeProcess {
-                child: None,
-                port: 0,
-                token: String::new(),
-            })
-        })
-    }
-
-    fn find_ego_browser_cli() -> Option<PathBuf> {
-        if let Ok(explicit) = std::env::var("V2_EGO_BROWSER_CLI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-                let base = PathBuf::from(local_app_data)
-                    .join("Citro Labs")
-                    .join("ego lite")
-                    .join("Application");
-
-                // Match the exact version of the currently running ego.exe named pipe first so
-                // staged background updates (e.g. Current=0.6.4.33 while running ego.exe=0.6.4.31)
-                // never break ego_cli bootstrap.
-                if let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if let Some(ver) = name.strip_prefix("mojo.CitroLabs.egolite.") {
-                            if !ver.is_empty()
-                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
-                            {
-                                let matched = base.join(ver).join("ego-browser.exe");
-                                if matched.is_file() {
-                                    return Some(matched);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for rel in ["Current\\ego-browser.exe", "ego-browser.exe"] {
-                    let candidate = base.join(rel);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn make_bridge_token() -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let mut h = Sha256::new();
-        h.update(format!("v2-ego-bridge:{pid}:{nanos}:{seq}").as_bytes());
-        let digest = h.finalize();
-        digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
-    }
-
-    struct RawBridgeResponse {
-        status: u16,
-        content_type: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    }
-
-    fn send_http(
-        port: u16,
-        token: &str,
-        method: &str,
-        path_and_query: &str,
-        body: &[u8],
-        timeout: Duration,
-    ) -> Result<RawBridgeResponse, String> {
-        let mut stream = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_secs(2),
-        )
-        .map_err(|e| format!("bridge connect failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-        let mut req_head = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ego-Bridge-Token: {token}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        if !body.is_empty() {
-            req_head.push_str("Content-Type: application/json; charset=utf-8\r\n");
-        }
-        req_head.push_str("\r\n");
-        stream
-            .write_all(req_head.as_bytes())
-            .and_then(|_| {
-                if !body.is_empty() {
-                    stream.write_all(body)?;
-                }
-                stream.flush()
-            })
-            .map_err(|e| format!("bridge write failed: {e}"))?;
-
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("bridge read failed: {e}"))?;
-
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "invalid HTTP response from ego bridge".to_string())?;
-        let head_str = String::from_utf8_lossy(&raw[..split]);
-        let body_bytes = raw[split + 4..].to_vec();
-
-        let mut lines = head_str.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(502);
-
-        let mut content_type = "application/json; charset=utf-8".to_string();
-        let mut headers = Vec::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("content-type") {
-                    content_type = val.to_string();
-                } else if key.to_ascii_lowercase().starts_with("x-ego-") {
-                    headers.push((key.to_string(), val.to_string()));
-                }
-            }
-        }
-        Ok(RawBridgeResponse {
-            status,
-            content_type,
-            headers,
-            body: body_bytes,
-        })
-    }
-
-    fn is_healthy(port: u16, token: &str) -> bool {
-        if port == 0 || token.is_empty() {
-            return false;
-        }
-        send_http(port, token, "GET", "/health", &[], Duration::from_secs(2))
-            .map(|r| r.status == 200)
-            .unwrap_or(false)
-    }
-
-    fn ensure_running() -> Result<(u16, String), String> {
-        let mut guard = bridge_state()
-            .lock()
-            .map_err(|_| "ego bridge lock poisoned".to_string())?;
-
-        let existing_port = guard.port;
-        let existing_token = guard.token.clone();
-        if let Some(ref mut child) = guard.child {
-            if matches!(child.try_wait(), Ok(None)) && is_healthy(existing_port, &existing_token) {
-                return Ok((existing_port, existing_token));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            guard.child = None;
-        }
-
-        let cli = find_ego_browser_cli().ok_or_else(|| {
-            "에고라이트 CLI(ego-browser.exe)를 찾지 못했습니다. 서버 PC에 에고라이트가 설치돼 있는지 확인해 주세요.".to_string()
-        })?;
-
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| format!("failed to pick bridge port: {e}"))?;
-            listener
-                .local_addr()
-                .map_err(|e| format!("failed to read bridge port: {e}"))?
-                .port()
-        };
-        let token = make_bridge_token();
-
-        let log_path = std::env::temp_dir().join("v2-ego-bridge.log");
-        let log_out = std::fs::File::create(&log_path).ok();
-        let log_err = log_out.as_ref().and_then(|f| f.try_clone().ok());
-
-        let mut cmd = Command::new(&cli);
-        cmd.arg("nodejs")
-            .stdin(Stdio::piped())
-            .stdout(log_out.map(Stdio::from).unwrap_or_else(Stdio::null))
-            .stderr(log_err.map(Stdio::from).unwrap_or_else(Stdio::null));
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("에고라이트 브리지 실행 실패: {e}"))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let payload = format!(
-                "const BRIDGE_PORT = {port};\nconst BRIDGE_TOKEN = {token:?};\n{EGO_BRIDGE_SCRIPT}"
-            );
-            stdin
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("에고라이트 브리지 스크립트 전달 실패: {e}"))?;
-        }
-
-        for _ in 0..80 {
-            std::thread::sleep(Duration::from_millis(150));
-            if let Ok(Some(exit)) = child.try_wait() {
-                let tail = std::fs::read_to_string(&log_path)
-                    .unwrap_or_default()
-                    .trim()
-                    .chars()
-                    .take(400)
-                    .collect::<String>();
-                return Err(format!(
-                    "에고라이트 브리지가 연결 전 종료되었습니다 (exit={exit}): {tail}"
-                ));
-            }
-            if is_healthy(port, &token) {
-                guard.child = Some(child);
-                guard.port = port;
-                guard.token = token.clone();
-                return Ok((port, token));
-            }
-        }
-
-        let _ = child.kill();
-        let _ = child.wait();
-        let tail = std::fs::read_to_string(&log_path)
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(400)
-            .collect::<String>();
-        Err(format!(
-            "에고라이트 브리지 연결 시간이 초과되었습니다: {tail}"
-        ))
-    }
-
-    pub fn proxy(method: &str, bridge_path: &str, body: &[u8]) -> HttpResponse {
-        let (port, token) = match ensure_running() {
-            Ok(v) => v,
-            Err(msg) => return HttpResponse::error(503, msg),
-        };
-        let timeout = if bridge_path.starts_with("/action") || bridge_path.starts_with("/select") {
-            Duration::from_secs(30)
-        } else {
-            Duration::from_secs(18)
-        };
-        match send_http(port, &token, method, bridge_path, body, timeout) {
-            Ok(raw) => {
-                let ct: &'static str = if raw.content_type.starts_with("image/jpeg") {
-                    "image/jpeg"
-                } else if raw.content_type.starts_with("image/png") {
-                    "image/png"
-                } else {
-                    "application/json; charset=utf-8"
-                };
-                let mut extra_headers = vec![("Cache-Control".to_string(), "no-store".to_string())];
-                extra_headers.extend(raw.headers);
-                HttpResponse {
-                    status: raw.status,
-                    content_type: ct,
-                    body: raw.body,
-                    extra_headers,
-                }
-            }
-            Err(err) => HttpResponse::error(502, format!("에고라이트 원격 통신 오류: {err}")),
-        }
-    }
-}
-
-fn handle_ego_remote_route(req: &HttpRequest, path: &str, query: &str) -> HttpResponse {
-    match (req.method.as_str(), path) {
-        ("GET", "/api/v1/ego/spaces") => ego_bridge::proxy("GET", "/spaces", &[]),
-        ("POST", "/api/v1/ego/select") => ego_bridge::proxy("POST", "/select", &req.body),
-        ("GET", "/api/v1/ego/frame") => {
-            let target = if query.is_empty() {
-                "/frame".to_string()
-            } else {
-                format!("/frame?{query}")
-            };
-            ego_bridge::proxy("GET", &target, &[])
-        }
-        ("POST", "/api/v1/ego/action") => ego_bridge::proxy("POST", "/action", &req.body),
-        _ => HttpResponse::error(404, format!("unknown ego route: {path}")),
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -4299,7 +3023,6 @@ fn dispatch_api(
             Ok(HttpResponse::json(
                 200,
                 &json!({
-                    "default_concept": "shiganshina",
                     "projects": projects,
                     "employee_count": employees.len(),
                     "task_count": total_tasks,
@@ -4404,7 +3127,6 @@ fn dispatch_api(
                 &json!({
                     "server_time_ms": server_time_ms,
                     "dashboard": {
-                        "default_concept": "shiganshina",
                         "projects": projects,
                         "employee_count": employees.len(),
                         "task_count": total_tasks,
@@ -4563,18 +3285,15 @@ fn dispatch_api(
             if parent_id.is_some() {
                 let _ = ledger.set_task_acked(&task.id, true);
             }
-            if crate::blueprint::stage4_blueprint_enabled_from_env() {
-                if let Some(draft) =
-                    crate::blueprint::draft_from_json_value(parsed.blueprint.as_ref())
-                {
-                    let _ = ledger.record_verified_task_blueprint(
-                        &task.id,
-                        crate::blueprint::SOURCE_PATH_A_CHAT,
-                        &draft,
-                        None,
-                        "elvin",
-                    );
-                }
+            if let Some(draft) = crate::blueprint::draft_from_json_value(parsed.blueprint.as_ref())
+            {
+                let _ = ledger.record_verified_task_blueprint(
+                    &task.id,
+                    crate::blueprint::SOURCE_PATH_A_CHAT,
+                    &draft,
+                    None,
+                    "elvin",
+                );
             }
             let is_oneshot_desc =
                 crate::autopilot::task_is_oneshot_execution(&task.title, &task.description);
@@ -5202,52 +3921,6 @@ fn dispatch_api(
             )?;
             Ok(HttpResponse::json(200, &json!(scorecard)))
         }
-        ("GET", ["api", "v1", "metrics", "scorecard"]) => {
-            let project_id = query_param(query, "project_id");
-            let days = match query_param(query, "days") {
-                Some(raw) => Some(raw.parse::<u32>().map_err(|_| {
-                    CoreError::InvalidState(format!("invalid days query parameter: {raw}"))
-                })?),
-                None => None,
-            };
-            let scorecard = ledger.build_metrics_scorecard(project_id.as_deref(), days)?;
-            Ok(HttpResponse::json(200, &json!(scorecard)))
-        }
-        ("GET", ["api", "v1", "metrics", "compare"]) => {
-            let baseline = query_param(query, "baseline_run_id").ok_or_else(|| {
-                CoreError::InvalidState("baseline_run_id query parameter is required".to_string())
-            })?;
-            let candidate = query_param(query, "candidate_run_id").ok_or_else(|| {
-                CoreError::InvalidState("candidate_run_id query parameter is required".to_string())
-            })?;
-            let label = query_param(query, "label");
-            let report = ledger.compare_runs(&baseline, &candidate, label.as_deref())?;
-            Ok(HttpResponse::json(200, &json!(report)))
-        }
-        ("GET", ["api", "v1", "metrics", "comparisons"]) => {
-            let project_id = query_param(query, "project_id");
-            let summary = ledger.list_measurement_comparisons(project_id.as_deref())?;
-            Ok(HttpResponse::json(200, &json!(summary)))
-        }
-        ("POST", ["api", "v1", "metrics", "comparisons"]) => {
-            #[derive(Deserialize)]
-            struct Body {
-                baseline_run_id: String,
-                candidate_run_id: String,
-                #[serde(default)]
-                label: Option<String>,
-                #[serde(default = "default_actor")]
-                actor: String,
-            }
-            let parsed: Body = serde_json::from_slice(body)?;
-            let recorded = ledger.record_measurement_comparison(
-                &parsed.baseline_run_id,
-                &parsed.candidate_run_id,
-                parsed.label.as_deref(),
-                &parsed.actor,
-            )?;
-            Ok(HttpResponse::json(201, &json!(recorded)))
-        }
         ("GET", ["api", "v1", "guide", "overview"]) => {
             let overview = ledger.build_guide_overview()?;
             Ok(HttpResponse::json(200, &json!(overview)))
@@ -5368,75 +4041,6 @@ fn dispatch_api(
         ("POST", ["api", "v1", "routines", routine_id, "run"]) => {
             let run = ledger.execute_routine(routine_id, "manual")?;
             Ok(HttpResponse::json(200, &json!(run)))
-        }
-        ("GET", ["api", "v1", "evolve", "analyze"]) => {
-            let project_id = query_param(query, "project_id");
-            let min_count = match query_param(query, "min_count") {
-                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
-                    CoreError::InvalidState(format!("invalid min_count query parameter: {raw}"))
-                })?),
-                None => None,
-            };
-            let report = ledger.analyze_rule_proposals(project_id.as_deref(), min_count)?;
-            Ok(HttpResponse::json(200, &json!(report)))
-        }
-        ("GET", ["api", "v1", "evolve", "proposals"]) => {
-            let project_id = query_param(query, "project_id");
-            let status = query_param(query, "status");
-            let proposals = ledger.list_rule_proposals(project_id.as_deref(), status.as_deref())?;
-            Ok(HttpResponse::json(200, &json!({ "proposals": proposals })))
-        }
-        ("POST", ["api", "v1", "evolve", "proposals"]) => {
-            #[derive(Deserialize)]
-            struct Body {
-                #[serde(default)]
-                project_id: Option<String>,
-                #[serde(default)]
-                min_count: Option<usize>,
-                #[serde(default = "default_actor")]
-                actor: String,
-            }
-            let parsed: Body = if body.is_empty() {
-                Body {
-                    project_id: None,
-                    min_count: None,
-                    actor: default_actor(),
-                }
-            } else {
-                serde_json::from_slice(body)?
-            };
-            let report = ledger.create_rule_proposals_from_analysis(
-                parsed.project_id.as_deref(),
-                parsed.min_count,
-                &parsed.actor,
-            )?;
-            Ok(HttpResponse::json(201, &json!(report)))
-        }
-        ("POST", ["api", "v1", "evolve", "proposals", proposal_id, "decision"]) => {
-            #[derive(Deserialize)]
-            struct Body {
-                decision: String,
-                actor: String,
-                #[serde(default)]
-                note: Option<String>,
-            }
-            let parsed: Body = serde_json::from_slice(body)?;
-            let updated = ledger.decide_rule_proposal(
-                proposal_id,
-                &parsed.decision,
-                &parsed.actor,
-                parsed.note.as_deref(),
-            )?;
-            Ok(HttpResponse::json(200, &json!(updated)))
-        }
-        ("POST", ["api", "v1", "evolve", "proposals", proposal_id, "apply"]) => {
-            #[derive(Deserialize)]
-            struct Body {
-                actor: String,
-            }
-            let parsed: Body = serde_json::from_slice(body)?;
-            let applied = ledger.apply_rule_proposal(proposal_id, &parsed.actor)?;
-            Ok(HttpResponse::json(200, &json!(applied)))
         }
         ("GET", ["api", "v1", "evolve", "model-proposals", "analyze"]) => {
             let project_id = query_param(query, "project_id");
@@ -5594,68 +4198,6 @@ fn dispatch_api(
                 }));
             }
             Ok(HttpResponse::json(200, &json!(enriched)))
-        }
-        ("POST", ["api", "v1", "tasks", task_id, "council", "dry-run"]) => {
-            let (elvin, levi, hange) = resolve_council_providers_from_ledger(ledger)?;
-            let report = run_dynamic_live_council(
-                ledger,
-                task_id,
-                elvin.as_ref(),
-                levi.as_ref(),
-                hange.as_ref(),
-            )?;
-            Ok(HttpResponse::json(200, &json!(report)))
-        }
-        ("POST", ["api", "v1", "tasks", task_id, "council"]) => {
-            let parsed: CouncilRunBody = serde_json::from_slice(body)?;
-            match parsed.mode.to_ascii_lowercase().as_str() {
-                "agree" => {
-                    let session = ledger.run_council(task_id, FixtureMode::Agree)?;
-                    Ok(HttpResponse::json(200, &json!(session)))
-                }
-                "disagree" => {
-                    let session = ledger.run_council(task_id, FixtureMode::Disagree)?;
-                    Ok(HttpResponse::json(200, &json!(session)))
-                }
-                "live" => {
-                    let (elvin, levi, hange) = resolve_council_providers_from_ledger(ledger)?;
-                    let report = run_dynamic_live_council(
-                        ledger,
-                        task_id,
-                        elvin.as_ref(),
-                        levi.as_ref(),
-                        hange.as_ref(),
-                    )?;
-                    Ok(HttpResponse::json(200, &json!(report)))
-                }
-                other => Err(CoreError::InvalidState(format!(
-                    "unsupported council mode {other} (use agree, disagree, or live)"
-                ))),
-            }
-        }
-        ("POST", ["api", "v1", "council", "classify"]) => {
-            #[derive(Deserialize, Default)]
-            struct Body {
-                #[serde(default)]
-                project_id: Option<String>,
-                #[serde(default)]
-                title: String,
-                #[serde(default)]
-                description: String,
-            }
-            let parsed: Body = if body.is_empty() {
-                Body::default()
-            } else {
-                serde_json::from_slice(body)?
-            };
-            let bypass_projects = autopilot::load_special_bypass_projects(ledger);
-            let decision = autopilot::classify_council_tier_for_project(
-                parsed.project_id.as_deref(),
-                &parsed.title,
-                &parsed.description,
-                &bypass_projects,
-            );
-            Ok(HttpResponse::json(200, &json!(decision)))
         }
         ("GET", ["api", "v1", "organization", "roster"]) => Ok(HttpResponse::json(
             200,
@@ -5867,7 +4409,6 @@ fn dispatch_api(
             let artifacts = ledger.list_artifacts_for_run(run_id)?;
             let reviews = ledger.list_reviews_for_run(run_id)?;
             let tool_executions = ledger.list_tool_executions(Some(run_id), 50)?;
-            let lease = ledger.get_run_lease(run_id)?;
             let merge_item = ledger.get_merge_queue_by_run(run_id)?;
             let check_weakenings = ledger.check_weakening_status(run_id)?;
             let independent_review = ledger.independent_review_status(run_id)?;
@@ -5895,7 +4436,6 @@ fn dispatch_api(
                     "artifacts": artifacts,
                     "reviews": reviews,
                     "tool_executions": tool_executions,
-                    "lease": lease,
                     "merge_queue_item": merge_item,
                     "check_weakenings": check_weakenings,
                     "diff_guardrails": diff_guardrails,
@@ -5916,11 +4456,6 @@ fn dispatch_api(
         ("POST", ["api", "v1", "runs", run_id, "acknowledge-weakening"]) => {
             let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
             let ack = ledger.acknowledge_check_weakenings(run_id, &parsed.actor, &parsed.note)?;
-            Ok(HttpResponse::json(200, &json!(ack)))
-        }
-        ("POST", ["api", "v1", "runs", run_id, "acknowledge-diff-guardrail"]) => {
-            let parsed: AcknowledgeWeakeningBody = serde_json::from_slice(body)?;
-            let ack = ledger.acknowledge_diff_guardrails(run_id, &parsed.actor, &parsed.note)?;
             Ok(HttpResponse::json(200, &json!(ack)))
         }
         ("POST", ["api", "v1", "runs", run_id, "artifacts"]) => {
@@ -5955,20 +4490,6 @@ fn dispatch_api(
         ("POST", ["api", "v1", "runs", run_id, "enqueue-merge"]) => {
             let item = ledger.enqueue_for_merge(run_id)?;
             Ok(HttpResponse::json(200, &json!(item)))
-        }
-        ("POST", ["api", "v1", "runs", run_id, "lease"]) => {
-            let parsed: LeaseAcquireBody = serde_json::from_slice(body)?;
-            let lease = ledger.acquire_run_lease(run_id, &parsed.holder_id, parsed.ttl_seconds)?;
-            Ok(HttpResponse::json(200, &json!(lease)))
-        }
-        ("POST", ["api", "v1", "runs", run_id, "recover"]) => {
-            let parsed: RecoverRunBody = serde_json::from_slice(body)?;
-            let report = ledger.recover_run(run_id, &parsed.actor)?;
-            Ok(HttpResponse::json(200, &json!(report)))
-        }
-        ("POST", ["api", "v1", "recovery", "reap-leases"]) => {
-            let report = ledger.reap_expired_leases()?;
-            Ok(HttpResponse::json(200, &json!(report)))
         }
         ("GET", ["api", "v1", "events"]) => {
             let mut events = ledger.list_events(None, 200)?;
@@ -6170,12 +4691,6 @@ fn dispatch_api(
                 InferHubAdapter::kimi_from_env().readiness(),
             ];
             let catalog = provider_catalog();
-            let council_leads: Vec<Value> = ["elvin", "levi", "hange"]
-                .iter()
-                .filter_map(|id| ledger.get_employee(id).ok().flatten())
-                .map(|emp| json!(emp))
-                .collect();
-            let policy = TimeoutPolicy::default();
             let outbox = ledger.list_telegram_outbox(20)?;
             let telegram_cfg = TelegramBotConfig::from_env();
             let telegram_last_update_id =
@@ -6183,15 +4698,8 @@ fn dispatch_api(
             Ok(HttpResponse::json(
                 200,
                 &json!({
-                    "default_concept": "shiganshina",
                     "readiness": readiness,
                     "provider_catalog": catalog,
-                    "council_leads": council_leads,
-                    "timeout_defaults_seconds": {
-                        "elvin_gpt_6_1_sol": policy.resolve("openai-codex", Some("gpt-6.1-sol"), &Default::default()),
-                        "levi_deepseek_v4_1_flash": policy.resolve("inferhub", Some("deepseek-v4.1-flash"), &Default::default()),
-                        "hange_kimi_k3_1_pro": policy.resolve("inferhub", Some("kimi-k3.1-pro"), &Default::default())
-                    },
                     "telegram_bot_readiness": telegram_cfg.readiness(),
                     "telegram_last_update_id": telegram_last_update_id,
                     "telegram_outbox_recent": outbox
@@ -6203,41 +4711,6 @@ fn dispatch_api(
             format!("unknown API route {path}"),
         )),
     }
-}
-
-pub(crate) type CouncilProviderTriplet = (
-    Box<dyn ModelProvider>,
-    Box<dyn ModelProvider>,
-    Box<dyn ModelProvider>,
-);
-
-pub(crate) fn resolve_council_providers_from_ledger(
-    ledger: &Ledger,
-) -> CoreResult<CouncilProviderTriplet> {
-    let pick = |id: &str,
-                fallback_provider: &str,
-                fallback_model: &str,
-                fallback_effort: &str|
-     -> CoreResult<Box<dyn ModelProvider>> {
-        let (provider_id, model_id, effort) = match ledger.get_employee(id)? {
-            Some(emp) => (
-                emp.default_provider,
-                emp.default_model_id,
-                emp.default_reasoning_effort,
-            ),
-            None => (
-                fallback_provider.to_string(),
-                fallback_model.to_string(),
-                fallback_effort.to_string(),
-            ),
-        };
-        resolve_provider_with_effort(&provider_id, &model_id, Some(&effort))
-            .map_err(CoreError::InvalidState)
-    };
-    let elvin = pick("elvin", "openai-codex", "gpt-6.1-sol", "high")?;
-    let levi = pick("levi", "claude-cli", "claude-sonnet-4-6", "high")?;
-    let hange = pick("hange", "inferhub", "deepseek-v4.1-flash", "medium")?;
-    Ok((elvin, levi, hange))
 }
 
 /// 서버가 내부에서만 붙이는 표시: 올린 파일이 허용 크기를 넘어 본문을 읽지 않았다.
@@ -6765,7 +5238,7 @@ pub(crate) fn record_learning_journal_from_markdown(project_id: &str, markdown: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{EmployeeInput, ProjectInput};
+    use crate::core::{EmployeeInput, FixtureMode, ProjectInput};
 
     fn make_req(method: &str, path: &str, token: Option<&str>, body: &[u8]) -> HttpRequest {
         let mut headers = HashMap::new();
@@ -6929,19 +5402,10 @@ mod tests {
         let task_json: Value = serde_json::from_slice(&task_res.body).expect("task");
         let task_id = task_json["id"].as_str().expect("task_id");
 
-        let council_res = route_request(
-            &mut ledger,
-            &make_req(
-                "POST",
-                &format!("/api/v1/tasks/{task_id}/council"),
-                Some(token),
-                br#"{"mode":"disagree"}"#,
-            ),
-            token,
-        );
-        assert_eq!(council_res.status, 200);
-        let council_json: Value = serde_json::from_slice(&council_res.body).expect("council");
-        assert_eq!(council_json["hange_called"], true);
+        // Record Elvin solo approval directly so the task transitions to `ready`.
+        ledger
+            .record_elvin_solo_approval(task_id)
+            .expect("elvin solo approval");
 
         // 3. Create project assignment, run, artifact, review, merge-queue approve & record-merged
         let assign_res = route_request(
@@ -7296,17 +5760,9 @@ mod tests {
     }
 
     #[test]
-    fn concepts_and_sw_assets_include_live_api_wiring() {
+    fn app_and_sw_assets_include_live_api_wiring() {
         let mut ledger = Ledger::open_in_memory().unwrap();
         let token = "test-secret";
-
-        let concepts_resp =
-            route_request(&mut ledger, &make_req("GET", "/concepts", None, &[]), token);
-        assert_eq!(concepts_resp.status, 200);
-        let concepts_html = String::from_utf8_lossy(&concepts_resp.body);
-        assert!(concepts_html.contains("/api/v1/dashboard"));
-        assert!(concepts_html.contains("/api/v1/projects"));
-        assert!(concepts_html.contains("v2-live-api-panel"));
 
         let app_resp = route_request(&mut ledger, &make_req("GET", "/app.js", None, &[]), token);
         assert_eq!(app_resp.status, 200);
@@ -7397,14 +5853,6 @@ mod tests {
         let hange: Value = serde_json::from_slice(&upd_resp.body).expect("hange");
         assert_eq!(hange["default_provider"], "gemini-cli");
         assert_eq!(hange["default_model_id"], "gemini-2.5-pro");
-
-        // Dynamic council resolver picks up the Plan 1 seeded defaults and updated provider/model
-        let (elvin, levi, hange_p) = resolve_council_providers_from_ledger(&ledger).expect("res");
-        assert_eq!(elvin.provider_id(), "gemini-cli");
-        assert_eq!(elvin.model_id(), Some("gemini-4-neon"));
-        assert_eq!(levi.provider_id(), "claude-cli");
-        assert_eq!(hange_p.provider_id(), "gemini-cli");
-        assert_eq!(hange_p.model_id(), Some("gemini-2.5-pro"));
     }
 
     #[test]
@@ -7641,82 +6089,7 @@ mod tests {
             .unwrap()
             .contains("이전 동작 유지"));
 
-        // 6. D-039 metrics scorecard & comparisons endpoints enforce auth and reflect the reverted run.
-        let unauth_sc = route_request(
-            &mut ledger,
-            &make_req("GET", "/api/v1/metrics/scorecard", None, &[]),
-            token,
-        );
-        assert_eq!(unauth_sc.status, 401);
-        let sc_resp = route_request(
-            &mut ledger,
-            &make_req(
-                "GET",
-                "/api/v1/metrics/scorecard?project_id=p-rev",
-                Some(token),
-                &[],
-            ),
-            token,
-        );
-        assert_eq!(sc_resp.status, 200);
-        let sc_json: Value = serde_json::from_slice(&sc_resp.body).unwrap();
-        assert_eq!(sc_json["overall"]["run_count"].as_u64(), Some(1));
-        assert_eq!(sc_json["overall"]["reverted_count"].as_u64(), Some(1));
-        assert!(sc_json["summary_ko"].as_str().unwrap().contains("① 성적"));
-
-        let cmp_list = route_request(
-            &mut ledger,
-            &make_req(
-                "GET",
-                "/api/v1/metrics/comparisons?project_id=p-rev",
-                Some(token),
-                &[],
-            ),
-            token,
-        );
-        assert_eq!(cmp_list.status, 200);
-        let cmp_json: Value = serde_json::from_slice(&cmp_list.body).unwrap();
-        assert_eq!(cmp_json["total_pairs"].as_u64(), Some(0));
-
-        // 7. D-040 evolve analyze & proposals endpoints enforce auth and return structured payloads.
-        let unauth_evo = route_request(
-            &mut ledger,
-            &make_req("GET", "/api/v1/evolve/analyze", None, &[]),
-            token,
-        );
-        assert_eq!(unauth_evo.status, 401);
-        let evo_an = route_request(
-            &mut ledger,
-            &make_req(
-                "GET",
-                "/api/v1/evolve/analyze?project_id=p-rev",
-                Some(token),
-                &[],
-            ),
-            token,
-        );
-        assert_eq!(evo_an.status, 200);
-        let evo_json: Value = serde_json::from_slice(&evo_an.body).unwrap();
-        assert!(evo_json["summary_ko"]
-            .as_str()
-            .unwrap()
-            .contains("신규 규칙 제안"));
-
-        let evo_list = route_request(
-            &mut ledger,
-            &make_req(
-                "GET",
-                "/api/v1/evolve/proposals?status=pending",
-                Some(token),
-                &[],
-            ),
-            token,
-        );
-        assert_eq!(evo_list.status, 200);
-        let evo_list_json: Value = serde_json::from_slice(&evo_list.body).unwrap();
-        assert_eq!(evo_list_json["proposals"].as_array().unwrap().len(), 0);
-
-        // 8. D-041 Usage tab static assets and read-only guide overview API.
+        // 6. D-041 Usage tab static assets and read-only guide overview API.
         let usage_css = route_request(
             &mut ledger,
             &make_req("GET", "/usage.css", None, &[]),
@@ -9169,58 +7542,9 @@ mod tests {
     }
 
     #[test]
-    fn browser_open_route_validates_url_profile_and_blocks_remote_hosts() {
-        assert_eq!(
-            validate_browser_open_url(Some("https://hometax.go.kr/websquare/websquare.html"))
-                .unwrap()
-                .as_deref(),
-            Some("https://hometax.go.kr/websquare/websquare.html")
-        );
-        assert_eq!(validate_browser_open_url(Some("   ")).unwrap(), None);
-        assert!(validate_browser_open_url(Some("javascript:alert(1)")).is_err());
-        assert!(validate_browser_open_url(Some("file:///C:/Windows/win.ini")).is_err());
-        assert!(validate_browser_open_url(Some("https://example.com/\nfoo")).is_err());
-
-        assert_eq!(validate_browser_profile_dir(None).unwrap(), "Profile 1");
-        assert_eq!(
-            validate_browser_profile_dir(Some("Default")).unwrap(),
-            "Default"
-        );
-        assert!(validate_browser_profile_dir(Some("../escape")).is_err());
-
+    fn aside_remote_route_blocks_remote_hosts_without_auth() {
         let mut ledger = Ledger::open_in_memory().unwrap();
         let token = "test-tok";
-
-        let mut unauth_remote_req = make_req(
-            "POST",
-            "/api/v1/browser/open",
-            None,
-            br#"{"url":"https://example.com"}"#,
-        );
-        unauth_remote_req
-            .headers
-            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
-        let unauth_resp = route_request(&mut ledger, &unauth_remote_req, token);
-        assert_eq!(unauth_resp.status, 401);
-
-        let mut unauth_ego_req = make_req("GET", "/api/v1/ego/spaces", None, &[]);
-        unauth_ego_req
-            .headers
-            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
-        let unauth_ego_resp = route_request(&mut ledger, &unauth_ego_req, token);
-        assert_eq!(unauth_ego_resp.status, 401);
-
-        let mut bad_url_req = make_req(
-            "POST",
-            "/api/v1/browser/open",
-            Some(token),
-            br#"{"url":"javascript:alert(1)"}"#,
-        );
-        bad_url_req
-            .headers
-            .insert("cf-connecting-ip".to_string(), "1.2.3.4".to_string());
-        let bad_url_resp = route_request(&mut ledger, &bad_url_req, token);
-        assert_eq!(bad_url_resp.status, 400);
 
         let mut unauth_aside_req = make_req("GET", "/api/v1/aside/status", None, &[]);
         unauth_aside_req
@@ -9234,21 +7558,6 @@ mod tests {
         assert!(app_js.contains("/api/v1/aside/action"));
         assert!(app_js.contains("data-st=\"open-ego\""));
         assert!(app_js.contains("data-st=\"open-ego-focus\""));
-
-        // Verify side-dock geometry leaves top bar + right Elvin chat dock uncovered.
-        let (dx, dy, dw, dh) =
-            compute_ego_dock_rect(Some((100, 40, 1700, 1000)), (0, 0, 1920, 1040));
-        assert_eq!(dx, 112);
-        assert_eq!(dy, 94);
-        assert!(dw >= 900 && dx + dw < 1700 - 350);
-        assert_eq!(dh, 894);
-
-        // Verify QHD (2560x1392 at 150% DPI) leaves enough width for the right Elvin chat dock.
-        let (qx, qy, qw, qh) = compute_ego_dock_rect(Some((0, 0, 2560, 1392)), (0, 0, 2560, 1392));
-        assert_eq!(qx, 12);
-        assert_eq!(qy, 54);
-        assert!(qw >= 1700 && qx + qw <= 2560 - 700);
-        assert_eq!(qh, 1326);
     }
 
     #[test]
@@ -9521,43 +7830,7 @@ mod tests {
         let seeded_json: Value = serde_json::from_slice(&r_seed.body).expect("seeded json");
         assert_eq!(seeded_json.as_array().unwrap().len(), 23);
 
-        // 3) POST /api/v1/council/classify returns single-orchestrator post-review gate decisions
-        //    by default (`V2_AUTO_PRE_COUNCIL=off`) and Tier 3 Full Council on explicit `[회의]`.
-        let req_pay = serde_json::to_vec(&json!({
-            "title": "결제 정산 로직 수정",
-            "description": "환불 금액 검증 보강"
-        }))
-        .unwrap();
-        let r_cls_pay = route_request(
-            &mut ledger,
-            &make_req("POST", "/api/v1/council/classify", Some(token), &req_pay),
-            token,
-        );
-        assert_eq!(r_cls_pay.status, 200);
-        let cls_pay_json: Value = serde_json::from_slice(&r_cls_pay.body).expect("cls pay json");
-        assert_eq!(cls_pay_json["tier"], "tier1_direct");
-        assert_eq!(cls_pay_json["tier_number"], 1);
-        assert_eq!(cls_pay_json["stage"], "high_risk_post_review_gate");
-        assert_eq!(cls_pay_json["mandatory_cross_family_review"], true);
-        assert_eq!(cls_pay_json["post_review_risk_group"], "payments");
-
-        let req_t3 = serde_json::to_vec(&json!({
-            "title": "[회의] 결제 정산 로직 수정",
-            "description": "환불 금액 검증 보강"
-        }))
-        .unwrap();
-        let r_cls = route_request(
-            &mut ledger,
-            &make_req("POST", "/api/v1/council/classify", Some(token), &req_t3),
-            token,
-        );
-        assert_eq!(r_cls.status, 200);
-        let cls_json: Value = serde_json::from_slice(&r_cls.body).expect("cls json");
-        assert_eq!(cls_json["tier"], "tier3_full_council");
-        assert_eq!(cls_json["tier_number"], 3);
-        assert_eq!(cls_json["stage"], "manual_council");
-
-        // 4) GET /api/v1/autopilot exposes `aside_queue` snapshot.
+        // 3) GET /api/v1/autopilot exposes `aside_queue` snapshot.
         let r_auto = route_request(
             &mut ledger,
             &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
@@ -10173,7 +8446,7 @@ mod tests {
             .expect("review");
         let mq = ledger.enqueue_for_merge(&run.id).expect("enqueue");
 
-        // 3) GET /api/v1/runs/{id} exposes `diff_guardrails` with Korean summary.
+        // 3) GET /api/v1/runs/{id} exposes `diff_guardrails` with Korean informational summary (D-047).
         let run_detail = route_request(
             &mut ledger,
             &make_req("GET", &format!("/api/v1/runs/{}", run.id), Some(token), &[]),
@@ -10181,37 +8454,22 @@ mod tests {
         );
         assert_eq!(run_detail.status, 200);
         let detail_json: Value = serde_json::from_slice(&run_detail.body).expect("detail json");
+        assert_eq!(detail_json["diff_guardrails"]["scanned"], true);
+        assert_eq!(
+            detail_json["diff_guardrails"]["findings"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert!(detail_json["diff_guardrails"]["summary_ko"]
+            .as_str()
+            .is_some());
         assert_eq!(
             detail_json["diff_guardrails"]["auto_approval_blocked"],
-            true
+            false
         );
 
-        // 4) Standing approval (`ceo-standing-approval`) is refused with 403 Forbidden.
-        let auto_approve = route_request(
-            &mut ledger,
-            &make_req(
-                "POST",
-                &format!("/api/v1/merge-queue/{}/approve", mq.id),
-                Some(token),
-                br#"{"actor":"ceo-standing-approval"}"#,
-            ),
-            token,
-        );
-        assert_eq!(auto_approve.status, 403);
-
-        // 5) Explicit human acknowledgement + approval succeeds (200 OK).
-        let ack_resp = route_request(
-            &mut ledger,
-            &make_req(
-                "POST",
-                &format!("/api/v1/runs/{}/acknowledge-diff-guardrail", run.id),
-                Some(token),
-                r#"{"actor":"ceo","note":"과금 계산 로직 정상 확인"}"#.as_bytes(),
-            ),
-            token,
-        );
-        assert_eq!(ack_resp.status, 200);
-
+        // 4) Under D-047, diff guardrail findings alone are informational and do NOT block approval.
         let human_approve = route_request(
             &mut ledger,
             &make_req(

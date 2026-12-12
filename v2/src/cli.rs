@@ -5,7 +5,6 @@ use crate::core::{
     normalize_issue_key, ArtifactInput, EmployeeInput, FixtureMode, GoalChangeKind,
     GoalRevisionInput, InterventionInput, Ledger, ProjectInput, ReviewInput, RunInput, TaskInput,
 };
-use crate::council::run_live_council_dry_run;
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{HandoverAcceptInput, HandoverCreateInput, ProjectAssignmentInput};
 use crate::memory::{AutoMemoryInput, ExplicitMemoryInput, MemoryReviseInput};
@@ -86,10 +85,6 @@ pub enum Commands {
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
-    },
-    Recovery {
-        #[command(subcommand)]
-        command: RecoveryCommand,
     },
     Artifact {
         #[command(subcommand)]
@@ -333,7 +328,6 @@ impl From<CouncilModeArg> for FixtureMode {
 #[derive(Debug, Subcommand)]
 pub enum CouncilCommand {
     Run(CouncilRunArgs),
-    DryRun(CouncilDryRunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -342,12 +336,6 @@ pub struct CouncilRunArgs {
     pub task_id: String,
     #[arg(long, value_enum, default_value = "agree")]
     pub mode: CouncilModeArg,
-}
-
-#[derive(Debug, Args)]
-pub struct CouncilDryRunArgs {
-    #[arg(long)]
-    pub task_id: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -561,13 +549,10 @@ pub enum MergeCommand {
     /// Revert one merged queue item by creating a new `git revert` commit on the base branch
     /// (D-037). Requires a person actor; never resets, forces or pushes.
     Revert(MergeRevertArgs),
-    /// List diff-based guardrail findings of a Run and who confirmed them (D-045 Stage 3).
+    /// List diff-based guardrail findings of a Run (D-045 / D-047).
     DiffGuardrails(MergeEnqueueArgs),
-    /// Record that a person looked at a Run's diff guardrail findings and why they are safe to
-    /// merge (D-045 Stage 3).
-    AcknowledgeDiffGuardrail(MergeAcknowledgeWeakeningArgs),
     /// Compare two commits of a repository for diff guardrail risk findings without recording
-    /// anything (D-045 Stage 3).
+    /// anything (D-045 / D-047).
     ScanDiffGuardrail(MergeScanWeakeningArgs),
 }
 
@@ -769,51 +754,6 @@ pub struct MemoryQueryArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum RecoveryCommand {
-    AcquireLease(LeaseAcquireArgs),
-    RenewLease(LeaseRenewArgs),
-    ReleaseLease(LeaseReleaseArgs),
-    ReapExpired,
-    RecoverRun(RecoverRunArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct LeaseAcquireArgs {
-    #[arg(long)]
-    pub run_id: String,
-    #[arg(long)]
-    pub holder_id: String,
-    #[arg(long, default_value_t = 90)]
-    pub ttl_seconds: u64,
-}
-
-#[derive(Debug, Args)]
-pub struct LeaseRenewArgs {
-    #[arg(long)]
-    pub run_id: String,
-    #[arg(long)]
-    pub lease_token: String,
-    #[arg(long, default_value_t = 90)]
-    pub ttl_seconds: u64,
-}
-
-#[derive(Debug, Args)]
-pub struct LeaseReleaseArgs {
-    #[arg(long)]
-    pub run_id: String,
-    #[arg(long)]
-    pub lease_token: String,
-}
-
-#[derive(Debug, Args)]
-pub struct RecoverRunArgs {
-    #[arg(long)]
-    pub run_id: String,
-    #[arg(long, default_value = "elvin")]
-    pub actor: String,
-}
-
-#[derive(Debug, Subcommand)]
 pub enum ArtifactCommand {
     Create(ArtifactCreateArgs),
 }
@@ -891,12 +831,6 @@ pub enum InterventionCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MetricsCommand {
-    /// Core-verified scorecard, guide/reinjection cohort comparison, and intervention trend (D-039).
-    Scorecard(MetricsScorecardArgs),
-    /// Compare two Runs in the same project by objective core-verified outcomes (D-039).
-    Compare(MetricsCompareArgs),
-    /// List recorded A/B Run comparisons with win/loss/tie totals (D-039).
-    Comparisons(OptionalProjectIdArgs),
     /// Objective per-employee/model performance scorecard (Stage 1 model feedback).
     Models(MetricsModelsArgs),
 }
@@ -911,39 +845,9 @@ pub struct MetricsModelsArgs {
     pub days: Option<u32>,
 }
 
-#[derive(Debug, Args)]
-pub struct MetricsScorecardArgs {
-    #[arg(long)]
-    pub project_id: Option<String>,
-    #[arg(long)]
-    pub days: Option<u32>,
-}
-
-#[derive(Debug, Args)]
-pub struct MetricsCompareArgs {
-    #[arg(long)]
-    pub baseline_run: String,
-    #[arg(long)]
-    pub candidate_run: String,
-    #[arg(long)]
-    pub label: Option<String>,
-    /// Persist the comparison into append-only `measurement_comparisons`.
-    #[arg(long, default_value_t = false)]
-    pub record: bool,
-    #[arg(long, default_value = "cli")]
-    pub actor: String,
-}
-
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Subcommand)]
 pub enum EvolveCommand {
-    /// Analyze recurring ledger mistakes; read-only by default, or pass `--create` to save proposals (D-040).
-    Analyze(EvolveAnalyzeArgs),
-    /// List recorded rule proposals and their latest human decision status (D-040).
-    List(EvolveListArgs),
-    /// Record a person-only `approved` or `rejected` decision on a rule proposal (D-040).
-    Decide(EvolveDecideArgs),
-    /// Explicitly apply a person-approved guide rule proposal to project/common Worker guides (D-040).
-    Apply(EvolveApplyArgs),
     /// Analyze model performance and propose replacements; pass `--create` to save proposals.
     ModelAnalyze(EvolveModelAnalyzeArgs),
     /// List recorded model change proposals and their latest human decision status.
@@ -992,51 +896,6 @@ pub struct EvolveModelDecisionArgs {
     pub actor: String,
     #[arg(long)]
     pub note: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct EvolveAnalyzeArgs {
-    #[arg(long)]
-    pub project_id: Option<String>,
-    #[arg(long, default_value_t = 2)]
-    pub min_count: usize,
-    /// Save actionable new candidates into append-only `rule_proposals` (never modifies guides).
-    #[arg(long, default_value_t = false)]
-    pub create: bool,
-    #[arg(long, default_value = "cli")]
-    pub actor: String,
-}
-
-#[derive(Debug, Args)]
-pub struct EvolveListArgs {
-    #[arg(long)]
-    pub project_id: Option<String>,
-    /// Optional status filter: pending, approved, rejected, or applied.
-    #[arg(long)]
-    pub status: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct EvolveDecideArgs {
-    #[arg(long)]
-    pub proposal_id: String,
-    /// `approved` or `rejected`.
-    #[arg(long)]
-    pub decision: String,
-    /// Human actor name (AI/worker actors are refused).
-    #[arg(long)]
-    pub actor: String,
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct EvolveApplyArgs {
-    #[arg(long)]
-    pub proposal_id: String,
-    /// Human actor name (AI/worker actors are refused).
-    #[arg(long)]
-    pub actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -1266,14 +1125,6 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             CouncilCommand::Run(args) => {
                 let record = ledger.run_council(&args.task_id, args.mode.into())?;
                 print_json(&record)?;
-            }
-            CouncilCommand::DryRun(args) => {
-                let elvin = CodexExecAdapter::from_env();
-                let levi = InferHubAdapter::deepseek_from_env();
-                let hange = InferHubAdapter::kimi_from_env();
-                let report =
-                    run_live_council_dry_run(&mut ledger, &args.task_id, &elvin, &levi, &hange)?;
-                print_json(&report)?;
             }
         },
         Commands::Run { command } => match command {
@@ -1514,13 +1365,6 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             MergeCommand::DiffGuardrails(args) => {
                 print_json(&ledger.diff_guardrail_status(&args.run_id)?)?;
             }
-            MergeCommand::AcknowledgeDiffGuardrail(args) => {
-                print_json(&ledger.acknowledge_diff_guardrails(
-                    &args.run_id,
-                    &args.actor,
-                    &args.note,
-                )?)?;
-            }
             MergeCommand::ScanDiffGuardrail(args) => {
                 let settings = match args.project_id.as_deref() {
                     Some(project_id) => ledger.get_project_guardrail_settings(project_id)?,
@@ -1649,31 +1493,6 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
                 )?)?;
             }
         },
-        Commands::Recovery { command } => match command {
-            RecoveryCommand::AcquireLease(args) => {
-                print_json(&ledger.acquire_run_lease(
-                    &args.run_id,
-                    &args.holder_id,
-                    args.ttl_seconds,
-                )?)?;
-            }
-            RecoveryCommand::RenewLease(args) => {
-                print_json(&ledger.renew_run_lease(
-                    &args.run_id,
-                    &args.lease_token,
-                    args.ttl_seconds,
-                )?)?;
-            }
-            RecoveryCommand::ReleaseLease(args) => {
-                print_json(&ledger.release_run_lease(&args.run_id, &args.lease_token)?)?;
-            }
-            RecoveryCommand::ReapExpired => {
-                print_json(&ledger.reap_expired_leases()?)?;
-            }
-            RecoveryCommand::RecoverRun(args) => {
-                print_json(&ledger.recover_run(&args.run_id, &args.actor)?)?;
-            }
-        },
         Commands::Artifact { command } => match command {
             ArtifactCommand::Create(args) => {
                 let record = ledger.create_artifact(ArtifactInput {
@@ -1797,30 +1616,6 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
         },
         Commands::Metrics { command } => match command {
-            MetricsCommand::Scorecard(args) => {
-                print_json(
-                    &ledger.build_metrics_scorecard(args.project_id.as_deref(), args.days)?,
-                )?;
-            }
-            MetricsCommand::Compare(args) => {
-                if args.record {
-                    print_json(&ledger.record_measurement_comparison(
-                        &args.baseline_run,
-                        &args.candidate_run,
-                        args.label.as_deref(),
-                        &args.actor,
-                    )?)?;
-                } else {
-                    print_json(&ledger.compare_runs(
-                        &args.baseline_run,
-                        &args.candidate_run,
-                        args.label.as_deref(),
-                    )?)?;
-                }
-            }
-            MetricsCommand::Comparisons(args) => {
-                print_json(&ledger.list_measurement_comparisons(args.project_id.as_deref())?)?;
-            }
             MetricsCommand::Models(args) => {
                 print_json(&ledger.build_model_performance_scorecard(
                     args.project_id.as_deref(),
@@ -1830,37 +1625,6 @@ pub fn run(cli: Cli) -> CoreResult<i32> {
             }
         },
         Commands::Evolve { command } => match command {
-            EvolveCommand::Analyze(args) => {
-                if args.create {
-                    print_json(&ledger.create_rule_proposals_from_analysis(
-                        args.project_id.as_deref(),
-                        Some(args.min_count),
-                        &args.actor,
-                    )?)?;
-                } else {
-                    print_json(&ledger.analyze_rule_proposals(
-                        args.project_id.as_deref(),
-                        Some(args.min_count),
-                    )?)?;
-                }
-            }
-            EvolveCommand::List(args) => {
-                print_json(
-                    &ledger
-                        .list_rule_proposals(args.project_id.as_deref(), args.status.as_deref())?,
-                )?;
-            }
-            EvolveCommand::Decide(args) => {
-                print_json(&ledger.decide_rule_proposal(
-                    &args.proposal_id,
-                    &args.decision,
-                    &args.actor,
-                    args.note.as_deref(),
-                )?)?;
-            }
-            EvolveCommand::Apply(args) => {
-                print_json(&ledger.apply_rule_proposal(&args.proposal_id, &args.actor)?)?;
-            }
             EvolveCommand::ModelAnalyze(args) => {
                 let opts = crate::model_feedback::ModelProposalAnalysisOptions {
                     project_id: args.project_id.clone(),

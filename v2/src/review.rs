@@ -225,75 +225,6 @@ pub fn review_timeout_from_env() -> u64 {
         .unwrap_or(REVIEW_TIMEOUT_DEFAULT_SECONDS)
 }
 
-fn env_flag_default_true(name: &str) -> bool {
-    std::env::var(name)
-        .map(|raw| {
-            !matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-        .unwrap_or(true)
-}
-
-/// Try the next eligible cross-family candidate when an earlier candidate call fails (`V2_REVIEW_CANDIDATE_FALLBACK`, default `on`).
-pub fn review_candidate_fallback_enabled_from_env() -> bool {
-    env_flag_default_true("V2_REVIEW_CANDIDATE_FALLBACK")
-}
-
-/// Include the 6 Stage 2 evidence enrichments (`V2_REVIEW_RICH_EVIDENCE`, default `on`).
-pub fn review_rich_evidence_enabled_from_env() -> bool {
-    env_flag_default_true("V2_REVIEW_RICH_EVIDENCE")
-}
-
-/// Require a verified changed-line quote for every acceptance criterion on `pass` (`V2_REVIEW_REQUIRE_CRITERIA_CITATIONS`, default `on`).
-pub fn review_require_criteria_citations_from_env() -> bool {
-    env_flag_default_true("V2_REVIEW_REQUIRE_CRITERIA_CITATIONS")
-}
-
-/// Allow 1 core-attached file recall when the reviewer answers `needs_context` (`V2_REVIEW_NEEDS_CONTEXT_RECALL`, default `on`).
-pub fn review_needs_context_recall_enabled_from_env() -> bool {
-    env_flag_default_true("V2_REVIEW_NEEDS_CONTEXT_RECALL")
-}
-
-/// On re-review after a prior review rejection, review only resolution of prior findings + newly changed lines (`V2_INCREMENTAL_REREVIEW`, default `on`).
-pub fn incremental_rereview_enabled_from_env() -> bool {
-    env_flag_default_true("V2_INCREMENTAL_REREVIEW")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReviewRuntimeOptions {
-    pub candidate_fallback: bool,
-    pub rich_evidence: bool,
-    pub require_criteria_citations: bool,
-    pub needs_context_recall: bool,
-    pub incremental_rereview: bool,
-}
-
-impl Default for ReviewRuntimeOptions {
-    fn default() -> Self {
-        Self {
-            candidate_fallback: true,
-            rich_evidence: true,
-            require_criteria_citations: true,
-            needs_context_recall: true,
-            incremental_rereview: true,
-        }
-    }
-}
-
-impl ReviewRuntimeOptions {
-    pub fn from_env() -> Self {
-        Self {
-            candidate_fallback: review_candidate_fallback_enabled_from_env(),
-            rich_evidence: review_rich_evidence_enabled_from_env(),
-            require_criteria_citations: review_require_criteria_citations_from_env(),
-            needs_context_recall: review_needs_context_recall_enabled_from_env(),
-            incremental_rereview: incremental_rereview_enabled_from_env(),
-        }
-    }
-}
-
 /// Who made the model, as far as the ids tell. A reviewer is independent of the author when
 /// the two differ here: the same Claude model reached through another CLI is not another
 /// reviewer.
@@ -415,15 +346,13 @@ pub struct ReviewEvidenceInput {
     pub function_context_supplement: Option<String>,
     /// Whole-repo call-site search results for signature-changed or deleted symbols.
     pub call_site_reports: Vec<CallSiteSymbolReport>,
-    /// Present when re-reviewing a Run after a prior review rejection (`V2_INCREMENTAL_REREVIEW`).
+    /// Present when re-reviewing a Run after a prior review rejection.
     pub prior_review: Option<PriorReviewContext>,
     /// On incremental re-review, holds `base_commit..commit` changed lines so unfixed defects
     /// untouched in the repair Run can still be verified on `fail` quotes.
     pub full_base_changed_lines: BTreeMap<String, Vec<String>>,
     /// Files attached by the core for a 1-shot `needs_context` recall.
     pub attached_context_files: Vec<AttachedContextFile>,
-    /// Disables Stage 2 auxiliary sections when `V2_REVIEW_RICH_EVIDENCE=off`.
-    pub disable_rich_sections: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1028,7 +957,7 @@ pub fn build_review_evidence(
     );
 
     // Stage 2 (1): CEO Raw Request at the very top with explicit "판정 기준은 원문".
-    if !input.disable_rich_sections {
+    {
         let raw_ceo_source = input
             .ceo_raw_request
             .as_deref()
@@ -1180,7 +1109,7 @@ pub fn build_review_evidence(
         ),
     );
 
-    if !input.disable_rich_sections && !acceptance_criteria.is_empty() {
+    if !acceptance_criteria.is_empty() {
         out.push(String::new());
         out.push(
             "## 2b. Acceptance Criteria Requiring Verified Diff Citations (`criteria_citations`)"
@@ -1253,12 +1182,10 @@ pub fn build_review_evidence(
         }
     }
 
-    if !input.disable_rich_sections {
-        out.push(String::new());
-        out.push("## 4b. Executed Tests Summary — Name & Count (auxiliary cap)".to_string());
-        let tests_summary = build_executed_tests_summary_block(&input.verification);
-        data_block(&mut out, "executed-tests-summary", nonce, &tests_summary);
-    }
+    out.push(String::new());
+    out.push("## 4b. Executed Tests Summary — Name & Count (auxiliary cap)".to_string());
+    let tests_summary = build_executed_tests_summary_block(&input.verification);
+    data_block(&mut out, "executed-tests-summary", nonce, &tests_summary);
 
     out.push(String::new());
     out.push(
@@ -1333,29 +1260,23 @@ pub fn build_review_evidence(
         &format!("{files}\n{}", input.diff_stat.trim_end()),
     );
 
-    if !input.disable_rich_sections {
-        out.push(String::new());
-        out.push(
-            "## 7a. Out-of-Scope & Out-of-Blueprint Modified Files (auxiliary cap)".to_string(),
-        );
-        let scope_audit = build_scope_audit_block(input);
-        data_block(&mut out, "scope-audit", nonce, &scope_audit);
+    out.push(String::new());
+    out.push("## 7a. Out-of-Scope & Out-of-Blueprint Modified Files (auxiliary cap)".to_string());
+    let scope_audit = build_scope_audit_block(input);
+    data_block(&mut out, "scope-audit", nonce, &scope_audit);
 
-        out.push(String::new());
-        out.push(
-            "## 7b. Call-Site Bundle for Signature-Changed / Deleted Symbols (auxiliary cap)"
-                .to_string(),
-        );
-        let callsites_text = build_call_sites_block(&input.call_site_reports);
-        data_block(&mut out, "call-site-bundle", nonce, &callsites_text);
+    out.push(String::new());
+    out.push(
+        "## 7b. Call-Site Bundle for Signature-Changed / Deleted Symbols (auxiliary cap)"
+            .to_string(),
+    );
+    let callsites_text = build_call_sites_block(&input.call_site_reports);
+    data_block(&mut out, "call-site-bundle", nonce, &callsites_text);
 
-        out.push(String::new());
-        out.push(
-            "## 7c. Incomplete / Stub / Debug Markers in Added Lines (auxiliary cap)".to_string(),
-        );
-        let stubs_text = build_incomplete_and_debug_block(&input.diff);
-        data_block(&mut out, "incomplete-and-debug-scan", nonce, &stubs_text);
-    }
+    out.push(String::new());
+    out.push("## 7c. Incomplete / Stub / Debug Markers in Added Lines (auxiliary cap)".to_string());
+    let stubs_text = build_incomplete_and_debug_block(&input.diff);
+    data_block(&mut out, "incomplete-and-debug-scan", nonce, &stubs_text);
 
     out.push(String::new());
     if input.prior_review.is_some() {
@@ -1415,22 +1336,20 @@ pub fn build_review_evidence(
     let embedded_diff = diff_lines.join("\n");
     data_block(&mut out, "diff", nonce, &embedded_diff);
 
-    if !input.disable_rich_sections {
-        if let Some(func_ctx) = input
-            .function_context_supplement
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            out.push(String::new());
-            out.push("## 8b. Enclosing Function Context Supplement (auxiliary cap)".to_string());
-            let (clipped, was_cut) = clip_chars(func_ctx, EVIDENCE_AUX_FUNC_CONTEXT_MAX_CHARS);
-            let body = if was_cut {
-                format!("{clipped}\n[auxiliary function context capped by v2-core]")
-            } else {
-                clipped
-            };
-            data_block(&mut out, "function-context-supplement", nonce, &body);
-        }
+    if let Some(func_ctx) = input
+        .function_context_supplement
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push(String::new());
+        out.push("## 8b. Enclosing Function Context Supplement (auxiliary cap)".to_string());
+        let (clipped, was_cut) = clip_chars(func_ctx, EVIDENCE_AUX_FUNC_CONTEXT_MAX_CHARS);
+        let body = if was_cut {
+            format!("{clipped}\n[auxiliary function context capped by v2-core]")
+        } else {
+            clipped
+        };
+        data_block(&mut out, "function-context-supplement", nonce, &body);
     }
 
     if !input.attached_context_files.is_empty() {
@@ -3124,14 +3043,6 @@ fn find_prior_failed_review_context(
 }
 
 pub fn load_review_subject(ledger: &Ledger, run_id: &str) -> CoreResult<ReviewSubject> {
-    load_review_subject_with_options(ledger, run_id, ReviewRuntimeOptions::from_env())
-}
-
-pub fn load_review_subject_with_options(
-    ledger: &Ledger,
-    run_id: &str,
-    options: ReviewRuntimeOptions,
-) -> CoreResult<ReviewSubject> {
     let run = ledger
         .get_run(run_id)?
         .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
@@ -3202,11 +3113,7 @@ pub fn load_review_subject_with_options(
         ],
     );
 
-    let prior_review = if options.incremental_rereview {
-        find_prior_failed_review_context(ledger, run.parent_run_id.as_deref())?
-    } else {
-        None
-    };
+    let prior_review = find_prior_failed_review_context(ledger, run.parent_run_id.as_deref())?;
 
     let mut active_prior_review: Option<PriorReviewContext> = None;
     let mut full_base_changed_lines: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3270,7 +3177,7 @@ pub fn load_review_subject_with_options(
             )
             .unwrap_or_else(|_| base_unified_diff.clone());
 
-            let chosen_diff = if options.rich_evidence && !unified_diff.trim().is_empty() {
+            let chosen_diff = if !unified_diff.trim().is_empty() {
                 match git_text(
                     repo,
                     &[
@@ -3300,7 +3207,7 @@ pub fn load_review_subject_with_options(
         Err(ref err) => (String::new(), String::new(), Some(err.clone())),
     };
 
-    let call_site_reports = if options.rich_evidence && diff_error.is_none() {
+    let call_site_reports = if diff_error.is_none() {
         if let Ok(ref base_unified_diff) = base_unified_res {
             collect_changed_symbol_call_sites(repo, &commit, base_unified_diff)
         } else {
@@ -3373,7 +3280,6 @@ pub fn load_review_subject_with_options(
             prior_review: active_prior_review,
             full_base_changed_lines,
             attached_context_files: Vec::new(),
-            disable_rich_sections: !options.rich_evidence,
         },
         project_id: project.id,
         task_id: task.id,
@@ -3402,7 +3308,6 @@ fn call_single_reviewer_candidate(
     initial_evidence: &ReviewEvidence,
     author_family: &str,
     special_bypass: bool,
-    options: ReviewRuntimeOptions,
     total_latency_ms: &mut i64,
 ) -> CandidateCallOutcome {
     let timeout = review_timeout_from_env();
@@ -3468,12 +3373,8 @@ fn call_single_reviewer_candidate(
 
     // Stage 2 (D-044): 1-shot `needs_context` file attachment & recall.
     if parsed1.verdict == REVIEW_NEEDS_CONTEXT {
-        if !options.needs_context_recall || parsed1.requested_files.is_empty() {
-            let mut escalated = match assess_review_with_policy(
-                parsed1,
-                initial_evidence,
-                options.require_criteria_citations,
-            ) {
+        if parsed1.requested_files.is_empty() {
+            let mut escalated = match assess_review_with_policy(parsed1, initial_evidence, true) {
                 Ok(a) => a,
                 Err(reason) => return CandidateCallOutcome::Failed(reason),
             };
@@ -3551,11 +3452,7 @@ fn call_single_reviewer_candidate(
             Ok(p) => p,
             Err(reason) => return CandidateCallOutcome::Failed(reason),
         };
-        return match assess_review_with_policy(
-            parsed2,
-            &evidence2,
-            options.require_criteria_citations,
-        ) {
+        return match assess_review_with_policy(parsed2, &evidence2, true) {
             Ok(mut assessed2) => {
                 if assessed2.summary_ko.is_empty() && assessed2.status == REVIEW_NEEDS_HUMAN {
                     assessed2.summary_ko =
@@ -3568,11 +3465,7 @@ fn call_single_reviewer_candidate(
         };
     }
 
-    match assess_review_with_policy(
-        parsed1,
-        initial_evidence,
-        options.require_criteria_citations,
-    ) {
+    match assess_review_with_policy(parsed1, initial_evidence, true) {
         Ok(assessed) => {
             CandidateCallOutcome::Completed(Box::new((assessed, notes, initial_evidence.clone())))
         }
@@ -3595,22 +3488,6 @@ pub fn run_independent_review(
     source: &dyn ReviewerSource,
     requested_reviewer: Option<&str>,
 ) -> CoreResult<IndependentReviewRecord> {
-    run_independent_review_with_options(
-        ledger,
-        run_id,
-        source,
-        requested_reviewer,
-        ReviewRuntimeOptions::from_env(),
-    )
-}
-
-pub fn run_independent_review_with_options(
-    ledger: &mut Ledger,
-    run_id: &str,
-    source: &dyn ReviewerSource,
-    requested_reviewer: Option<&str>,
-    options: ReviewRuntimeOptions,
-) -> CoreResult<IndependentReviewRecord> {
     let run = ledger
         .get_run(run_id)?
         .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
@@ -3620,7 +3497,7 @@ pub fn run_independent_review_with_options(
             run.id, run.state
         )));
     }
-    let subject = load_review_subject_with_options(ledger, run_id, options)?;
+    let subject = load_review_subject(ledger, run_id)?;
     // From here on the Run is "under review": if this process ends before an outcome is
     // written, the approval gate still knows that nobody finished looking.
     ledger.begin_independent_review(run_id, &subject.artifact_id, &subject.artifact_hash)?;
@@ -3683,7 +3560,7 @@ pub fn run_independent_review_with_options(
     } else {
         reviewer_candidates(ledger, &preferred_reviewers)?
     };
-    let (mut eligible, all_passed_over) = collect_eligible_reviewers(
+    let (eligible, all_passed_over) = collect_eligible_reviewers(
         &candidates,
         source,
         &subject.author_employee,
@@ -3716,10 +3593,6 @@ pub fn run_independent_review_with_options(
         ));
     }
 
-    if !options.candidate_fallback {
-        eligible.truncate(1);
-    }
-
     let first_candidate = eligible[0].0 .0.clone();
     let first_passed_over = eligible[0].1.clone();
     let mut total_latency_ms: i64 = 0;
@@ -3739,7 +3612,6 @@ pub fn run_independent_review_with_options(
             &evidence,
             &author_family,
             special_bypass,
-            options,
             &mut total_latency_ms,
         ) {
             CandidateCallOutcome::PolicyRefusalBypassed => {
@@ -4952,16 +4824,6 @@ mod tests {
         assert!(ev
             .text
             .contains("[auxiliary function context capped by v2-core]"));
-
-        // OFF toggle (`disable_rich_sections = true`): omits all Stage 2 rich auxiliary sections.
-        inp.disable_rich_sections = true;
-        let ev_off = build_review_evidence(&inp, NONCE, END);
-        assert!(!ev_off.text.contains("## 0. CEO Raw Request"));
-        assert!(!ev_off.text.contains("## 4b. Executed Tests Summary"));
-        assert!(!ev_off.text.contains("## 7a. Out-of-Scope"));
-        assert!(!ev_off.text.contains("## 7b. Call-Site Bundle"));
-        assert!(!ev_off.text.contains("## 7c. Incomplete"));
-        assert!(!ev_off.text.contains("## 8b. Enclosing Function Context"));
     }
 
     #[test]

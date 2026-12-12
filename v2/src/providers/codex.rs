@@ -36,12 +36,6 @@ pub const CODEX_ENV_ALLOWLIST: &[&str] = &[
     "CODEX_API_KEY",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexOutputMode {
-    JsonLines,
-    PlainText,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexCommandResult {
     pub exit_success: bool,
@@ -51,29 +45,13 @@ pub struct CodexCommandResult {
     pub timed_out: bool,
 }
 
-pub fn build_codex_args(model_id: &str, prompt: &str, output_mode: CodexOutputMode) -> Vec<String> {
-    build_codex_args_with_working_dir(model_id, prompt, output_mode, None)
-}
-
-pub fn build_codex_args_with_working_dir(
-    model_id: &str,
-    prompt: &str,
-    output_mode: CodexOutputMode,
-    working_dir: Option<&Path>,
-) -> Vec<String> {
-    build_codex_args_for_mode(
-        model_id,
-        prompt,
-        output_mode,
-        ExecutionMode::CouncilReview,
-        working_dir,
-    )
+pub fn build_codex_args(model_id: &str, prompt: &str) -> Vec<String> {
+    build_codex_args_for_mode(model_id, prompt, ExecutionMode::CouncilReview, None)
 }
 
 pub fn build_codex_args_for_mode(
     model_id: &str,
     prompt: &str,
-    output_mode: CodexOutputMode,
     execution_mode: ExecutionMode,
     working_dir: Option<&Path>,
 ) -> Vec<String> {
@@ -81,10 +59,8 @@ pub fn build_codex_args_for_mode(
         "--ask-for-approval".to_string(),
         "never".to_string(),
         "exec".to_string(),
+        "--json".to_string(),
     ];
-    if output_mode == CodexOutputMode::JsonLines {
-        args.push("--json".to_string());
-    }
     let sandbox = match execution_mode {
         ExecutionMode::WorkerExecution => "workspace-write",
         ExecutionMode::CouncilReview | ExecutionMode::WorkerRun => "read-only",
@@ -235,7 +211,6 @@ pub struct CodexConfig {
     model_id: Option<String>,
     timeout_seconds: u64,
     auth_configured: bool,
-    output_mode: CodexOutputMode,
 }
 
 impl CodexConfig {
@@ -247,7 +222,6 @@ impl CodexConfig {
             model_id,
             timeout_seconds,
             auth_configured: codex_auth_configured(),
-            output_mode: CodexOutputMode::JsonLines,
         }
     }
 
@@ -266,7 +240,6 @@ impl CodexConfig {
             model_id: resolved_model,
             timeout_seconds,
             auth_configured: codex_auth_configured(),
-            output_mode: CodexOutputMode::JsonLines,
         }
     }
 
@@ -281,7 +254,6 @@ impl CodexConfig {
             model_id,
             timeout_seconds,
             auth_configured: true,
-            output_mode: CodexOutputMode::JsonLines,
         }
     }
 
@@ -292,11 +264,6 @@ impl CodexConfig {
 
     pub fn timeout_seconds(&self) -> u64 {
         self.timeout_seconds
-    }
-
-    pub fn with_output_mode(mut self, output_mode: CodexOutputMode) -> Self {
-        self.output_mode = output_mode;
-        self
     }
 }
 
@@ -392,15 +359,6 @@ impl<R: CodexRunner> ModelProvider for CodexAdapter<R> {
                 "V2_CODEX_MODEL_ID is not configured",
             );
         };
-        if model_id != TARGET_MODEL_ID {
-            return blocked_readiness(
-                self.provider_id(),
-                DISPLAY_NAME,
-                Some(model_id),
-                ProviderError::ModelNotFound,
-                "requested model is not the fixed gpt-6.1-sol target",
-            );
-        }
         if !self.config.auth_configured {
             return blocked_readiness(
                 self.provider_id(),
@@ -476,13 +434,8 @@ impl<R: CodexRunner> ModelProvider for CodexAdapter<R> {
             .or(worker_dir.as_deref());
 
         let prompt = format!("{}\n\n{}", request.system_prompt, request.user_prompt);
-        let args = build_codex_args_for_mode(
-            model_id,
-            &prompt,
-            self.config.output_mode,
-            request.execution_mode,
-            working_dir,
-        );
+        let args =
+            build_codex_args_for_mode(model_id, &prompt, request.execution_mode, working_dir);
         let command_name = self.config.command.as_deref().unwrap_or_default();
         let timeout_seconds = if request.timeout_seconds == 0 {
             self.config.timeout_seconds
@@ -549,7 +502,7 @@ impl<R: CodexRunner> ModelProvider for CodexAdapter<R> {
                 started.elapsed().as_millis(),
             );
         }
-        let parsed = match parse_codex_stdout(&result.stdout, self.config.output_mode) {
+        let parsed = match parse_codex_stdout(&result.stdout) {
             Ok(parsed) => parsed,
             Err(error) => {
                 return failed_response(
@@ -736,18 +689,9 @@ struct ParsedCodexOutput {
     usage: Option<Usage>,
 }
 
-fn parse_codex_stdout(
-    stdout: &str,
-    mode: CodexOutputMode,
-) -> Result<ParsedCodexOutput, ProviderError> {
+fn parse_codex_stdout(stdout: &str) -> Result<ParsedCodexOutput, ProviderError> {
     if stdout.trim().is_empty() {
         return Err(ProviderError::InvalidResponse);
-    }
-    if mode == CodexOutputMode::PlainText {
-        return Ok(ParsedCodexOutput {
-            text: stdout.trim().to_string(),
-            ..ParsedCodexOutput::default()
-        });
     }
 
     let mut parsed = ParsedCodexOutput::default();
@@ -917,11 +861,7 @@ mod tests {
 
     #[test]
     fn build_codex_args_places_approval_before_exec_and_preserves_gpt_6_1_sol() {
-        let args = build_codex_args(
-            TARGET_MODEL_ID,
-            "Reply with exactly OK.",
-            CodexOutputMode::JsonLines,
-        );
+        let args = build_codex_args(TARGET_MODEL_ID, "Reply with exactly OK.");
         assert_eq!(
             args,
             vec![
@@ -1117,23 +1057,18 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_mode_accepts_non_json_output() {
-        let plain_adapter = CodexAdapter::with_runner(
-            CodexConfig::for_test(Some("codex".to_string()), Some(TARGET_MODEL_ID.to_string()))
-                .with_output_mode(CodexOutputMode::PlainText),
-            FakeRunner {
-                result: Ok(cmd_result(
-                    true,
-                    Some(0),
-                    "plain text output discussing authentication",
-                    "",
-                    false,
-                )),
-            },
-        );
-        let response = plain_adapter.complete(&request());
-        assert_eq!(response.status, ModelResponseStatus::Succeeded);
-        assert_eq!(response.text, "plain text output discussing authentication");
+    fn newer_codex_models_pass_readiness() {
+        for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+            let adapter = CodexAdapter::with_runner(
+                CodexConfig::for_test(Some("codex".to_string()), Some(model.to_string())),
+                FakeRunner {
+                    result: Ok(cmd_result(true, Some(0), "", "", false)),
+                },
+            );
+            let readiness = adapter.readiness();
+            assert_eq!(readiness.status, super::super::ReadinessStatus::Ready);
+            assert_eq!(readiness.requested_model_id.as_deref(), Some(model));
+        }
     }
 
     #[test]

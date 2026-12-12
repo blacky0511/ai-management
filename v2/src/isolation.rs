@@ -200,22 +200,19 @@ pub struct MergeQueueItem {
     pub reverted_by: Option<String>,
     /// When the revert commit was recorded (D-037).
     pub reverted_at: Option<String>,
-    /// Number of diff-based guardrail findings on the Run (D-045 Stage 3).
+    /// Number of diff-based guardrail findings on the Run (D-045 / D-047 informational scan).
     pub diff_guardrail_count: i64,
-    /// Person who confirmed those diff guardrail findings (D-045 Stage 3).
-    pub diff_guardrails_acknowledged_by: Option<String>,
     /// Whether the Run's commit diff was scanned by the D-045 guardrail scanner.
     pub diff_guardrails_scanned: bool,
-    /// Optional `security` or `architecture` post-review manual-merge policy group (D-045 Stage 3).
+    /// Optional high-risk post-review policy group (`payments`/`database`/`deployment`/`security`/`architecture`).
     pub post_review_policy_group: Option<String>,
-    /// Plain-Korean explanation attached by the D-045 post-review policy.
+    /// Plain-Korean explanation attached by the post-review policy.
     pub post_review_policy_explanation_ko: Option<String>,
-    /// `true` when automatic merge approval is excluded by D-045 diff guardrails or
-    /// `security`/`architecture` manual-merge policy.
+    /// `true` when mandatory cross-family independent review has not yet passed for this Run.
     pub auto_merge_excluded: bool,
 }
 
-/// Columns of a merge queue item with what the D-031, D-036, D-037, D-045 and D-046 tables say about its Run.
+/// Columns of a merge queue item with what the D-031, D-036, D-037, D-045, D-046 and D-047 tables say about its Run.
 const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifact_id, review_id, branch_name, base_branch, diff_hash, status, policy_state, approved_by, approved_at, merge_commit, merged_by, merged_at, created_at, updated_at, \
     (SELECT COUNT(*) FROM run_check_weakenings w WHERE w.run_id = merge_queue.run_id), \
     (SELECT a.actor FROM run_check_weakening_acks a WHERE a.run_id = merge_queue.run_id), \
@@ -230,17 +227,9 @@ const MERGE_QUEUE_SELECT: &str = "SELECT id, project_id, task_id, run_id, artifa
     (SELECT rv.actor FROM merge_reverts rv WHERE rv.queue_id = merge_queue.id), \
     (SELECT rv.created_at FROM merge_reverts rv WHERE rv.queue_id = merge_queue.id), \
     (SELECT COUNT(*) FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id), \
-    (SELECT dga.actor FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id), \
     EXISTS (SELECT 1 FROM run_diff_guardrail_scans dgs WHERE dgs.run_id = merge_queue.run_id), \
     (SELECT prp.risk_group FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id), \
     (SELECT prp.explanation_ko FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id), \
-    (EXISTS (SELECT 1 FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id) \
-        AND NOT EXISTS (SELECT 1 FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id)), \
-    (EXISTS (SELECT 1 FROM run_diff_guardrails dg WHERE dg.run_id = merge_queue.run_id \
-        AND (dg.kind IN ('secret_file', 'scan_incomplete') \
-            OR (dg.kind = 'destructive_sql' AND (UPPER(dg.detail) LIKE '%DROP %' OR UPPER(dg.detail) LIKE '%TRUNCATE%' OR UPPER(dg.explanation_ko) LIKE '%DROP %' OR UPPER(dg.explanation_ko) LIKE '%TRUNCATE%')))) \
-        AND NOT EXISTS (SELECT 1 FROM run_diff_guardrail_acks dga WHERE dga.run_id = merge_queue.run_id)), \
-    EXISTS (SELECT 1 FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id AND prp.exclude_auto_merge = 1), \
     ((EXISTS (SELECT 1 FROM task_post_review_policies prp WHERE prp.task_id = merge_queue.task_id AND prp.require_cross_family_review = 1) \
         OR COALESCE((SELECT tb.require_cross_family_review FROM task_blueprints tb WHERE tb.task_id = merge_queue.task_id ORDER BY tb.revision DESC, tb.created_at DESC LIMIT 1), 0) <> 0) \
         AND COALESCE((SELECT r.status <> 'pass' OR r.artifact_id IS NOT merge_queue.artifact_id FROM run_independent_reviews r WHERE r.run_id = merge_queue.run_id ORDER BY r.rowid DESC LIMIT 1), 1)) \
@@ -1084,26 +1073,11 @@ impl Ledger {
         // A Run whose independent review did not pass is approved by a person only, never by
         // a standing or automatic approval (D-036).
         self.require_person_when_review_did_not_pass(&item.run_id, actor)?;
-        // A Run with diff-based guardrail findings or a security/architecture manual-merge
-        // policy refuses automatic approvers (`ceo-standing-approval`, models, workers) and
-        // requires an explicit human actor (D-045 Stage 3). Which findings and policies hold the
-        // merge depends on `V2_AUTO_MERGE_HOLD_MODE` (default `critical_only`, D-046).
-        let implicit_diff_guardrail_ack =
-            self.require_person_or_ack_for_diff_guardrails(&item.run_id, actor)?;
-        let approved_security_arch_manual_merge =
-            self.require_person_for_task_post_review_policy(&item.task_id, &item.run_id, actor)?;
+        // High-risk or no-blueprint tasks enforce mandatory cross-family independent review
+        // passage before automatic approval (D-045 / D-046 / D-047).
+        self.require_person_for_task_post_review_policy(&item.task_id, &item.run_id, actor)?;
         let timestamp = now();
         let tx = self.immediate_transaction()?;
-        if let Some(finding_count) = implicit_diff_guardrail_ack {
-            Ledger::record_implicit_diff_guardrail_ack_in_tx(
-                &tx,
-                &item.task_id,
-                &item.run_id,
-                actor,
-                finding_count,
-                &timestamp,
-            )?;
-        }
         tx.execute(
             "UPDATE merge_queue SET status = 'approved_for_human_merge', approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?",
             params![actor, timestamp, timestamp, item.id],
@@ -1124,9 +1098,7 @@ impl Ledger {
                 "independent_review_status": item.independent_review_status,
                 // `true`: a review kept automatic approval away and this person approved
                 // all the same.
-                "approved_over_independent_review": item.automatic_approval_blocked,
-                "approved_over_diff_guardrails": implicit_diff_guardrail_ack.is_some(),
-                "approved_security_arch_manual_merge": approved_security_arch_manual_merge
+                "approved_over_independent_review": item.automatic_approval_blocked
             }),
         )?;
         tx.commit()?;
@@ -1520,26 +1492,8 @@ fn handover_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HandoverRecord
 }
 
 fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueItem> {
-    let post_review_policy_group: Option<String> = row.get(32)?;
-    let has_any_unacked_diff_guardrail: bool = row.get(34)?;
-    let has_critical_unacked_diff_guardrail: bool = row.get(35)?;
-    let policy_exclude_auto_merge: bool = row.get(36)?;
-    let missing_required_cross_review: bool = row.get(37)?;
-    let hold_mode = crate::diff_guardrail::auto_merge_hold_mode_from_env();
-    let auto_merge_excluded = match hold_mode {
-        crate::diff_guardrail::AutoMergeHoldMode::Off => missing_required_cross_review,
-        crate::diff_guardrail::AutoMergeHoldMode::Strict => {
-            has_any_unacked_diff_guardrail
-                || policy_exclude_auto_merge
-                || post_review_policy_group.is_some()
-                || missing_required_cross_review
-        }
-        crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly => {
-            has_critical_unacked_diff_guardrail
-                || policy_exclude_auto_merge
-                || missing_required_cross_review
-        }
-    };
+    let post_review_policy_group: Option<String> = row.get(31)?;
+    let auto_merge_excluded: bool = row.get(33)?;
     Ok(MergeQueueItem {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1571,10 +1525,9 @@ fn merge_queue_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueI
         reverted_by: row.get(27)?,
         reverted_at: row.get(28)?,
         diff_guardrail_count: row.get(29)?,
-        diff_guardrails_acknowledged_by: row.get(30)?,
-        diff_guardrails_scanned: row.get(31)?,
+        diff_guardrails_scanned: row.get(30)?,
         post_review_policy_group,
-        post_review_policy_explanation_ko: row.get(33)?,
+        post_review_policy_explanation_ko: row.get(32)?,
         auto_merge_excluded,
     })
 }

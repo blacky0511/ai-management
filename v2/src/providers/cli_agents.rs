@@ -1272,10 +1272,6 @@ impl SubscriptionCliAdapter<OsCliRunner> {
         }
     }
 
-    pub fn claude_from_env_with_model(model_id: &str) -> Self {
-        Self::claude_from_env_with_model_and_effort(model_id, None)
-    }
-
     pub fn claude_from_env_with_model_and_effort(
         model_id: &str,
         reasoning_effort: Option<&str>,
@@ -1297,10 +1293,6 @@ impl SubscriptionCliAdapter<OsCliRunner> {
         }
     }
 
-    pub fn gemini_from_env_with_model(model_id: &str) -> Self {
-        Self::gemini_from_env_with_model_and_effort(model_id, None)
-    }
-
     pub fn gemini_from_env_with_model_and_effort(
         model_id: &str,
         reasoning_effort: Option<&str>,
@@ -1320,10 +1312,6 @@ impl SubscriptionCliAdapter<OsCliRunner> {
             config: SubscriptionCliConfig::from_env(SubscriptionCliKind::Omp, None),
             runner: OsCliRunner,
         }
-    }
-
-    pub fn omp_from_env_with_model(model_id: &str) -> Self {
-        Self::omp_from_env_with_model_and_effort(model_id, None)
     }
 
     pub fn omp_from_env_with_model_and_effort(

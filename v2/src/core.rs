@@ -381,7 +381,6 @@ pub struct CouncilSessionRecord {
     pub final_decision_json: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct CouncilOpinionRecord {
     pub id: String,
@@ -392,7 +391,6 @@ pub struct CouncilOpinionRecord {
     pub opinion_json: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct CouncilProviderAttemptRecord {
     pub id: String,
@@ -692,41 +690,6 @@ pub struct Ledger {
     conn: Connection,
 }
 
-/// Maximum automated self-repair child runs allowed per task (legacy shared cap,
-/// `V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS`). With the separated budgets that are on by default
-/// (`V2_SEPARATE_REPAIR_BUDGETS`, D-044) live runs do not use this value: the gate and review
-/// budgets apply instead (see `total_worker_repair_cap_from_env`). It applies only with
-/// `V2_SEPARATE_REPAIR_BUDGETS=off`, where it defaults to 4 (up to 5 total attempts including
-/// Attempt 1); `cfg!(test)` defaults to 1 to preserve existing 1-shot ledger tests unless overridden.
-pub fn max_worker_self_repair_runs_from_env() -> usize {
-    match std::env::var("V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS") {
-        Ok(raw) => raw
-            .trim()
-            .parse::<usize>()
-            .map(|n| n.min(6))
-            .unwrap_or(if cfg!(test) { 1 } else { 4 }),
-        Err(_) => {
-            if cfg!(test) {
-                1
-            } else {
-                4
-            }
-        }
-    }
-}
-
-/// Whether gate verification repair attempts and independent-review rejection repair attempts
-/// keep separate budgets (`V2_SEPARATE_REPAIR_BUDGETS`, default `on` / `true`, D-044).
-pub fn separate_repair_budgets_enabled_from_env() -> bool {
-    match std::env::var("V2_SEPARATE_REPAIR_BUDGETS") {
-        Ok(raw) => !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
-}
-
 /// Maximum automated self-repair child runs for mechanical gate failures (`V2_GATE_REPAIR_MAX_ATTEMPTS`,
 /// default `3`, clamped `0..=6`, D-044).
 pub fn max_gate_repair_runs_from_env() -> usize {
@@ -745,17 +708,15 @@ pub fn max_review_repair_runs_from_env() -> usize {
     }
 }
 
-/// Combined ledger ceiling on repair child runs for live worker execution when separated
-/// budgets are active (`max_gate_repairs + max_review_repairs`, default `3 + 1 = 4`).
+/// Combined ledger ceiling on repair child runs for live worker execution
+/// (`max_gate_repairs + max_review_repairs`, default `3 + 1 = 4`; `cfg!(test)` stays at 1).
 pub fn total_worker_repair_cap_from_env() -> usize {
     if cfg!(test) {
-        max_worker_self_repair_runs_from_env()
-    } else if separate_repair_budgets_enabled_from_env() {
+        1
+    } else {
         max_gate_repair_runs_from_env()
             .saturating_add(max_review_repair_runs_from_env())
             .min(12)
-    } else {
-        max_worker_self_repair_runs_from_env()
     }
 }
 
@@ -3173,30 +3134,17 @@ impl Ledger {
         Ok(())
     }
 
-    /// Records a solo Elvin direct-execution approval without invoking Levi or Hange, moving
-    /// the task cleanly to `ready` so isolated worker execution and audit invariants stay intact.
+    /// Records a solo Elvin direct-execution approval, moving the task cleanly to `ready`
+    /// so isolated worker execution and audit invariants stay intact.
     pub fn record_elvin_solo_approval(
         &mut self,
         task_id: &str,
     ) -> CoreResult<CouncilSessionRecord> {
-        self.record_elvin_solo_approval_with_briefing(task_id, None)
-    }
-
-    /// Records a solo Elvin approval, optionally embedding Elvin's read-only AI-to-AI work order
-    /// (`briefing`) into `final_decision_json` so the assigned employee receives grounded direction
-    /// and scope guidance automatically.
-    pub fn record_elvin_solo_approval_with_briefing(
-        &mut self,
-        task_id: &str,
-        briefing: Option<&str>,
-    ) -> CoreResult<CouncilSessionRecord> {
         let task = self
             .get_task(task_id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-        let trimmed_briefing = briefing.map(str::trim).filter(|s| !s.is_empty());
         let packet = json!({
             "mode": "elvin_solo",
-            "briefing_mode": if trimmed_briefing.is_some() { "elvin_solo_briefing" } else { "elvin_solo" },
             "task_id": task.id,
             "project_id": task.project_id,
             "goal_version_id": task.goal_version_id,
@@ -3205,27 +3153,14 @@ impl Ledger {
         });
         let packet_json = packet.to_string();
         let packet_hash = hash_text(&packet_json);
-        let final_decision_json = if let Some(work_order) = trimmed_briefing {
-            json!({
-                "decision": "proceed",
-                "mode": "elvin_solo",
-                "briefing_mode": "elvin_solo_briefing",
-                "owner": "elvin",
-                "rationale": "엘빈 단장이 프로젝트를 사전 점검하고 담당 직원용 작업 지시서를 작성했습니다.",
-                "briefing": work_order,
-                "title": task.title
-            })
-            .to_string()
-        } else {
-            json!({
-                "decision": "proceed",
-                "mode": "elvin_solo",
-                "owner": "elvin",
-                "rationale": "Elvin approved this task alone and handed it straight to the assigned employee (the default flow: no Levi/Hange council unless the task carries the [회의] tag).",
-                "title": task.title
-            })
-            .to_string()
-        };
+        let final_decision_json = json!({
+            "decision": "proceed",
+            "mode": "elvin_solo",
+            "owner": "elvin",
+            "rationale": "Elvin approved this task directly and handed it to the assigned employee (single-orchestrator mode).",
+            "title": task.title
+        })
+        .to_string();
         self.record_external_council_session(ExternalCouncilSessionInput {
             task_id: task.id,
             packet_json,
@@ -3242,114 +3177,6 @@ impl Ledger {
             opinions: Vec::new(),
             provider_attempts: Vec::new(),
         })
-    }
-
-    /// Records a pre-coding Elvin pushback / 1-shot clarification stop (`ask_user`) before
-    /// any coding worker mutates files, transitioning the task cleanly to `blocked` / `ask_user`.
-    pub fn record_elvin_pre_coding_ask_user(
-        &mut self,
-        task_id: &str,
-        question_ko: &str,
-    ) -> CoreResult<CouncilSessionRecord> {
-        let task = self
-            .get_task(task_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
-        let clean_q = question_ko.trim();
-        let packet = json!({
-            "mode": "elvin_pre_coding_gate",
-            "task_id": task.id,
-            "project_id": task.project_id,
-            "goal_version_id": task.goal_version_id,
-            "title": task.title,
-            "origin": task.origin,
-        });
-        let packet_json = packet.to_string();
-        let packet_hash = hash_text(&packet_json);
-        let final_decision_json = json!({
-            "decision": "ask_user",
-            "mode": "elvin_pre_coding_gate",
-            "owner": "elvin",
-            "short_rationale": clean_q,
-            "rationale": clean_q,
-            "title": task.title,
-        })
-        .to_string();
-        self.record_external_council_session(ExternalCouncilSessionInput {
-            task_id: task.id,
-            packet_json,
-            packet_hash,
-            mode: "elvin_pre_coding_gate".to_string(),
-            hange_called: false,
-            hange_rounds: 0,
-            material_agreement: true,
-            task_state: "blocked".to_string(),
-            policy_state: "ask_user".to_string(),
-            event_type: "council_blocked".to_string(),
-            final_decision_json,
-            context_diagnostics_json: None,
-            opinions: Vec::new(),
-            provider_attempts: Vec::new(),
-        })
-    }
-
-    /// Appends Elvin's grounded read-only codebase briefing for a full 3-way Council task
-    /// into the append-only event ledger without mutating `council_sessions`.
-    pub fn record_task_grounded_briefing(
-        &mut self,
-        task_id: &str,
-        project_id: &str,
-        briefing: &str,
-    ) -> CoreResult<()> {
-        let trimmed = briefing.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        let sha = hash_text(trimmed);
-        let tx = self.immediate_transaction()?;
-        append_event(
-            &tx,
-            "task",
-            task_id,
-            Some(task_id),
-            None,
-            "council_grounded_briefing_recorded",
-            "elvin",
-            json!({
-                "project_id": project_id,
-                "sha256": sha,
-                "chars": trimmed.chars().count(),
-                "briefing": trimmed,
-            }),
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Reads the most recent grounded codebase briefing recorded for `task_id`, if any.
-    pub fn get_latest_task_grounded_briefing(&self, task_id: &str) -> CoreResult<Option<String>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT payload_json FROM events
-                 WHERE task_id = ?1 AND event_type = 'council_grounded_briefing_recorded'
-                 ORDER BY created_at DESC, event_id DESC
-                 LIMIT 1",
-                params![task_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(payload_json) = raw else {
-            return Ok(None);
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&payload_json) else {
-            return Ok(None);
-        };
-        Ok(val
-            .get("briefing")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string))
     }
 
     /// Supersedes an unmerged `queued` Run before an automated self-repair Run starts
@@ -3796,7 +3623,7 @@ impl Ledger {
         &mut self,
         input: WorkerRunInput,
     ) -> CoreResult<(RunRecord, AssignmentSnapshotRecord)> {
-        self.create_worker_run_with_max_repairs(input, max_worker_self_repair_runs_from_env())
+        self.create_worker_run_with_max_repairs(input, 1)
     }
 
     pub fn create_worker_run_with_max_repairs(
@@ -4244,7 +4071,7 @@ impl Ledger {
             .ok_or_else(|| CoreError::NotFound(format!("run {run_id} after cancel update")))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn mark_run_ready_for_human_merge(&mut self, run_id: &str) -> CoreResult<RunRecord> {
         let run = self
             .get_run(run_id)?
@@ -4331,7 +4158,6 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    #[allow(dead_code)]
     pub fn list_artifacts_for_run(&self, run_id: &str) -> CoreResult<Vec<ArtifactRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT id, run_id, diff_hash, test_command, test_exit_code, test_output_hash, fixture_payload_json FROM artifacts WHERE run_id = ? ORDER BY created_at, id",
@@ -4350,7 +4176,6 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    #[allow(dead_code)]
     pub fn list_reviews_for_run(&self, run_id: &str) -> CoreResult<Vec<ReviewRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT id, run_id, artifact_id, verdict, reviewer, checked_artifact_hash FROM reviews WHERE run_id = ? ORDER BY created_at, id",
@@ -4368,7 +4193,7 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn block_main_merge(&mut self, run_id: &str) -> CoreResult<()> {
         let run = self
             .get_run(run_id)?
@@ -5271,7 +5096,6 @@ impl Ledger {
             .optional()?)
     }
 
-    #[allow(dead_code)]
     pub fn list_council_opinions(&self, session_id: &str) -> CoreResult<Vec<CouncilOpinionRecord>> {
         let mut statement = self.conn.prepare("SELECT id, session_id, actor, input_packet_json, packet_hash, opinion_json FROM council_opinions WHERE session_id = ? ORDER BY created_at, id")?;
         let rows = statement.query_map([session_id], |row| {
@@ -5288,7 +5112,6 @@ impl Ledger {
         Ok(opinions)
     }
 
-    #[allow(dead_code)]
     pub fn list_council_provider_attempts(
         &self,
         session_id: &str,
@@ -6818,6 +6641,7 @@ pub fn final_23_seat_roster() -> Vec<OrganizationSeatSpec> {
 }
 
 /// Returns the short Korean role label for any active roster or special-specialist employee ID.
+#[cfg(test)]
 pub fn employee_role_short_ko(employee_id: &str) -> Option<String> {
     let target = employee_id.trim().to_ascii_lowercase();
     if target.is_empty() {

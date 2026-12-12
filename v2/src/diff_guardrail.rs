@@ -1,32 +1,20 @@
-//! Diff-based mechanical guardrails and post-review manual-merge policies (D-045 Stage 3).
+//! Diff-based mechanical guardrails and mandatory post-review policies (D-045 / D-047).
 //!
-//! Pre-coding keyword matching misses tasks whose prompt sounds harmless ("설정 파일 조금 손봐 줘")
-//! while the Worker actually edits migrations, destructive SQL, payment modules, CI/deploy scripts,
-//! or secret files. Conversely, tasks whose prompt mentions "인증" or "구조 개편" were previously
-//! forced into a slow 3-way pre-coding Council before a single line of code existed.
-//!
-//! Stage 3 moves both guards onto real evidence:
-//! 1. **Mechanical Diff Guardrails (`run_diff_guardrails`)**: Scans the actual git diff
+//! 1. **Mechanical Diff Guardrails (`run_diff_guardrails`)**: Always scans the actual git diff
 //!    (`base_commit..recorded_commit`) for 5 risk categories (migration files, destructive SQL
 //!    `DROP` / `ALTER` / `TRUNCATE` / `DELETE FROM`, per-project or default payment/billing paths,
-//!    deploy/CI configs, and secret files/material). Findings never fail a verified Run and are
-//!    always recorded with a plain-Korean explanation for the CEO. Which findings refuse automatic
-//!    merge approvers (`ceo-standing-approval`, models, workers, system; D-031
-//!    `Ledger::is_person_actor` rule) depends on `AutoMergeHoldMode`: under the default
-//!    `critical_only` (D-046) only `secret_file`, `DROP` / `TRUNCATE` SQL and `scan_incomplete`
-//!    do; under `strict` all 5 categories do.
-//! 2. **Post-Review Gate (`task_post_review_policies`)**: Tasks classified as `security` or
-//!    `architecture` skip the 3-way pre-coding Council and instead enforce mandatory cross-family
-//!    independent review. Since D-046 (`V2_AUTO_PRE_COUNCIL=off`) the `payments`, `database` and
-//!    `deployment` keyword groups are registered here the same way. These tasks are excluded from
-//!    automatic merge only under `strict`; under `critical_only` they merge automatically once
-//!    the mandatory review passes.
+//!    deploy/CI configs, and secret files/material). Findings never fail or hold a verified Run
+//!    under D-047 (`auto_approval_blocked = false`); they are recorded with a plain-Korean
+//!    informational notice in the 3-line receipt so the CEO can inspect sensitive edits anytime.
+//! 2. **Post-Review Gate (`task_post_review_policies`)**: Tasks classified under high-risk groups
+//!    (`payments`, `database`, `deployment`, `security`, `architecture`) or without a verified
+//!    blueprint enforce mandatory cross-family independent review passage before automatic merge.
 
 use crate::core::{append_event, new_id, normalize_allowed_path, now, path_is_allowed, Ledger};
 use crate::errors::{CoreError, CoreResult};
 use crate::providers::redact_secrets_in_text;
 use crate::weakening::is_test_path;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,7 +28,6 @@ pub const KIND_DEPLOY_OR_CI_CONFIG: &str = "deploy_or_ci_config";
 pub const KIND_SECRET_FILE: &str = "secret_file";
 pub const KIND_SCAN_INCOMPLETE: &str = "scan_incomplete";
 
-pub const DIFF_GUARDRAIL_NOTE_MAX_CHARS: usize = 1_000;
 const MAX_DIFF_BYTES_PER_FILE: usize = 1_500_000;
 const MAX_EVIDENCE_ITEMS: usize = 6;
 const MAX_EVIDENCE_CHARS: usize = 160;
@@ -112,119 +99,6 @@ const ENGLISH_PROSE_DETERMINERS: &[&str] = &[
     "from", "if", "when",
 ];
 
-/// Automatic-merge hold sensitivity for Stage 3/4 diff guardrails & post-review policies (D-045 / D-046):
-/// - `CriticalOnly` (`"critical_only"`, default — CEO Option 1): Once mechanical tests and cross-family
-///   AI review pass, routine migrations, payment paths, deploy/CI configs, non-wiping SQL (`ALTER` /
-///   `DELETE FROM`), and `security`/`architecture` tasks auto-merge unattended. Auto-merge holds ONLY on
-///   catastrophic diff hazards (`secret_file`, `DROP`/`TRUNCATE` destructive SQL, `scan_incomplete`),
-///   missing/non-passing required cross-family review, D-031 test weakening, or unresolved Git conflicts.
-/// - `Strict` (`"strict"`): Holds automatic merge on all 5 diff guardrail categories and excludes
-///   `security`/`architecture` tasks from automatic merge even after `REVIEW_PASS`.
-/// - `Off` (`"off"`): Disables diff-guardrail and `exclude_auto_merge` holds (D-031 weakening and
-///   D-036 non-passing/missing mandatory review gates still apply).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutoMergeHoldMode {
-    CriticalOnly,
-    Strict,
-    Off,
-}
-
-impl AutoMergeHoldMode {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "strict" | "all" | "conservative" | "option3" => Self::Strict,
-            "off" | "0" | "false" | "no" | "none" => Self::Off,
-            _ => Self::CriticalOnly,
-        }
-    }
-}
-
-/// Reads `V2_AUTO_MERGE_HOLD_MODE` (default `critical_only`, D-046 Option 1).
-pub fn auto_merge_hold_mode_from_env() -> AutoMergeHoldMode {
-    if !diff_guardrails_enabled_from_env() {
-        return AutoMergeHoldMode::Off;
-    }
-    std::env::var("V2_AUTO_MERGE_HOLD_MODE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| AutoMergeHoldMode::parse(&v))
-        .unwrap_or(AutoMergeHoldMode::CriticalOnly)
-}
-
-/// Returns `true` when a destructive SQL detail/explanation contains data-wiping `DROP` or `TRUNCATE` clauses.
-pub fn has_drop_or_truncate_sql_clause(detail: &str, explanation_ko: &str) -> bool {
-    let upper_detail = detail.to_ascii_uppercase();
-    let upper_ko = explanation_ko.to_ascii_uppercase();
-    upper_detail.contains("DROP ")
-        || upper_detail.contains("TRUNCATE")
-        || upper_ko.contains("DROP ")
-        || upper_ko.contains("TRUNCATE")
-}
-
-/// Returns `true` when a diff guardrail finding blocks `ceo-standing-approval` under `hold_mode`.
-pub fn finding_blocks_auto_merge(
-    kind: &str,
-    detail: &str,
-    explanation_ko: &str,
-    hold_mode: AutoMergeHoldMode,
-) -> bool {
-    match hold_mode {
-        AutoMergeHoldMode::Off => false,
-        AutoMergeHoldMode::Strict => true,
-        AutoMergeHoldMode::CriticalOnly => match kind {
-            KIND_SECRET_FILE | KIND_SCAN_INCOMPLETE => true,
-            KIND_DESTRUCTIVE_SQL => has_drop_or_truncate_sql_clause(detail, explanation_ko),
-            _ => false,
-        },
-    }
-}
-
-/// Parses an environment switch that defaults to `true` (`on`).
-pub fn parse_stage3_switch_default_true(raw: &str) -> bool {
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
-
-/// Whether mechanical diff-based guardrail scanning and automatic-merge blocking are active
-/// (`V2_DIFF_GUARDRAILS`, default `on` / `true`, D-045).
-pub fn diff_guardrails_enabled_from_env() -> bool {
-    std::env::var("V2_DIFF_GUARDRAILS")
-        .ok()
-        .map(|v| parse_stage3_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Whether `security` and `architecture` tasks skip the 3-way pre-coding Council and instead
-/// enforce mandatory cross-family independent review (`V2_SECURITY_ARCH_POST_REVIEW_GATE`,
-/// default `on` / `true`, D-045 / D-046).
-pub fn security_arch_post_review_gate_enabled_from_env() -> bool {
-    std::env::var("V2_SECURITY_ARCH_POST_REVIEW_GATE")
-        .ok()
-        .map(|v| parse_stage3_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Runtime policy toggles for Stage 3/4 (`D-045` / `D-046`), injectable in tests without mutating env vars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stage3RuntimePolicy {
-    pub diff_guardrails_enabled: bool,
-    pub security_arch_post_review_gate: bool,
-    pub auto_merge_hold_mode: AutoMergeHoldMode,
-}
-
-impl Stage3RuntimePolicy {
-    pub fn from_env() -> Self {
-        Self {
-            diff_guardrails_enabled: diff_guardrails_enabled_from_env(),
-            security_arch_post_review_gate: security_arch_post_review_gate_enabled_from_env(),
-            auto_merge_hold_mode: auto_merge_hold_mode_from_env(),
-        }
-    }
-}
-
 /// Per-project diff guardrail configuration stored in `project_guardrail_settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectGuardrailSettings {
@@ -264,25 +138,14 @@ pub struct DiffGuardrailRecord {
     pub created_at: String,
 }
 
-/// Stored human confirmation for a Run's diff guardrail findings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiffGuardrailAck {
-    pub run_id: String,
-    pub actor: String,
-    pub note: String,
-    pub finding_count: i64,
-    pub acknowledged_at: String,
-}
-
-/// Aggregated diff guardrail status for a Run.
+/// Aggregated diff guardrail status for a Run (informational notice under D-047).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffGuardrailStatus {
     pub run_id: String,
     pub scanned: bool,
     pub scanned_at: Option<String>,
     pub findings: Vec<DiffGuardrailRecord>,
-    pub acknowledgement: Option<DiffGuardrailAck>,
-    /// `true` while automatic approvers (`ceo-standing-approval`, models, workers) are refused.
+    /// Always `false` under D-047 (findings are informational notices on the 3-line receipt).
     pub auto_approval_blocked: bool,
     /// Plain-Korean summary for the CEO when findings are present.
     pub summary_ko: Option<String>,
@@ -336,20 +199,7 @@ pub fn guardrail_kind_label_ko(kind: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
 pub fn build_security_arch_policy_explanation_ko(risk_group: &str, keyword: &str) -> String {
-    build_security_arch_policy_explanation_ko_for_mode(
-        risk_group,
-        keyword,
-        auto_merge_hold_mode_from_env(),
-    )
-}
-
-pub fn build_security_arch_policy_explanation_ko_for_mode(
-    risk_group: &str,
-    keyword: &str,
-    hold_mode: AutoMergeHoldMode,
-) -> String {
     let label_ko = match risk_group {
         "payments" => "결제·과금",
         "database" => "DB 스키마·삭제",
@@ -359,15 +209,9 @@ pub fn build_security_arch_policy_explanation_ko_for_mode(
         _ => "고주의",
     };
     let safe_kw = mask_secret_text(keyword, 40);
-    if hold_mode == AutoMergeHoldMode::Strict {
-        format!(
-            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 3인 원탁회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 거치고 자동 합병에서 제외했습니다. 검수 요약과 바뀐 파일을 확인한 뒤 직접 합병해 주세요."
-        )
-    } else {
-        format!(
-            "{label_ko} 관련 과제('{safe_kw}')로 분류되어 사전 3인 원탁회의 대기 없이 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 통과할 때만 자동 합병합니다."
-        )
-    }
+    format!(
+        "{label_ko} 관련 과제('{safe_kw}')로 분류되어 엘빈 단독 총괄로 바로 작업한 뒤, 다른 계열 AI의 독립 검수를 필수로 통과할 때만 자동 합병합니다."
+    )
 }
 
 pub fn build_diff_guardrail_summary_ko(findings: &[DiffGuardrailRecord]) -> Option<String> {
@@ -393,7 +237,7 @@ pub fn build_diff_guardrail_summary_ko(findings: &[DiffGuardrailRecord]) -> Opti
         format!(" ({})", paths.join(", "))
     };
     Some(format!(
-        "실제 변경분에서 민감한 변경 흔적 {}건 [{}]{}이 감지되어 자동 합병을 멈췄습니다. 대표님이 직접 확인한 뒤 합병을 승인해 주세요.",
+        "실제 변경분에서 민감한 변경 흔적 {}건 [{}]{}이 감지되었습니다. 영수증에 기록했으니 필요 시 변경 내용을 확인해 주세요.",
         findings.len(),
         kinds.join(" · "),
         files_part
@@ -1096,7 +940,7 @@ pub fn scan_diff_entries(
                 kind: KIND_MIGRATION_FILE.to_string(),
                 path: path.clone(),
                 explanation_ko: format!(
-                    "DB 구조를 바꾸는 마이그레이션 파일({path})이 {action_ko}되었습니다. 한 번 적용되면 되돌리기 어려우므로 대표님이 직접 확인한 뒤 합병해 주세요."
+                    "DB 구조를 바꾸는 마이그레이션 파일({path})이 {action_ko}되었습니다. 민감 변경분으로 영수증에 기록했으니 반영 내용을 확인해 주세요."
                 ),
                 detail: format!("migration file {} ({})", path, entry.status),
                 evidence: clip_evidence_lines(&entry.added_lines),
@@ -1113,7 +957,7 @@ pub fn scan_diff_entries(
                     kind: KIND_DESTRUCTIVE_SQL.to_string(),
                     path: path.clone(),
                     explanation_ko: format!(
-                        "변경된 파일({path})에 데이터를 지우거나 테이블 구조를 바꾸는 SQL 구문({clause_list})이 포함되어 있습니다. 데이터 손실 위험이 없는지 대표님이 확인한 뒤 합병해 주세요."
+                        "변경된 파일({path})에 데이터를 지우거나 테이블 구조를 바꾸는 SQL 구문({clause_list})이 포함되어 있습니다. 민감 변경분으로 영수증에 기록했으니 데이터 영향 여부를 확인해 주세요."
                     ),
                     detail: format!("destructive SQL in {path}: {clause_list}"),
                     evidence,
@@ -1132,7 +976,7 @@ pub fn scan_diff_entries(
                 kind: KIND_PAYMENT_MODULE.to_string(),
                 path: path.clone(),
                 explanation_ko: format!(
-                    "결제·과금 모듈 파일({path}, {reason_ko})이 {action_ko}되었습니다. 금액 계산이나 결제 처리 사고를 막기 위해 대표님이 직접 확인한 뒤 합병해 주세요."
+                    "결제·과금 모듈 파일({path}, {reason_ko})이 {action_ko}되었습니다. 민감 변경분으로 영수증에 기록했으니 금액·결제 로직을 확인해 주세요."
                 ),
                 detail: format!("payment/billing module path {} ({})", path, entry.status),
                 evidence: clip_evidence_lines(&entry.added_lines),
@@ -1147,7 +991,7 @@ pub fn scan_diff_entries(
                 kind: KIND_DEPLOY_OR_CI_CONFIG.to_string(),
                 path: path.clone(),
                 explanation_ko: format!(
-                    "{kind_ko}({path})이 {action_ko}되었습니다. 운영 서버나 배포 파이프라인에 영향을 줄 수 있으므로 대표님이 직접 확인한 뒤 합병해 주세요."
+                    "{kind_ko}({path})이 {action_ko}되었습니다. 운영 서버나 배포 파이프라인 관련 변경분으로 영수증에 기록했으니 내용을 확인해 주세요."
                 ),
                 detail: format!("deploy/CI configuration {} ({})", path, entry.status),
                 evidence: clip_evidence_lines(&entry.added_lines),
@@ -1162,7 +1006,7 @@ pub fn scan_diff_entries(
                 kind: KIND_SECRET_FILE.to_string(),
                 path: path.clone(),
                 explanation_ko: format!(
-                    "{secret_kind_ko}({path}) 변경이 감지되었습니다. 민감 정보 노출이나 인증 사고를 막기 위해 대표님이 직접 확인한 뒤 합병해 주세요."
+                    "{secret_kind_ko}({path}) 변경이 감지되었습니다. 민감 정보 노출 여부가 없는지 영수증과 변경분을 확인해 주세요."
                 ),
                 detail: format!("secret file or credential material in {path}"),
                 evidence,
@@ -1178,7 +1022,7 @@ pub fn scan_diff_entries(
             kind: KIND_SCAN_INCOMPLETE.to_string(),
             path: String::new(),
             explanation_ko: format!(
-                "변경분 위험 흔적이 너무 많아 {hidden}건은 목록에서 생략되었습니다. 대표님이 전체 변경분을 직접 확인한 뒤 합병해 주세요."
+                "변경분 민감 흔적이 많아 {hidden}건은 목록에서 생략되었습니다. 전체 변경분을 영수증과 함께 확인해 주세요."
             ),
             detail: format!("{hidden} additional diff guardrail findings omitted"),
             evidence: Vec::new(),
@@ -1246,8 +1090,8 @@ fn load_added_lines_for_file(
 }
 
 /// Scans `base_commit..commit` in `repo_dir` for all 5 mechanical diff guardrail categories.
-/// Never fails: if git cannot compare the commits, returns a `scan_incomplete` finding so
-/// automatic merge approval still waits for a person.
+/// Never fails: if git cannot compare the commits, records a `scan_incomplete` informational
+/// finding so the CEO can see the gap in the 3-line receipt.
 pub fn scan_commit_diff_guardrails(
     repo_dir: &Path,
     base_commit: &str,
@@ -1272,7 +1116,7 @@ pub fn scan_commit_diff_guardrails(
             return vec![DiffGuardrailFinding {
                 kind: KIND_SCAN_INCOMPLETE.to_string(),
                 path: String::new(),
-                explanation_ko: "보존된 커밋과 기준 커밋의 변경분을 비교하지 못해 자동 합병을 보류했습니다. 대표님이 변경분을 직접 확인한 뒤 합병해 주세요.".to_string(),
+                explanation_ko: "보존된 커밋과 기준 커밋의 변경분을 비교하지 못했습니다. 영수증과 함께 변경분을 확인해 주세요.".to_string(),
                 detail: format!(
                     "could not compare commit with base for diff guardrails: {}",
                     mask_secret_text(&err, 160)
@@ -1292,7 +1136,9 @@ pub fn scan_commit_diff_guardrails(
             extra_findings.push(DiffGuardrailFinding {
                 kind: KIND_SCAN_INCOMPLETE.to_string(),
                 path: String::new(),
-                explanation_ko: "변경 파일 목록 일부를 읽지 못해 자동 합병을 보류했습니다. 대표님이 직접 확인한 뒤 합병해 주세요.".to_string(),
+                explanation_ko:
+                    "변경 파일 목록 일부를 읽지 못했습니다. 영수증과 함께 변경분을 확인해 주세요."
+                        .to_string(),
                 detail: format!("git diff status `{status_tok}` missing path"),
                 evidence: Vec::new(),
             });
@@ -1304,7 +1150,7 @@ pub fn scan_commit_diff_guardrails(
                 extra_findings.push(DiffGuardrailFinding {
                     kind: KIND_SCAN_INCOMPLETE.to_string(),
                     path: normalize_rel_path(first),
-                    explanation_ko: "이름이 바뀐 변경 파일 경로를 끝까지 읽지 못해 자동 합병을 보류했습니다. 대표님이 직접 확인한 뒤 합병해 주세요.".to_string(),
+                    explanation_ko: "이름이 바뀐 변경 파일 경로를 끝까지 읽지 못했습니다. 영수증과 함께 변경분을 확인해 주세요.".to_string(),
                     detail: format!("git diff rename `{first}` missing target"),
                     evidence: Vec::new(),
                 });
@@ -1325,7 +1171,7 @@ pub fn scan_commit_diff_guardrails(
                         kind: KIND_SCAN_INCOMPLETE.to_string(),
                         path: path.clone(),
                         explanation_ko: format!(
-                            "변경된 파일({path})의 세부 줄을 읽지 못해 자동 합병을 보류했습니다. 대표님이 직접 확인한 뒤 합병해 주세요."
+                            "변경된 파일({path})의 세부 줄을 읽지 못했습니다. 영수증과 함께 변경분을 확인해 주세요."
                         ),
                         detail: format!(
                             "could not read diff lines of {path}: {}",
@@ -1540,7 +1386,7 @@ impl Ledger {
                 "finding_count": findings.len(),
                 "kinds": kinds,
                 "findings": event_findings,
-                "auto_merge_approval": "refused_until_person_confirms"
+                "auto_merge_approval": "informational_notice"
             }),
         )?;
         tx.commit()?;
@@ -1570,42 +1416,8 @@ impl Ledger {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn get_diff_guardrail_ack(&self, run_id: &str) -> CoreResult<Option<DiffGuardrailAck>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT run_id, actor, note, finding_count, acknowledged_at FROM run_diff_guardrail_acks WHERE run_id = ?",
-                [run_id],
-                |row| {
-                    Ok(DiffGuardrailAck {
-                        run_id: row.get(0)?,
-                        actor: row.get(1)?,
-                        note: row.get(2)?,
-                        finding_count: row.get(3)?,
-                        acknowledged_at: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
     pub fn diff_guardrail_status(&self, run_id: &str) -> CoreResult<DiffGuardrailStatus> {
-        self.diff_guardrail_status_with_mode(run_id, auto_merge_hold_mode_from_env())
-    }
-
-    pub fn diff_guardrail_status_with_mode(
-        &self,
-        run_id: &str,
-        hold_mode: AutoMergeHoldMode,
-    ) -> CoreResult<DiffGuardrailStatus> {
         let findings = self.list_diff_guardrails(run_id)?;
-        let acknowledgement = self.get_diff_guardrail_ack(run_id)?;
-        let blocking_findings: Vec<DiffGuardrailRecord> = findings
-            .iter()
-            .filter(|f| finding_blocks_auto_merge(&f.kind, &f.detail, &f.explanation_ko, hold_mode))
-            .cloned()
-            .collect();
-        let auto_approval_blocked = !blocking_findings.is_empty() && acknowledgement.is_none();
         let scanned_at: Option<String> = self
             .conn()
             .query_row(
@@ -1614,18 +1426,13 @@ impl Ledger {
                 |row| row.get(0),
             )
             .optional()?;
-        let summary_ko = if !blocking_findings.is_empty() {
-            build_diff_guardrail_summary_ko(&blocking_findings)
-        } else {
-            None
-        };
+        let summary_ko = build_diff_guardrail_summary_ko(&findings);
         Ok(DiffGuardrailStatus {
             run_id: run_id.to_string(),
             scanned: scanned_at.is_some(),
             scanned_at,
             findings,
-            acknowledgement,
-            auto_approval_blocked,
+            auto_approval_blocked: false,
             summary_ko,
         })
     }
@@ -1670,161 +1477,6 @@ impl Ledger {
             return Ok(false);
         }
         Ok(true)
-    }
-
-    /// Records explicit human confirmation for a Run's diff guardrail findings (D-031 person rule).
-    pub fn acknowledge_diff_guardrails(
-        &mut self,
-        run_id: &str,
-        actor: &str,
-        note: &str,
-    ) -> CoreResult<DiffGuardrailAck> {
-        let run = self
-            .get_run(run_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("run {run_id}")))?;
-        if !self.is_verified_human_actor(actor)? {
-            return Err(CoreError::PolicyBlocked(
-                "변경분 위험 흔적 확인은 시스템·모델·등록 직원이 아닌 실제 사람(대표님)만 수행할 수 있습니다."
-                    .to_string(),
-            ));
-        }
-        let raw_note = note.trim();
-        let stored_note = mask_secret_text(raw_note, DIFF_GUARDRAIL_NOTE_MAX_CHARS);
-        if stored_note.trim().is_empty() {
-            return Err(CoreError::InvalidState(
-                "변경분 위험 흔적을 확인한 사유 메모가 비어 있습니다.".to_string(),
-            ));
-        }
-        if raw_note.chars().count() > DIFF_GUARDRAIL_NOTE_MAX_CHARS {
-            return Err(CoreError::InvalidState(format!(
-                "사유 메모는 최대 {DIFF_GUARDRAIL_NOTE_MAX_CHARS}자까지 입력할 수 있습니다."
-            )));
-        }
-        if let Some(existing) = self.get_diff_guardrail_ack(&run.id)? {
-            return Ok(existing);
-        }
-        let findings = self.list_diff_guardrails(&run.id)?;
-        if findings.is_empty() {
-            return Err(CoreError::InvalidState(format!(
-                "run {}에는 확인 대기 중인 변경분 위험 흔적이 없습니다.",
-                run.id
-            )));
-        }
-        let timestamp = now();
-        let clean_actor = actor.trim();
-        let tx = self.immediate_transaction()?;
-        tx.execute(
-            "INSERT INTO run_diff_guardrail_acks (run_id, actor, note, finding_count, acknowledged_at) VALUES (?, ?, ?, ?, ?)",
-            params![run.id, clean_actor, stored_note, findings.len() as i64, timestamp],
-        )?;
-        append_event(
-            &tx,
-            "run",
-            &run.id,
-            Some(&run.task_id),
-            Some(&run.id),
-            "diff_guardrail_acknowledged",
-            clean_actor,
-            json!({
-                "finding_count": findings.len(),
-                "note": stored_note,
-            }),
-        )?;
-        tx.commit()?;
-        self.get_diff_guardrail_ack(&run.id)?.ok_or_else(|| {
-            CoreError::NotFound(format!("diff guardrail acknowledgement for run {}", run.id))
-        })
-    }
-
-    /// Enforces the D-045 / D-046 diff guardrail gate during merge approval:
-    /// - Under `AutoMergeHoldMode::CriticalOnly` (default, Option 1), only critical catastrophic
-    ///   findings (`secret_file`, `DROP`/`TRUNCATE` SQL, `scan_incomplete`) refuse automatic approvers.
-    /// - Under `AutoMergeHoldMode::Strict`, all 5 diff guardrail categories refuse automatic approvers.
-    /// - Verified human actors (`is_verified_human_actor(actor) == true`) are permitted and return
-    ///   `Ok(Some(finding_count))` so `approve_merge_queue_item` records their confirmation atomically.
-    pub(crate) fn require_person_or_ack_for_diff_guardrails(
-        &self,
-        run_id: &str,
-        actor: &str,
-    ) -> CoreResult<Option<usize>> {
-        self.require_person_or_ack_for_diff_guardrails_with_mode(
-            run_id,
-            actor,
-            auto_merge_hold_mode_from_env(),
-        )
-    }
-
-    pub(crate) fn require_person_or_ack_for_diff_guardrails_with_mode(
-        &self,
-        run_id: &str,
-        actor: &str,
-        hold_mode: AutoMergeHoldMode,
-    ) -> CoreResult<Option<usize>> {
-        if !diff_guardrails_enabled_from_env() || hold_mode == AutoMergeHoldMode::Off {
-            return Ok(None);
-        }
-        let status = self.diff_guardrail_status_with_mode(run_id, hold_mode)?;
-        if !status.auto_approval_blocked {
-            return Ok(None);
-        }
-        if self.is_verified_human_actor(actor)? {
-            return Ok(Some(status.findings.len()));
-        }
-        let blocking_details: Vec<String> = status
-            .findings
-            .iter()
-            .filter(|f| finding_blocks_auto_merge(&f.kind, &f.detail, &f.explanation_ko, hold_mode))
-            .take(3)
-            .map(|f| format!("- {}", f.explanation_ko))
-            .collect();
-        let summary_ko = status.summary_ko.unwrap_or_else(|| {
-            "변경분에서 위험 흔적이 감지되어 대표님 직접 확인이 필요합니다.".to_string()
-        });
-        Err(CoreError::PolicyBlocked(format!(
-            "diff guardrail blocked automatic merge for run {run_id}: {summary_ko}\n{}",
-            blocking_details.join("\n")
-        )))
-    }
-
-    /// Records the implicit human acknowledgement row inside an active merge-approval transaction
-    /// when a verified person approves a Run with unacknowledged diff guardrail findings.
-    pub(crate) fn record_implicit_diff_guardrail_ack_in_tx(
-        tx: &Transaction<'_>,
-        task_id: &str,
-        run_id: &str,
-        actor: &str,
-        finding_count: usize,
-        timestamp: &str,
-    ) -> CoreResult<()> {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM run_diff_guardrail_acks WHERE run_id = ?)",
-            [run_id],
-            |row| row.get(0),
-        )?;
-        if exists {
-            return Ok(());
-        }
-        let clean_actor = actor.trim();
-        let note = "대표님(사람) 직접 병합 승인으로 변경분 가드레일 확인 완료";
-        tx.execute(
-            "INSERT INTO run_diff_guardrail_acks (run_id, actor, note, finding_count, acknowledged_at) VALUES (?, ?, ?, ?, ?)",
-            params![run_id, clean_actor, note, finding_count as i64, timestamp],
-        )?;
-        append_event(
-            tx,
-            "run",
-            run_id,
-            Some(task_id),
-            Some(run_id),
-            "diff_guardrail_acknowledged",
-            clean_actor,
-            json!({
-                "finding_count": finding_count,
-                "note": note,
-                "via_direct_human_merge_approval": true,
-            }),
-        )?;
-        Ok(())
     }
 
     /// Persists the Stage 3 (`D-045`) post-review & auto-merge-exclusion policy for a `security`
@@ -1946,15 +1598,14 @@ impl Ledger {
         Ok(true)
     }
 
-    /// Enforces mandatory cross-family review passage and optional `exclude_auto_merge` on
-    /// `security`, `architecture`, and `no_blueprint` tasks during merge approval (D-045 / D-046).
+    /// Enforces mandatory cross-family review passage on high-risk and `no_blueprint` tasks during
+    /// automatic merge approval (D-045 / D-046 / D-047).
     pub(crate) fn require_person_for_task_post_review_policy(
         &self,
         task_id: &str,
         run_id: &str,
         actor: &str,
-    ) -> CoreResult<bool> {
-        let hold_mode = auto_merge_hold_mode_from_env();
+    ) -> CoreResult<()> {
         let blueprint_requires_review: bool = self
             .conn()
             .query_row(
@@ -1963,11 +1614,7 @@ impl Ledger {
                 |row| row.get(0),
             )
             .unwrap_or(false);
-        let policy_opt = if security_arch_post_review_gate_enabled_from_env() {
-            self.get_task_post_review_policy(task_id)?
-        } else {
-            None
-        };
+        let policy_opt = self.get_task_post_review_policy(task_id)?;
 
         let requires_cross_review = blueprint_requires_review
             || policy_opt
@@ -1987,22 +1634,7 @@ impl Ledger {
                 "mandatory cross-family review missing or not passed for run {run_id}: {reason_ko}"
             )));
         }
-
-        let Some(policy) = policy_opt else {
-            return Ok(false);
-        };
-        let strict_manual_hold = hold_mode != AutoMergeHoldMode::Off
-            && (policy.exclude_auto_merge || hold_mode == AutoMergeHoldMode::Strict);
-        if !strict_manual_hold {
-            return Ok(false);
-        }
-        if is_human {
-            return Ok(true);
-        }
-        Err(CoreError::PolicyBlocked(format!(
-            "security/architecture manual merge required for run {run_id}: {}",
-            policy.explanation_ko
-        )))
+        Ok(())
     }
 }
 
@@ -2215,7 +1847,8 @@ mod tests {
 
         let status = ledger.diff_guardrail_status(&run.id).expect("status");
         assert!(status.scanned);
-        assert!(status.auto_approval_blocked);
+        assert!(!status.auto_approval_blocked);
+        assert!(status.summary_ko.is_some());
         assert_eq!(status.findings.len(), 2);
         let pay_rec = status
             .findings
@@ -2223,32 +1856,6 @@ mod tests {
             .find(|f| f.kind == KIND_PAYMENT_MODULE)
             .expect("pay finding");
         assert!(!pay_rec.evidence[0].contains("supersecretvalue123"));
-        // Under Strict mode, even non-critical `payment_module` alone blocks auto-approval,
-        // whereas under CriticalOnly (Option 1 default) only critical hazards (`DROP`/`TRUNCATE`/`secret_file`) block.
-        assert!(!finding_blocks_auto_merge(
-            KIND_PAYMENT_MODULE,
-            "payment module edited",
-            "결제 모듈",
-            AutoMergeHoldMode::CriticalOnly
-        ));
-        assert!(finding_blocks_auto_merge(
-            KIND_PAYMENT_MODULE,
-            "payment module edited",
-            "결제 모듈",
-            AutoMergeHoldMode::Strict
-        ));
-        assert!(finding_blocks_auto_merge(
-            KIND_DESTRUCTIVE_SQL,
-            "destructive SQL: DROP TABLE",
-            "DROP TABLE",
-            AutoMergeHoldMode::CriticalOnly
-        ));
-        assert!(!finding_blocks_auto_merge(
-            KIND_DESTRUCTIVE_SQL,
-            "destructive SQL: ALTER TABLE",
-            "ALTER TABLE",
-            AutoMergeHoldMode::CriticalOnly
-        ));
 
         // Append-only triggers block UPDATE and DELETE on `run_diff_guardrails` and `task_post_review_policies`.
         assert!(ledger
@@ -2268,11 +1875,11 @@ mod tests {
                 matched_keyword: "인증".to_string(),
                 matched_source: "title".to_string(),
                 require_cross_family_review: true,
-                exclude_auto_merge: true,
+                exclude_auto_merge: false,
                 explanation_ko: build_security_arch_policy_explanation_ko("security", "인증"),
             })
             .expect("policy");
-        assert!(policy.exclude_auto_merge);
+        assert!(policy.require_cross_family_review);
         assert!(ledger
             .conn()
             .execute("DELETE FROM task_post_review_policies", [])
@@ -2280,53 +1887,21 @@ mod tests {
         assert!(ledger
             .conn()
             .execute(
-                "UPDATE task_post_review_policies SET exclude_auto_merge = 0",
+                "UPDATE task_post_review_policies SET exclude_auto_merge = 1",
                 []
             )
             .is_err());
 
-        // Non-human actors are strictly blocked from acknowledging or auto-approving.
+        // Non-human actors are strictly blocked when mandatory cross-family review has not passed.
         for non_person in ["ceo-standing-approval", "v2-core", "sasha", "worker", ""] {
-            assert!(ledger
-                .acknowledge_diff_guardrails(&run.id, non_person, "자동 확인 시도")
-                .is_err());
-            assert!(ledger
-                .require_person_or_ack_for_diff_guardrails(&run.id, non_person)
-                .is_err());
             assert!(ledger
                 .require_person_for_task_post_review_policy(&task.id, &run.id, non_person)
                 .is_err());
         }
 
-        // Verified human actor succeeds.
-        let ack = ledger
-            .acknowledge_diff_guardrails(&run.id, "ceo", "결제 금액 영향 없음 직접 확인")
-            .expect("human ack");
-        assert_eq!(ack.actor, "ceo");
-        assert!(ledger
-            .conn()
-            .execute("DELETE FROM run_diff_guardrail_acks", [])
-            .is_err());
-        assert!(
-            !ledger
-                .diff_guardrail_status(&run.id)
-                .expect("after ack")
-                .auto_approval_blocked
-        );
-        assert!(ledger
+        // Verified human actor is permitted to override missing cross-family review.
+        ledger
             .require_person_for_task_post_review_policy(&task.id, &run.id, "ceo")
-            .expect("person allowed on security task"));
-    }
-
-    #[test]
-    fn env_switch_parser_defaults_on_and_recognizes_off_values() {
-        assert!(parse_stage3_switch_default_true("on"));
-        assert!(parse_stage3_switch_default_true("1"));
-        assert!(parse_stage3_switch_default_true("true"));
-        assert!(parse_stage3_switch_default_true(""));
-        assert!(!parse_stage3_switch_default_true("off"));
-        assert!(!parse_stage3_switch_default_true("0"));
-        assert!(!parse_stage3_switch_default_true("false"));
-        assert!(!parse_stage3_switch_default_true("NO"));
+            .expect("person allowed on security task");
     }
 }

@@ -65,29 +65,6 @@ the wrong architecture or break behavior), leave ZERO file changes in the worktr
 of your response with `[[V2_BLUEPRINT_MISMATCH]]` followed by the exact files/symbols you verified in the code; \
 this does NOT count as a worker failure and returns the blueprint to Elvin for revision.";
 
-fn parse_switch_default_true(raw: &str) -> bool {
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
-
-/// Master switch for Stage 4 blueprints (`V2_STAGE4_BLUEPRINT`, default `true` / `on`).
-pub fn stage4_blueprint_enabled_from_env() -> bool {
-    std::env::var("V2_STAGE4_BLUEPRINT")
-        .ok()
-        .map(|v| parse_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Mechanical file & symbol verification switch (`V2_BLUEPRINT_VERIFY_SYMBOLS`, default `true` / `on`).
-pub fn blueprint_verify_symbols_enabled_from_env() -> bool {
-    std::env::var("V2_BLUEPRINT_VERIFY_SYMBOLS")
-        .ok()
-        .map(|v| parse_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
 /// Path B read-only blueprint timeout (`V2_BLUEPRINT_TIMEOUT_SECONDS`, default `40`, clamped `30..=45`).
 pub fn blueprint_timeout_seconds_from_env() -> u64 {
     std::env::var("V2_BLUEPRINT_TIMEOUT_SECONDS")
@@ -97,14 +74,6 @@ pub fn blueprint_timeout_seconds_from_env() -> u64 {
         .unwrap_or(DEFAULT_BLUEPRINT_TIMEOUT_SECONDS)
 }
 
-/// Zero-penalty Worker `[[V2_BLUEPRINT_MISMATCH]]` return switch (`V2_BLUEPRINT_MISMATCH_RETURN`, default `true` / `on`).
-pub fn blueprint_mismatch_return_enabled_from_env() -> bool {
-    std::env::var("V2_BLUEPRINT_MISMATCH_RETURN")
-        .ok()
-        .map(|v| parse_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
 /// Maximum Elvin blueprint-revision rounds on `[[V2_BLUEPRINT_MISMATCH]]` (`V2_BLUEPRINT_MISMATCH_MAX_ROUNDS`, default `1`).
 pub fn blueprint_mismatch_max_rounds_from_env() -> usize {
     std::env::var("V2_BLUEPRINT_MISMATCH_MAX_ROUNDS")
@@ -112,22 +81,6 @@ pub fn blueprint_mismatch_max_rounds_from_env() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|n| n.min(3))
         .unwrap_or(1)
-}
-
-/// Exclusive ownership of shared coordination files across concurrent same-repo Runs (`V2_SHARED_FILE_OWNERSHIP`, default `true` / `on`).
-pub fn shared_file_ownership_enabled_from_env() -> bool {
-    std::env::var("V2_SHARED_FILE_OWNERSHIP")
-        .ok()
-        .map(|v| parse_switch_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Re-run verification gate on merged/rebased result when base branch advanced (`V2_POST_MERGE_GATE_REVERIFY`, default `true` / `on`).
-pub fn post_merge_gate_reverify_enabled_from_env() -> bool {
-    std::env::var("V2_POST_MERGE_GATE_REVERIFY")
-        .ok()
-        .map(|v| parse_switch_default_true(&v))
-        .unwrap_or(true)
 }
 
 /// Provenance tag required on every single advisory location hint line.
@@ -441,7 +394,7 @@ pub fn verify_blueprint_against_commit(
     base_commit: Option<&str>,
     hints: &[BlueprintLocationHint],
 ) -> (String, Vec<UnverifiedBlueprintItem>) {
-    if !blueprint_verify_symbols_enabled_from_env() || hints.is_empty() {
+    if hints.is_empty() {
         return (STATUS_VERIFIED.to_string(), Vec::new());
     }
     let Some(commit) = base_commit.map(str::trim).filter(|s| !s.is_empty()) else {

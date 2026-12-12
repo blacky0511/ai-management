@@ -976,7 +976,7 @@ impl Ledger {
         let direct_role_roster = format_role_roster_prompt_block(&employees);
         let mut working_user_prompt = format!(
             "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n\
-[23자리 역할별 전문 대원 명부 (V2_ELVIN_SOLO_TASK / V2_ELVIN_DISPATCH_MULTI 시 역할에 맞는 employee_id/assign_to 선택)]\n{}\n\n\
+[역할별 전문 대원 명부 (V2_ELVIN_SOLO_TASK / V2_ELVIN_DISPATCH_MULTI 시 역할에 맞는 employee_id/assign_to 선택)]\n{}\n\n\
 [프로젝트별 지켜야 할 것 · 기억해야 할 것 · 하지 말아야 할 것]\n{}\n\n\
 [실시간 V2 지휘소 장부]\n\
 프로젝트 ({}):\n{}\n\n\
@@ -1137,7 +1137,7 @@ impl Ledger {
                                 );
                             }
                             visible_reply.push_str(&format!(
-                                "\n\n📌 [{} · {} 반영 완료] {}\n이제 이 프로젝트 담당 직원 작업, 루틴 보고, 엘빈 대화에 자동 반영되고, 회의가 열리면 원탁회의에도 반영됩니다.",
+                                "\n\n📌 [{} · {} 반영 완료] {}\n이제 이 프로젝트 담당 직원 작업, 루틴 보고, 엘빈 대화에 자동 반영됩니다.",
                                 proj.name, section_ko, pm.item.trim()
                             ));
                         }
@@ -1287,18 +1287,16 @@ impl Ledger {
                             if master_id_ref.is_some() {
                                 let _ = self.set_task_acked(&task.id, true);
                             }
-                            if crate::blueprint::stage4_blueprint_enabled_from_env() {
-                                if let Some(draft) =
-                                    crate::blueprint::draft_from_json_value(item.blueprint.as_ref())
-                                {
-                                    let _ = self.record_verified_task_blueprint(
-                                        &task.id,
-                                        crate::blueprint::SOURCE_PATH_A_CHAT,
-                                        &draft,
-                                        None,
-                                        "elvin",
-                                    );
-                                }
+                            if let Some(draft) =
+                                crate::blueprint::draft_from_json_value(item.blueprint.as_ref())
+                            {
+                                let _ = self.record_verified_task_blueprint(
+                                    &task.id,
+                                    crate::blueprint::SOURCE_PATH_A_CHAT,
+                                    &draft,
+                                    None,
+                                    "elvin",
+                                );
                             }
                             let queued = autopilot::enqueue(
                                 self,
@@ -1540,18 +1538,16 @@ impl Ledger {
                             policy_state: "auto_allowed".to_string(),
                         })
                         .and_then(|task| {
-                            if crate::blueprint::stage4_blueprint_enabled_from_env() {
-                                if let Some(draft) = crate::blueprint::draft_from_json_value(
-                                    intent.blueprint.as_ref(),
-                                ) {
-                                    let _ = self.record_verified_task_blueprint(
-                                        &task.id,
-                                        crate::blueprint::SOURCE_PATH_A_CHAT,
-                                        &draft,
-                                        None,
-                                        "elvin",
-                                    );
-                                }
+                            if let Some(draft) =
+                                crate::blueprint::draft_from_json_value(intent.blueprint.as_ref())
+                            {
+                                let _ = self.record_verified_task_blueprint(
+                                    &task.id,
+                                    crate::blueprint::SOURCE_PATH_A_CHAT,
+                                    &draft,
+                                    None,
+                                    "elvin",
+                                );
                             }
                             let queued = autopilot::enqueue(
                                 self,
@@ -1830,7 +1826,7 @@ impl Ledger {
         let elvin_rules_block = self.format_active_elvin_rules_prompt_block();
         let system_prompt = "\
 당신은 조사병단 V2 지휘소의 총괄 오케스트레이터 '엘빈'의 자동 분류기입니다.\n\
-대표님의 자연어 메시지를 읽고, 아래 [대표님 영구 업무 분배 수첩], [23자리 역할별 전문 대원 명부], [등록된 프로젝트 목록]을 참고해 (1) 어떤 종류의 요청인지(kind), (2) 어느 프로젝트 폴더에서 일할지(project_id), (3) **23자리 역할표 중 어떤 전문 대원에게 맡길지(employee_id)**를 정확히 분리해 배정하세요.\n\
+대표님의 자연어 메시지를 읽고, 아래 [대표님 영구 업무 분배 수첩], [역할별 전문 대원 명부], [등록된 프로젝트 목록]을 참고해 (1) 어떤 종류의 요청인지(kind), (2) 어느 프로젝트 폴더에서 일할지(project_id), (3) **역할별 전문 대원 중 어떤 담당자에게 맡길지(employee_id)**를 정확히 분리해 배정하세요.\n\
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
@@ -1845,9 +1841,9 @@ impl Ledger {
    - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
 3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트·직원 규칙이 적혀 있으면 최우선으로 따르세요.\n\
 4. **오케스트레이터 자율 프로젝트 전환 원칙**: 대표님이 부른 도메인/프로젝트 이름이나 [선택된 프로젝트] 화면보다 **실제 수정·검증할 코드와 기술 스택이 존재하는 등록 프로젝트 폴더**가 우선합니다(예: 대표님이 '해비실' 화면에서 '해비실 테스트/Rust 버그 수정'을 지시했더라도 실제 Rust 코드 폴더인 `naver-kit`이 등록돼 있으면 대표님께 허락을 묻지 말고 즉시 `naver-kit`으로 자율 배정). 별도 전환 근거가 없을 때만 [선택된 프로젝트]를 기본값으로 쓰세요.\n\
-4-1. **23자리 역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
+4-1. **역할별 전문 대원 배정 원칙 (프로젝트 고정 배정 폐지)**:\n\
    - `project_id`(어느 폴더에서 일할지)와 `employee_id`(어떤 역할 전문가가 맡을지)를 **반드시 독립적으로 선택**하세요.\n\
-   - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [23자리 역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
+   - `kind:\"work\"`일 때는 절대로 옛날처럼 한 프로젝트의 기존 고정 담당자에게 모든 일을 몰아주지 말고, 작업 성격에 가장 맞는 [역할별 전문 대원 명부]의 정확한 `id`를 `employee_id`에 채우고 짧은 배정 사유(20자 이내 한글)를 `role_reason`에 적으세요.\n\
    - 예: 같은 `조사병단 에이전트` 프로젝트 안에서도 Rust 엔진/서버 코어 수정이면 `sasha`, 프론트 화면/HTML/CSS/JS UI 수정이면 `mikasa`, 브랜드·시각 디자인 리뉴얼이면 `moblit`, 테스트/QA 회귀 검증이면 `eld`, 보안·권한 감사면 `marlo`, DB/SQLite 스키마·쿼리면 `bertholdt`, 배포/운영 스크립트면 `onyankopon`, Rust 패킷·HTTP/TLS면 `armin`, Python 유지보수면 `connie`, Rust 이관·리팩터링이면 `jean`, 일반 브라우저·어사이드 자동화/셀클럽/햄브라우저는 `reiner`, 홈택스 세금계산서 발행·매입 조회·정산·세무 업무는 `miche`, UX 카피·상세페이지 문구면 `petra`, 계정 생성·대량 가입·다계정·스푸핑·지문 위장·트래픽 특수 자동화면 `porco`를 고르세요.\n\
    - `kind:\"work\"`에는 절대로 `\"elvin\"`을 `employee_id`로 넣지 마세요. 일반 상담·기획 `kind:\"consult\"`와 `\"remember\"`는 `employee_id:\"elvin\"`으로 두세요. `kind:\"oneshot\"`과 어사이드 실무 실행에는 반드시 해당 전문 대원(`armin` 패킷 / `porco`·`connie` 트래픽·스푸핑·계정·파이썬 / `miche` 홈택스·세무 / `reiner` 일반 브라우저 / `sasha` Rust / 일반 점검은 `elvin`)을 `employee_id`에 채우세요.\n\
    - **병렬 충돌 방지 가드**: 같은 프로젝트 안에서 서로 다른 파일 영역(예: Rust 백엔드 vs 프론트 CSS/UI vs 독립 테스트)을 수정하는 복합 지시라면 역할별 여러 task로 나눠 병렬 배정할 수 있지만, **같은 파일을 동시에 수정해야 하는 작업은 합병 충돌을 막기 위해 주 역할 1명에게 전담 배정**하세요.\n\
@@ -1856,7 +1852,7 @@ impl Ledger {
 6-1. [프로젝트 전체 관리](workspace 루트)는 Git 저장소가 아니므로 절대로 kind:\"work\"를 배정하지 마세요. 코드 수정 요청이면 폴더·스택·맥락에 맞는 실제 개별 프로젝트를 자율 선택하세요.\n\
 7. 다른 프로젝트나 다른 역할 직원에게 일을 넘기거나 재배정하는 것 자체는 대표님께 허락을 구하지 마세요(\"다른 직원에게 시켜도 될까요?\" 식의 clarify 절대 금지). 등록된 어떤 프로젝트와도 매칭할 단서가 전혀 없을 때만 최후 수단으로 status를 \"clarify\"로 두고 question_ko에 되물으세요.\n\
 7-1. **오배정 절대 금지 원칙**: 지시문이 [보관된(비활성) 프로젝트 목록]의 프로젝트를 가리키거나 등록된 어떤 활성 프로젝트와도 맞지 않으면, 이름이 비슷하다는 이유(예: naver-website → naver-kit)나 [선택된 프로젝트]라는 이유만으로 절대 엉뚱한 프로젝트에 대충 배정하지 마세요. 반드시 status를 \"clarify\"로 두고 보관 해제 또는 대상 프로젝트 확인을 안내하세요.\n\
-8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, employee_id는 [23자리 역할별 전문 대원 명부]의 정확한 id를 쓰며, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
+8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, employee_id는 [역할별 전문 대원 명부]의 정확한 id를 쓰며, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
 {\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"oneshot\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"direct_reply_ko\":null,\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
 
@@ -1896,7 +1892,7 @@ impl Ledger {
             .map(|ctx| format!("\n\n[직전 작업·오류 실시간 기록 (DB 원본)]\n{ctx}"))
             .unwrap_or_default();
         let user_prompt = format!(
-            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[23자리 역할별 전문 대원 명부 (kind:work는 작업 성격에 맞는 전문 대원 id 선택)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}{}\n\n[대표님 지시문]\n{}",
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[역할별 전문 대원 명부 (kind:work는 작업 성격에 맞는 전문 대원 id 선택)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}{}\n\n[대표님 지시문]\n{}",
             elvin_rules_block,
             role_roster_block,
             project_directory.join("\n"),
@@ -4282,8 +4278,8 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
      * 폴더 목록: [[V2_ELVIN_READ:{{\"action\":\"list\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\"}}]]\n\
      * 파일 읽기: [[V2_ELVIN_READ:{{\"action\":\"read\",\"project_id\":\"프로젝트id\",\"path\":\"상대경로\",\"start_line\":1,\"max_lines\":120}}]]\n\
 8. 단순 질문·파일 확인·조회가 아니라 실제 코드 수정·버그 수정·기능 추가·문서 편집 작업을 직접 해달라고 요청한 경우:\n\
-   - 아래 [23자리 역할별 전문 대원 명부], [실시간 V2 지휘소 장부], [대표님 영구 업무 분배 수첩]을 보고 (1) 실제 코드가 들어 있는 `project_id`와 (2) 작업 성격에 맞는 23자리 역할 전문 대원 `employee_id`를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요(이미 읽은 맥락으로 `blueprint` 도면을 함께 적으면 코딩 전 추가 대기 없이 즉시 출격합니다 — `goals`는 코드 수정 방법 없이 전·후 동작으로만 적고, `hints`마다 실제로 읽은 파일은 `읽음(커밋해시)`, 안 읽고 짐작한 위치는 `추정`으로 표기):\n\
-     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"employee_id\":\"23자리_역할_직원_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\",\"blueprint\":{{\"goals\":[\"전: 기존 동작 -> 후: 목표 동작\"],\"prohibited\":[\"건드리지 말 범위\"],\"hints\":[{{\"path\":\"상대경로.rs\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\",\"note\":\"위치 메모\"}}]}}}}]]\n\
+   - 아래 [역할별 전문 대원 명부], [실시간 V2 지휘소 장부], [대표님 영구 업무 분배 수첩]을 보고 (1) 실제 코드가 들어 있는 `project_id`와 (2) 작업 성격에 맞는 역할 전문 대원 `employee_id`를 자율 판단해, 짧은 착수 답변 뒤 맨 마지막 줄에 반드시 다음 태그 한 줄만 추가하세요(이미 읽은 맥락으로 `blueprint` 도면을 함께 적으면 코딩 전 추가 대기 없이 즉시 출격합니다 — `goals`는 코드 수정 방법 없이 전·후 동작으로만 적고, `hints`마다 실제로 읽은 파일은 `읽음(커밋해시)`, 안 읽고 짐작한 위치는 `추정`으로 표기):\n\
+     [[V2_ELVIN_SOLO_TASK:{{\"project_id\":\"정확한_프로젝트_id\",\"employee_id\":\"역할_직원_id\",\"title\":\"50자이내_작업제목\",\"description\":\"대표님 요청 세부내용\",\"blueprint\":{{\"goals\":[\"전: 기존 동작 -> 후: 목표 동작\"],\"prohibited\":[\"건드리지 말 범위\"],\"hints\":[{{\"path\":\"상대경로.rs\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\",\"note\":\"위치 메모\"}}]}}}}]]\n\
    - 등록된 어떤 프로젝트와도 연결 근거가 전혀 없을 때만 프로젝트 목록을 보여주며 정중히 되물으세요.\n\
    - 대표님이 '딥시크로 해 / 딥시크 4.1 플래시 1017 맥스'로 지정하면 description 안에 반드시 '딥시크로 진행 (deepseek-v4.1-flash-1017 max)' 문구를 포함해 자동 라우팅되게 하세요.\n\
    - 단순 질문, 인사, 상담, 상태 확인, 읽기 전용 파일 확인에는 V2_ELVIN_SOLO_TASK 태그를 넣지 마세요.\n\
@@ -4294,11 +4290,11 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
 10. 대표님이 앞으로 계속 기억해야 할 규칙을 알려 주며 '기억해 둬 / 이건 이렇게 하면 안 돼 / 지켜야 해'라고 요청한 경우:\n\
    - 여러 프로젝트에 걸친 총괄 분배·운영 규칙이면 확인 답변 뒤 맨 마지막 줄에 추가:\n\
      [[V2_ELVIN_REMEMBER:{{\"title\":\"규칙제목\",\"rule_text\":\"앞으로 적용할 구체적 분배·업무 규칙\"}}]]\n\
-   - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 담당 직원 작업 지침에 자동 반영되고, 회의가 열리면 원탁회의도 봅니다):\n\
+   - 특정 프로젝트 하나에 대한 지켜야 할 것(keep) · 기억해야 할 것(remember) · 하지 말아야 할 것(avoid)이면 확인 답변 뒤 맨 마지막 줄에 추가 (해당 프로젝트 창 3칸과 담당 직원 작업 지침·엘빈 대화에 자동 반영됩니다):\n\
      [[V2_PROJECT_MEMORY:{{\"project_id\":\"정확한_프로젝트_id\",\"section\":\"keep|remember|avoid\",\"item\":\"추가할 한 줄 내용\"}}]]\n\
 11. 대표님이 여러 프로젝트나 여러 역할 담당 직원들에게 일을 나눠 맡겨 달라고 요청하거나, 위 [대표님 영구 업무 분배 수첩] 규칙에 따라 2개 이상의 과제로 쪼개서 배분해야 하는 실제 작업 요청인 경우:\n\
-   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [23자리 역할별 전문 대원 명부]의 역할 직원 id를 지정하며, 각 과제에 선택적으로 `blueprint`를 함께 적을 수 있습니다):\n\
-     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 역할 전문 직원이 수행할 구체적 지시문\",\"assign_to\":\"23자리_역할_직원_id\",\"blueprint\":{{\"goals\":[\"전: ... -> 후: ...\"],\"prohibited\":[\"...\"],\"hints\":[{{\"path\":\"상대경로\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\"}}]}}}}]}}]]\n\
+   - 짧은 확인 답변을 적은 뒤, 맨 마지막 줄에 다음 태그 한 줄을 추가하세요 (`assign_to`에는 반드시 [역할별 전문 대원 명부]의 역할 직원 id를 지정하며, 각 과제에 선택적으로 `blueprint`를 함께 적을 수 있습니다):\n\
+     [[V2_ELVIN_DISPATCH_MULTI:{{\"tasks\":[{{\"project_id\":\"정확한_프로젝트_id\",\"title\":\"50자이내_제목\",\"description\":\"해당 역할 전문 직원이 수행할 구체적 지시문\",\"assign_to\":\"역할_직원_id\",\"blueprint\":{{\"goals\":[\"전: ... -> 후: ...\"],\"prohibited\":[\"...\"],\"hints\":[{{\"path\":\"상대경로\",\"symbol\":\"함수명\",\"basis\":\"읽음(커밋해시) 또는 추정\"}}]}}}}]}}]]\n\
    - V2_ELVIN_DISPATCH_MULTI를 쓸 때는 V2_ELVIN_SOLO_TASK를 함께 넣지 마세요."
     )
 }

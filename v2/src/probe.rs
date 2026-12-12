@@ -5,7 +5,7 @@
 //! are consumed in memory, classified, and never forwarded verbatim.
 
 use crate::errors::ErrorType;
-use crate::providers::codex::{build_codex_args, CodexOutputMode, CODEX_ENV_ALLOWLIST};
+use crate::providers::codex::{build_codex_args, CODEX_ENV_ALLOWLIST};
 use crate::providers::{
     command_basename, normalize_exact_observed_model, normalize_inferhub_observed_model,
     redact_bearer_tokens, redact_diagnostic_text, resolve_timeout_from_env, ModelIdentityStatus,
@@ -235,18 +235,7 @@ fn run_codex() -> ProbeResult {
             started,
         );
     };
-    if requested_model != CODEX_MODEL_ID {
-        return blocked_result(
-            "openai-codex",
-            "Codex GPT-6.1 Sol",
-            Some(requested_model),
-            Some(ErrorType::ModelNotFound),
-            "requested model is not the fixed gpt-6.1-sol target",
-            started,
-        );
-    }
-
-    let args = build_codex_args(CODEX_MODEL_ID, PROBE_PROMPT, CodexOutputMode::JsonLines);
+    let args = build_codex_args(&requested_model, PROBE_PROMPT);
     let mut command = Command::new(&command_name);
     command
         .args(&args)
@@ -256,14 +245,14 @@ fn run_codex() -> ProbeResult {
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
 
-    let timeout_seconds = resolve_timeout_from_env("openai-codex", Some(CODEX_MODEL_ID));
+    let timeout_seconds = resolve_timeout_from_env("openai-codex", Some(&requested_model));
     let run = match run_command_with_timeout(command, timeout_seconds) {
         Ok(value) => value,
         Err(_) => {
             let mut result = result_with_error(
                 "openai-codex",
-                "Codex GPT-6.1 Sol",
-                Some(CODEX_MODEL_ID.to_string()),
+                "Codex CLI",
+                Some(requested_model.clone()),
                 ProbeStatus::NetworkFailed,
                 Some(ErrorType::NetworkFailed),
                 "Codex command could not be started",
@@ -285,8 +274,8 @@ fn run_codex() -> ProbeResult {
     if run.timed_out {
         let mut result = result_with_error(
             "openai-codex",
-            "Codex GPT-6.1 Sol",
-            Some(CODEX_MODEL_ID.to_string()),
+            "Codex CLI",
+            Some(requested_model.clone()),
             ProbeStatus::Timeout,
             Some(ErrorType::Timeout),
             "Codex command timed out",
@@ -306,8 +295,8 @@ fn run_codex() -> ProbeResult {
             classify_codex_failure(codex_stdout.as_ref(), codex_stderr.as_ref());
         let mut result = result_with_error(
             "openai-codex",
-            "Codex GPT-6.1 Sol",
-            Some(CODEX_MODEL_ID.to_string()),
+            "Codex CLI",
+            Some(requested_model.clone()),
             status,
             Some(error_type),
             message,
@@ -324,8 +313,8 @@ fn run_codex() -> ProbeResult {
     if codex_stdout.trim().is_empty() {
         return result_with_error(
             "openai-codex",
-            "Codex GPT-6.1 Sol",
-            Some(CODEX_MODEL_ID.to_string()),
+            "Codex CLI",
+            Some(requested_model.clone()),
             ProbeStatus::InvalidResponse,
             Some(ErrorType::InvalidResponse),
             "Codex stdout was empty",
@@ -335,8 +324,8 @@ fn run_codex() -> ProbeResult {
     if !codex_output_is_structured(codex_stdout.as_ref()) {
         return result_with_error(
             "openai-codex",
-            "Codex GPT-6.1 Sol",
-            Some(CODEX_MODEL_ID.to_string()),
+            "Codex CLI",
+            Some(requested_model.clone()),
             ProbeStatus::InvalidResponse,
             Some(ErrorType::InvalidResponse),
             "Codex stdout did not contain the expected JSON events",
@@ -346,8 +335,8 @@ fn run_codex() -> ProbeResult {
 
     success_result(
         "openai-codex",
-        "Codex GPT-6.1 Sol",
-        Some(CODEX_MODEL_ID.to_string()),
+        "Codex CLI",
+        Some(requested_model),
         extract_codex_observed_model(codex_stdout.as_ref()),
         started,
     )
@@ -371,14 +360,11 @@ impl InferHubModel {
 }
 
 fn validate_inferhub_model_id(
-    model: InferHubModel,
+    _model: InferHubModel,
     model_id: &str,
 ) -> Result<(), (ErrorType, &'static str)> {
-    if model == InferHubModel::DeepSeek && model_id == "combo/ds1017" {
-        return Err((
-            ErrorType::ModelNotFound,
-            "combo/ds1017 is not accepted as DeepSeek 4.1 Flash",
-        ));
+    if model_id.trim().is_empty() {
+        return Err((ErrorType::UnconfirmedModelId, "InferHub model id is empty"));
     }
     Ok(())
 }
@@ -1314,16 +1300,10 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_probe_blocks_combo_ds1017_before_request() {
-        let result = validate_inferhub_model_id(InferHubModel::DeepSeek, "combo/ds1017");
-        assert_eq!(
-            result,
-            Err((
-                ErrorType::ModelNotFound,
-                "combo/ds1017 is not accepted as DeepSeek 4.1 Flash",
-            ))
-        );
+    fn deepseek_probe_accepts_combo_ds1017_and_catalog_models() {
+        assert!(validate_inferhub_model_id(InferHubModel::DeepSeek, "combo/ds1017").is_ok());
         assert!(validate_inferhub_model_id(InferHubModel::DeepSeek, "deepseek/flash-4.1").is_ok());
+        assert!(validate_inferhub_model_id(InferHubModel::DeepSeek, "  ").is_err());
     }
 
     #[test]

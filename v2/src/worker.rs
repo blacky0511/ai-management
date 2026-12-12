@@ -5,9 +5,7 @@ use crate::core::{
     InterventionInput, Ledger, ReviewInput, ReviewRecord, RunRecord, WorkerArtifactInput,
     WorkerRunInput,
 };
-use crate::diff_guardrail::{
-    scan_commit_diff_guardrails, DiffGuardrailFinding, Stage3RuntimePolicy,
-};
+use crate::diff_guardrail::{scan_commit_diff_guardrails, DiffGuardrailFinding};
 use crate::errors::{CoreError, CoreResult};
 use crate::isolation::{ToolExecutionInput, WorktreeInput};
 use crate::providers::{
@@ -636,26 +634,12 @@ pub fn build_worker_prompts_with_design(
     } else {
         ""
     };
-    let blueprint_clause = if crate::blueprint::stage4_blueprint_enabled_from_env() {
-        format!(" {}", crate::blueprint::WORKER_BLUEPRINT_CONTRACT_RULE)
-    } else {
-        String::new()
-    };
+    let blueprint_clause = format!(" {}", crate::blueprint::WORKER_BLUEPRINT_CONTRACT_RULE);
     let gate_policy = GateRuntimePolicy::from_env();
     let weakening_clause = if gate_policy.should_run_weakening_scan() {
         WORKER_CHECK_WEAKENING_RULE
     } else {
-        match gate_policy.mode {
-            FastGateMode::NoGate => {
-                "Fast no-gate mode is active: implement the requested change directly and update any affected tests freely without pausing for test-weakening blocks."
-            }
-            FastGateMode::CompileOnly => {
-                "Fast compile-only mode (with weakening scan disabled) is active: the core runs only a fast compile/syntax check after you finish."
-            }
-            FastGateMode::Tests | FastGateMode::Strict => {
-                "Implement the requested change cleanly so all compile and test checks pass."
-            }
-        }
+        "Fast no-gate mode is active: implement the requested change directly and update any affected tests freely without pausing for test-weakening blocks."
     };
     let role_clause = crate::core::final_23_seat_roster()
         .into_iter()
@@ -706,17 +690,15 @@ pub fn build_worker_prompts_with_design(
     } else {
         clip_chars(&context.task_description, PROMPT_DESCRIPTION_MAX_CHARS)
     };
-    // When Elvin wrote an AI-to-AI execution prompt (`briefing_mode == "elvin_solo_briefing"`),
-    // promote it verbatim (unescaped Markdown) into the high-attention `Instruction:` slot and
-    // keep a compact metadata stub in the Council JSON block so we never duplicate prompt budget.
-    let (decision, effective_instruction) = extract_solo_briefing_for_worker_prompt(
-        context.council_decision_json.as_deref(),
-        instruction,
-    );
-    let instruction = if effective_instruction.trim().is_empty() {
+    let decision = context
+        .council_decision_json
+        .as_deref()
+        .map(|raw| clip_chars(raw, PROMPT_DECISION_MAX_CHARS))
+        .unwrap_or_else(|| "(no approval record)".to_string());
+    let instruction = if instruction.trim().is_empty() {
         "Complete the approved task described above.".to_string()
     } else {
-        clip_chars(&effective_instruction, PROMPT_INSTRUCTION_MAX_CHARS)
+        clip_chars(instruction, PROMPT_INSTRUCTION_MAX_CHARS)
     };
     let prefix = format!(
         "Project: {}\nGoal Version: {}\nTask: {}\nRun: {}\n\n\
@@ -775,52 +757,6 @@ pub fn build_worker_prompts_with_design(
     (
         system_prompt,
         clip_chars(&user_prompt, PROMPT_TOTAL_MAX_CHARS),
-    )
-}
-
-fn extract_solo_briefing_for_worker_prompt(
-    council_decision_json: Option<&str>,
-    explicit_instruction: &str,
-) -> (String, String) {
-    let Some(raw) = council_decision_json else {
-        return (
-            "(no approval record)".to_string(),
-            explicit_instruction.to_string(),
-        );
-    };
-    if explicit_instruction.trim().is_empty() {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-            let is_briefing = parsed
-                .get("briefing_mode")
-                .and_then(|v| v.as_str())
-                .is_some_and(|m| m == "elvin_solo_briefing");
-            let briefing = parsed
-                .get("briefing")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if is_briefing {
-                if let Some(work_prompt) = briefing {
-                    if let Some(obj) = parsed.as_object_mut() {
-                        obj.insert(
-                            "briefing".to_string(),
-                            serde_json::Value::String(
-                                "(delivered verbatim in Instruction below)".to_string(),
-                            ),
-                        );
-                    }
-                    return (
-                        clip_chars(&parsed.to_string(), PROMPT_DECISION_MAX_CHARS),
-                        work_prompt,
-                    );
-                }
-            }
-        }
-    }
-    (
-        clip_chars(raw, PROMPT_DECISION_MAX_CHARS),
-        explicit_instruction.to_string(),
     )
 }
 
@@ -1718,34 +1654,24 @@ impl FastGateMode {
     }
 }
 
-/// Decoupled runtime toggles for Stage 1 mechanical verification recovery (D-043):
-/// - `mode` (`V2_FAST_NO_GATE`): `strict` (code default) | `tests` (ops default) | `compile_only` | `no_gate`
-/// - `weakening_scan_enabled` (`V2_CHECK_WEAKENING_SCAN`, default `true` / `on`): runs D-031 weakening
-///   scan in `Strict`, `Tests`, and `CompileOnly` (keeps `NoGate` unchanged).
-/// - `allow_fast_zero_changes` (`V2_ALLOW_FAST_ZERO_CHANGES`, default `false` / `off`): when `false`,
-///   fast modes evaluate 0-file-change runs using the same rules as `Strict`.
-/// - `distinguish_zero_tests` (`V2_DISTINGUISH_ZERO_TESTS`, default `true` / `on`): when `true`,
-///   records a distinct `no_tests_executed` status/reviewer when 0 tests actually ran in `Tests`/`Strict`.
+/// Runtime verification gate policy (`V2_FAST_NO_GATE`):
+/// `strict` (code default) | `tests` (ops default) | `compile_only` | `no_gate`.
+/// D-031 test-weakening scan, unjustified zero-change rejection, and 0-test execution distinction
+/// are always active in non-`NoGate` modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateRuntimePolicy {
     pub mode: FastGateMode,
-    pub weakening_scan_enabled: bool,
-    pub allow_fast_zero_changes: bool,
-    pub distinguish_zero_tests: bool,
 }
 
 impl GateRuntimePolicy {
     pub fn from_env() -> Self {
         Self {
             mode: fast_gate_mode_from_env(),
-            weakening_scan_enabled: check_weakening_scan_enabled_from_env(),
-            allow_fast_zero_changes: allow_fast_zero_changes_from_env(),
-            distinguish_zero_tests: distinguish_zero_tests_from_env(),
         }
     }
 
     pub fn should_run_weakening_scan(self) -> bool {
-        self.mode != FastGateMode::NoGate && self.weakening_scan_enabled
+        self.mode != FastGateMode::NoGate
     }
 }
 
@@ -1783,20 +1709,6 @@ fn parse_fast_gate_mode(raw: &str) -> FastGateMode {
     }
 }
 
-fn parse_env_bool_default_true(raw: &str) -> bool {
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
-
-fn parse_env_bool_default_false(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    )
-}
-
 /// Reads `V2_FAST_NO_GATE` to determine worker verification strictness.
 /// Defaults to `Strict` in tests and whenever unset.
 pub fn fast_gate_mode_from_env() -> FastGateMode {
@@ -1804,39 +1716,6 @@ pub fn fast_gate_mode_from_env() -> FastGateMode {
         .ok()
         .map(|v| parse_fast_gate_mode(&v))
         .unwrap_or(FastGateMode::Strict)
-}
-
-/// Reads `V2_CHECK_WEAKENING_SCAN` (default `true` / `on`).
-pub fn check_weakening_scan_enabled_from_env() -> bool {
-    std::env::var("V2_CHECK_WEAKENING_SCAN")
-        .ok()
-        .map(|v| parse_env_bool_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Reads `V2_ALLOW_FAST_ZERO_CHANGES` (default `false` / `off`).
-pub fn allow_fast_zero_changes_from_env() -> bool {
-    std::env::var("V2_ALLOW_FAST_ZERO_CHANGES")
-        .ok()
-        .map(|v| parse_env_bool_default_false(&v))
-        .unwrap_or(false)
-}
-
-/// Reads `V2_DISTINGUISH_ZERO_TESTS` (default `true` / `on`).
-pub fn distinguish_zero_tests_from_env() -> bool {
-    std::env::var("V2_DISTINGUISH_ZERO_TESTS")
-        .ok()
-        .map(|v| parse_env_bool_default_true(&v))
-        .unwrap_or(true)
-}
-
-/// Reads `V2_DISABLE_REVIEW_IN_FAST_GATE` (default `false` / `off`, D-044).
-/// By default independent review is decoupled from `FastGateMode` and obeys `V2_INDEPENDENT_REVIEW` alone.
-pub fn disable_review_in_fast_gate_from_env() -> bool {
-    std::env::var("V2_DISABLE_REVIEW_IN_FAST_GATE")
-        .ok()
-        .map(|v| parse_env_bool_default_false(&v))
-        .unwrap_or(false)
 }
 
 fn program_stem_lower(program: &str) -> String {
@@ -2515,7 +2394,7 @@ fn summarize_gate_verification_status(
             COMPILE_ONLY_GATE_REVIEW_KIND,
         );
     }
-    if executed_test_count == 0 && policy.distinguish_zero_tests {
+    if executed_test_count == 0 {
         return (
             VERIFICATION_STATUS_NO_TESTS_EXECUTED,
             0,
@@ -2559,19 +2438,13 @@ pub fn execute_single_worker_run(
     executor: &dyn WorkerExecutor,
 ) -> CoreResult<WorkerRunReport> {
     // The independent review calls real models. Unit tests never do: they hand in their own
-    // reviewers through `execute_single_worker_run_reviewed_by`.
-    let stage3 = Stage3RuntimePolicy::from_env();
+    // reviewers through `execute_single_worker_run_reviewed_by_with_policy`.
     let mandatory_post_review = ledger
         .get_task(&request.task_id)?
         .and_then(|t| {
-            crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
-                ledger,
-                &t,
-                stage3.security_arch_post_review_gate,
-                stage3.auto_merge_hold_mode,
-            )
-            .ok()
-            .flatten()
+            crate::autopilot::ensure_security_arch_post_review_policy(ledger, &t)
+                .ok()
+                .flatten()
         })
         .is_some_and(|p| p.require_cross_family_review)
         || ledger
@@ -2584,19 +2457,18 @@ pub fn execute_single_worker_run(
         } else {
             None
         };
-    execute_single_worker_run_reviewed_by_with_stage3_policy(
+    execute_single_worker_run_reviewed_by_with_policy(
         ledger,
         request,
         executor,
         reviewers,
         GateRuntimePolicy::from_env(),
-        stage3,
     )
 }
 
 /// Whether a Run of this executor is sent to the real reviewers: never from a test build,
 /// not when the step is switched off (unless mandatory cross-family review is required for a
-/// security/architecture task under D-045), and not for a fixed change no model wrote.
+/// high-risk / security / architecture / `no_blueprint` task), and not for a fixed change no model wrote.
 fn live_review_applies_with_policy(
     executor: &dyn WorkerExecutor,
     mandatory_post_review: bool,
@@ -2611,7 +2483,6 @@ fn live_review_applies(executor: &dyn WorkerExecutor) -> bool {
     live_review_applies_with_policy(executor, false)
 }
 
-#[cfg(test)]
 pub fn execute_single_worker_run_reviewed_by_with_policy(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
@@ -2619,72 +2490,28 @@ pub fn execute_single_worker_run_reviewed_by_with_policy(
     reviewers: Option<&dyn ReviewerSource>,
     policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
-    execute_single_worker_run_reviewed_by_with_stage3_policy(
-        ledger,
-        request,
-        executor,
-        reviewers,
-        policy,
-        Stage3RuntimePolicy::from_env(),
-    )
-}
-
-pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
-    ledger: &mut Ledger,
-    request: &WorkerRunRequest,
-    executor: &dyn WorkerExecutor,
-    reviewers: Option<&dyn ReviewerSource>,
-    policy: GateRuntimePolicy,
-    stage3: Stage3RuntimePolicy,
-) -> CoreResult<WorkerRunReport> {
     let fast_mode = policy.mode;
-    let mandatory_post_review = match ledger.get_task(&request.task_id)? {
-        Some(ref task) => {
-            let sec_arch_req = crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
-                ledger,
-                task,
-                stage3.security_arch_post_review_gate,
-                stage3.auto_merge_hold_mode,
-            )?
-            .is_some_and(|p| p.require_cross_family_review);
-            let bp_req = ledger
-                .task_requires_blueprint_cross_family_review(&task.id)
-                .unwrap_or(false);
-            sec_arch_req || bp_req
-        }
-        None => false,
-    };
-    // Stage 2 (D-044) & Stage 3 (D-045): independent review is decoupled from `FastGateMode`,
-    // and `security`/`architecture` tasks enforce mandatory cross-family review even if
-    // `V2_DISABLE_REVIEW_IN_FAST_GATE=on` is set.
-    let effective_reviewers = if !mandatory_post_review
-        && fast_mode.is_fast()
-        && disable_review_in_fast_gate_from_env()
-    {
-        None
-    } else {
-        reviewers
-    };
+    if let Some(ref task) = ledger.get_task(&request.task_id)? {
+        let _ = crate::autopilot::ensure_security_arch_post_review_policy(ledger, task)?;
+    }
     if fast_mode == FastGateMode::NoGate {
-        return execute_run_with_gate_review_and_stage3_policy(
+        return execute_run_with_gate_review_and_policy(
             ledger,
             request,
             executor,
             &FastNoGateVerificationGate,
-            effective_reviewers,
+            reviewers,
             policy,
-            stage3,
         );
     }
     if !request.run_cargo_checks {
-        return execute_run_with_gate_review_and_stage3_policy(
+        return execute_run_with_gate_review_and_policy(
             ledger,
             request,
             executor,
             &SkippedVerificationGate,
-            effective_reviewers,
+            reviewers,
             policy,
-            stage3,
         );
     }
     // A project with Worker settings is verified by its own commands (D-028); projects without
@@ -2707,46 +2534,42 @@ pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
             if fast_mode == FastGateMode::CompileOnly {
                 let minimal = to_compile_only_commands(&commands);
                 if minimal.is_empty() {
-                    return execute_run_with_gate_review_and_stage3_policy(
+                    return execute_run_with_gate_review_and_policy(
                         ledger,
                         request,
                         executor,
                         &FastNoGateVerificationGate,
-                        effective_reviewers,
+                        reviewers,
                         policy,
-                        stage3,
                     );
                 }
-                return execute_run_with_gate_review_and_stage3_policy(
+                return execute_run_with_gate_review_and_policy(
                     ledger,
                     request,
                     executor,
                     &ProjectCommandGate { commands: minimal },
-                    effective_reviewers,
+                    reviewers,
                     policy,
-                    stage3,
                 );
             }
             if fast_mode == FastGateMode::Tests {
                 let filtered = to_tests_mode_commands(&commands);
-                return execute_run_with_gate_review_and_stage3_policy(
+                return execute_run_with_gate_review_and_policy(
                     ledger,
                     request,
                     executor,
                     &ProjectCommandGate { commands: filtered },
-                    effective_reviewers,
+                    reviewers,
                     policy,
-                    stage3,
                 );
             }
-            execute_run_with_gate_review_and_stage3_policy(
+            execute_run_with_gate_review_and_policy(
                 ledger,
                 request,
                 executor,
                 &ProjectCommandGate { commands },
-                effective_reviewers,
+                reviewers,
                 policy,
-                stage3,
             )
         }
         None => {
@@ -2754,14 +2577,8 @@ pub fn execute_single_worker_run_reviewed_by_with_stage3_policy(
                 cargo_target_dir: request.cargo_target_dir.as_deref(),
                 mode: fast_mode,
             };
-            execute_run_with_gate_review_and_stage3_policy(
-                ledger,
-                request,
-                executor,
-                &gate,
-                effective_reviewers,
-                policy,
-                stage3,
+            execute_run_with_gate_review_and_policy(
+                ledger, request, executor, &gate, reviewers, policy,
             )
         }
     }
@@ -2896,7 +2713,6 @@ fn execute_run_with_gate_and_review(
     )
 }
 
-#[cfg(test)]
 fn execute_run_with_gate_review_and_policy(
     ledger: &mut Ledger,
     request: &WorkerRunRequest,
@@ -2905,35 +2721,11 @@ fn execute_run_with_gate_review_and_policy(
     reviewers: Option<&dyn ReviewerSource>,
     policy: GateRuntimePolicy,
 ) -> CoreResult<WorkerRunReport> {
-    execute_run_with_gate_review_and_stage3_policy(
-        ledger,
-        request,
-        executor,
-        gate,
-        reviewers,
-        policy,
-        Stage3RuntimePolicy::from_env(),
-    )
-}
-
-fn execute_run_with_gate_review_and_stage3_policy(
-    ledger: &mut Ledger,
-    request: &WorkerRunRequest,
-    executor: &dyn WorkerExecutor,
-    gate: &dyn VerificationGate,
-    reviewers: Option<&dyn ReviewerSource>,
-    policy: GateRuntimePolicy,
-    stage3: Stage3RuntimePolicy,
-) -> CoreResult<WorkerRunReport> {
     let task = ledger
         .get_task(&request.task_id)?
         .ok_or_else(|| CoreError::NotFound(format!("task {}", request.task_id)))?;
-    let post_review_policy = crate::autopilot::ensure_security_arch_post_review_policy_with_mode(
-        ledger,
-        &task,
-        stage3.security_arch_post_review_gate,
-        stage3.auto_merge_hold_mode,
-    )?;
+    let post_review_policy =
+        crate::autopilot::ensure_security_arch_post_review_policy(ledger, &task)?;
     let blueprint_requires_review = ledger
         .task_requires_blueprint_cross_family_review(&task.id)
         .unwrap_or(false);
@@ -3056,7 +2848,7 @@ fn execute_run_with_gate_review_and_stage3_policy(
         &run.id,
         &task.id,
         &employee.id,
-        crate::blueprint::shared_file_ownership_enabled_from_env(),
+        true,
     );
 
     if !worktree_isolated {
@@ -3144,48 +2936,46 @@ fn execute_run_with_gate_review_and_stage3_policy(
     let mut effective_reinjected = reinjection_packet
         .as_ref()
         .map(|pkt| pkt.rendered_text.clone());
-    if crate::blueprint::stage4_blueprint_enabled_from_env() {
-        if let Ok(Some(bp)) = ledger.get_latest_task_blueprint(&task.id) {
-            for p in &bp.prohibited_scope {
-                if !p.trim().is_empty() && !merged_goal_prohibited.contains(p) {
-                    merged_goal_prohibited.push(p.clone());
-                }
+    if let Ok(Some(bp)) = ledger.get_latest_task_blueprint(&task.id) {
+        for p in &bp.prohibited_scope {
+            if !p.trim().is_empty() && !merged_goal_prohibited.contains(p) {
+                merged_goal_prohibited.push(p.clone());
             }
-            for a in &bp.goals_and_acceptance {
-                if !a.trim().is_empty() && !merged_goal_acceptance.contains(a) {
-                    merged_goal_acceptance.push(a.clone());
-                }
-            }
-            // Mechanically verify blueprint files & symbols against this worktree's exact `base_commit`
-            // (0 LLM calls), stamping `"미확인 도면"` (`unverified_blueprint`) if anything is missing.
-            let rendered_for_worktree =
-                if bp.verification_status == crate::blueprint::STATUS_NO_BLUEPRINT {
-                    bp.rendered_markdown.clone()
-                } else {
-                    let (live_status, live_unverified) =
-                        crate::blueprint::verify_blueprint_against_commit(
-                            &repo_root,
-                            Some(&base_commit),
-                            &bp.location_hints,
-                        );
-                    crate::blueprint::render_blueprint_markdown(
-                        &bp.source_path,
-                        Some(&base_commit),
-                        &bp.ceo_raw_text,
-                        &bp.goals_and_acceptance,
-                        &bp.prohibited_scope,
-                        &bp.location_hints,
-                        &live_status,
-                        &live_unverified,
-                    )
-                };
-            effective_reinjected = Some(match effective_reinjected {
-                Some(prev) if !prev.trim().is_empty() => {
-                    format!("{rendered_for_worktree}\n\n{prev}")
-                }
-                _ => rendered_for_worktree,
-            });
         }
+        for a in &bp.goals_and_acceptance {
+            if !a.trim().is_empty() && !merged_goal_acceptance.contains(a) {
+                merged_goal_acceptance.push(a.clone());
+            }
+        }
+        // Mechanically verify blueprint files & symbols against this worktree's exact `base_commit`
+        // (0 LLM calls), stamping `"미확인 도면"` (`unverified_blueprint`) if anything is missing.
+        let rendered_for_worktree = if bp.verification_status
+            == crate::blueprint::STATUS_NO_BLUEPRINT
+        {
+            bp.rendered_markdown.clone()
+        } else {
+            let (live_status, live_unverified) = crate::blueprint::verify_blueprint_against_commit(
+                &repo_root,
+                Some(&base_commit),
+                &bp.location_hints,
+            );
+            crate::blueprint::render_blueprint_markdown(
+                &bp.source_path,
+                Some(&base_commit),
+                &bp.ceo_raw_text,
+                &bp.goals_and_acceptance,
+                &bp.prohibited_scope,
+                &bp.location_hints,
+                &live_status,
+                &live_unverified,
+            )
+        };
+        effective_reinjected = Some(match effective_reinjected {
+            Some(prev) if !prev.trim().is_empty() => {
+                format!("{rendered_for_worktree}\n\n{prev}")
+            }
+            _ => rendered_for_worktree,
+        });
     }
 
     let exec_context = WorkerExecutionContext {
@@ -3412,9 +3202,7 @@ fn execute_run_with_gate_review_and_stage3_policy(
             &redact_secrets_in_text(cleaned_note).unwrap_or_default(),
             1200,
         );
-        if crate::blueprint::blueprint_mismatch_return_enabled_from_env()
-            && crate::blueprint::is_worker_blueprint_mismatch_note(cleaned_note)
-        {
+        if crate::blueprint::is_worker_blueprint_mismatch_note(cleaned_note) {
             let _ = ledger.record_worker_blueprint_mismatch_event(
                 &project.id,
                 &task.id,
@@ -3433,28 +3221,18 @@ fn execute_run_with_gate_review_and_stage3_policy(
                 Vec::new()
             );
         }
-        let legacy_fast_zero_bypass = policy.mode.is_fast() && policy.allow_fast_zero_changes;
-        if legacy_fast_zero_bypass
-            || should_verify_clean_worktree_on_no_changes(
-                &task.title,
-                &task.description,
-                cleaned_note,
-            )
+        if should_verify_clean_worktree_on_no_changes(&task.title, &task.description, cleaned_note)
         {
-            let outcome = if legacy_fast_zero_bypass {
-                FastNoGateVerificationGate.run(&worktree_path)?
-            } else {
-                match gate.run(&worktree_path) {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        stop_run!(
-                            "blocked",
-                            format!("verification gate error on clean worktree: {err}"),
-                            changed_files,
-                            None,
-                            Vec::new()
-                        );
-                    }
+            let outcome = match gate.run(&worktree_path) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    stop_run!(
+                        "blocked",
+                        format!("verification gate error on clean worktree: {err}"),
+                        changed_files,
+                        None,
+                        Vec::new()
+                    );
                 }
             };
             let tracked_changes_after_gate = run_git(
@@ -3805,11 +3583,11 @@ fn execute_run_with_gate_review_and_stage3_policy(
         }
     }
 
-    // Mechanical diff-based guardrails (D-045 Stage 3): inspect the actual commit diff for
+    // Mechanical diff-based guardrails (D-045 / D-047): inspect the actual commit diff for
     // migration files, destructive SQL, per-project payment modules, CI/deploy configs, and
-    // secret files. Findings never fail a Run; they refuse automatic merge approvers until a
-    // person confirms them.
-    if stage3.diff_guardrails_enabled && policy.mode != FastGateMode::NoGate {
+    // secret files. Findings never fail or hold a verified Run; they are recorded as an
+    // informational notice on the 3-line receipt so the CEO can inspect sensitive edits anytime.
+    if policy.mode != FastGateMode::NoGate {
         let guardrail_settings = match ledger.get_project_guardrail_settings(&project.id) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -8870,33 +8648,6 @@ mod tests {
     }
 
     #[test]
-    fn build_worker_prompts_promotes_elvin_solo_briefing_verbatim_into_instruction_without_duplication(
-    ) {
-        let mut ctx = guide_prompt_context(None);
-        let work_prompt =
-            "## Objective\nFix timeout race in `src/net.rs:42`.\n\n## Tests\nAdd retry test.";
-        ctx.council_decision_json = Some(
-            serde_json::json!({
-                "decision": "proceed",
-                "mode": "elvin_solo",
-                "briefing_mode": "elvin_solo_briefing",
-                "owner": "elvin",
-                "briefing": work_prompt,
-            })
-            .to_string(),
-        );
-        let (_sys, user) = build_worker_prompts(&ctx, "");
-        assert!(user.contains("(delivered verbatim in Instruction below)"));
-        let instr_pos = user.find("\n\nInstruction:\n").expect("instruction header");
-        let after_instr = &user[instr_pos..];
-        assert!(after_instr.contains("## Objective\nFix timeout race in `src/net.rs:42`."));
-        assert_eq!(
-            user.matches("Fix timeout race in `src/net.rs:42`.").count(),
-            1
-        );
-    }
-
-    #[test]
     fn strip_worker_summary_metadata_prefix_exposes_korean_note_first() {
         let raw = "provider=gemini-cli model=gemini-4-neon identity=unobserved latency_ms=175587 summary=### 쉬운 비유로 먼저 이해하기\n지금 작업실에 naver-kit 폴더가 없습니다.";
         assert_eq!(
@@ -9552,15 +9303,6 @@ mod tests {
         assert_eq!(parse_fast_gate_mode("no_gate"), FastGateMode::NoGate);
         assert_eq!(parse_fast_gate_mode("strict"), FastGateMode::Strict);
 
-        assert!(parse_env_bool_default_true("on"));
-        assert!(parse_env_bool_default_true(""));
-        assert!(!parse_env_bool_default_true("off"));
-        assert!(!parse_env_bool_default_true("0"));
-        assert!(parse_env_bool_default_false("on"));
-        assert!(parse_env_bool_default_false("1"));
-        assert!(!parse_env_bool_default_false("off"));
-        assert!(!parse_env_bool_default_false(""));
-
         let raw_cmds = vec![
             vec![
                 "cargo".to_string(),
@@ -9744,12 +9486,9 @@ mod tests {
             )],
         };
 
-        // 1) CompileOnly + weakening_scan_enabled=true (default) -> weakening recorded & standing approval blocked!
+        // 1) CompileOnly -> weakening recorded & standing approval blocked!
         let compile_policy = GateRuntimePolicy {
             mode: FastGateMode::CompileOnly,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
         };
         let mut req_compile = WorkerRunRequest::for_task(&task_compile);
         req_compile.enqueue_merge_queue = true;
@@ -9790,7 +9529,7 @@ mod tests {
             .approve_merge_queue_item(&mq_compile.id, "김현성")
             .expect("approved after human ack");
 
-        // 1b) Tests mode + weakening_scan_enabled=true (default) -> weakening recorded & standing approval blocked!
+        // 1b) Tests mode -> weakening recorded & standing approval blocked!
         let t_tests = ledger
             .create_task(TaskInput {
                 project_id: project_id.clone(),
@@ -9815,9 +9554,6 @@ mod tests {
             None,
             GateRuntimePolicy {
                 mode: FastGateMode::Tests,
-                weakening_scan_enabled: true,
-                allow_fast_zero_changes: false,
-                distinguish_zero_tests: true,
             },
         )
         .expect("tests mode run");
@@ -9833,42 +9569,7 @@ mod tests {
             CoreError::PolicyBlocked(_)
         ));
 
-        // 2) CompileOnly + V2_CHECK_WEAKENING_SCAN=off (`weakening_scan_enabled=false`) -> scan skipped.
-        let t_off = ledger
-            .create_task(TaskInput {
-                project_id: project_id.clone(),
-                goal_version_id: None,
-                origin: "test".to_string(),
-                request_hash: Some("weak-scan-off".to_string()),
-                title: "약화 검사 스위치 끔 확인".to_string(),
-                description: "테스트 수정".to_string(),
-                policy_state: "auto_allowed".to_string(),
-            })
-            .expect("task off");
-        ledger
-            .run_council(&t_off.id, FixtureMode::Agree)
-            .expect("council");
-        let rep_off = execute_single_worker_run_reviewed_by_with_policy(
-            &mut ledger,
-            &WorkerRunRequest::for_task(&t_off.id),
-            &weakening_worker,
-            None,
-            GateRuntimePolicy {
-                mode: FastGateMode::CompileOnly,
-                weakening_scan_enabled: false,
-                allow_fast_zero_changes: false,
-                distinguish_zero_tests: true,
-            },
-        )
-        .expect("scan off run");
-        assert!(rep_off.check_weakenings.is_empty());
-        let ws_off = ledger
-            .check_weakening_status(&rep_off.run.id)
-            .expect("ws off");
-        assert!(!ws_off.scanned);
-        assert!(!ws_off.approval_blocked);
-
-        // 3) NoGate preserves existing behavior (weakening scan bypassed, scanned=true with 0 findings).
+        // 2) NoGate preserves existing behavior (weakening scan bypassed, scanned=true with 0 findings).
         let t_nogate = ledger
             .create_task(TaskInput {
                 project_id,
@@ -9890,9 +9591,6 @@ mod tests {
             None,
             GateRuntimePolicy {
                 mode: FastGateMode::NoGate,
-                weakening_scan_enabled: true,
-                allow_fast_zero_changes: false,
-                distinguish_zero_tests: true,
             },
         )
         .expect("nogate run");
@@ -9904,7 +9602,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_modes_reject_unjustified_zero_changes_like_strict_unless_legacy_toggle_enabled() {
+    fn fast_modes_reject_unjustified_zero_changes_like_strict() {
         let (_dir, repo) = create_temp_non_v2_repo();
         let mut ledger = Ledger::open_in_memory().expect("ledger");
         let (project_id, task_compile) = seed_ready_task(&mut ledger, &repo);
@@ -9917,7 +9615,7 @@ mod tests {
             )
             .expect("settings");
 
-        // 1) Normal coding task with 0 changes in CompileOnly & Tests -> fails like Strict!
+        // Normal coding task with 0 changes in CompileOnly, Tests & NoGate -> fails like Strict!
         for (idx, mode) in [
             FastGateMode::CompileOnly,
             FastGateMode::Tests,
@@ -9950,12 +9648,7 @@ mod tests {
                 &WorkerRunRequest::for_task(&tid),
                 &CleanNoOpWorker("원인을 찾지 못해 아무 파일도 고치지 않았습니다."),
                 None,
-                GateRuntimePolicy {
-                    mode,
-                    weakening_scan_enabled: true,
-                    allow_fast_zero_changes: false,
-                    distinguish_zero_tests: true,
-                },
+                GateRuntimePolicy { mode },
             )
             .expect("zero change run");
             assert_eq!(
@@ -9969,36 +9662,6 @@ mod tests {
                 .unwrap_or("")
                 .starts_with("worker produced no file changes inside worktree"));
         }
-
-        // 2) With `allow_fast_zero_changes = true` (`V2_ALLOW_FAST_ZERO_CHANGES=on`), legacy completion is restored.
-        let t_legacy = ledger
-            .create_task(TaskInput {
-                project_id,
-                goal_version_id: None,
-                origin: "test".to_string(),
-                request_hash: Some("zero-change-legacy-on".to_string()),
-                title: "레거시 스위치 확인".to_string(),
-                description: "확인".to_string(),
-                policy_state: "auto_allowed".to_string(),
-            })
-            .expect("task legacy");
-        ledger
-            .run_council(&t_legacy.id, FixtureMode::Agree)
-            .expect("council");
-        let rep_legacy = execute_single_worker_run_reviewed_by_with_policy(
-            &mut ledger,
-            &WorkerRunRequest::for_task(&t_legacy.id),
-            &CleanNoOpWorker("변경 불필요"),
-            None,
-            GateRuntimePolicy {
-                mode: FastGateMode::CompileOnly,
-                weakening_scan_enabled: true,
-                allow_fast_zero_changes: true,
-                distinguish_zero_tests: true,
-            },
-        )
-        .expect("legacy zero change run");
-        assert_eq!(rep_legacy.final_state, "completed");
     }
 
     #[test]
@@ -10021,9 +9684,6 @@ mod tests {
         };
         let tests_policy = GateRuntimePolicy {
             mode: FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
         };
         let rep_zero = execute_single_worker_run_reviewed_by_with_policy(
             &mut ledger,
@@ -10056,44 +9716,7 @@ mod tests {
         assert!(receipt_zero.line2_verified.contains("실행된 테스트 0개"));
         assert!(receipt_zero.line3_risk.contains("실행된 자동 테스트가 0개"));
 
-        // Case 2: Turning off `distinguish_zero_tests` (`V2_DISTINGUISH_ZERO_TESTS=off`) records standard gate pass.
-        let t_toggle_off = ledger
-            .create_task(TaskInput {
-                project_id: project_id.clone(),
-                goal_version_id: None,
-                origin: "test".to_string(),
-                request_hash: Some("zero-tests-toggle-off".to_string()),
-                title: "0건 구분 끔 확인".to_string(),
-                description: "확인".to_string(),
-                policy_state: "auto_allowed".to_string(),
-            })
-            .expect("task toggle off");
-        ledger
-            .run_council(&t_toggle_off.id, FixtureMode::Agree)
-            .expect("council");
-        let rep_toggle_off = execute_single_worker_run_reviewed_by_with_policy(
-            &mut ledger,
-            &WorkerRunRequest::for_task(&t_toggle_off.id),
-            &PathWriterWorker {
-                files: vec![("tests/b.txt", "world\n")],
-            },
-            None,
-            GateRuntimePolicy {
-                distinguish_zero_tests: false,
-                ..tests_policy
-            },
-        )
-        .expect("toggle off run");
-        assert_eq!(
-            rep_toggle_off.verification_status,
-            VERIFICATION_STATUS_TESTS_PASSED
-        );
-        assert_eq!(
-            rep_toggle_off.review.as_ref().expect("review").reviewer,
-            AUTO_GATE_REVIEWER
-        );
-
-        // Case 3: Real test output (>0 tests executed) in `Tests` mode -> `tests_passed` + `AUTO_GATE_REVIEWER`.
+        // Case 2: Real test output (>0 tests executed) in `Tests` mode -> `tests_passed` + `AUTO_GATE_REVIEWER`.
         let t_pass = ledger
             .create_task(TaskInput {
                 project_id: project_id.clone(),
@@ -10229,9 +9852,6 @@ mod tests {
             Some(&reviewers),
             GateRuntimePolicy {
                 mode: FastGateMode::Tests,
-                weakening_scan_enabled: true,
-                allow_fast_zero_changes: false,
-                distinguish_zero_tests: true,
             },
         )
         .expect("tests mode reviewed run");
@@ -10287,9 +9907,6 @@ mod tests {
             Some(&fallback_reviewers),
             GateRuntimePolicy {
                 mode: FastGateMode::CompileOnly,
-                weakening_scan_enabled: true,
-                allow_fast_zero_changes: false,
-                distinguish_zero_tests: true,
             },
         )
         .expect("compile_only fallback run");
@@ -10302,34 +9919,10 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("reviewer_candidate_fallback") && n.contains("levi")));
-
-        // 3) Candidate fallback OFF (`candidate_fallback: false`): stops on 1st failed candidate -> unavailable.
-        let single_try_reviewers = ScriptedReviewers::sequence(
-            vec![
-                Script::Fail,
-                Script::Answer(
-                    json!({"verdict": "pass", "summary_ko": "안 불려야 함", "findings": []}),
-                ),
-            ],
-            Script::Fail,
-        );
-        let rev_no_fb = crate::review::run_independent_review_with_options(
-            &mut ledger,
-            &rep_fb.run.id,
-            &single_try_reviewers,
-            None,
-            crate::review::ReviewRuntimeOptions {
-                candidate_fallback: false,
-                ..Default::default()
-            },
-        )
-        .expect("no fallback review");
-        assert_eq!(rev_no_fb.status, REVIEW_UNAVAILABLE);
-        assert_eq!(single_try_reviewers.requests().len(), 1);
     }
 
     #[test]
-    fn stage2_needs_context_attaches_safe_repo_file_once_and_escalates_on_second_request_or_off() {
+    fn stage2_needs_context_attaches_safe_repo_file_once_and_escalates_on_second_request() {
         let (_dir, repo) = create_temp_git_repo_with_v2_stub();
         fs::write(
             repo.join("v2/src/helper_ctx.rs"),
@@ -10393,12 +9986,11 @@ mod tests {
             ],
             Script::Fail,
         );
-        let rev_unsure = crate::review::run_independent_review_with_options(
+        let rev_unsure = crate::review::run_independent_review(
             &mut ledger,
             &report.run.id,
             &seq_still_unsure,
             None,
-            crate::review::ReviewRuntimeOptions::default(),
         )
         .expect("unsure review");
         assert_eq!(
@@ -10413,27 +10005,6 @@ mod tests {
                 .expect("status")
                 .automatic_approval_blocked
         );
-
-        // 3) Toggle OFF (`needs_context_recall: false`): 0 recalls (1 call total) -> `needs_human`.
-        let seq_off = ScriptedReviewers::new(Script::Answer(json!({
-            "verdict": "needs_context",
-            "requested_files": ["v2/src/helper_ctx.rs"],
-            "summary_ko": "추가 문맥 필요",
-            "findings": []
-        })));
-        let rev_off = crate::review::run_independent_review_with_options(
-            &mut ledger,
-            &report.run.id,
-            &seq_off,
-            None,
-            crate::review::ReviewRuntimeOptions {
-                needs_context_recall: false,
-                ..Default::default()
-            },
-        )
-        .expect("recall off");
-        assert_eq!(seq_off.requests().len(), 1);
-        assert_eq!(rev_off.status, REVIEW_NEEDS_HUMAN);
     }
 
     #[test]
@@ -10556,26 +10127,10 @@ mod tests {
             !ev2.contains("diff --git a/v2/src/checkout.rs b/v2/src/checkout.rs"),
             "re-review diff must show only newly changed lines since prior rejected commit"
         );
-
-        // Toggle OFF (`incremental_rereview: false`): loads full `base_commit..run2_commit` diff including `checkout.rs`.
-        let subj_full = crate::review::load_review_subject_with_options(
-            &ledger,
-            &rep2.run.id,
-            crate::review::ReviewRuntimeOptions {
-                incremental_rereview: false,
-                ..Default::default()
-            },
-        )
-        .expect("full subject");
-        assert!(subj_full.input.prior_review.is_none());
-        assert!(subj_full
-            .input
-            .diff
-            .contains("diff --git a/v2/src/checkout.rs b/v2/src/checkout.rs"));
     }
 
     #[test]
-    fn stage3_diff_guardrails_scan_real_commit_block_auto_merge_and_respect_toggle() {
+    fn stage3_diff_guardrails_scan_real_commit_and_record_informational_receipt_under_d047() {
         let (_dir, repo) = create_temp_git_repo_with_v2_stub();
         let mut ledger = Ledger::open_in_memory().expect("ledger");
         let (project_id, _) = seed_ready_task(&mut ledger, &repo);
@@ -10632,23 +10187,14 @@ mod tests {
         req.independent_review = false;
         let policy = GateRuntimePolicy {
             mode: FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
         };
-        let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
-            diff_guardrails_enabled: true,
-            security_arch_post_review_gate: true,
-            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
-        };
-        let report = execute_run_with_gate_review_and_stage3_policy(
+        let report = execute_run_with_gate_review_and_policy(
             &mut ledger,
             &req,
             &risky_worker,
             &PassingTestGate,
             None,
             policy,
-            stage3_on,
         )
         .expect("risky diff run");
         assert_eq!(report.final_state, "ready_for_human_merge");
@@ -10668,25 +10214,24 @@ mod tests {
             .diff_guardrail_status(&report.run.id)
             .expect("guardrail status");
         assert!(status.scanned);
-        assert!(status.auto_approval_blocked);
+        assert!(!status.auto_approval_blocked);
         assert!(status
             .summary_ko
             .as_deref()
             .unwrap_or("")
-            .contains("자동 합병을 멈췄습니다"));
+            .contains("민감한 변경 흔적"));
         // Verify raw secret never entered SQLite findings.
         for f in &status.findings {
             let ev_joined = f.evidence.join(" ");
             assert!(!ev_joined.contains("sk-live-9876543210abcdefghijklmnop"));
         }
 
-        // Receipt line 3 carries the plain-Korean warning for the CEO.
+        // Receipt line 3 carries the plain-Korean informational notice for the CEO.
         let receipt = ledger
             .build_run_receipt(&report.run.id)
             .expect("run receipt");
         assert!(
-            receipt.line3_risk.contains("변경분 위험 흔적")
-                && receipt.line3_risk.contains("자동 합병 보류"),
+            receipt.line3_risk.contains("변경분 민감 영역"),
             "unexpected receipt line 3: {}",
             receipt.line3_risk
         );
@@ -10696,88 +10241,24 @@ mod tests {
             .expect("mq query")
             .expect("queued");
         assert!(mq.diff_guardrail_count >= 5);
-        assert!(mq.auto_merge_excluded);
+        assert!(!mq.auto_merge_excluded);
 
-        // Automatic / non-human approvers are refused with Korean explanation.
-        for bad_actor in ["ceo-standing-approval", "v2-core", "elvin", "worker"] {
-            let err = ledger
-                .approve_merge_queue_item(&mq.id, bad_actor)
-                .expect_err("non-human actor must be refused");
-            assert!(
-                err.to_string().contains("자동 합병을 멈췄습니다")
-                    || err.to_string().contains("explicit human actor"),
-                "unexpected error for {bad_actor}: {err}"
-            );
-        }
-
-        // Human CEO approval succeeds and records the human confirmation atomically.
+        // Under D-047, diff guardrails are informational and do not hold verified standing auto-merge.
         let approved = ledger
-            .approve_merge_queue_item(&mq.id, "ceo")
-            .expect("human ceo approves");
+            .approve_merge_queue_item(&mq.id, "ceo-standing-approval")
+            .expect("standing approval allowed under D-047");
         assert_eq!(approved.status, "approved_for_human_merge");
-        assert_eq!(
-            approved.diff_guardrails_acknowledged_by.as_deref(),
-            Some("ceo")
-        );
-        assert!(!approved.auto_merge_excluded);
-
-        // Toggle OFF (`diff_guardrails_enabled: false`): scan is skipped and `ceo-standing-approval` succeeds.
-        let task_off = ledger
-            .create_task(TaskInput {
-                project_id,
-                goal_version_id: None,
-                origin: "cli".to_string(),
-                request_hash: None,
-                title: "스위치 꺼짐 검증".to_string(),
-                description: "가드레일 비활성화 확인".to_string(),
-                policy_state: "auto_allowed".to_string(),
-            })
-            .expect("task off");
-        ledger
-            .run_council(&task_off.id, FixtureMode::Agree)
-            .expect("council off");
-        let mut req_off = fixture_request(&task_off.id);
-        req_off.enqueue_merge_queue = true;
-        req_off.independent_review = false;
-        let rep_off = execute_run_with_gate_review_and_stage3_policy(
-            &mut ledger,
-            &req_off,
-            &risky_worker,
-            &PassingTestGate,
-            None,
-            policy,
-            crate::diff_guardrail::Stage3RuntimePolicy {
-                diff_guardrails_enabled: false,
-                security_arch_post_review_gate: false,
-                auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::Off,
-            },
-        )
-        .expect("run off");
-        assert!(rep_off.diff_guardrails.is_empty());
-        assert!(
-            !ledger
-                .diff_guardrail_status(&rep_off.run.id)
-                .expect("status off")
-                .scanned
-        );
-        let mq_off = ledger
-            .get_merge_queue_by_run(&rep_off.run.id)
-            .expect("mq off")
-            .expect("queued off");
-        ledger
-            .approve_merge_queue_item(&mq_off.id, "ceo-standing-approval")
-            .expect("standing approval allowed when diff guardrails toggled off");
     }
 
     #[test]
-    fn stage3_security_and_architecture_tasks_force_cross_family_review_and_exclude_auto_merge() {
+    fn stage3_security_and_architecture_tasks_force_cross_family_review_before_auto_merge() {
         let (_dir, repo) = create_temp_git_repo_with_v2_stub();
         let mut ledger = Ledger::open_in_memory().expect("ledger");
         let (project_id, _) = seed_ready_task(&mut ledger, &repo);
         seed_reviewers(&mut ledger);
 
-        // 1) Security task with `req.independent_review = false` STILL forces cross-family review ON
-        //    and STILL refuses `ceo-standing-approval` even after `REVIEW_PASS`.
+        // 1) Security task with `req.independent_review = false` STILL forces cross-family review ON;
+        //    once cross-family `REVIEW_PASS` passes, D-047 allows `ceo-standing-approval`.
         let sec_task = ledger
             .create_task(TaskInput {
                 project_id: project_id.clone(),
@@ -10791,31 +10272,22 @@ mod tests {
             .expect("sec task");
         ledger
             .record_elvin_solo_approval(&sec_task.id)
-            .expect("solo approval without 3-way council");
+            .expect("solo approval");
 
         let pass_reviewer = ScriptedReviewers::passing();
         let mut req_sec = fixture_request(&sec_task.id);
         req_sec.enqueue_merge_queue = true;
-        req_sec.independent_review = false; // caller tried to turn review off — Stage 3 must override!
+        req_sec.independent_review = false; // caller tried to turn review off — mandatory post-review must override!
         let gate_policy = GateRuntimePolicy {
             mode: FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
         };
-        let stage3_on = crate::diff_guardrail::Stage3RuntimePolicy {
-            diff_guardrails_enabled: true,
-            security_arch_post_review_gate: true,
-            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::Strict,
-        };
-        let rep_sec = execute_run_with_gate_review_and_stage3_policy(
+        let rep_sec = execute_run_with_gate_review_and_policy(
             &mut ledger,
             &req_sec,
             &adding_worker(),
             &PassingTestGate,
             Some(&pass_reviewer),
             gate_policy,
-            stage3_on,
         )
         .expect("sec run");
         let rev_sec = rep_sec
@@ -10830,26 +10302,15 @@ mod tests {
             .expect("mq sec")
             .expect("queued sec");
         assert_eq!(mq_sec.post_review_policy_group.as_deref(), Some("security"));
-        assert!(mq_sec.auto_merge_excluded);
+        assert!(!mq_sec.auto_merge_excluded);
 
-        let err_auto = ledger
+        let auto_ok = ledger
             .approve_merge_queue_item(&mq_sec.id, "ceo-standing-approval")
-            .expect_err("auto-merge must be excluded for security task");
-        assert!(err_auto
-            .to_string()
-            .contains("security/architecture manual merge required"));
-        assert_eq!(
-            crate::autopilot::merge_problem_kind(&err_auto.to_string()),
-            "security_arch_manual_merge"
-        );
-
-        let human_ok = ledger
-            .approve_merge_queue_item(&mq_sec.id, "ceo")
-            .expect("human ceo approves security task");
-        assert_eq!(human_ok.status, "approved_for_human_merge");
+            .expect("standing approval allowed once security cross-family review passes");
+        assert_eq!(auto_ok.status, "approved_for_human_merge");
 
         // 2) Failure path: architecture task queued for merge with `reviewers = None` records
-        //    `REVIEW_UNAVAILABLE` so it can never appear unreviewed.
+        //    `REVIEW_UNAVAILABLE` and strictly blocks `ceo-standing-approval`.
         let arch_task = ledger
             .create_task(TaskInput {
                 project_id,
@@ -10867,14 +10328,13 @@ mod tests {
         let mut req_arch = fixture_request(&arch_task.id);
         req_arch.enqueue_merge_queue = true;
         req_arch.independent_review = false;
-        let rep_arch = execute_run_with_gate_review_and_stage3_policy(
+        let rep_arch = execute_run_with_gate_review_and_policy(
             &mut ledger,
             &req_arch,
             &adding_worker(),
             &PassingTestGate,
             None,
             gate_policy,
-            stage3_on,
         )
         .expect("arch run without reviewer source");
         let rev_arch = rep_arch
@@ -10888,30 +10348,28 @@ mod tests {
             .expect("queued arch");
         assert!(mq_arch.automatic_approval_blocked);
         assert!(mq_arch.auto_merge_excluded);
+        assert!(ledger
+            .approve_merge_queue_item(&mq_arch.id, "ceo-standing-approval")
+            .is_err());
+        let human_ok = ledger
+            .approve_merge_queue_item(&mq_arch.id, "ceo")
+            .expect("human ceo can override unavailable review");
+        assert_eq!(human_ok.status, "approved_for_human_merge");
     }
 
     #[test]
-    fn stage4_option1_critical_only_auto_merges_routine_and_reviewed_security_while_blocking_drop_secret_and_unreviewed(
-    ) {
+    fn stage4_d047_auto_merges_reviewed_security_while_blocking_unreviewed_no_blueprint() {
         let (_dir, repo) = create_temp_git_repo_with_v2_stub();
         let mut ledger = Ledger::open_in_memory().expect("ledger");
         let (project_id, _) = seed_ready_task(&mut ledger, &repo);
         seed_reviewers(&mut ledger);
         let gate_policy = GateRuntimePolicy {
             mode: FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
-        };
-        let option1_policy = crate::diff_guardrail::Stage3RuntimePolicy {
-            diff_guardrails_enabled: true,
-            security_arch_post_review_gate: true,
-            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
         };
         let pass_reviewer = ScriptedReviewers::passing();
 
-        // 1) Option 1 (`CriticalOnly`): Security task touching routine migration (`ALTER TABLE`),
-        //    payment module, and deploy script WITH passing cross-family review AUTO-MERGES via `ceo-standing-approval`.
+        // 1) Security task touching migration (`ALTER TABLE`), payment module, and deploy script
+        //    WITH passing cross-family review AUTO-MERGES via `ceo-standing-approval`.
         let routine_sensitive_worker = PathWriterWorker {
             files: vec![
                 (
@@ -10946,14 +10404,13 @@ mod tests {
         let mut req_ok = fixture_request(&sec_ok_task.id);
         req_ok.enqueue_merge_queue = true;
         req_ok.independent_review = false; // forced ON by `security` post-review policy
-        let rep_ok = execute_run_with_gate_review_and_stage3_policy(
+        let rep_ok = execute_run_with_gate_review_and_policy(
             &mut ledger,
             &req_ok,
             &routine_sensitive_worker,
             &PassingTestGate,
             Some(&pass_reviewer),
             gate_policy,
-            option1_policy,
         )
         .expect("routine sensitive run");
         assert_eq!(
@@ -10963,7 +10420,7 @@ mod tests {
                 .map(|r| r.status.as_str()),
             Some(REVIEW_PASS)
         );
-        // Findings are still recorded for audit/receipts, but `auto_approval_blocked` is FALSE!
+        // Findings are still recorded for audit/receipts, while `auto_approval_blocked` is FALSE!
         let dg_status = ledger
             .diff_guardrail_status(&rep_ok.run.id)
             .expect("dg status");
@@ -10976,11 +10433,11 @@ mod tests {
         assert!(!mq_ok.auto_merge_excluded);
         let auto_approved = ledger
             .approve_merge_queue_item(&mq_ok.id, "ceo-standing-approval")
-            .expect("Option 1 allows standing approval once tests + cross-family review pass");
+            .expect("D-047 allows standing approval once tests + cross-family review pass");
         assert_eq!(auto_approved.status, "approved_for_human_merge");
 
         // 2) Path B `"도면 없음"` (`no_blueprint`) task forces mandatory cross-family review:
-        //    without passing review it blocks `ceo-standing-approval`; with `REVIEW_PASS` it succeeds.
+        //    without passing review it blocks `ceo-standing-approval`.
         let nobp_task = ledger
             .create_task(TaskInput {
                 project_id: project_id.clone(),
@@ -11003,14 +10460,13 @@ mod tests {
         let mut req_nobp_unreviewed = fixture_request(&nobp_task.id);
         req_nobp_unreviewed.enqueue_merge_queue = true;
         req_nobp_unreviewed.independent_review = false;
-        let rep_nobp_unrev = execute_run_with_gate_review_and_stage3_policy(
+        let rep_nobp_unrev = execute_run_with_gate_review_and_policy(
             &mut ledger,
             &req_nobp_unreviewed,
             &adding_worker(),
             &PassingTestGate,
             None, // no reviewer available -> must record REVIEW_UNAVAILABLE and block auto-merge!
             gate_policy,
-            option1_policy,
         )
         .expect("nobp unreviewed run");
         assert_eq!(
@@ -11233,14 +10689,6 @@ mod tests {
         seed_reviewers(&mut ledger);
         let gate_policy = GateRuntimePolicy {
             mode: FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
-        };
-        let option1_policy = crate::diff_guardrail::Stage3RuntimePolicy {
-            diff_guardrails_enabled: true,
-            security_arch_post_review_gate: true,
-            auto_merge_hold_mode: crate::diff_guardrail::AutoMergeHoldMode::CriticalOnly,
         };
         let pass_reviewer = ScriptedReviewers::passing();
 
@@ -11283,14 +10731,13 @@ mod tests {
             let mut req_unrev = fixture_request(&unrev_task.id);
             req_unrev.enqueue_merge_queue = true;
             req_unrev.independent_review = false; // caller tried to turn review off — forced ON!
-            let rep_unrev = execute_run_with_gate_review_and_stage3_policy(
+            let rep_unrev = execute_run_with_gate_review_and_policy(
                 &mut ledger,
                 &req_unrev,
                 &adding_worker(),
                 &PassingTestGate,
                 None,
                 gate_policy,
-                option1_policy,
             )
             .expect("unrev run");
             let pol = ledger
@@ -11336,14 +10783,13 @@ mod tests {
             let mut req_rev = fixture_request(&rev_task.id);
             req_rev.enqueue_merge_queue = true;
             req_rev.independent_review = false;
-            let rep_rev = execute_run_with_gate_review_and_stage3_policy(
+            let rep_rev = execute_run_with_gate_review_and_policy(
                 &mut ledger,
                 &req_rev,
                 &adding_worker(),
                 &PassingTestGate,
                 Some(&pass_reviewer),
                 gate_policy,
-                option1_policy,
             )
             .expect("rev run");
             assert_eq!(

@@ -337,15 +337,6 @@ impl<T: HttpTransport> ModelProvider for InferHubAdapter<T> {
                 self.model.unconfirmed_model_message(),
             );
         };
-        if self.model == InferHubModel::DeepSeek && model_id == "combo/ds1017" {
-            return blocked_readiness(
-                PROVIDER_ID,
-                self.display_name(),
-                Some(model_id),
-                ProviderError::ModelNotFound,
-                "combo/ds1017 is not accepted as DeepSeek 4.1 Flash",
-            );
-        }
         ready_readiness(PROVIDER_ID, self.display_name(), Some(model_id))
     }
 
@@ -1136,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_reference_model_is_blocked() {
+    fn deepseek_combo_ds1017_model_is_ready() {
         let adapter = InferHubAdapter::new(
             InferHubModel::DeepSeek,
             InferHubConfig::for_test(
@@ -1149,8 +1140,11 @@ mod tests {
             },
         );
         let readiness = adapter.readiness();
-        assert_eq!(readiness.status, ReadinessStatus::Blocked);
-        assert_eq!(readiness.error_type, Some(ProviderError::ModelNotFound));
+        assert_eq!(readiness.status, ReadinessStatus::Ready);
+        assert_eq!(
+            readiness.requested_model_id.as_deref(),
+            Some("combo/ds1017")
+        );
     }
 
     #[test]

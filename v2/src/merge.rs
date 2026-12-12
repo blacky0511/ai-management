@@ -542,20 +542,18 @@ pub fn approve_and_merge(
     queue_id: &str,
     actor: &str,
 ) -> CoreResult<MergeOutcome> {
-    approve_and_merge_with_reverify(
+    approve_and_merge_with_gate_policy(
         ledger,
         queue_id,
         actor,
-        crate::blueprint::post_merge_gate_reverify_enabled_from_env(),
         crate::worker::GateRuntimePolicy::from_env(),
     )
 }
 
-pub fn approve_and_merge_with_reverify(
+pub fn approve_and_merge_with_gate_policy(
     ledger: &mut Ledger,
     queue_id: &str,
     actor: &str,
-    reverify_on_base_advance: bool,
     gate_policy: crate::worker::GateRuntimePolicy,
 ) -> CoreResult<MergeOutcome> {
     let mut item = ledger
@@ -574,7 +572,6 @@ pub fn approve_and_merge_with_reverify(
             if is_standing {
                 ledger.require_check_weakenings_acknowledged(&item.run_id)?;
                 ledger.require_person_when_review_did_not_pass(&item.run_id, actor)?;
-                ledger.require_person_or_ack_for_diff_guardrails(&item.run_id, actor)?;
                 ledger.require_person_for_task_post_review_policy(
                     &item.task_id,
                     &item.run_id,
@@ -631,8 +628,7 @@ pub fn approve_and_merge_with_reverify(
         !current_base_tip.starts_with(orig.trim()) && !orig.trim().starts_with(&current_base_tip)
     });
     let mut post_merge_reverified = false;
-    if reverify_on_base_advance
-        && base_advanced
+    if base_advanced
         && crate::worker::has_post_merge_project_gate(ledger, &item.project_id, &repo, gate_policy)?
     {
         let verify_tmp = std::env::temp_dir().join(format!(
@@ -1355,14 +1351,11 @@ mod tests {
 
         let gate_policy = crate::worker::GateRuntimePolicy {
             mode: crate::worker::FastGateMode::Tests,
-            weakening_scan_enabled: true,
-            allow_fast_zero_changes: false,
-            distinguish_zero_tests: true,
         };
 
-        // 1) With `reverify_on_base_advance = true` (Stage 4 default): git merge has ZERO text conflict,
-        //    yet the combined tree fails the gate -> merge is refused and `main` stays untouched at `C1`!
-        let err = approve_and_merge_with_reverify(&mut ledger, &qid_b, "ceo", true, gate_policy)
+        // 1) Git merge has ZERO text conflict, yet the combined tree fails the post-merge gate ->
+        //    merge is refused and `main` stays untouched at `C1`!
+        let err = approve_and_merge_with_gate_policy(&mut ledger, &qid_b, "ceo", gate_policy)
             .expect_err("semantic break after parallel base advance must be caught");
         assert!(
             err.to_string()
@@ -1435,7 +1428,7 @@ mod tests {
         );
 
         let merged_ok =
-            approve_and_merge_with_reverify(&mut ledger, &mq_fixed.id, "ceo", true, gate_policy)
+            approve_and_merge_with_gate_policy(&mut ledger, &mq_fixed.id, "ceo", gate_policy)
                 .expect("fixed combined tree passes post-merge gate and merges");
         assert_eq!(merged_ok.item.status, "merged");
         assert_ne!(sh(repo.path(), &["rev-parse", "main"]), c1);

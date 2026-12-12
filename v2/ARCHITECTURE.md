@@ -1,14 +1,14 @@
 # Architecture
 
-## 0. 이 문서의 시점 (2026-12-11 덧붙임)
+## 0. 이 문서의 시점 (2026-12-13 갱신, D-048)
 
 1~9절은 Core MVP(Gate A~B-0)를 설계할 때 쓴 글이다. 모듈 경계와 원칙(단일 원장, append-only Events, 비밀값·원문 비저장, Provider 경계)은 지금도 유효하지만, "후속 단계"로 적힌 Telegram·실제 Provider·Worktree·Memory·PWA는 모두 구현되어 운영 중이고(`PROGRESS.md` Gate 이력) 테이블도 10개보다 훨씬 많다. 다음 세 가지는 이후 결정으로 지금 동작이 다르다.
 
-- 코딩 전 Council: 기본으로 열리지 않는다. `[회의]` 태그가 있을 때만 3인 Council을 열고, 나머지는 엘빈 단독 승인 뒤 바로 코딩하고 사후 검증·다른 계열 독립 검수를 거친다(D-046).
-- 기준 브랜치 합병: "main 자동 병합 차단"과 "사람 병합 gate"는 처음 계약이다. 지금은 검증과 독립 검수를 통과한 작업을 대표의 상시 승인으로 자동 합병하고, 보류 조건에 걸릴 때만 대표 확인을 기다린다(D-033·D-034·D-046). push는 자동으로 하지 않는다.
-- 모델 전환: adapter는 모델 ID를 바꾸지 않지만, 코어에는 자가 수정 재시도(기계 검증 실패 3회·검수 반려 1회)와 다른 프로바이더 1회 전환 경로가 있다(D-042·D-044).
+- 코딩 전 3인 Council 완전 제거(D-048): `src/council.rs`, 사전 MoA 자문, 단독 브리핑 경로를 모두 삭제했다. 모든 과제는 엘빈 1인 단독 승인(`elvin_solo`)과 작업 도면(`blueprint.rs`)으로 바로 코딩하고 사후 검증·다른 계열 독립 검수를 거친다(과거 DB `council_sessions` 읽기 전용 이력만 보존).
+- 기준 브랜치 합병(D-047): 검증과 독립 검수를 통과한 작업은 대표의 상시 승인으로 자동 합병하고, 충돌·합병 후 게이트 실패·검수 미통과·테스트 약화(D-031)일 때만 대표 확인을 기다린다. 변경분 5종 민감 영역 스캔(`diff_guardrail.rs`)은 3줄 영수증 참고 안내로 기록된다. 원격 push는 자동으로 하지 않는다.
+- 모델 전환 및 실행 피드백: adapter는 모델 ID를 바꾸지 않지만, 코어에는 자가 수정 재시도(기계 검증 실패 3회·검수 반려 1회), 다른 프로바이더 1회 전환(D-042), 실행 성적 기반 모델 교체 제안(`model_feedback.rs`) 경로가 있다.
 
-지금 소스의 모듈은 `v2/src/`의 `core.rs`(원장·상태), `autopilot.rs`(자동 진행·판정기), `council.rs`(원탁회의), `worker.rs`(워커 실행·검증), `review.rs`(독립 검수), `weakening.rs`(약화 감지), `diff_guardrail.rs`(변경분 가드레일), `blueprint.rs`(도면), `isolation.rs`(배정·작업 폴더·병합 대기열), `merge.rs`(합병·되돌리기), `routing.rs`(모델 배정·전환), `channels.rs`(텔레그램), `memory.rs`·`reinject.rs`(기억·재주입), `recovery.rs`(복구), `server.rs`(HTTP API), `cli.rs`, `providers/`다.
+지금 소스의 활성 모듈은 `v2/src/`의 `core.rs`(원장·상태), `autopilot.rs`(단일 오케스트레이터 자동 진행), `worker.rs`(워커 실행·검증), `review.rs`(타 계열 독립 검수), `weakening.rs`(테스트 약화 감지), `diff_guardrail.rs`(변경분 5종 민감 영역 스캔·고위험 사후 검수 정책), `blueprint.rs`(구속/참고 도면·공유 파일 소유권), `receipt.rs`(3줄 영수증), `isolation.rs`(배정·작업 폴더·병합 대기열), `merge.rs`(합병·되돌리기), `routing.rs`(모델 배정·한도 폴백), `model_feedback.rs`(모델 성적·교체 제안), `routines.rs`(정기 루틴), `channels.rs`(텔레그램·엘빈 대화), `memory.rs`·`reinject.rs`(기억·재주입), `guide.rs`(사용법 교본), `attachments.rs`, `quota.rs`, `aside.rs`, `probe.rs`, `server.rs`(HTTP API), `cli.rs`, `providers/`다. (미사용 모듈 `council.rs`·`recovery.rs`·`evolve.rs`·`metrics.rs`·`providers/codex_app_server.rs`는 D-048에서 제거됨.)
 
 ## 1. Core MVP와 전체 제품의 분리
 

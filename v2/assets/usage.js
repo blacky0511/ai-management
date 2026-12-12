@@ -426,7 +426,7 @@
         html: `<div class="usage-panel-stack">
           <section class="usage-section" aria-labelledby="usageEngineTitle">
             <div class="usage-section-head">
-              <h3 id="usageEngineTitle">V2 엔진 5단계 작동 원리 (D-027 ~ D-040)</h3>
+              <h3 id="usageEngineTitle">V2 엔진 5단계 작동 원리 (D-027 ~ D-048)</h3>
               <span class="usage-section-sub">워커의 말을 믿지 않고 코어가 검증·기록·보호합니다</span>
             </div>
             ${stepsHtml}
@@ -445,7 +445,7 @@
         html: `<section class="usage-section" aria-labelledby="usageTgTitle">
           <div class="usage-section-head">
             <h3 id="usageTgTitle">텔레그램 봇 빠른 명령어</h3>
-            <span class="usage-section-sub">외부에서도 영수증·성적표·건의함을 바로 확인합니다</span>
+            <span class="usage-section-sub">외부에서도 진행 현황과 3줄 영수증을 바로 확인합니다</span>
           </div>
           ${tgHtml}
         </section>`,
@@ -598,22 +598,10 @@
             <span class="usage-stat-value">${st.reinject_ready_projects || 0}곳 · ${st.reinject_ready_items || 0}건</span>
           </div>
           <div class="usage-stat">
-            <span class="usage-stat-label">승인 대기 규칙 제안</span>
-            <span class="usage-stat-value">${st.pending_proposals_count || 0}건</span>
-          </div>
-          <div class="usage-stat">
             <span class="usage-stat-label">자동 스캔된 PC 스킬</span>
             <span class="usage-stat-value">${(data.skills || []).length}개</span>
           </div>
         </div>
-        ${
-          st.scorecard_summary_ko
-            ? `<details class="usage-scorecard-details">
-                <summary>성적표 · 현황 요약 보기</summary>
-                <div class="usage-scorecard-box">${esc(st.scorecard_summary_ko)}</div>
-              </details>`
-            : ""
-        }
       </section>
 
       <div class="usage-toolbar">

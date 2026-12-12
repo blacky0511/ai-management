@@ -74,11 +74,9 @@ triage는 Project, Goal Version 존재 여부, requested scope, 위험 trigger�
 
 ## 5. 코딩 전 단계와 ready
 
-기본 흐름(D-046, 2026-12-11 운영 반영)에서는 3인 Council을 열지 않는다. 판정기(`classify_council_tier`)가 과제를 분류하고, 엘빈 단독 승인이 Council 세션(`mode = elvin_solo`)으로 기록되면서 Task가 `ready`가 된다. 결제·DB·배포·보안·아키텍처 과제는 이때 `task_post_review_policies`에 등록되어 코딩 뒤 다른 계열 독립 검수가 필수가 된다.
+현재 흐름(D-048, 2026-12-13)은 **100% 엘빈 단일 오케스트레이터**이며, 실시간 3인 원탁회의(`src/council.rs`), 수동 `[회의]`/`[자문]` 경로, 사전 MoA 자문과 롤백 스위치(`V2_AUTO_PRE_COUNCIL`, `V2_MOA_ADVISORY`, `V2_AUTO_MOA_180`)는 모두 코드에서 제거되었다.
 
-`[회의]` 태그가 붙은 과제만 `council_review`에서 frozen packet을 만들고 Council Protocol에 따라 의견을 수집한다. 일치하면 Elvin이 결정을 기록하고 `ready`로 이동한다. 불일치가 한 라운드 안에 수렴하지 않으면 `ask_user`와 `blocked`로 남긴다. `[자문]` 태그는 작업을 막지 않는 MoA 자문을 거친 뒤 `ready`로 간다.
-
-위험 낱말·요청 길이로 Council과 자문을 자동으로 열던 예전 흐름은 `V2_AUTO_PRE_COUNCIL`, `V2_AUTO_MOA_180`, `V2_MOA_ADVISORY` 스위치로 되살릴 수 있다.
+판정기(`classify_council_tier`)가 과제를 분류하고, 엘빈 단독 승인이 세션(`mode = elvin_solo`)으로 기록되면서 Task가 `ready`가 된다. 결제·DB·배포·보안·아키텍처 과제는 이때 `task_post_review_policies`에 등록되어 코딩 뒤 다른 계열 독립 검수가 필수가 되며, 구속/참고 도면(`src/blueprint.rs`)이 준비된다(도면 미생성 시 `"도면 없음"`으로 직행하되 타 계열 독립 검수 필수).
 
 ## 6. Run 생성과 active
 
@@ -95,12 +93,12 @@ Elvin 결정이 담당 직원, reviewer, scope, acceptance check, model snapshot
 - 승인·인증·정보 부족이면 `blocked`
 - 기준 브랜치에 합병되고 receipt가 남으면 `merged`
 
-기준 브랜치 합병은 자동이 기본이다(D-034, `V2_AUTO_MERGE=on`). 기계 검증과 독립 검수를 통과한 Run은 대표의 상시 승인(`ceo-standing-approval`)으로 합병된다. 다음 경우에만 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다(D-047, `V2_AUTO_MERGE_HOLD_MODE=off`).
+기준 브랜치 합병은 자동이 기본이다(D-034, `V2_AUTO_MERGE=on`). 기계 검증과 독립 검수를 통과한 Run은 대표의 상시 승인(`ceo-standing-approval`)으로 합병된다. 다음 경우에만 자동 합병을 멈추고 대표 확인(`merge.status = "needs_ceo"`)으로 넘긴다(D-047·D-048).
 
 - 자동 리베이스로 풀리지 않는 충돌, 합병 후 게이트 재검증 실패
-- 독립 검수 미통과(반려 한도 소진, 사람 확인 필요, 검수 못 함)와 기존 테스트·검사 약화(D-031)
+- 독립 검수 미통과(반려 한도 소진, 사람 확인 필요, 검수 못 함, 고위험/무도면 과제의 필수 타 계열 검수 누락)와 기존 테스트·검사 약화(D-031)
 
-변경분 흔적(비밀값 파일, 위험 SQL, 결제·배포 설정 등)은 검사·기록만 하고 합병을 멈추지 않는다. `V2_AUTO_MERGE=off`면 전부 대표 승인으로, `V2_AUTO_MERGE_HOLD_MODE=critical_only`면 비밀값 파일·`DROP`/`TRUNCATE`·판독 불완전도 보류(D-046), `strict`면 변경분 흔적 5종 전부와 보안·아키텍처 과제를 대표 확인으로 돌린다. 원격 push는 자동으로 하지 않는다. 처음 계약(Core MVP)의 "main 자동 병합 금지"는 D-033·D-034에서 바뀌었다.
+변경분 흔적 5종(비밀값 파일, 위험 SQL, 마이그레이션, 결제·배포 설정 등)은 기계로 스캔해 원장과 3줄 영수증에 참고 안내로 기록하며 합병을 멈추지 않는다(`V2_AUTO_MERGE_HOLD_MODE` 전환 스위치는 D-048에서 제거·통합됨). `V2_AUTO_MERGE=off`면 전부 대표 승인으로 전환된다. 원격 push는 자동으로 하지 않는다. 처음 계약(Core MVP)의 "main 자동 병합 금지"는 D-033·D-034에서 바뀌었다.
 
 ## 8. 완료와 복구
 

@@ -1038,3 +1038,35 @@ D-033(승인할 때 합병)을 이렇게 바꾼다. 대표는 비개발자라 �
 4. **행동 규칙 문장**: 루트 `AGENTS.md`, 루트 `GEMINI.md`, `TOOLS_POLICY.md`(3곳), `TASK_LIFECYCLE.md`, `ARCHITECTURE.md`, `GOAL_ENGINE.md` 의 "대표 승인 필요" 목록에서 `main` 병합을 뺐다. push·배포·외부 발송·과금·권한·삭제는 그대로 승인 사항이다. 당시 결정을 적은 기록(이 문서의 옛 항목, `MVP_ACCEPTANCE_TESTS.md`)은 고치지 않았다. 과제 분류 낱말("main 병합"이 들어간 과제를 배포 위험군으로 보고 독립 검수를 필수로 거는 것, `autopilot.rs`)도 그대로다.
 5. **"동결된 계약" 표 삭제** (`PROGRESS.md`): Gate B 시점의 원탁 3인 모델·시간 제한 표를 지웠다. 그 아래 "지금도 금지" 목록과 허용 이력은 "지금도 지키는 약속" 절로 남겼다. 운영 원장에 등록된 `ai-management` 워커 지침(2026-12-04 등록본)에는 아직 이 표를 가리키는 문장이 있다. 고친 원고(`ops/worker-guides/ai-management.md`)는 대표 지시("2번 재등록해줘")로 2026-12-11 23:01 운영 원장에 다시 등록했다(행위자 `cto-claude-code`, 등록 전 원장 본문이 12-04 등록본 그대로인 것을 대조).
 6. **테스트가 0개 실행된 작업** (대표 지시 "4번도 추천대로 해줘", `src/receipt.rs`): 합병은 멈추지 않고, 3줄 영수증에서 눈에 띄게 알린다. ① 줄 앞 표시가 `[합병 완료 · 테스트 없이]`·`[합병 대기 · 테스트 없이]`(합병 전이면 `[테스트 없음]`)가 되고, ③ 남은 위험의 맨 앞(되돌림 안내 다음)에 "⚠ 테스트 없이 합쳐졌습니다 — 실행된 자동 테스트가 0개라 실제 동작은 확인되지 않았습니다"(합병 전에는 "⚠ 실행된 자동 테스트가 0개입니다 — 검증·검수를 통과하면 테스트 없이 합쳐집니다")가 온다. 전에는 같은 내용이 ③ 줄 뒤쪽에 있어 240자 상한에서 잘릴 수 있었다. 텔레그램 완료 보고와 화면은 이 영수증 줄을 그대로 쓰므로 따로 고치지 않았다. 실패·차단된 Run 에는 붙지 않는다.
+
+## D-048 단일 오케스트레이터 전환 마무리 대청소 — 3인 원탁회의·전환 스위치·휴면 모듈·유령 자원 일괄 정리 (2026-12-13)
+
+상태: **구현·검증 완료 (운영 `v2/bin/v2-core.exe` 교체·서버 재시작 및 `git push`는 대표 승인 대기)**. 대표 확정 결정(100% 엘빈 단독 총괄 / 마스터 킬스위치 4개만 유지 / 디스크·에셋·코드·UI·문서 전범위 정리)에 따라 단일 오케스트레이터 전환(D-043~D-047) 뒤 남아 있던 레거시 부채를 6단계로 제거하고, 점검 중 발견된 숨은 버그 3건을 함께 수정했다. SQLite 테이블 구조와 과거 이력(`tasks`, `events`, `council_sessions`, 보관 직원 23명)은 삭제하지 않고 원형 보존했다.
+
+1. **디스크·예약 작업·고아 자원 회수 (~3.02 GB)**:
+   - 구 V1 Windows 예약 작업 4개(`Antigravity-Telegram-Bridge`, `HQ-Board-KeepAlive`, `HQ-Supervisor-Watchdog`, `ScoutOffice-Elvin`) 등록 해제 (`V2-ScoutHQ-{Server,Telegram,Tunnel}` 유지).
+   - 루트의 빈 `v2-core.sqlite3*` 파일 제거(실제 운영 DB `v2/v2-core.sqlite3` 불변).
+   - `v2/bin/` 구 백업 126개(2,176.2 MB) 정리(`v2-core.exe`, `v2-core.exe.prev` 유지) 및 `v2/backups/` 구 폴더 20개(847.1 MB) 정리(최신 3개 유지).
+   - Temp 고아 Git 워크트리 4개, 고아 `codex/v2-worker/*` 브랜치 12개, 구 V1/미사용 폴더·스크립트(`.claude/worktrees`, `.playwright-mcp`, `v2/probes/`, `v2/ops/agy-telegram-*`, `apply-roster-plan1.ps1`, `COMMON-DRAFT.md`, `no-refusal.md`) 제거.
+
+2. **미사용 에셋·브리지·휴면 모듈 삭제**:
+   - 미사용 에셋 30개(`v2/assets/v1_ref/`, `concepts.html`, 미사용 배경 6장, 아틀라스 중복 PNG 17장) 및 `v2/ops/ego-bridge.mjs`, `v2/src/providers/codex_app_server.rs` 삭제.
+   - 호출처 없는 휴면 모듈 3개(`v2/src/recovery.rs`, `v2/src/evolve.rs`, `v2/src/metrics.rs`)와 관련 미사용 라우트·CLI·텔레그램 명령(`/scorecard`, `/proposals`) 제거. 실제 활성 기능(`model_feedback.rs`, `routines.rs`, `/api/v1/aside/*`, `bg-village.webp`/`bg-battle.webp`/`cast.webp`/`titans.webp`)은 유지.
+
+3. **실시간 3인 원탁회의 및 사전 MoA 완전 제거 (100% 엘빈 단독 총괄)**:
+   - `v2/src/council.rs`(4,261줄), 수동 `[회의]`/`[자문]` 경로, 사전 MoA 자문, 단독 브리핑 경로, `POST /api/v1/tasks/{id}/council` 라우트를 완전 제거하고 `routing.rs`·`core.rs`·`autopilot.rs`·`worker.rs`를 100% 엘빈 단독 승인(`elvin_solo`) + 도면(`blueprint.rs`) + 사후 타 계열 독립 검수(`review.rs`) 흐름으로 단순화했다. 과거 `council_sessions` 조회용 읽기 API는 감사 이력 확인을 위해 유지했다.
+
+4. **전환기 안전핀 스위치 13개 제거·D-047 통합 및 숨은 버그 3건 수정**:
+   - **유지하는 마스터 킬스위치 4개**: `V2_AUTOPILOT`, `V2_INDEPENDENT_REVIEW`, `V2_AUTO_MERGE`, `V2_FAST_NO_GATE` (+ 활성 운영 파라미터: `V2_OMP_ROUTING`, 타임아웃·동시성, `V2_WORKER_SELF_REPAIR`, `V2_GATE_REPAIR_MAX_ATTEMPTS`, `V2_REVIEW_REPAIR_MAX_ATTEMPTS`, `V2_BLUEPRINT_TIMEOUT_SECONDS`, `V2_BLUEPRINT_MISMATCH_MAX_ROUNDS`, `V2_CONFLICT_REBASE_MAX_ATTEMPTS`, `V2_EXTRA_SHARED_FILES`, `V2_ELVIN_NEXT_CHIPS`).
+   - **제거된 전환·롤백 스위치**: `V2_AUTO_PRE_COUNCIL`, `V2_MOA_ADVISORY`, `V2_AUTO_MOA_180`, `V2_STRICT_THREE_HARD_COUNCIL`, `V2_DESIGN_AUTO_OVERRIDE`, `V2_CHECK_WEAKENING_SCAN`, `V2_ALLOW_FAST_ZERO_CHANGES`, `V2_DISTINGUISH_ZERO_TESTS`, `V2_DISABLE_REVIEW_IN_FAST_GATE`, `V2_SEPARATE_REPAIR_BUDGETS`, `V2_WORKER_SELF_REPAIR_MAX_ATTEMPTS`, `V2_REVIEW_CANDIDATE_FALLBACK`, `V2_REVIEW_RICH_EVIDENCE`, `V2_REVIEW_REQUIRE_CRITERIA_CITATIONS`, `V2_REVIEW_NEEDS_CONTEXT_RECALL`, `V2_INCREMENTAL_REREVIEW`, `V2_DIFF_GUARDRAILS`, `V2_SECURITY_ARCH_POST_REVIEW_GATE`, `V2_AUTO_MERGE_HOLD_MODE`, `V2_STAGE4_BLUEPRINT`, `V2_BLUEPRINT_VERIFY_SYMBOLS`, `V2_BLUEPRINT_MISMATCH_RETURN`, `V2_SHARED_FILE_OWNERSHIP`, `V2_POST_MERGE_GATE_REVERIFY`, `V2_CONFLICT_REBASE` (관련 안전장치·검수 보강·도면·공유 파일 소유권·합병 후 게이트 재검증은 상시 활성으로 단순화, 변경분 가드레일은 D-047 기준 참고 안내 + 3줄 영수증 기록으로 통합, 고위험·무도면 과제의 타 계열 독립 검수 필수는 그대로 유지).
+   - **숨은 버그 3건 수정**:
+     - ① `v2/ops/load-v2-env.ps1`: Windows 자격증명 조회(`V2_ADMIN_*`, `V2_SESSION_SECRET`, `V2_GEMINI_API_KEY`, `V2_CLOUDFLARE_TUNNEL_TOKEN`)가 `V2_TELEGRAM_BOT_TOKEN` 존재 조건 안에 잘못 중첩돼 있던 버그 수정.
+     - ② `v2/src/diff_guardrail.rs`·`receipt.rs`·`assets/app.js`: D-047(보류 해제)과 어긋나던 `"자동 합병을 멈췄습니다"` 문구와 죽은 `#stGuardNote`/`acknowledge-diff-guardrail` UI·API를 제거하고 참고 안내 + `summary_ko` 정상 노출로 통일.
+     - ③ `v2/src/providers/codex.rs`·`inferhub.rs`·`probe.rs`: `gpt-6.1-sol` 고정 잠금과 `combo/ds1017` 자체 차단 하드코딩을 제거해 최신 카탈로그 모델(`gpt-6.2-sol`, `gpt-6.3-astra`, `combo/ds1017`)이 정상 `ready` 판정을 받도록 수정.
+
+5. **UI · 사용법 교본 · 텔레그램 · 문서 동기화**:
+   - `guide.rs`: `루틴` 탭 추가, OMP 연결 사실 오류 수정(`claude-cli` 제외 — 실제 연결은 `openai-codex, inferhub`), 모델명 최신 카탈로그 반영, `[회의]`/`[자문]`·`/scorecard`·`/proposals` 안내 제거.
+   - `channels.rs`: 프롬프트 `[23자리 역할별...]` 라벨 정리 및 원탁회의 반영 문구 제거.
+   - `server.rs`: 미사용 `default_concept`, `council_leads`, `timeout_defaults_seconds` 응답 필드 정리.
+   - `assets/{app.js,usage.js,index.html,sw.js}`: `fixture` 드롭다운·죽은 가드레일 입력칸·`[회의]` 문구·`?demo=1` 가짜 원탁 단계 정리, 서비스 워커 캐시 `v2-scout-hq-v2-so-123` 갱신.
+   - `.env.example`, `README.md`, `ARCHITECTURE.md`, `COUNCIL_PROTOCOL.md`, `TASK_LIFECYCLE.md`, `PRODUCT_REQUIREMENTS.md`, `WORKCRAFT_LAYER.md`, `PROGRESS.md` 동기화.

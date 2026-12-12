@@ -104,8 +104,6 @@ pub struct LiveEngineStatus {
     pub common_guide_chars: usize,
     pub reinject_ready_projects: usize,
     pub reinject_ready_items: usize,
-    pub pending_proposals_count: usize,
-    pub scorecard_summary_ko: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -248,14 +246,6 @@ impl Ledger {
             .as_ref()
             .map(|g| g.guide_text.chars().count())
             .unwrap_or(0);
-        let pending_proposals_count = self
-            .list_rule_proposals(None, Some("pending"))
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let scorecard_summary_ko = self
-            .build_metrics_scorecard(None, None)
-            .map(|sc| sc.summary_ko)
-            .unwrap_or_else(|_| "성적표를 불러오는 중입니다.".to_string());
 
         let (skills, skill_roots_scanned) = scan_skill_roots(roots);
 
@@ -270,8 +260,6 @@ impl Ledger {
                 common_guide_chars,
                 reinject_ready_projects,
                 reinject_ready_items,
-                pending_proposals_count,
-                scorecard_summary_ko,
             },
             screen_tabs: vec![
                 ScreenTabGuide {
@@ -294,18 +282,27 @@ impl Ledger {
                 },
                 ScreenTabGuide {
                     tab_name: "병단 명부".to_string(),
-                    one_liner_ko: "AI 팀장(엘빈·리바이·한지)과 직원별 모델 배정표".to_string(),
+                    one_liner_ko: "총괄(엘빈)·핵심 검수(리바이·한지)와 역할별 전문 대원 모델 배정표".to_string(),
                     actions_ko: vec![
-                        "각 직원이 Claude / Gemini / Codex 중 어느 모델로 일하는지 확인".to_string(),
-                        "한도가 부족한 모델의 직원을 여유 있는 모델로 교체".to_string(),
+                        "각 직원이 Claude / Gemini / Codex / InferHub 중 어느 모델로 일하는지 확인".to_string(),
+                        "한도가 부족하거나 성적이 떨어진 직원의 모델을 여유 있는 모델로 교체".to_string(),
+                        "모델 성적·교체 제안 탭에서 실행 데이터 기반 교체안을 1클릭 승인·되돌리기".to_string(),
+                    ],
+                },
+                ScreenTabGuide {
+                    tab_name: "루틴".to_string(),
+                    one_liner_ko: "정해진 시각(KST)마다 자동으로 점검·보고하는 정기 업무 관리".to_string(),
+                    actions_ko: vec![
+                        "매일·평일·주말 또는 특정 요일 시각에 자동 실행될 정기 점검·요약 루틴 등록".to_string(),
+                        "각 루틴의 최근 실행 결과 확인 및 즉시 1회 실행·켜기/끄기 제어".to_string(),
                     ],
                 },
                 ScreenTabGuide {
                     tab_name: "설정".to_string(),
-                    one_liner_ko: "모든 프로젝트 공통 지침과 본부 기본 환경 확인".to_string(),
+                    one_liner_ko: "총괄·핵심 검수 모델, 알림 설정, AI 통신 상태 확인".to_string(),
                     actions_ko: vec![
-                        "전체 프로젝트 직원에게 공통으로 적용되는 기본 규칙 확인·수정".to_string(),
-                        "로컬 API 토큰 인증 및 자동조종 상태 확인".to_string(),
+                        "엘빈(총괄)과 리바이·한지(타사 독립 검수)의 기본 모델 및 생각 깊이 변경".to_string(),
+                        "PC·앱 푸시 알림과 딩동 알림 소리 테스트, 각 AI 프로바이더 연결 상태 점검".to_string(),
                     ],
                 },
             ],
@@ -314,10 +311,10 @@ impl Ledger {
                     situation_ko: "새 일을 맡기고 싶을 때".to_string(),
                     tag: "기본 흐름".to_string(),
                     steps_ko: vec![
-                        "병단 마을 아래 입력창에 프로젝트를 고르고 원하는 결과를 쉬운 말로 적습니다.".to_string(),
-                        "엘빈이 회의 없이 바로 담당 직원에게 넘기고, 직원은 독립 작업방에서 일합니다. 끝나면 코어가 검증하고 다른 계열 AI가 독립 검수합니다.".to_string(),
-                        "검증과 검수를 통과하면 자동으로 프로젝트에 합쳐집니다. 완료 알림이 오면 3줄 한글 영수증(①바꾼 것 ②확인 결과 ③남은 위험)을 읽고, 합병이 보류된 일만 이유를 확인해 [합병하기]나 [폐기]를 누릅니다.".to_string(),
-                        "지시문에 [회의]를 붙이면 엘빈·리바이·한지 3인 회의를 먼저 열고, [자문]을 붙이면 가벼운 자문을 받은 뒤 시작합니다. [바로]는 회의·자문 없이 바로 시작하라는 뜻으로, 아무것도 붙이지 않았을 때와 같습니다.".to_string(),
+                        "병단 마을 아래 입력창에서 프로젝트를 고르고 원하는 결과를 쉬운 말로 적습니다.".to_string(),
+                        "엘빈이 1인 총괄로 도면을 잡아 담당 전문 직원에게 바로 넘기고, 직원은 독립 작업방(git worktree)에서 일합니다.".to_string(),
+                        "작업이 끝나면 코어가 기계 검증(컴파일·테스트)과 테스트 약화 감지를 돌리고, 작성 모델과 다른 계열 AI가 실제 변경분(diff)을 독립 검수합니다.".to_string(),
+                        "검증과 독립 검수를 통과하면 기준 브랜치에 자동 합병됩니다. 완료 알림이 오면 3줄 한글 영수증(①바꾼 것 ②확인 결과 ③남은 위험)을 읽고, 보류된 일만 이유를 확인해 [합병하기]나 [폐기]를 누릅니다.".to_string(),
                     ],
                 },
                 SituationPlaybook {
@@ -354,26 +351,26 @@ impl Ledger {
                     ],
                 },
                 SituationPlaybook {
-                    situation_ko: "비슷한 실수가 자꾸 반복되는 것 같을 때".to_string(),
-                    tag: "D-039 · D-040".to_string(),
+                    situation_ko: "특정 모델에서 실패나 반려가 잦을 때".to_string(),
+                    tag: "모델 성적".to_string(),
                     steps_ko: vec![
-                        "텔레그램 /scorecard(또는 이 화면 맨 위 성적표)에서 반려·결함 추이와 최다 반복 항목을 확인합니다.".to_string(),
-                        "2회 이상 반복된 새 실수는 건의함(/proposals)에 규칙 제안서로 올라오며, 대표님이 승인·반영할 때만 지침에 1줄 추가됩니다.".to_string(),
+                        "병단 명부 → '모델 성적·교체 제안' 탭에서 역할별 실행 성공률·검수 통과율·지연 시간을 확인합니다.".to_string(),
+                        "코어가 실측 근거를 바탕으로 올린 모델 교체 제안은 대표님이 승인·적용할 때만 반영되며, 원하면 1클릭으로 되돌릴 수 있습니다.".to_string(),
                     ],
                 },
             ],
             safety_boundary: SafetyBoundary {
                 auto_allowed: vec![
-                    "엘빈의 담당 배정과 작업 도면 작성 ([회의]를 붙인 일은 엘빈·리바이·한지 3인 회의)".to_string(),
+                    "엘빈의 1인 총괄 담당 배정과 구속/참고 작업 도면 작성".to_string(),
                     "독립 작업방(git worktree) 안에서 허용 경로 파일만 수정".to_string(),
-                    "프로젝트 검증 명령 실행 · 테스트 약화 감지 · 다른 모델 독립 검수".to_string(),
+                    "프로젝트 검증 명령 실행 · 테스트 약화 감지 · 변경분 민감 영역 스캔 · 다른 계열 AI 독립 검수".to_string(),
                     "3줄 한글 영수증 생성 · 근무 인계장 자동 재주입(비밀값 이중 차단)".to_string(),
-                    "성적표 집계 · 반복 실수 분석 및 '제안서 초안' 작성(자동 수정 없음)".to_string(),
+                    "실행 성적 기반 모델 교체 제안 초안 작성(대표 승인 전 자동 교체 없음)".to_string(),
                     "검증과 독립 검수를 통과한 작업을 기준 브랜치에 자동 합병 (자동 합병이 켜져 있을 때. 충돌·합친 결과 검증 실패·검수 미통과·테스트 약화만 보류)".to_string(),
                 ],
                 human_only: vec![
                     "자동 합병이 보류된 작업의 합병([합병하기]) 및 합병 되돌리기([되돌리기])".to_string(),
-                    "테스트 약화 경고 확인 통과 및 규칙 제안 승인·지침 반영".to_string(),
+                    "테스트 약화 경고 확인 통과 및 모델 교체 제안 승인·되돌리기".to_string(),
                     "금전 결제·충전·구독·광고 집행·환불".to_string(),
                     "파일·DB·계정·게시물 삭제, 초기화, 덮어쓰기".to_string(),
                     "외부 공개·발송(git push, 게시, 메일, 메시지) 및 운영 exe 교체·재시작".to_string(),
@@ -392,7 +389,7 @@ impl Ledger {
                 },
                 AiToolGuide {
                     tool_name: "Codex (오픈AI)".to_string(),
-                    best_for_ko: "빠른 보조 코드 작성·독립 교차 의견 검토·V2 원탁회의/검수 참여".to_string(),
+                    best_for_ko: "빠른 보조 코드 작성·독립 교차 코드 검수·V2 전문 워커 참여".to_string(),
                     tip_ko: "/playground, /html-plan 공용 스킬도 똑같이 설치돼 있어 바로 부를 수 있습니다.".to_string(),
                 },
             ],
@@ -405,27 +402,27 @@ impl Ledger {
                 },
                 GuideStep {
                     step: 2,
-                    title_ko: "엘빈의 배정 (회의는 [회의]를 붙였을 때만)".to_string(),
-                    summary_ko: "엘빈이 회의 없이 바로 담당 직원을 정해 일을 넘깁니다. [회의]를 붙인 일만 엘빈·리바이·한지가 먼저 반례 조건과 최소 수정 범위를 합의하고(의견이 다르면 한지가 중재), [자문]을 붙이면 가벼운 자문만 받습니다. 회의를 하지 않는 대신 모든 코딩 결과는 4단계의 검증과 독립 검수를 거칩니다.".to_string(),
-                    badge: "D-030 · D-046".to_string(),
+                    title_ko: "엘빈 단독 배정과 작업 도면 작성".to_string(),
+                    summary_ko: "3인 사전 회의 없이 엘빈이 1인 총괄로 요청을 분류하고, 구속 목표(대표 원문·합격 기준·금지 범위)와 참고 위치 힌트가 담긴 도면을 만들어 역할별 전문 직원에게 바로 넘깁니다.".to_string(),
+                    badge: "D-046 · D-048".to_string(),
                 },
                 GuideStep {
                     step: 3,
                     title_ko: "격리 직원 출근 + 근무 인계장 자동 주입".to_string(),
-                    summary_ko: "직원은 독립 작업방(worktree)에서 허용된 파일만 고칩니다. 출근할 때 공통 지침·프로젝트 지침·이전 반려/되돌림/검증된 기억(최대 2,400자)을 자동으로 받아 갑니다.".to_string(),
+                    summary_ko: "직원은 독립 작업방(worktree)에서 허용된 파일만 고칩니다. 출근할 때 공통 지침·프로젝트 지침·도면·이전 반려/되돌림/검증된 기억(최대 2,400자)을 자동으로 받아 갑니다.".to_string(),
                     badge: "D-029 · D-038".to_string(),
                 },
                 GuideStep {
                     step: 4,
-                    title_ko: "코어 3중 검문소 + 3줄 한글 영수증".to_string(),
-                    summary_ko: "직원의 '됐어요' 말을 믿지 않고 ① 프로젝트 검증 명령 실행 ② 테스트 약화 자동 감지 ③ 다른 모델 계열 독립 검수를 거쳐 비개발자용 3줄 한글 영수증을 만듭니다.".to_string(),
-                    badge: "D-031 · D-036 · D-037".to_string(),
+                    title_ko: "코어 기계 검증 + 타 계열 독립 검수 + 3줄 영수증".to_string(),
+                    summary_ko: "직원의 '됐어요' 말을 믿지 않고 ① 프로젝트 검증 명령 실행 ② 테스트 약화·민감 변경분 감지 ③ 다른 모델 계열 독립 검수를 거쳐 비개발자용 3줄 한글 영수증을 만듭니다.".to_string(),
+                    badge: "D-031 · D-036 · D-044".to_string(),
                 },
                 GuideStep {
                     step: 5,
-                    title_ko: "자동 합병 · 보류된 일만 대표 결재 + 성적표·건의함".to_string(),
-                    summary_ko: "검증과 독립 검수를 통과하면 자동으로 합쳐집니다. 충돌·합친 결과 검증 실패·검수 미통과·테스트 약화로 보류된 일만 영수증과 이유를 보고 [합병하기]를 누르고, 문제 시 사람 전용 [되돌리기](git revert)로 안전 복구합니다. 쌓인 결과는 성적표(/scorecard)와 반복 실수 건의함(/proposals)으로 이어집니다.".to_string(),
-                    badge: "D-034 · D-037 · D-039 · D-040".to_string(),
+                    title_ko: "자동 합병 · 보류된 일만 대표 결재 + 모델 성적 피드백".to_string(),
+                    summary_ko: "검증과 독립 검수를 통과하면 자동으로 합쳐집니다. 충돌·합친 결과 검증 실패·검수 미통과·테스트 약화로 보류된 일만 영수증과 이유를 보고 [합병하기]를 누르고, 문제 시 사람 전용 [되돌리기](git revert)로 안전 복구합니다. 누적 실행 결과는 병단 명부의 모델 성적·교체 제안으로 이어집니다.".to_string(),
+                    badge: "D-034 · D-037 · D-047".to_string(),
                 },
             ],
             skills,
@@ -484,16 +481,6 @@ impl Ledger {
                     example: "/receipt <run_id>".to_string(),
                 },
                 TelegramCommandGuide {
-                    command: "/scorecard [프로젝트ID]".to_string(),
-                    description_ko: "코어 검증 성적표·지침/재주입 전후 비교·7일 반려 추이 (별칭 /metrics)".to_string(),
-                    example: "/scorecard".to_string(),
-                },
-                TelegramCommandGuide {
-                    command: "/proposals [프로젝트ID]".to_string(),
-                    description_ko: "반복 실수에서 올라온 사람 승인 대기 규칙 제안 목록".to_string(),
-                    example: "/proposals".to_string(),
-                },
-                TelegramCommandGuide {
                     command: "/runs <프로젝트ID>".to_string(),
                     description_ko: "최근 실행 작업 목록과 마지막 완료 영수증 보기".to_string(),
                     example: "/runs adspower-packet".to_string(),
@@ -526,10 +513,10 @@ impl Ledger {
                     id: "omp-overview".to_string(),
                     badge: "자동 연결".to_string(),
                     title_ko: "OMP가 뭔가요? (V2 연결 구조)".to_string(),
-                    summary_ko: "V2 본사(원탁회의·검수·승인)는 100% 그대로 두고, 아래쪽 실행기(GPT·클로드·딥시크)만 OMP 하나로 통일했습니다.".to_string(),
+                    summary_ko: "V2 본사(엘빈 단독 총괄·검증·독립 검수·자동 합병)는 100% 그대로 두고, 아래쪽 실행기 중 GPT와 딥시크·키미만 OMP 하나로 연결했습니다.".to_string(),
                     bullets_ko: vec![
-                        "자동 OMP 연결: openai-codex(GPT), claude-cli(클로드), inferhub(딥시크·키미) — 직원 명부를 안 바꿔도 V2_OMP_ROUTING 스위치가 자동 연결합니다.".to_string(),
-                        "제미나이(gemini-cli)는 구글 계정 보호를 위해 공식 agy 통로를 그대로 유지합니다.".to_string(),
+                        "자동 OMP 연결: openai-codex(GPT), inferhub(딥시크·키미) — 직원 명부를 안 바꿔도 V2_OMP_ROUTING 스위치가 자동 연결합니다.".to_string(),
+                        "클로드(claude-cli)는 공식 Claude Code CLI를, 제미나이(gemini-cli)는 구글 계정 보호를 위해 공식 agy 통로를 그대로 유지합니다.".to_string(),
                         "V2 실행 시 --no-extensions --no-context-files --no-session --no-tools 4중 자물쇠가 걸려 파일 읽기·수정만 허용하고 셸/외부전송은 차단합니다.".to_string(),
                     ],
                     copy_command: None,
@@ -542,7 +529,7 @@ impl Ledger {
                     summary_ko: "운영 중인 조사병단 V2(~/.v2-worker)와 완전히 분리된 연습장에서 OMP CLI를 바로 켜서 대화·코딩 테스트를 할 수 있습니다.".to_string(),
                     bullets_ko: vec![
                         "Windows Terminal 또는 PowerShell을 열고 아래 한 줄을 붙여넣어 실행하세요.".to_string(),
-                        "기본 역할 배정: default=Claude Sonnet 5.5, smol=DeepSeek V4.1 Flash, slow=Claude Opus 5.5, plan=GPT-6.2 Sol.".to_string(),
+                        "최신 권장 카탈로그 기준: GPT-6.3 Astra / GPT-6.2 Sol, DeepSeek V4.1 Flash(combo/ds1017), Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5.".to_string(),
                         "로컬 GPU 다국어 기억(Mnemopi)이 프로젝트별로 분리되어 섞이지 않습니다.".to_string(),
                     ],
                     copy_command: Some(r#"& "C:\Users\앤기브마케팅\workspace\omp-sandbox\omp-sandbox.ps1""#.to_string()),
@@ -552,9 +539,9 @@ impl Ledger {
                     id: "omp-sandbox-superkit".to_string(),
                     badge: "대형 작업".to_string(),
                     title_ko: "슈퍼킷(Superkit) 풀버전 켜기".to_string(),
-                    summary_ko: "GPT로 큰 설계·대규모 리팩토링을 할 때 계획→검증 흐름을 강화해 주는 Superkit v0.2.1을 명시적으로 얹어 실행합니다.".to_string(),
+                    summary_ko: "GPT로 큰 설계·대규모 리팩토링을 할 때 계획→검증 흐름을 강화해 주는 Superkit을 명시적으로 얹어 실행합니다.".to_string(),
                     bullets_ko: vec![
-                        "실측 벤치마크에서 ChatGPT Pro 직결(gpt-6.2-sol) 완성도를 6/10 → 10/10으로 끌어올렸습니다.".to_string(),
+                        "실측 벤치마크에서 ChatGPT Pro 직결(gpt-6.3-astra / gpt-6.2-sol) 대형 설계 완성도를 크게 끌어올렸습니다.".to_string(),
                         "평소 빠른 작업은 순정 OMP가 더 가볍고 토큰을 아낍니다. 어려운 설계·리팩토링 때만 이 명령을 쓰세요.".to_string(),
                         "주의: GPT + Superkit은 직결(openai-codex)로 쓰세요 (InferHub 프록시 경유 시 암호화 추론 오류 발생).".to_string(),
                     ],
@@ -565,11 +552,11 @@ impl Ledger {
                     id: "omp-models-effort".to_string(),
                     badge: "베스트 세팅".to_string(),
                     title_ko: "모델별 베스트 조합 · 생각 깊이 고르기".to_string(),
-                    summary_ko: "직원 명부에서 최신 모델과 생각 깊이(최대 깊게 max ~ 가볍게 low)를 고르면 OMP --thinking 옵션으로 그대로 전달됩니다.".to_string(),
+                    summary_ko: "직원 명부에서 최신 모델과 생각 깊이(최대 깊게 max ~ 가볍게 low)를 고르면 CLI/OMP 옵션으로 그대로 전달됩니다.".to_string(),
                     bullets_ko: vec![
-                        "일반 개발·빠른 수정 1등: Claude Sonnet 5.5 (18초 초고속 · 10/10 만점).".to_string(),
-                        "고난도 설계 1등: Claude Opus 5.5 · GPT-6.2 Sol · GPT-6.2 Astra · GPT-6 Astra(아스트라 6.0, gpt-6.0-astra 입력 시 자동 통역).".to_string(),
-                        "테스트 보강 1등: DeepSeek V4.1 Flash (회귀 테스트 다량 작성) · UI/프론트: Gemini 4 (공식 agy).".to_string(),
+                        "초장기·고난도 코딩 1등: Claude Fable 5.2 · Claude Opus 5.5 (공식 Claude Code CLI).".to_string(),
+                        "일반 개발·빠른 수정: Claude Sonnet 5.5 · GPT-6.3 Astra · GPT-6.2 Sol (OMP 연결).".to_string(),
+                        "특수 자동화·테스트 보강: DeepSeek Max(combo/ds1017) · DeepSeek V4.1 Flash · UI/프론트: Gemini 4 Neon (공식 agy).".to_string(),
                         "생각 깊이 팁: 평소엔 보통(medium)/가볍게(low), 어려운 일에만 깊게(high) 이상 선택. GPT 동시 작업은 2~3명 이하가 가장 쾌적합니다.".to_string(),
                     ],
                     copy_command: None,
@@ -886,7 +873,7 @@ mod tests {
 
         assert_eq!(overview.live_status.project_count, 1);
         assert!(overview.live_status.common_guide_registered);
-        assert_eq!(overview.screen_tabs.len(), 4);
+        assert_eq!(overview.screen_tabs.len(), 5);
         assert_eq!(overview.playbooks.len(), 6);
         assert!(!overview.safety_boundary.auto_allowed.is_empty());
         assert!(!overview.safety_boundary.human_only.is_empty());
