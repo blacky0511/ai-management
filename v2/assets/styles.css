@@ -10817,7 +10817,58 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 .st-mh-lead {
   margin: 0;
   font-size: 0.9rem;
+  line-height: 1.58;
+  color: var(--ink);
+  word-break: keep-all;
+}
+.st-mh-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.st-mh-kicker {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.st-mh-ask {
+  padding: 0.44rem 0.62rem;
+  border-left: 3px solid var(--brass);
+  background: rgba(194, 150, 66, 0.08);
+  border-radius: 0 7px 7px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.st-mh-ask.is-warn {
+  border-left-color: #b43030;
+  background: rgba(180, 48, 48, 0.06);
+}
+.st-mh-ask p {
+  margin: 0;
+  font-size: 0.86rem;
   line-height: 1.55;
+  color: var(--ink);
+  word-break: keep-all;
+}
+.st-mh-tech-fold {
+  border-top: 1px dashed rgba(90, 62, 40, 0.16);
+  padding-top: 0.36rem;
+}
+.st-mh-tech-fold > summary {
+  cursor: pointer;
+  font-size: 0.77rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.st-mh-tech-list {
+  margin: 0.38rem 0 0;
+  padding-left: 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
   color: var(--ink);
 }
 .st-mh-list {
@@ -10957,6 +11008,15 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-list {
   border-top-color: rgba(255, 255, 255, 0.12);
 }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-ask {
+  background: rgba(212, 168, 79, 0.12);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-ask.is-warn {
+  background: rgba(235, 95, 95, 0.13);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-tech-fold {
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-file {
   background: rgba(255, 255, 255, 0.09);
   color: #cfd8cf;
@@ -10986,6 +11046,15 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-list {
     border-top-color: rgba(255, 255, 255, 0.12);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-ask {
+    background: rgba(212, 168, 79, 0.12);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-ask.is-warn {
+    background: rgba(235, 95, 95, 0.13);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-tech-fold {
+    border-top-color: rgba(255, 255, 255, 0.14);
   }
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-file {
     background: rgba(255, 255, 255, 0.09);

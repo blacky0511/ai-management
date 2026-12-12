@@ -8351,31 +8351,16 @@
     return { label: short, raw };
   }
 
-  function stHumanizeForCeoCard(text) {
-    let s = String(text || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
-    if (!s) return "";
-    // 영문 함수·메서드·식별자·경로가 섞인 기존 검수 문구를 비개발자 대표님용 자연어로 다듬는다.
-    s = s
-      .replace(/\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\([^()]{0,80}\)/g, "해당 기능")
-      .replace(/(?:^|\s)[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+(?::\d+)?\b/g, " 해당 파일")
-      .replace(/\(\s*[a-zA-Z0-9_.,:<>=!'"\/\s-]{1,32}\s*\)/g, "")
-      .replace(/\bHTTP\s+Accept-Language\s*헤더/gi, "언어 요청 정보")
-      .replace(/\bAccept-Language\b/gi, "언어 요청 정보")
-      .replace(/\bcountry가\b/gi, "국가 설정이")
-      .replace(/\bcountry는\b/gi, "국가 설정은")
-      .replace(/\bcountry를\b/gi, "국가 설정을")
-      .replace(/\bcountry\b/gi, "국가 설정")
-      .replace(/\b(?:payload)\b|페이로드/gi, "전송 데이터")
-      .replace(/\b(?:assertions?)\b|단언/gi, "검사 기준")
-      .replace(/\b(?:pytest|cargo\s+test)\b/gi, "자동 테스트")
-      .replace(/\b[a-z]+_[a-z0-9_]+\b/gi, "관련 설정값")
-      .replace(/해당 기능\s*(?:와|과|및)\s*해당 기능/g, "해당 기능들")
-      .replace(/해당 기능에서\s*해당 기능(?:을|를)\s*/g, "관련 기능에서 기존 처리를 ")
-      .replace(/별도\s+관련 설정값(?:을|를)\s*넘기는/g, "별도 언어 설정을 넘기는")
-      .replace(/\s+([.,!?])/g, "$1")
-      .replace(/\s{2,}/g, " ")
-      .trim();
-    return s;
+  function stFindingHasRawCode(text) {
+    const s = String(text || "");
+    if (!s.trim()) return false;
+    return (
+      /\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(s) ||
+      /\b[a-z]+_[a-z0-9_]+\s*\(/.test(s) ||
+      /\b(?:if\s+not\s+|return\s+(?:True|False|None)\b|def\s+[a-z_]|env\[["'])/i.test(s) ||
+      /\b[A-Z][A-Z0-9]{1,}_[A-Z0-9_]{2,}\b/.test(s) ||
+      /[a-z]+_[a-z0-9_]{3,}/.test(s)
+    );
   }
 
   function stBuildMergeHoldQuickHtml(turn, detail, fd) {
@@ -8407,36 +8392,63 @@
     if (zeroTests) chips.push(`<span class="st-mh-chip is-warn">자동 테스트 0건</span>`);
     if (files.length) chips.push(`<span class="st-mh-chip">바뀐 파일 ${files.length}개</span>`);
 
-    // 겉면 요약은 영어 함수명·파일명 없이 대표님 눈높이 자연어로 1~2문장만 보여준다.
-    const rawLead =
-      (rev && rev.status !== "pass" && rev.ceo_request_ko && rev.ceo_request_ko.trim()) ||
+    // 1) 무엇을 바꿨고 왜 막혔는지 — summary_ko 전문을 자르지 않고 그대로 보여 준다.
+    const summaryText =
       (rev && rev.status !== "pass" && rev.summary_ko && rev.summary_ko.trim()) ||
       (showGuard && dg.summary_ko && dg.summary_ko.trim()) ||
       ((fd && fd.headline) || "합병 전 대표님 확인이 필요합니다.");
-    const leadText = stCompactSentences(stHumanizeForCeoCard(rawLead), 2, 200);
+    const ceoRequestText =
+      rev && rev.status !== "pass" && rev.ceo_request_ko && rev.ceo_request_ko.trim()
+        ? rev.ceo_request_ko.trim()
+        : "";
+    const weakSummaryText =
+      rev && rev.weakening_summary_ko && rev.weakening_summary_ko.trim()
+        ? rev.weakening_summary_ko.trim()
+        : "";
 
-    const issueItems = [];
+    // 2) 막는 지적은 '자연어로 쓰인 설명'은 자르지 않고 그대로 보여 주고,
+    //    과거 DB에 코드 조각 그대로 저장된 항목은 기계 치환으로 망가뜨리지 않고 접이식 기술 상세로 분리한다.
+    const plainIssueItems = [];
+    const rawCodeBlocking = [];
     blocking.forEach((f) => {
-      const plain = stHumanizeForCeoCard(f.problem_ko || "");
-      const txt = stCompactSentences(plain, 1, 130) || "보완 수정이 필요한 항목입니다.";
-      issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-block">꼭 고칠 것</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+      const txt = String(f.problem_ko || "").trim();
+      if (!txt) return;
+      if (stFindingHasRawCode(txt)) {
+        rawCodeBlocking.push(f);
+      } else {
+        plainIssueItems.push(
+          `<li class="st-mh-item"><span class="st-mh-tag is-block">꼭 고칠 것</span><span class="st-mh-txt">${esc(txt)}</span></li>`
+        );
+      }
     });
     weak.forEach((w) => {
       const txt = ST_WEAK_KO[w.kind] || "원래 있던 테스트나 검사가 바뀌었습니다.";
-      issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-warn">테스트 변경</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+      plainIssueItems.push(
+        `<li class="st-mh-item"><span class="st-mh-tag is-warn">테스트 변경</span><span class="st-mh-txt">${esc(txt)}</span></li>`
+      );
     });
     if (showGuard) {
       guard.forEach((g) => {
-        const txt = g.explanation_ko
-          ? stCompactSentences(stHumanizeForCeoCard(g.explanation_ko), 1, 120)
+        const txt = g.explanation_ko && !stFindingHasRawCode(g.explanation_ko)
+          ? String(g.explanation_ko).trim()
           : (ST_GUARD_KO[g.kind] || "되돌리기 어려운 위험 변경이 감지되었습니다.");
-        issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-block">위험 흔적</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+        plainIssueItems.push(
+          `<li class="st-mh-item"><span class="st-mh-tag is-block">위험 흔적</span><span class="st-mh-txt">${esc(txt)}</span></li>`
+        );
       });
     }
-    const visibleIssues = issueItems.slice(0, 3);
-    const hiddenIssueCount = Math.max(0, issueItems.length - visibleIssues.length) + advisoryCount;
-    const moreHint = hiddenIssueCount > 0
-      ? `<p class="st-mh-more">외 세부/참고 ${hiddenIssueCount}건과 파일·코드 근거는 아래 <b>상세 근거 · 바뀐 파일</b>에서 볼 수 있습니다.</p>`
+
+    const rawCodeFoldHtml = rawCodeBlocking.length
+      ? `<details class="st-mh-tech-fold">
+          <summary>코드 기준 세부 지적 ${rawCodeBlocking.length}건 보기 (개발자 원문)</summary>
+          <ul class="st-mh-tech-list">${rawCodeBlocking
+            .map((f) => `<li>${esc(f.problem_ko || "")}${f.path ? ` <code class="st-mh-file">${esc(f.path)}</code>` : ""}</li>`)
+            .join("")}</ul>
+        </details>`
+      : "";
+
+    const moreHint = advisoryCount > 0
+      ? `<p class="st-mh-more">추가 참고 의견 ${advisoryCount}건과 바뀐 파일·검증 기록은 아래 <b>상세 근거 · 바뀐 파일</b>에서 볼 수 있습니다.</p>`
       : "";
 
     const noteInputs = [];
@@ -8450,12 +8462,26 @@
       noteInputs.push(`<div class="st-mh-note"><label for="stGuardNote">그대로 합병할 때만 입력 · 위험 흔적 괜찮은 이유</label><input type="text" id="stGuardNote" data-job="${esc(turn.id)}" value="${esc(savedGuard)}" placeholder="예: 임시 테이블 정리라 운영 데이터에 영향 없음."></div>`);
     }
     if (!detail && turn.runId) {
-      return `<div class="st-mh-quick"><p class="st-mh-lead">${esc(leadText)}</p><p class="st-mh-more">검수 세부 내역을 불러오는 중입니다…</p></div>`;
+      return `<div class="st-mh-quick"><p class="st-mh-lead">${esc(summaryText)}</p><p class="st-mh-more">검수 세부 내역을 불러오는 중입니다…</p></div>`;
     }
     return `<div class="st-mh-quick">
       ${chips.length ? `<div class="st-mh-chips">${chips.join("")}</div>` : ""}
-      <p class="st-mh-lead">${esc(leadText)}</p>
-      ${visibleIssues.length ? `<ul class="st-mh-list">${visibleIssues.join("")}</ul>` : ""}
+      <div class="st-mh-brief">
+        <div class="st-mh-kicker">무엇을 고쳤고 왜 막혔나</div>
+        <p class="st-mh-lead">${esc(summaryText)}</p>
+      </div>
+      ${
+        ceoRequestText && ceoRequestText !== summaryText
+          ? `<div class="st-mh-ask"><div class="st-mh-kicker">대표님 판단 포인트</div><p>${esc(ceoRequestText)}</p></div>`
+          : ""
+      }
+      ${
+        weakSummaryText
+          ? `<div class="st-mh-ask is-warn"><div class="st-mh-kicker">기존 테스트가 바뀐 이유</div><p>${esc(weakSummaryText)}</p></div>`
+          : ""
+      }
+      ${plainIssueItems.length ? `<ul class="st-mh-list">${plainIssueItems.join("")}</ul>` : ""}
+      ${rawCodeFoldHtml}
       ${moreHint}
       ${noteInputs.join("")}
     </div>`;
@@ -9665,6 +9691,9 @@
     }
     if (hasReject) {
       out.push(`<button type="button" class="btn btn-danger-quiet" data-st="merge-reject" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">이번 수정 폐기</button>`);
+    }
+    if (canFixReview) {
+      out.push(`<button type="button" class="btn btn-quiet" data-st="explain-merge" data-job="${esc(j.id)}" title="엘빈이 영문 코드 없이 CTO 눈높이로 왜 문제인지·안 고치면 어떤 일이 생기는지 쉽게 설명해 줍니다">쉬운 말로 더 자세히 설명</button>`);
     }
     if (j.runId && j.runState === "merged") {
       out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
@@ -15624,7 +15653,7 @@
       void stMasterRetry(t.dataset.master, t.dataset.child, null, t);
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "merge-reject" || act === "resolve-conflict" || act === "fix-review" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
+    } else if (act === "merge-retry" || act === "merge-reject" || act === "resolve-conflict" || act === "fix-review" || act === "explain-merge" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
       stAutoAction(act, t);
     }
   });
@@ -16027,6 +16056,18 @@
         const ok = await stCancelJobAndRestore(j.id, { skipConfirm: false });
         if (!ok) btn.disabled = false;
         return;
+      } else if (act === "explain-merge") {
+        // CTO 눈높이로 영문 코드 없이 왜 막혔는지·안 고치면 어떤 사고가 나는지 엘빈에게 바로 물어본다.
+        const form = st.dom && st.dom.chatDock && st.dom.chatDock.querySelector("#stReorderForm");
+        const box = form && form.querySelector("#stReorderText");
+        const explainPrompt = "방금 합병이 막힌 이유와 꼭 고칠 것들을 영문 함수명·코드 없이 비개발자 CTO가 판단할 수 있게 쉽게 풀어서 설명해 줘. ① 각각 어떤 상황에서 무엇이 잘못되는지 ② 안 고치고 그냥 합병하면 실제로 어떤 문제가 생기는지 ③ 고치는 게 맞는지 그냥 합병해도 되는지 추천까지 알려 줘.";
+        if (form && box) {
+          box.value = explainPrompt;
+          btn.disabled = false;
+          form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+          return;
+        }
+        throw new Error("채팅 입력창을 찾지 못했습니다.");
       } else if (act === "fix-review") {
         const d = (j.runId && st.threadRunCache && st.threadRunCache.get(j.runId)) || (j.runId ? await api(`/api/v1/runs/${stEnc(j.runId)}`) : null);
         const rev = d && d.independent_review ? d.independent_review.latest : null;
