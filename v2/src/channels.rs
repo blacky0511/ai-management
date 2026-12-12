@@ -1897,7 +1897,11 @@ impl Ledger {
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
-   - \"consult\": 순수 질문, 상담, 의견 묻기, 체크리스트·설계·계획서 작성, 단순 파일 읽기·현황 확인, `main 병합/합병·대기열 확인` 등 **직접 실행하지 않고 엘빈이 말로 정리해 보고해야 하는 요청**.\n\
+   - \"consult\": 순수 질문, 상담, 오류 원인 묻기, 진행 상태 확인, 의견 묻기, 체크리스트·설계·계획서 작성, 단순 파일 읽기·현황 확인, `main 병합/합병·대기열 확인` 등 **직접 실행하지 않고 엘빈이 말로 정리해 보고해야 하는 요청**.\n\
+   - **2-1. 안티그래비티식 즉시 답변 (`direct_reply_ko` · 1회 직행 응답)**:\n\
+     - `kind:\"consult\"`이고 대표님이 **오류 원인·실패 이유·현재 진행 상태·방금 결과 요약·간단한 의견/비교**를 물으셨으며, 아래 `[직전 작업·오류 실시간 기록 (DB 원본)]`과 기존 맥락만으로 **저장소 소스코드를 새로 열어 보지 않고도 정확히 바로 대답할 수 있으면**, `tasks[0].direct_reply_ko`에 대표님 눈높이의 명확한 한국어 답변(쉬운 결론 1~2줄 + 확인된 실제 오류/사실 근거 + 다음 선택지 1~2개)을 바로 채우세요. 이 경우 별도 대기 없이 1회 호출로 즉시 답장됩니다.\n\
+     - 반대로 실제 코드 파일 여러 개를 직접 열어 분석해야 하거나 큰 설계서·체크리스트를 작성해야 하는 깊은 점검이면 `direct_reply_ko`를 `null`(또는 생략)로 두어 기존 심층 상담으로 넘기세요.\n\
+     - `work`·`oneshot`·`routine`·`remember`에서는 절대로 `direct_reply_ko`를 채우지 마세요.\n\
    - \"oneshot\": **1회 직접 실행** — 프로젝트 원본 코드를 수정·커밋·합병하지 않고, 지금 서버 PC에서 **패킷 1회 실행·소규모 계정/로그인 테스트·스크립트/바이너리 1회 실행·어사이드(Aside) 실무 실행(계산서 발행·셀클럽 업로드·웹 조회)**을 바로 돌려 **실제 로그와 성공/실패 결과표만 보고**하는 요청(예: \"패킷 1회성으로 돌려봐\", \"계정 3개 로그인 테스트해 봐\", \"이 스크립트 한 번 실행해서 결과 알려줘\", \"계산서 발행해 줘\"). 반드시 작업 성격에 맞는 전문 대원(`armin` 패킷 / `porco`·`connie` 트래픽·스푸핑·계정·파이썬 / `miche` 홈택스·세무 / `reiner` 일반 어사이드 / `sasha` Rust / `elvin` 일반 점검)을 `employee_id`에 채우세요.\n\
    - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 지시한 요청. 단, 대표님이 \"이전 작업을 main에 합병하고 이어서 다음 코드 수정을 진행해 줘\"처럼 병합과 코드 수정을 같이 지시한 경우, 워커 description에는 워커가 직접 할 수 없는 `git merge` 지시를 빼고 **실제 코드 수정·검증 범위만** 명확히 적으세요.\n\
    - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
@@ -1917,7 +1921,7 @@ impl Ledger {
 7-1. **오배정 절대 금지 원칙**: 지시문이 [보관된(비활성) 프로젝트 목록]의 프로젝트를 가리키거나 등록된 어떤 활성 프로젝트와도 맞지 않으면, 이름이 비슷하다는 이유(예: naver-website → naver-kit)나 [선택된 프로젝트]라는 이유만으로 절대 엉뚱한 프로젝트에 대충 배정하지 마세요. 반드시 status를 \"clarify\"로 두고 보관 해제 또는 대상 프로젝트 확인을 안내하세요.\n\
 8. 각 task의 project_id는 반드시 아래 목록의 정확한 id 값을 그대로 쓰고, employee_id는 [23자리 역할별 전문 대원 명부]의 정확한 id를 쓰며, title은 50자 이내 구체적 한국어 제목, description은 구체적 지시문으로 쓰세요.\n\
 출력 JSON 스키마:\n\
-{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"oneshot\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
+{\"status\":\"dispatch\"|\"clarify\",\"tasks\":[{\"kind\":\"consult\"|\"oneshot\"|\"work\"|\"routine\"|\"remember\",\"project_id\":\"...\",\"employee_id\":\"...\",\"role_reason\":\"...\",\"title\":\"...\",\"description\":\"...\",\"direct_reply_ko\":null,\"routine\":{\"title\":\"...\",\"employee_id\":\"elvin\",\"schedule_time\":\"09:00\",\"schedule_days\":\"daily\",\"prompt\":\"...\"},\"memory\":{\"scope\":\"global\"|\"project\",\"section\":\"keep\"|\"remember\"|\"avoid\",\"title\":\"...\",\"item\":\"...\"}}],\"question_ko\":\"...\"}";
 
         let archived_hint = if archived_projects.is_empty() {
             String::new()
@@ -1950,13 +1954,18 @@ impl Ledger {
                 )
             })
             .unwrap_or_default();
+        let prev_runtime_hint = extract_previous_task_id_from_text(cleaned)
+            .and_then(|prev_id| build_previous_task_runtime_context(self, &prev_id))
+            .map(|ctx| format!("\n\n[직전 작업·오류 실시간 기록 (DB 원본)]\n{ctx}"))
+            .unwrap_or_default();
         let user_prompt = format!(
-            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[23자리 역할별 전문 대원 명부 (kind:work는 작업 성격에 맞는 전문 대원 id 선택)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}\n\n[대표님 지시문]\n{}",
+            "[대표님 영구 업무 분배 수첩 (최우선 준수)]\n{}\n\n[23자리 역할별 전문 대원 명부 (kind:work는 작업 성격에 맞는 전문 대원 id 선택)]\n{}\n\n[등록된 프로젝트 목록]\n{}{}{}{}\n\n[대표님 지시문]\n{}",
             elvin_rules_block,
             role_roster_block,
             project_directory.join("\n"),
             archived_hint,
             selected_hint,
+            prev_runtime_hint,
             cleaned
         );
 
@@ -2064,6 +2073,7 @@ impl Ledger {
                         role_reason: None,
                         title: fallback_title.clone(),
                         description: cleaned.to_string(),
+                        direct_reply_ko: None,
                         routine: None,
                         memory: None,
                     });
@@ -2077,6 +2087,7 @@ impl Ledger {
                     role_reason: None,
                     title: fallback_title,
                     description: cleaned.to_string(),
+                    direct_reply_ko: None,
                     routine: None,
                     memory: None,
                 });
@@ -2090,6 +2101,7 @@ impl Ledger {
                         role_reason: Some("총괄 상담·점검".to_string()),
                         title: fallback_title,
                         description: cleaned.to_string(),
+                        direct_reply_ko: None,
                         routine: None,
                         memory: None,
                     });
@@ -2464,6 +2476,65 @@ impl Ledger {
             let is_consult = resolved.kind == "consult";
             let is_oneshot = resolved.kind == "oneshot";
             let is_plan_only = is_consult || is_oneshot;
+            let is_aside_specialist = resolved.employee_id.as_deref().is_some_and(|e| {
+                e.eq_ignore_ascii_case("reiner") || e.eq_ignore_ascii_case("miche")
+            });
+            let fast_reply = if is_consult && !is_aside_specialist {
+                item.direct_reply_ko
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| {
+                        s.chars().count() >= 12 && !crate::routing::is_policy_refusal_text(s)
+                    })
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            if let Some(reply_ko) = fast_reply {
+                let task = self.create_task_with_hierarchy(
+                    TaskInput {
+                        project_id: item.project_id.clone(),
+                        goal_version_id: None,
+                        origin: clean_origin.to_string(),
+                        request_hash: task_request_hash,
+                        title: item.title.clone(),
+                        description: full_desc.clone(),
+                        policy_state: "auto_allowed".to_string(),
+                    },
+                    parent_id_ref,
+                    child_kind,
+                )?;
+                if parent_id_ref.is_some() {
+                    let _ = self.set_task_acked(&task.id, true);
+                }
+                let _ = self.complete_consult_task(&task.id, &reply_ko)?;
+                let _ = autopilot::record(
+                    self,
+                    &task.id,
+                    &item.project_id,
+                    None,
+                    autopilot::EVENT_FINISHED,
+                    json!({
+                        "employee_id": "elvin",
+                        "final_state": "consult_completed",
+                        "plan_only": true,
+                        "fast_reply": true,
+                        "report_ko": reply_ko
+                    }),
+                );
+                created.push(ElvinAutoDispatchTaskItem {
+                    id: task.id,
+                    kind: "consult".to_string(),
+                    project_id: item.project_id,
+                    project_name: item.project_name,
+                    employee_id: Some("elvin".to_string()),
+                    role_reason: Some("즉시 질문 답변".to_string()),
+                    title: item.title,
+                    description: full_desc,
+                    autopilot: "done".to_string(),
+                });
+                continue;
+            }
             let final_desc = if is_oneshot {
                 let file_ctx =
                     collect_direct_chat_file_context(&projects, Some(&item.project_id), cleaned)
@@ -5515,6 +5586,7 @@ struct PlannedAutoDispatchItem {
     role_reason: Option<String>,
     title: String,
     description: String,
+    direct_reply_ko: Option<String>,
     routine: Option<RawAutoDispatchRoutine>,
     memory: Option<RawAutoDispatchMemory>,
 }
@@ -5539,6 +5611,8 @@ struct RawAutoDispatchTask {
     title: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    direct_reply_ko: Option<String>,
     #[serde(default)]
     routine: Option<RawAutoDispatchRoutine>,
     #[serde(default)]
@@ -5755,6 +5829,13 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
             .role_reason
             .map(|s| s.trim().chars().take(40).collect::<String>())
             .filter(|s| !s.is_empty());
+        let direct_reply_ko = if kind == "consult" {
+            item.direct_reply_ko
+                .map(|s| s.trim().chars().take(3_500).collect::<String>())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         tasks.push(PlannedAutoDispatchItem {
             kind,
             project_id: proj.id.clone(),
@@ -5763,6 +5844,7 @@ fn parse_auto_dispatch_plan(raw_text: &str, projects: &[ProjectRecord]) -> AutoD
             role_reason,
             title: final_title,
             description: final_desc,
+            direct_reply_ko,
             routine: item.routine,
             memory: item.memory,
         });
@@ -5875,6 +5957,7 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
             role_reason: None,
             title: title.clone(),
             description: text.trim().to_string(),
+            direct_reply_ko: None,
             routine: None,
             memory: None,
         })
@@ -5882,6 +5965,134 @@ fn fallback_auto_dispatch_plan(text: &str, projects: &[ProjectRecord]) -> AutoDi
     AutoDispatchParsedPlan {
         tasks,
         question_ko: None,
+    }
+}
+
+/// Extracts `[이전 작업 ID: <task_id>]` injected by the chat dock follow-up builder.
+fn extract_previous_task_id_from_text(text: &str) -> Option<String> {
+    const MARKER: &str = "[이전 작업 ID:";
+    let idx = text.find(MARKER)?;
+    let rest = &text[idx + MARKER.len()..];
+    let end = rest.find(']')?;
+    let id = rest[..end].trim();
+    if id.is_empty() || id.len() > 80 {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Collects live DB status, exact child/run failure reasons, and recent summaries for the
+/// previous task in a chat thread so Elvin can answer "어떤 부분 오류가 있어?" in 1 shot.
+fn build_previous_task_runtime_context(ledger: &Ledger, prev_task_id: &str) -> Option<String> {
+    let task = ledger.get_task(prev_task_id).ok().flatten()?;
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "- 직전 작업: 「{}」 (id: {}, project: {})",
+        task.title.chars().take(80).collect::<String>(),
+        task.id,
+        task.project_id
+    ));
+
+    if let Ok(mv) = crate::autopilot::build_master_task_view(ledger, prev_task_id) {
+        if !mv.children.is_empty() {
+            lines.push(format!(
+                "- 묶음 취합 상태: state={}, 총 {}건 (성공 {}, 오류 {}, 합병대기 {}, 진행중 {})",
+                mv.state,
+                mv.total_count,
+                mv.succeeded_count,
+                mv.failed_count,
+                mv.needs_merge_count,
+                mv.running_count
+            ));
+            for child in mv.children.iter().take(6) {
+                let mut detail = format!(
+                    "  * [{}] {}({}) — 상태: {}",
+                    child.project_name, child.employee_name, child.employee_id, child.status
+                );
+                if let Some(rs) = child.run_state.as_deref().filter(|s| !s.is_empty()) {
+                    detail.push_str(&format!(" (run: {rs})"));
+                }
+                if let Some(fr) = child
+                    .failure_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let safe = redact_multiline_reply(fr, 360);
+                    detail.push_str(&format!(" | 실패 사유: {safe}"));
+                }
+                if let Some(mr) = child
+                    .merge_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let safe = redact_multiline_reply(mr, 220);
+                    detail.push_str(&format!(" | 합병 사유: {safe}"));
+                }
+                if !child.changed_files.is_empty() {
+                    let files: Vec<&str> = child
+                        .changed_files
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect();
+                    detail.push_str(&format!(" | 변경 파일: {}", files.join(", ")));
+                }
+                if let Some(ws) = child
+                    .worker_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let safe = redact_multiline_reply(ws, 240);
+                    detail.push_str(&format!(" | 워커 요약: {safe}"));
+                }
+                lines.push(detail);
+            }
+            return Some(lines.join("\n"));
+        }
+    }
+
+    if let Ok(runs) = ledger.list_runs_for_task(prev_task_id) {
+        if let Some(last_run) = runs.last() {
+            lines.push(format!(
+                "- 최근 실행(run {}): 담당 {}, 상태 {}, 모델 {}/{}",
+                last_run.id.chars().take(8).collect::<String>(),
+                last_run.employee_id,
+                last_run.state,
+                last_run.resolved_provider,
+                last_run.resolved_model_id
+            ));
+        }
+    }
+
+    if let Ok(events) = ledger.list_events(Some(prev_task_id), 25) {
+        for ev in events.iter().rev() {
+            if matches!(
+                ev.event_type.as_str(),
+                "autopilot_stopped" | "autopilot_finished" | "run_failed" | "run_blocked"
+            ) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev.payload_json) {
+                    let reason = val
+                        .get("reason")
+                        .or_else(|| val.get("failure_reason"))
+                        .or_else(|| val.get("final_state"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(r) = reason {
+                        let safe = redact_multiline_reply(r, 400);
+                        lines.push(format!("- 최신 이벤트({}): {safe}", ev.event_type));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if lines.len() <= 1 {
+        None
+    } else {
+        Some(lines.join("\n"))
     }
 }
 
@@ -7784,6 +7995,7 @@ mod tests {
             role_reason: None,
             title: "배포 규칙 기억".into(),
             description: "기억해 둬".into(),
+            direct_reply_ko: None,
             routine: None,
             memory: Some(RawAutoDispatchMemory {
                 scope: "project".into(),
@@ -7814,6 +8026,7 @@ mod tests {
             role_reason: None,
             title: "매일 점검".into(),
             description: "매일 아침 실행".into(),
+            direct_reply_ko: None,
             routine: Some(RawAutoDispatchRoutine {
                 title: "매일 점검".into(),
                 employee_id: String::new(),
@@ -8008,6 +8221,7 @@ mod tests {
             role_reason: Some("파이썬 유지보수".into()),
             title: "네이버 계정생성 재시도 오류 수정".into(),
             description: "계정생성 단계에서 타임아웃 시 재시도하도록 수정".into(),
+            direct_reply_ko: None,
             routine: None,
             memory: None,
         };
@@ -8033,6 +8247,7 @@ mod tests {
             role_reason: Some("프론트".into()),
             title: "스푸핑 핑거프린트 헤더 보정".into(),
             description: "지문위장 헤더 누락을 보정".into(),
+            direct_reply_ko: None,
             routine: None,
             memory: None,
         };
@@ -8075,5 +8290,97 @@ mod tests {
             &active_employees,
         );
         assert_eq!(resolved_explicit.employee_id.as_deref(), Some("armin"));
+    }
+
+    #[test]
+    fn fast_reply_consult_parses_direct_reply_and_extracts_previous_task_failure_context() {
+        let mut ledger = seeded_ledger();
+        let projects = ledger.list_projects().expect("projects");
+        let proj = &projects[0];
+
+        // 1) `parse_auto_dispatch_response` preserves `direct_reply_ko` on consult, strips on work.
+        let raw_json = serde_json::json!({
+            "status": "dispatch",
+            "tasks": [
+                {
+                    "kind": "consult",
+                    "project_id": proj.id,
+                    "employee_id": "elvin",
+                    "title": "오류 원인 확인",
+                    "description": "어떤 부분 오류가 있어?",
+                    "direct_reply_ko": "코니 담당 해비실 코드 정렬 작업이 파일 수정 없이 종료돼 실패했습니다. 1안: 포르코로 재시도, 2안: 범위 축소."
+                },
+                {
+                    "kind": "work",
+                    "project_id": proj.id,
+                    "employee_id": "sasha",
+                    "title": "버그 수정",
+                    "description": "코드 수정",
+                    "direct_reply_ko": "작업에서는 무시되어야 함"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_auto_dispatch_plan(&raw_json, &projects);
+        assert_eq!(parsed.tasks.len(), 2);
+        assert!(parsed.tasks[0]
+            .direct_reply_ko
+            .as_deref()
+            .unwrap_or("")
+            .contains("코니 담당 해비실"));
+        assert_eq!(parsed.tasks[1].direct_reply_ko, None);
+
+        // 2) `extract_previous_task_id_from_text` + `build_previous_task_runtime_context`
+        let master = ledger
+            .create_master_task(TaskInput {
+                project_id: proj.id.clone(),
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "해비실 묶음 작업".to_string(),
+                description: "정렬 및 확인".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("master");
+        let child_err = ledger
+            .create_task_with_hierarchy(
+                TaskInput {
+                    project_id: proj.id.clone(),
+                    goal_version_id: None,
+                    origin: "pwa".to_string(),
+                    request_hash: None,
+                    title: "해비실 코드 정렬".to_string(),
+                    description: "코드 정렬".to_string(),
+                    policy_state: "auto_allowed".to_string(),
+                },
+                Some(&master.id),
+                "work",
+            )
+            .expect("child");
+        let _ = autopilot::record(
+            &mut ledger,
+            &child_err.id,
+            &proj.id,
+            None,
+            autopilot::EVENT_STOPPED,
+            json!({
+                "employee_id": "connie",
+                "stage": "work",
+                "reason": "worker produced no file changes inside worktree"
+            }),
+        );
+
+        let followup = format!(
+            "[대표님 답변·추가 지시]\n어떤 부분 오류가 있어?\n\n[이전 대화 맥락]\n[이전 작업 ID: {}]",
+            master.id
+        );
+        assert_eq!(
+            extract_previous_task_id_from_text(&followup).as_deref(),
+            Some(master.id.as_str())
+        );
+        let ctx = build_previous_task_runtime_context(&ledger, &master.id)
+            .expect("runtime context built");
+        assert!(ctx.contains("묶음 취합 상태"));
+        assert!(ctx.contains("worker produced no file changes inside worktree"));
     }
 }

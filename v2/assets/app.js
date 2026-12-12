@@ -8530,12 +8530,8 @@
           if (parsedM.choices.length) chipsHtml = stRenderConsultChipsHtml(parsedM.choices, latest.id);
           const errN = Number((mv && mv.failed_count) ?? (latest.masterLive && latest.masterLive.failedCount) ?? 0);
           const okN = Number((mv && mv.succeeded_count) ?? (latest.masterLive && latest.masterLive.succeededCount) ?? 0);
-          if (errN > 0 && latest.status !== "working") {
-            masterRetryBar = `<label class="st-master-retry-opt" for="stMasterRetryOnly">
-              <input type="checkbox" id="stMasterRetryOnly" checked>
-              <span><b>오류 난 ${errN}건만</b> 다시 해결 지시 <small>(성공 ${okN}건 유지)</small></span>
-            </label>`;
-          }
+          void errN;
+          void okN;
         } else if (latest.consultCompleted && !latest.runId) {
           const parsedC = stParseConsultReportAndChoices(latest.consultReport || "");
           if (parsedC.choices.length) chipsHtml = stRenderConsultChipsHtml(parsedC.choices, latest.id);
@@ -12612,12 +12608,7 @@
           ${sec(3, "귀환 보고", "핵심 요약", did)}
           ${sec(4, `${esc(stName(ST_CHIEF))}의 지휘`, "판단 도우미", `<div id="stModalElvin">${stElvinBriefHtml(j, null, {})}</div><div id="stStudyDrawer" class="st-study-drawer" hidden></div>`)}
         `;
-    const masterRetryModeBar = isMasterCard && masterFailedN > 0 && j.status !== "working"
-      ? `<label class="st-master-retry-opt" for="stMasterRetryOnly">
-           <input type="checkbox" id="stMasterRetryOnly" checked>
-           <span><b>오류 난 ${masterFailedN}건만</b> 엘빈에게 추가 해결 지시 <small>(성공한 ${masterOkN}건은 유지)</small></span>
-         </label>`
-      : "";
+    const masterRetryModeBar = "";
     const composerHtml = j.pending
       ? ""
       : `
@@ -16557,29 +16548,7 @@
         for (const f of files) saved.push(await stUpload(f));
       }
 
-      const retryOnlyChk = document.getElementById("stMasterRetryOnly");
-      if (fromJob && fromJob.isMaster && retryOnlyChk && retryOnlyChk.checked) {
-        const retryParts = [];
-        if (text) retryParts.push(text);
-        if (saved.length) {
-          retryParts.push(
-            [`[첨부 ${saved.length}개]`]
-              .concat(saved.map((s) => `- ${s.name} : /api/v1/attachments/${s.id}/${encodeURIComponent(s.name)} (PC 저장 위치: ${s.path})`))
-              .join("\n")
-          );
-        }
-        const ok = await stMasterRetry(fromJob.id, null, retryParts.join("\n\n"), btn, btnText);
-        if (ok) {
-          const retryBox = form.querySelector("#stReorderText");
-          if (retryBox) retryBox.value = "";
-          stClearFiles();
-          if (sentKey && ui.drafts[sentKey]) {
-            delete ui.drafts[sentKey];
-            uiSave();
-          }
-        }
-        return;
-      }
+      // 채팅창 입력은 항상 대표님 말풍선 + 엘빈 자동 분류/즉답 경로로 보낸다 (오류 1건만 재시도는 전용 버튼으로 분리).
 
       // 입력칸·임시저장·첨부를 즉시 비워 다음에 다시 열 때 항상 새 대화창으로 뜨게 한다.
       const box = form.querySelector("#stReorderText");
@@ -16734,26 +16703,17 @@
           fromEmpId: openEmpBeforeSend || ST_CHIEF,
           projectId: isAutoClassify ? "__auto__" : projectId,
         });
-        let chatNextApproval = { nextRoom: null, count: 0 };
         if (isChatDock) {
           st.chatNewMode = false;
-          if (fromWasApproval) {
-            chatNextApproval = stAdvanceChatToOldestApproval(pendingThreadId);
-            if (!chatNextApproval.nextRoom) {
-              st.activeThreadId = pendingThreadId;
-            }
-          } else {
-            st.activeThreadId = pendingThreadId;
-          }
+          // 대화 중인 방에서 질문·추가 지시를 보낼 때는 다른 방으로 튕겨 나가지 않고 이 방에 그대로 머문다.
+          st.activeThreadId = pendingThreadId;
         }
         stRefresh();
         stRenderPanel(true);
         stRenderChatDock(true);
         showToast(
           isChatDock
-            ? chatNextApproval.nextRoom
-              ? `답변을 엘빈에게 보냈습니다 · 가장 오래 기다린 확인 대기 방으로 이동했습니다 (남은 ${chatNextApproval.count}건)`
-              : "엘빈에게 전달했습니다. 이 대화방에서 진행 상황을 바로 보여 드립니다."
+            ? "엘빈에게 보냈습니다. 이 방에서 바로 답변·진행을 보여 드립니다."
             : leftApproval > 0
               ? `엘빈에게 넘겼습니다 · 가장 오래 기다린 확인 대기 건 (남은 ${leftApproval}건)`
               : "엘빈에게 넘겼습니다. 대화방에서 진행 상황을 바로 보실 수 있습니다."
