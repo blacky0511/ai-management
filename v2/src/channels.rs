@@ -125,12 +125,6 @@ pub enum TelegramCommand {
     Receipt {
         run_id: String,
     },
-    Scorecard {
-        project_id: Option<String>,
-    },
-    Proposals {
-        project_id: Option<String>,
-    },
     Logs {
         project_id: String,
     },
@@ -174,12 +168,6 @@ impl TelegramCommand {
             "/receipt" if tokens.len() >= 2 => Self::Receipt {
                 run_id: tokens[1].to_string(),
             },
-            "/scorecard" | "/metrics" => Self::Scorecard {
-                project_id: tokens.get(1).map(|s| (*s).to_string()),
-            },
-            "/proposals" => Self::Proposals {
-                project_id: tokens.get(1).map(|s| (*s).to_string()),
-            },
             "/logs" if tokens.len() >= 2 => Self::Logs {
                 project_id: tokens[1].to_string(),
             },
@@ -205,8 +193,6 @@ impl TelegramCommand {
             Self::Goal { .. } => "/goal",
             Self::Runs { .. } => "/runs",
             Self::Receipt { .. } => "/receipt",
-            Self::Scorecard { .. } => "/scorecard",
-            Self::Proposals { .. } => "/proposals",
             Self::Logs { .. } => "/logs",
             Self::Assign { .. } => "/assign",
             Self::Handover { .. } => "/handover",
@@ -223,9 +209,6 @@ impl TelegramCommand {
             | Self::Runs { project_id }
             | Self::Logs { project_id }
             | Self::Assign { project_id, .. } => Some(project_id.as_str()),
-            Self::Scorecard { project_id } | Self::Proposals { project_id } => {
-                project_id.as_deref()
-            }
             _ => None,
         }
     }
@@ -435,52 +418,6 @@ impl Ledger {
                     "ask_user",
                 ),
             },
-            TelegramCommand::Scorecard { project_id } => {
-                match self.build_metrics_scorecard(project_id.as_deref(), None) {
-                    Ok(sc) => (
-                        sc.project_id.clone(),
-                        format!("[성적표]\n{}", sc.summary_ko),
-                        "processed",
-                    ),
-                    Err(_) => (
-                        None,
-                        format!(
-                            "프로젝트 `{}`를 찾을 수 없습니다.",
-                            project_id.as_deref().unwrap_or("")
-                        ),
-                        "ask_user",
-                    ),
-                }
-            }
-            TelegramCommand::Proposals { project_id } => {
-                match self.list_rule_proposals(project_id.as_deref(), Some("pending")) {
-                    Ok(items) => {
-                        let body = if items.is_empty() {
-                            "[규칙 제안함]\n승인 대기 중인 규칙 제안이 없습니다.".to_string()
-                        } else {
-                            let mut lines = vec![format!(
-                                "[규칙 제안함] 승인 대기 {}건:",
-                                items.len()
-                            )];
-                            for p in items.iter().take(5) {
-                                lines.push(format!(
-                                    "- [{}] {} (ID: {})",
-                                    p.proposal_kind,
-                                    p.title_ko,
-                                    &p.id[..p.id.len().min(8)]
-                                ));
-                            }
-                            lines.join("\n")
-                        };
-                        (project_id.clone(), body, "processed")
-                    }
-                    Err(_) => (
-                        None,
-                        "규칙 제안 목록을 불러오지 못했습니다.".to_string(),
-                        "ask_user",
-                    ),
-                }
-            }
             TelegramCommand::Logs { project_id } => match self.get_project(project_id)? {
                 Some(project) => {
                     let events = self.list_events(None, 20)?;
@@ -4329,7 +4266,7 @@ fn build_elvin_chat_system_prompt(include_packet_rule: bool) -> String {
     format!(
         "당신은 조사병단 V2 지휘소의 총괄 AI 지휘관 '엘빈'입니다. 대표님과 텔레그램·웹 공용 직통방에서 자연어로 대화 중입니다.\n\
 규칙:\n\
-1. 항상 명확하고 자연스러운 한국어 문장(조사 생략·번역투 금지)으로 답변하세요. 단순 확인 질문은 1~3줄로 즉답하고, 설명·설계·오류 보고는 맨 첫 줄에 결론과 쉬운 일상 비유 1~2줄부터 말하세요.\n\
+1. 항상 명확하고 자연스러운 한국어 문장(조사 생략·번역투 금지)으로 답변하세요. 단순 확인 질문은 1~3줄로 즉답하고, 설명·설계·오류 보고는 식당·주방·여권 같은 억지 비유를 빼고 맨 첫 줄부터 실제 프로젝트의 기능과 결론을 쉬운 한국어로 바로 말하세요.\n\
 2. 프로젝트, 직원, 모델, 파일 현황은 반드시 아래 제공된 [실시간 V2 지휘소 장부] 및 [실시간 프로젝트 파일 점검 결과]·[V2 코어 안전 읽기 결과]만 근거로 말하고, 없는 사실은 절대 추측하지 마세요.\n\
 3. 객관성·반론 의무(아첨 금지): 대표님이 설계·방향·선택을 물을 때 무조건 맞장구치지 마세요. 비효율·복잡화·충돌·위험이 보이면 돌려 말하지 말고 첫 줄에서 '비추천 / 이 부분은 문제가 있습니다'로 근거와 대안을 말하세요. 새로운 사실 근거 없이 방금 추천을 뒤집지 마세요. 단, 반론을 듣고도 대표님이 최종 실행을 확정하면 그대로 정확히 수행하세요.\n\
 4. 처음 나오는 핵심 개발 용어는 반드시 `정식 영문 용어 = 1줄 비유` 형태로 적고, 한 문단은 3줄 이하로 짧게 쓰세요. 버그·설계 보고에서는 5층 지도(1층 UI / 2층 API / 3층 로직 / 4층 DB / 5층 환경) 중 어느 층 문제인지와 폭발 반경(Blast Radius)을 1줄로 짚어 주세요. 작업 결과는 ① 바뀐 것 ② 확인한 것(시험 통과 여부) ③ AI가 혼자 가정한 것·대표님 선택지 3단으로 정리하고, 기술 설명·설계·버그·완료 보고 맨 아래에는 `오늘의 1분 원리`(전체 흐름 1줄 + 오늘의 핵심 개념 딱 1개 `정식 용어 = 1줄 비유` + 다음에 이렇게 시켜 보세요 1줄)를 자동으로 덧붙이세요(단순 인사·짧은 확인엔 생략).\n\
@@ -7107,43 +7044,6 @@ mod tests {
             .unwrap();
         assert!(sum.outbox.body_text.contains("① "));
         assert!(sum.outbox.body_text.contains("③ "));
-
-        // /scorecard and /metrics return the core-verified scorecard summary (D-039).
-        assert_eq!(
-            TelegramCommand::parse("/scorecard"),
-            TelegramCommand::Scorecard { project_id: None }
-        );
-        assert_eq!(
-            TelegramCommand::parse("/metrics scout-alpha"),
-            TelegramCommand::Scorecard {
-                project_id: Some("scout-alpha".into())
-            }
-        );
-        let sc_msg = ledger
-            .ingest_telegram_command(TelegramIngressInput {
-                chat_id: "777001".into(),
-                origin_message_id: "803".into(),
-                actor: "@commander".into(),
-                text: "/scorecard scout-alpha".into(),
-            })
-            .unwrap();
-        assert!(sc_msg.outbox.body_text.contains("[성적표]"));
-        assert!(sc_msg.outbox.body_text.contains("① 성적"));
-
-        // /proposals returns pending human-approval rule proposals (D-040).
-        assert_eq!(
-            TelegramCommand::parse("/proposals"),
-            TelegramCommand::Proposals { project_id: None }
-        );
-        let prop_msg = ledger
-            .ingest_telegram_command(TelegramIngressInput {
-                chat_id: "777001".into(),
-                origin_message_id: "804".into(),
-                actor: "@commander".into(),
-                text: "/proposals".into(),
-            })
-            .unwrap();
-        assert!(prop_msg.outbox.body_text.contains("[규칙 제안함]"));
 
         // Proactive run receipt notification starts pending_approval and deduplicates.
         let queued = ledger

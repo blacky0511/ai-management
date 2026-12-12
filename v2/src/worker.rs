@@ -4339,6 +4339,8 @@ pub(crate) fn strip_worker_summary_metadata_prefix(raw: &str) -> &str {
     for heading in [
         "### 쉬운 비유로 먼저 이해하기",
         "## 쉬운 비유로 먼저 이해하기",
+        "### 핵심 요약",
+        "## 핵심 요약",
     ] {
         if let Some(rest) = s.strip_prefix(heading) {
             let trimmed = rest.trim_start_matches([' ', '|', '\r', '\n', ':']);

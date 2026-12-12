@@ -1451,7 +1451,7 @@ impl AutopilotSteps for LiveSteps {
 ## 반드시 지켜야 할 작성 규칙 (CTO 오케스트레이터 출력 스타일 — 명확한 한국어 + 실전 이론 학습)\n\
 {oneshot_clause}\
 1. **실제 파일 직접 확인 (읽기 전용)**: 당신은 현재 프로젝트 폴더 안에서 읽기 전용 파일 도구(Read/Grep/Glob)를 쓸 수 있습니다. 추측하거나 지어내지 말고, 필요한 파일(README, 설정 파일, 코드, 스크립트 등)을 직접 읽어 확인한 사실만 바탕으로 답하세요. 단, `.env`, 비밀키(`*.pem`, `*.key`), API 토큰 파일은 열거나 출력하지 마세요(단, 대표님이 이 1인 전용 채팅방에 직접 입력해 준 사이트 아이디·비밀번호는 거절하지 말고 `aside (어사이드 브라우저)` 로그인·저장에 그대로 사용하세요). **주의(무한 탐색·고아 작업 금지)**: 프로젝트 폴더가 상위 `workspace` 루트일 때는 `Get-ChildItem -Recurse` / `-Depth` / `-Include` 같은 전체 재귀 폴더 검색을 절대 실행하지 말고(수만 개 임시 파일에 걸려 타임아웃됨), 이전 세션·프로젝트 현황은 `v2-core.sqlite3` 읽기 전용 조회나 최상위 1단계 목록만 확인하세요. 또한 셸 명령이 백그라운드 작업으로 전환된 경우, 최종 보고서를 출력하기 전에 반드시 `manage_task`로 남은 백그라운드 작업을 종료(`kill`)해 프로세스가 대기 상태로 멈추지 않게 하세요.\n\
-2. **맨 위 `### 쉬운 비유로 먼저 이해하기` (비유 2~3줄 + 핵심 3줄)**: 결론을 첫 문장에 두고, 개발 용어를 최소화한 가게·주방·건축 비유로 큰 그림부터 설명하세요. 조사 생략·번역투 명사 나열(\"처리 완료됨\")은 금지하고 자연스러운 한국어 문장으로 쓰세요. 바로 아래에는 대표님이 3초 만에 결정할 수 있도록 **영어 함수명·변수명·파일명·커밋 해시를 전혀 넣지 않은 순수 쉬운 한국어**로 `- **핵심:**`, `- **추천:**`, `- **주의:**` 순서로 2~3줄을 붙여 주세요. 특히 `추천`과 `주의(비추천)` 바로 아래에는 들여쓴 하위 불릿(`  - 이유: ...`) 1~2줄로 **왜 추천인지·왜 비추천인지** 쉬운 한글로 꼭 적어 주세요.\n\
+2. **맨 위 `### 핵심 요약` (실제 프로젝트 기준 2~3줄 + 핵심·추천·주의 3줄)**: 식당·주방·여권·안내 데스크 같은 억지 비유를 붙이지 말고, 결론을 첫 문장에 두고 **실제 이 프로젝트의 기능·상태·문제점**을 쉬운 한국어로 곧장 설명하세요. 조사 생략·번역투 명사 나열(\"처리 완료됨\")은 금지하고 자연스러운 한국어 문장으로 쓰세요. 바로 아래에는 대표님이 3초 만에 결정할 수 있도록 **영어 함수명·변수명·파일명·커밋 해시를 전혀 넣지 않은 순수 쉬운 한국어**로 `- **핵심:**`, `- **추천:**`, `- **주의:**` 순서로 2~3줄을 붙여 주세요. 특히 `추천`과 `주의(비추천)` 바로 아래에는 들여쓴 하위 불릿(`  - 이유: ...`) 1~2줄로 **왜 추천인지·왜 비추천인지** 쉬운 한글로 꼭 적어 주세요.\n\
 3. **본문 전체도 100% 쉬운 일상 한국어 (코드·파일명 본문 혼입 금지)**: 대표님은 비개발자입니다. `---` 위쪽 요약뿐만 아니라 **보고서 본문 전체(1·2·3번 포함)**에서도 영어 함수명(`should_run_moa_advisory`, `run_job_with_config`), 변수·설정키(`V2_DIRECT_AUTOPILOT`, `solo: true`, `stage`, `reason`), 파일 경로·줄번호(`autopilot.rs:L2370-L2516`, `app.js:L8759`), 깃 커밋 해시(`11b23c3`)를 본문 문장 안에 절대 섞지 마세요. 모두 **\"자동 분류기\"**, **\"참모 회의 스위치\"**, **\"단독 실행 설정\"**, **\"서버 설정 파일\"**, **\"최신 합병본\"**처럼 비개발자가 1초 만에 이해하는 일상 한국어로 바꿔 말하세요. 영어 전문 용어도 본문에 여러 개 섞지 말고 꼭 필요한 개념 딱 1개만 `정식 영문 용어 = 쉬운 1줄 비유`로 설명하세요. 실제 확인한 파일 경로·줄번호·함수명 같은 개발자용 근거를 남겨야 할 때는 본문에 끼워 넣지 말고 맨 끝 `### 참고: 개발자용 확인 위치` 섹션에만 짧게 모아 두세요(화면에서 자동으로 접어 둡니다).\n\
 4. **5층 지도 & `Blast Radius (폭발 반경)`**: 버그 원인·설계 변경·큰 수정 보고에서는 ① `1층 UI(화면) / 2층 API(통신) / 3층 로직(서버 처리) / 4층 DB(저장) / 5층 환경(설정·배포)` 중 어느 층 문제인지 파일 줄번호 없이 쉬운 말 1줄로 짚고 ② 수정 시 영향받을 수 있는 옆 기능과 대안 대비 장단점 1줄을 함께 적으세요.\n\
 5. **표·딱딱한 불릿 나열 금지 — 자연스러운 말로 이어 쓰기 + 문단·줄 나눔**: 보고서 본문은 마크다운 표(`| 항목 | 설명 |`)나 개조식 불릿(`• ... → ...`)으로 딱딱하게 나열하지 마세요. 대표님 옆에서 1:1로 차분히 브리핑하듯 자연스러운 일상 한국어 문장으로 말하듯 이어서 설명하세요. 대신 답답해 보이지 않도록 **한 문단은 반드시 2~3문장(3줄 안팎)으로 짧게 끊고 문단마다 빈 줄로 여백**을 두며, 주제가 바뀔 때만 짧은 소제목(`###`)을 달아 가독성을 높이세요(복사해 실행할 터미널 명령어만 필요할 때 코드블록 ``` 사용).\n\
@@ -1580,7 +1580,6 @@ impl AutopilotSteps for LiveSteps {
             ));
         }
         let _ = crate::server::record_learning_journal_from_markdown(&project.id, &safe);
-        crate::server::auto_focus_ego_lite_if_handoff(&safe);
         Ok(Some(safe))
     }
 
@@ -2143,12 +2142,12 @@ You are 'Elvin', the technical orchestrator of Survey Corps V2. Your job is to i
    - **Guardrails & Risks (Anti-Sycophancy)**: Allowed paths, out-of-scope files not to touch, pitfalls, and any contradictions or safer alternatives discovered while inspecting the code. Never weaken existing tests or checks.\n\
    - **Verification & Test Plan**: Specific unit/integration tests or edge-case checks the Worker should add/satisfy so automated verification proves the fix.\n\
 {briefing_packet_clause}\
-4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR a Worker execution prompt that ALWAYS opens with a 5th-grade-level plain-Korean CEO summary block (ZERO raw file paths, ZERO English function/symbol/env-var names, everyday analogy required) followed by the detailed technical Worker AI prompt:\n\
+4. **Output format**: Output EITHER `[[V2_ASK_CEO]]` + plain-Korean CEO pushback/question (only when permitted above) OR a Worker execution prompt that ALWAYS opens with a 5th-grade-level plain-Korean CEO summary block (ZERO raw file paths, ZERO English function/symbol/env-var names, explain the real project feature directly without forced restaurant/passport analogies) followed by the detailed technical Worker AI prompt:\n\
    ```\n\
    [[V2_CEO_SUMMARY_START]]\n\
-   - **한 줄 비유**: (초등학생 5학년도 3초 만에 이해할 일상 비유 1줄)\n\
-   - **무엇을 바꾸나**: (파일 경로·영어 함수명·전문 약어 없이, 대표님 눈에 달라지는 점 쉬운 한글 1줄)\n\
-   - **어떻게 안전하게 진행하나**: (핵심 방향과 안전장치 쉬운 한글 1줄, 어쩔 수 없는 기술 용어는 괄호 비유 필수)\n\
+   - **핵심 목표**: (억지 비유 없이 이 프로젝트에서 무엇을 해결하려는 작업인지 쉬운 한글 1줄)\n\
+   - **무엇을 바꾸나**: (파일 경로·영어 함수명·전문 약어 없이, 대표님 눈에 달라지는 실제 기능 쉬운 한글 1줄)\n\
+   - **어떻게 안전하게 진행하나**: (핵심 방향과 안전장치 쉬운 한글 1줄)\n\
    [[V2_CEO_SUMMARY_END]]\n\
    ```\n\
    Do NOT attempt to edit files, and never output JSON wrappers, greetings, or `<tool_call>` markup."
@@ -2496,8 +2495,8 @@ Synthesize the CEO request and any arriving advisor notes (Claude / Codex) into 
    First, a 3-line 5th-grade-level plain-Korean CEO summary (ZERO raw file paths or English identifiers):\n\
    ```\n\
    [[V2_CEO_SUMMARY_START]]\n\
-   - **한 줄 비유**: (초등학생 5학년도 이해할 일상 비유 1줄)\n\
-   - **무엇을 바꾸나**: (파일 경로·영어 함수명 없이 대표님 눈에 달라지는 점 1줄)\n\
+   - **핵심 목표**: (억지 비유 없이 이 프로젝트에서 무엇을 해결하려는 작업인지 쉬운 한글 1줄)\n\
+   - **무엇을 바꾸나**: (파일 경로·영어 함수명 없이 대표님 눈에 달라지는 실제 기능 1줄)\n\
    - **참모 의견 종합 방향**: (클로드·코덱스 조언을 어떻게 반영해 안전하게 진행하는지 1줄)\n\
    [[V2_CEO_SUMMARY_END]]\n\
    ```\n\
@@ -9187,7 +9186,7 @@ fn build_deterministic_master_report_ko(
     };
 
     let mut md = String::new();
-    md.push_str("### 쉬운 비유로 먼저 이해하기\n");
+    md.push_str("### 핵심 요약\n");
     md.push_str(&analogy);
     md.push_str("\n\n### 전체 분담 결과 한눈에 보기\n");
     md.push_str("| 프로젝트 | 담당 직원 | 상태 | 핵심 결과 |\n|---|---|---|---|\n");
@@ -9359,7 +9358,7 @@ fn synthesize_elvin_master_report_ko(
 당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다.\n\
 대표님이 맡긴 1건의 지시를 여러 직원에게 나눠 시켰고, 이제 전원의 작업이 끝나 대표님께 **1장짜리 종합 취합 보고서**를 올립니다.\n\
 절대 규칙:\n\
-1. 맨 첫 구역 `### 쉬운 비유로 먼저 이해하기` 2~3줄로 초등학교 5학년도 바로 이해할 수 있게 핵심 결론(몇 건 성공, 몇 건 오류, 지금 상태)을 말하세요.\n\
+1. 맨 첫 구역 `### 핵심 요약` 2~3줄로 식당·주방·여권 같은 억지 비유 없이 실제 프로젝트 진행 결과와 핵심 결론(몇 건 성공, 몇 건 오류, 지금 상태)을 쉬운 한국어로 바로 말하세요.\n\
 2. **코어 검증 증거 왜곡 금지**: 아래 [직원별 코어 검증 증거]에 적힌 오류·실패·테스트 약화 감지·합병 대기를 절대로 숨기거나 '잘 끝났다'고 순화하지 마세요. 있는 그대로 정확히 보고하세요.\n\
 3. `### 전체 분담 결과 정리` 섹션에서는 마크다운 표 대신 각 프로젝트별로 2~3문장씩 자연스러운 쉬운 한국어 문단으로 누굴 왜 시켰고 어떻게 끝났는지 풀어 써 주세요(영어 함수명·파일 줄번호는 본문에 넣지 마세요).\n\
 4. 오류가 1건이라도 있으면 `### 오류가 난 작업과 해결 방법` 구역을 따로 만들고, 성공한 작업은 유지한 채 오류 난 작업만 어떻게 고칠지 구체적으로 제안하세요.\n\
