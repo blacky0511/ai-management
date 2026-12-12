@@ -15,14 +15,14 @@ use super::{
     ProviderCapability, ProviderError, Readiness, SubprocessDiagnostic, TimeoutOverrides,
     TimeoutPolicy, Usage,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -202,7 +202,27 @@ impl CliProcessRunner for OsCliRunner {
                 ProviderError::ProviderError
             }
         })?;
-        collect_child(child, timeout, working_dir, disable_idle_timeout)
+        let agy_guard = if is_agy_command_name(command) {
+            environment
+                .get("USERPROFILE")
+                .or_else(|| environment.get("HOME"))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|home| AgyOrphanGuardConfig {
+                    user_home: PathBuf::from(home),
+                    sentinel_grace: Duration::from_secs(AGY_ORPHAN_BG_SENTINEL_GRACE_SECONDS),
+                })
+        } else {
+            None
+        };
+        collect_child(
+            child,
+            timeout,
+            working_dir,
+            disable_idle_timeout,
+            agy_guard.as_ref(),
+        )
     }
 }
 
@@ -210,6 +230,175 @@ impl CliProcessRunner for OsCliRunner {
 /// stdout/stderr bytes AND zero worktree file changes, without cutting off long active runs.
 pub const DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS: u64 = 900;
 const IDLE_TIMEOUT_MARKER_PREFIX: &str = "[v2-idle-timeout:";
+const AGY_IDLE_WAITING_BG_MARKER: &str = "root agent idle; waiting for ";
+const AGY_ORPHAN_BG_SENTINEL_GRACE_SECONDS: u64 = 10;
+const AGY_ORPHAN_BG_RECOVERED_MARKER: &str = "[v2-orphan-bg-recovered]";
+const AGY_ORPHAN_BG_TIMEOUT_MIN_CHARS: usize = 200;
+
+fn is_agy_command_name(command: &str) -> bool {
+    matches!(
+        command_basename(command).to_ascii_lowercase().as_str(),
+        "agy" | "agy.exe" | "agy.cmd"
+    )
+}
+
+struct AgyOrphanGuardConfig {
+    user_home: PathBuf,
+    sentinel_grace: Duration,
+}
+
+#[derive(Default)]
+struct AgyStreamMonitor {
+    conversation_id: Option<String>,
+    init_model: Option<String>,
+    idle_waiting_bg_since_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgyRecoveredReply {
+    content: String,
+    model: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    has_final_sentinel: bool,
+}
+
+fn extract_agy_init_fields_from_line(line: &str) -> Option<(Option<String>, Option<String>)> {
+    if !line.contains("\"conversation_id\"") {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(line.trim()).ok()?;
+    let cid = val
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("step_update")
+                .and_then(|s| s.get("conversation_id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.get("result")
+                .and_then(|r| r.get("conversation_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let model = val
+        .get("init")
+        .and_then(|i| i.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if cid.is_some() || model.is_some() {
+        Some((cid, model))
+    } else {
+        None
+    }
+}
+
+/// Reads the latest entry of an `agy` conversation transcript and returns it only when the agent
+/// has already finished a final `PLANNER_RESPONSE` (`status == "DONE"`, zero `tool_calls`, non-empty
+/// `content`). Used to cleanly recover completed responses when `agy.exe` stalls waiting on an
+/// orphaned background command.
+fn read_agy_completed_final_reply(
+    user_home: &Path,
+    conversation_id: &str,
+) -> Option<AgyRecoveredReply> {
+    let cid = conversation_id.trim();
+    if cid.is_empty() || cid.contains('/') || cid.contains('\\') || cid.contains("..") {
+        return None;
+    }
+    let logs_dir = user_home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs");
+    let full_path = logs_dir.join("transcript_full.jsonl");
+    let compact_path = logs_dir.join("transcript.jsonl");
+    let transcript_path = if full_path.is_file() {
+        full_path
+    } else if compact_path.is_file() {
+        compact_path
+    } else {
+        return None;
+    };
+    let raw = fs::read_to_string(&transcript_path).ok()?;
+    let last_line = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let val = serde_json::from_str::<Value>(last_line).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+        return None;
+    }
+    if val.get("status").and_then(Value::as_str) != Some("DONE") {
+        return None;
+    }
+    let has_tool_calls = val
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_tool_calls {
+        return None;
+    }
+    let content = val
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let has_final_sentinel =
+        content.contains("[[V2_NEXT_CHOICES:") || content.contains("[[V2_CEO_SUMMARY_END]]");
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let input_tokens = val.get("input_tokens").and_then(Value::as_u64);
+    let output_tokens = val.get("output_tokens").and_then(Value::as_u64);
+    Some(AgyRecoveredReply {
+        content,
+        model,
+        input_tokens,
+        output_tokens,
+        has_final_sentinel,
+    })
+}
+
+fn build_synthetic_agy_result_line(
+    conversation_id: &str,
+    reply: &AgyRecoveredReply,
+    fallback_model: Option<&str>,
+) -> String {
+    let model = reply.model.as_deref().or(fallback_model);
+    let usage = match (reply.input_tokens, reply.output_tokens) {
+        (Some(inp), Some(out)) => Some(json!({
+            "input_tokens": inp,
+            "output_tokens": out,
+            "total_tokens": inp.saturating_add(out),
+        })),
+        (Some(inp), None) => Some(json!({ "input_tokens": inp })),
+        (None, Some(out)) => Some(json!({ "output_tokens": out })),
+        (None, None) => None,
+    };
+    let mut result_obj = serde_json::Map::new();
+    result_obj.insert("conversation_id".to_string(), json!(conversation_id));
+    result_obj.insert("status".to_string(), json!("SUCCESS"));
+    result_obj.insert("response".to_string(), json!(reply.content));
+    if let Some(m) = model {
+        result_obj.insert("model".to_string(), json!(m));
+    }
+    if let Some(u) = usage {
+        result_obj.insert("usage".to_string(), u);
+    }
+    json!({
+        "event": "result",
+        "result": Value::Object(result_obj),
+    })
+    .to_string()
+}
 
 fn resolve_worker_idle_timeout_from_str(
     raw: Option<&str>,
@@ -274,17 +463,23 @@ fn collect_child(
     timeout: Duration,
     working_dir: Option<&Path>,
     disable_idle_timeout: bool,
+    agy_guard: Option<&AgyOrphanGuardConfig>,
 ) -> Result<CliCommandResult, ProviderError> {
     let started = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let agy_monitor = agy_guard.map(|_| Arc::new(Mutex::new(AgyStreamMonitor::default())));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_act = Arc::clone(&last_activity_ms);
     let err_act = Arc::clone(&last_activity_ms);
-    let stdout_handle =
-        thread::spawn(move || read_pipe_tracking_activity(stdout_pipe, started, out_act));
-    let stderr_handle =
-        thread::spawn(move || read_pipe_tracking_activity(stderr_pipe, started, err_act));
+    let out_mon = agy_monitor.as_ref().map(Arc::clone);
+    let err_mon = agy_monitor.as_ref().map(Arc::clone);
+    let stdout_handle = thread::spawn(move || {
+        read_pipe_tracking_activity(stdout_pipe, started, out_act, out_mon, false)
+    });
+    let stderr_handle = thread::spawn(move || {
+        read_pipe_tracking_activity(stderr_pipe, started, err_act, err_mon, true)
+    });
 
     let idle_timeout = if disable_idle_timeout {
         None
@@ -295,9 +490,11 @@ fn collect_child(
     let mut last_wt_fingerprint = idle_timeout
         .and(working_dir)
         .and_then(worktree_activity_fingerprint);
+    let mut last_orphan_probe = Instant::now();
 
     let mut timed_out = false;
     let mut idle_timed_out_secs: Option<u64> = None;
+    let mut recovered_orphan_reply: Option<(String, Option<String>, AgyRecoveredReply)> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -313,6 +510,38 @@ fn collect_child(
                     timed_out = true;
                     crate::autopilot::kill_child_tree(&mut child);
                     break None;
+                }
+                if let (Some(guard), Some(mon)) = (agy_guard, agy_monitor.as_ref()) {
+                    if last_orphan_probe.elapsed() >= Duration::from_secs(2) {
+                        last_orphan_probe = Instant::now();
+                        let snapshot = mon.lock().ok().map(|m| {
+                            (
+                                m.conversation_id.clone(),
+                                m.init_model.clone(),
+                                m.idle_waiting_bg_since_ms,
+                            )
+                        });
+                        if let Some((Some(cid), init_model, Some(idle_since_ms))) = snapshot {
+                            let elapsed_ms = elapsed.as_millis() as u64;
+                            let grace_ms = guard.sentinel_grace.as_millis() as u64;
+                            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                            if elapsed_ms.saturating_sub(idle_since_ms) >= grace_ms
+                                && elapsed_ms.saturating_sub(last_ms) >= grace_ms
+                            {
+                                if let Some(reply) =
+                                    read_agy_completed_final_reply(&guard.user_home, &cid)
+                                {
+                                    if reply.has_final_sentinel
+                                        && matches!(child.try_wait(), Ok(None))
+                                    {
+                                        crate::autopilot::kill_child_tree(&mut child);
+                                        recovered_orphan_reply = Some((cid, init_model, reply));
+                                        break None;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(idle_limit) = idle_timeout {
                     if let Some(dir) = working_dir {
@@ -344,8 +573,49 @@ fn collect_child(
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
+    let mut stdout = stdout_handle.join().unwrap_or_default();
     let mut stderr = stderr_handle.join().unwrap_or_default();
+    if timed_out && recovered_orphan_reply.is_none() {
+        if let (Some(guard), Some(mon)) = (agy_guard, agy_monitor.as_ref()) {
+            let snapshot = mon.lock().ok().map(|m| {
+                (
+                    m.conversation_id.clone(),
+                    m.init_model.clone(),
+                    m.idle_waiting_bg_since_ms,
+                )
+            });
+            if let Some((Some(cid), init_model, Some(_))) = snapshot {
+                if let Some(reply) = read_agy_completed_final_reply(&guard.user_home, &cid) {
+                    if reply.has_final_sentinel
+                        || reply.content.chars().count() >= AGY_ORPHAN_BG_TIMEOUT_MIN_CHARS
+                    {
+                        recovered_orphan_reply = Some((cid, init_model, reply));
+                        timed_out = false;
+                        idle_timed_out_secs = None;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((cid, init_model, reply)) = recovered_orphan_reply {
+        let synthetic = build_synthetic_agy_result_line(&cid, &reply, init_model.as_deref());
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            stdout.push('\n');
+        }
+        stdout.push_str(&synthetic);
+        stdout.push('\n');
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(AGY_ORPHAN_BG_RECOVERED_MARKER);
+        return Ok(CliCommandResult {
+            exit_success: true,
+            exit_code: Some(0),
+            stdout,
+            stderr,
+            timed_out: false,
+        });
+    }
     if let Some(idle_secs) = idle_timed_out_secs {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
@@ -365,18 +635,74 @@ fn read_pipe_tracking_activity<R: Read>(
     pipe: Option<R>,
     started: Instant,
     last_activity_ms: Arc<AtomicU64>,
+    agy_monitor: Option<Arc<Mutex<AgyStreamMonitor>>>,
+    is_stderr: bool,
 ) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
     };
     let mut buf = Vec::new();
+    let mut line_buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let slice = &chunk[..n];
+                buf.extend_from_slice(slice);
+                let now_ms = started.elapsed().as_millis() as u64;
+                last_activity_ms.store(now_ms, Ordering::Relaxed);
+                if let Some(mon) = agy_monitor.as_ref() {
+                    if is_stderr {
+                        let text = String::from_utf8_lossy(slice);
+                        if text.contains(AGY_IDLE_WAITING_BG_MARKER) {
+                            if let Ok(mut guard) = mon.lock() {
+                                guard.idle_waiting_bg_since_ms = Some(now_ms);
+                            }
+                        } else {
+                            // Handle marker split across chunk boundaries.
+                            line_buf.extend_from_slice(slice);
+                            if line_buf.len() > 2048 {
+                                let drain = line_buf.len() - 512;
+                                line_buf.drain(..drain);
+                            }
+                            if String::from_utf8_lossy(&line_buf)
+                                .contains(AGY_IDLE_WAITING_BG_MARKER)
+                            {
+                                if let Ok(mut guard) = mon.lock() {
+                                    guard.idle_waiting_bg_since_ms = Some(now_ms);
+                                }
+                                line_buf.clear();
+                            }
+                        }
+                    } else {
+                        let needs_init =
+                            mon.lock().ok().is_some_and(|g| g.conversation_id.is_none());
+                        if needs_init {
+                            line_buf.extend_from_slice(slice);
+                            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                if let Some((cid, model)) = extract_agy_init_fields_from_line(&line)
+                                {
+                                    if let Ok(mut guard) = mon.lock() {
+                                        if guard.conversation_id.is_none() {
+                                            guard.conversation_id = cid;
+                                        }
+                                        if guard.init_model.is_none() {
+                                            guard.init_model = model;
+                                        }
+                                    }
+                                    line_buf.clear();
+                                    break;
+                                }
+                            }
+                            if line_buf.len() > 65536 {
+                                line_buf.clear();
+                            }
+                        }
+                    }
+                }
             }
             Err(_) => break,
         }
@@ -558,7 +884,7 @@ pub fn build_cli_args_for_command(
                     "-p".to_string(),
                     prompt.to_string(),
                     "--output-format".to_string(),
-                    "json".to_string(),
+                    "stream-json".to_string(),
                     "--model".to_string(),
                     resolved_model,
                 ];
@@ -2194,6 +2520,14 @@ fn extract_cli_failure_message(
                     .and_then(Value::as_str)
             })
             .or_else(|| {
+                val.get("result")
+                    .and_then(|r| r.get("error"))
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+            })
+            .or_else(|| {
                 if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                     val.get("result")
                         .and_then(Value::as_str)
@@ -2210,7 +2544,10 @@ fn extract_cli_failure_message(
     }
     let looks_like_jsonl_stream = stdout.lines().any(|line| {
         let t = line.trim();
-        t.starts_with("{\"type\":\"session\"") || t.starts_with("{\"type\":\"turn.")
+        t.starts_with("{\"type\":\"session\"")
+            || t.starts_with("{\"type\":\"turn.")
+            || t.starts_with("{\"event\":\"init\"")
+            || t.starts_with("{\"event\":\"step_update\"")
     });
     if !looks_like_jsonl_stream {
         if let Some(stdout_msg) = diag
@@ -2247,22 +2584,160 @@ fn extract_embedded_json(raw: &str) -> Option<Value> {
     None
 }
 
-/// `denied_actions` of an agy JSON answer as `command (Bash), write_file (Write)`, if any.
+/// `denied_actions` of an agy JSON or stream-json answer as `command (Bash), write_file (Write)`, if any.
 fn denied_actions_summary(stdout: &str) -> Option<String> {
-    let val = serde_json::from_str::<Value>(stdout).ok()?;
-    let items: Vec<String> = val
-        .get("denied_actions")?
-        .as_array()?
-        .iter()
-        .filter_map(|item| {
-            let action = item.get("action").and_then(Value::as_str)?;
-            Some(match item.get("display_name").and_then(Value::as_str) {
-                Some(name) => format!("{action} ({name})"),
-                None => action.to_string(),
+    fn format_denied(val: &Value) -> Option<String> {
+        let arr = val
+            .get("denied_actions")
+            .or_else(|| val.get("result").and_then(|r| r.get("denied_actions")))?
+            .as_array()?;
+        let items: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                let action = item.get("action").and_then(Value::as_str)?;
+                Some(match item.get("display_name").and_then(Value::as_str) {
+                    Some(name) => format!("{action} ({name})"),
+                    None => action.to_string(),
+                })
             })
-        })
-        .collect();
-    (!items.is_empty()).then(|| items.join(", "))
+            .collect();
+        (!items.is_empty()).then(|| items.join(", "))
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(stdout) {
+        return format_denied(&val);
+    }
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(summary) = format_denied(&val) {
+                return Some(summary);
+            }
+        }
+    }
+    None
+}
+
+type ParsedCliOutput = (String, Option<String>, Option<String>, Option<Usage>);
+
+/// Parses `agy --output-format stream-json` NDJSON event lines, preferring the final `result`
+/// event and falling back to accumulated completed `agent_response` text deltas if absent.
+fn parse_agy_stream_json_output(stdout: &str) -> Option<ParsedCliOutput> {
+    let mut saw_agy_event = false;
+    let mut conversation_id: Option<String> = None;
+    let mut observed_model: Option<String> = None;
+    let mut result_text: Option<String> = None;
+    let mut result_usage: Option<Usage> = None;
+    let mut active_step_index: Option<i64> = None;
+    let mut active_step_text = String::new();
+    let mut last_done_agent_text = String::new();
+
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(event_name) = ev.get("event").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_agy_event = true;
+        if let Some(cid) = ev
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            conversation_id = Some(cid.to_string());
+        }
+        match event_name {
+            "init" => {
+                if let Some(model) = ev
+                    .get("init")
+                    .and_then(|i| i.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    observed_model = Some(model.to_string());
+                }
+            }
+            "step_update" => {
+                if let Some(su) = ev.get("step_update") {
+                    if let Some(cid) = su
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    if su.get("step_type").and_then(Value::as_str) == Some("agent_response") {
+                        let step_idx = su.get("step_index").and_then(Value::as_i64);
+                        if step_idx != active_step_index {
+                            active_step_index = step_idx;
+                            active_step_text.clear();
+                        }
+                        if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                            active_step_text.push_str(delta);
+                        }
+                        if su.get("state").and_then(Value::as_str) == Some("DONE")
+                            && !active_step_text.trim().is_empty()
+                        {
+                            last_done_agent_text = active_step_text.clone();
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = ev.get("result") {
+                    if let Some(cid) = res
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    if let Some(model) = res
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        observed_model = Some(model.to_string());
+                    }
+                    if let Some(text) = res
+                        .get("response")
+                        .or_else(|| res.get("text"))
+                        .or_else(|| res.get("result"))
+                        .and_then(Value::as_str)
+                    {
+                        result_text = Some(text.to_string());
+                    }
+                    if let Some(u) = Usage::from_json_value(res) {
+                        result_usage = Some(u);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_agy_event {
+        return None;
+    }
+    let final_text = match result_text {
+        Some(t) if !t.trim().is_empty() => t,
+        Some(_) => String::new(),
+        None if !last_done_agent_text.trim().is_empty() => last_done_agent_text,
+        None => active_step_text,
+    };
+    Some((final_text, observed_model, conversation_id, result_usage))
 }
 
 fn parse_cli_output(
@@ -2271,6 +2746,11 @@ fn parse_cli_output(
 ) -> (String, Option<String>, Option<String>, Option<Usage>) {
     if kind == SubscriptionCliKind::Omp {
         return parse_omp_jsonl_output(stdout);
+    }
+    if kind == SubscriptionCliKind::Gemini {
+        if let Some(parsed) = parse_agy_stream_json_output(stdout) {
+            return parsed;
+        }
     }
     if let Ok(val) = serde_json::from_str::<Value>(stdout) {
         match kind {
@@ -3606,5 +4086,95 @@ mod tests {
             Some("1")
         );
         assert_eq!(envs[1].get(INTERNAL_DISABLE_IDLE_TIMEOUT_ENV), None);
+    }
+
+    #[test]
+    fn agy_stream_json_parsing_and_denied_actions_work_end_to_end() {
+        let agy_args = build_cli_args_for_command(
+            SubscriptionCliKind::Gemini,
+            "agy.exe",
+            "gemini-4-neon",
+            "check status",
+            ExecutionMode::CouncilReview,
+            Some("high"),
+        );
+        assert!(agy_args
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"]));
+
+        let stream = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"conv-123\",\"init\":{\"model\":\"gemini-4-neon-high\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-123\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"안녕\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-123\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"하세요\"}}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-123\",\"status\":\"SUCCESS\",\"response\":\"안녕하세요\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n"
+        );
+        let (text, model, req_id, usage) = parse_cli_output(SubscriptionCliKind::Gemini, stream);
+        assert_eq!(text, "안녕하세요");
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(req_id.as_deref(), Some("conv-123"));
+        assert_eq!(usage.and_then(|u| u.total_tokens), Some(120));
+
+        let denied_stream = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"conv-d\"}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-d\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}\n"
+        );
+        assert_eq!(
+            denied_actions_summary(denied_stream).as_deref(),
+            Some("command (Bash)")
+        );
+    }
+
+    #[test]
+    fn agy_orphan_transcript_recovery_requires_completed_final_planner_response() {
+        let temp_home = std::env::temp_dir().join(format!("v2-agy-orphan-{}", Uuid::new_v4()));
+        let cid = "bf1642a0-test-orphan";
+        let logs_dir = temp_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // 1) Final PLANNER_RESPONSE with V2_NEXT_CHOICES sentinel -> recovered with has_final_sentinel = true
+        fs::write(
+            &full_path,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":500,\"output_tokens\":200,\"content\":\"최종 보고서입니다.\\n[[V2_NEXT_CHOICES:[{\\\"label\\\":\\\"계속\\\",\\\"prompt\\\":\\\"계속해\\\"}]]]\"}\n"
+            ),
+        )
+        .unwrap();
+        let rec = read_agy_completed_final_reply(&temp_home, cid).expect("should recover");
+        assert!(rec.has_final_sentinel);
+        assert_eq!(rec.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(rec.input_tokens, Some(500));
+        let synthetic = build_synthetic_agy_result_line(cid, &rec, None);
+        let (parsed_text, parsed_model, parsed_cid, parsed_usage) =
+            parse_cli_output(SubscriptionCliKind::Gemini, &synthetic);
+        assert!(parsed_text.contains("최종 보고서입니다."));
+        assert_eq!(parsed_model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(parsed_cid.as_deref(), Some(cid));
+        assert_eq!(parsed_usage.and_then(|u| u.total_tokens), Some(700));
+
+        // 2) PLANNER_RESPONSE that still called tools -> must NOT be treated as final reply
+        fs::write(
+            &full_path,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"working\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+        )
+        .unwrap();
+        assert!(read_agy_completed_final_reply(&temp_home, cid).is_none());
+
+        // 3) Trailing SYSTEM_MESSAGE (agent still waking up) -> must NOT recover
+        fs::write(
+            &full_path,
+            "{\"step_index\":2,\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"task done\"}\n",
+        )
+        .unwrap();
+        assert!(read_agy_completed_final_reply(&temp_home, cid).is_none());
+
+        let _ = fs::remove_dir_all(&temp_home);
     }
 }
