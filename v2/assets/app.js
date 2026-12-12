@@ -7760,12 +7760,12 @@
           try {
             const prevRun = st.threadRunCache.get(t.runId);
             const prevSig = prevRun
-              ? `${prevRun.run ? prevRun.run.state : ""}:${prevRun.merge_queue_item ? prevRun.merge_queue_item.status : ""}:${(prevRun.worker_summary || "").length}:${Array.isArray(prevRun.artifacts) ? prevRun.artifacts.length : 0}`
+              ? `${prevRun.run ? prevRun.run.state : ""}:${prevRun.merge_queue_item ? prevRun.merge_queue_item.status : ""}:${prevRun.independent_review && prevRun.independent_review.latest ? prevRun.independent_review.latest.status : ""}:${prevRun.check_weakenings && Array.isArray(prevRun.check_weakenings.findings) ? prevRun.check_weakenings.findings.length : 0}:${(prevRun.worker_summary || "").length}:${Array.isArray(prevRun.artifacts) ? prevRun.artifacts.length : 0}`
               : "";
             const d = await api(`/api/v1/runs/${stEnc(t.runId)}`);
             if (d) {
               st.threadRunCache.set(t.runId, d);
-              const nextSig = `${d.run ? d.run.state : ""}:${d.merge_queue_item ? d.merge_queue_item.status : ""}:${(d.worker_summary || "").length}:${Array.isArray(d.artifacts) ? d.artifacts.length : 0}`;
+              const nextSig = `${d.run ? d.run.state : ""}:${d.merge_queue_item ? d.merge_queue_item.status : ""}:${d.independent_review && d.independent_review.latest ? d.independent_review.latest.status : ""}:${d.check_weakenings && Array.isArray(d.check_weakenings.findings) ? d.check_weakenings.findings.length : 0}:${(d.worker_summary || "").length}:${Array.isArray(d.artifacts) ? d.artifacts.length : 0}`;
               if (nextSig !== prevSig) changed = true;
             }
           } catch (_) {
@@ -8014,6 +8014,7 @@
 
     let consultRestMd = "";
     let tailCaptureImages = [];
+    let isMergeHoldCard = false;
     if (turn.isMaster) {
       const view = cachedMaster;
       const children = (view && Array.isArray(view.children) ? view.children : turn.childJobs || []);
@@ -8101,9 +8102,26 @@
       detailBodyHtml = `<div class="st-md">${stMarkdownHtml(consultRestMd || parsed.markdown || "보고 내용이 비어 있습니다.", { withJump: false })}</div>`;
     } else if (stIsRealStuck(turn)) {
       const fd = stExtractFailureDetail(turn, cachedRun, {});
-      const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다.";
-      const sub = fd.workerSummary ? stCleanSummaryInline(fd.workerSummary) : "";
-      summaryHtml = `<p class="st-cb-lead is-warn">${esc(head)}</p>${sub && sub !== head ? `<p class="st-cb-sub">${esc(sub)}</p>` : ""}`;
+      const holdByMerge = Boolean(turn.merge && turn.merge.status === "needs_ceo");
+      const holdByReviewOrGate = Boolean(
+        turn.runState === "ready_for_human_merge" &&
+          cachedRun &&
+          ((cachedRun.independent_review &&
+            cachedRun.independent_review.latest &&
+            cachedRun.independent_review.latest.status !== "pass") ||
+            (cachedRun.check_weakenings &&
+              Array.isArray(cachedRun.check_weakenings.findings) &&
+              cachedRun.check_weakenings.findings.length > 0) ||
+            (cachedRun.diff_guardrails && cachedRun.diff_guardrails.auto_approval_blocked))
+      );
+      isMergeHoldCard = Boolean(!turn.isMaster && (holdByMerge || holdByReviewOrGate));
+      if (isMergeHoldCard) {
+        summaryHtml = stBuildMergeHoldQuickHtml(turn, cachedRun, fd);
+      } else {
+        const head = stCleanSummaryInline(fd.headline) || "작업 중 확인이 필요합니다.";
+        const sub = fd.workerSummary ? stCleanSummaryInline(fd.workerSummary) : "";
+        summaryHtml = `<p class="st-cb-lead is-warn">${esc(head)}</p>${sub && sub !== head ? `<p class="st-cb-sub">${esc(sub)}</p>` : ""}`;
+      }
       const runArts = cachedRun && Array.isArray(cachedRun.artifacts) ? cachedRun.artifacts : [];
       const lastRunArt = runArts.length ? runArts[runArts.length - 1] : null;
       const runPayload = lastRunArt ? stParse(lastRunArt.fixture_payload_json) : null;
@@ -8118,8 +8136,8 @@
       if (stuckImgSources.length) {
         tailCaptureImages = stExtractMarkdownImages(stuckImgSources.join("\n"));
       }
-      detailLabel = "오류 원인 · 실행 로그 · 원탁 기록 보기";
-      detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
+      detailLabel = isMergeHoldCard ? "상세 근거 · 바뀐 파일" : "오류 원인 · 실행 로그 · 원탁 기록 보기";
+      detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun, { compactMergeHold: isMergeHoldCard });
     } else {
       const rcpt = cachedRun && cachedRun.receipt ? cachedRun.receipt : null;
       if (rcpt && (rcpt.line1_what || rcpt.line2_verified)) {
@@ -8153,13 +8171,13 @@
       detailBodyHtml = stBuildSingleTurnFoldHtml(turn, cachedRun);
     }
 
-    // 단일 작업 액션 버튼 (합병 / 충돌 해결 / 되돌리기 등)
+    // 단일 작업 액션 버튼 (합병 / 지적 수정 / 충돌 해결 / 되돌리기 등)
     if (!turn.isMaster) {
-      const singleActs = stAutoActions(turn);
+      const singleActs = stAutoActions(turn, cachedRun);
       if (singleActs) actBtns.push(singleActs);
     }
-    // 확인 대기 시 마지막 턴에는 확인 완료 버튼
-    if (isLatestTurn && !acked && stBucket(turn) === "approval") {
+    // 확인 대기 시 마지막 턴에는 확인 완료 버튼 (합병 선택 3버튼이 이미 뜬 보류 카드는 상단 '방 확인 완료'로 충분하므로 중복 생략)
+    if (isLatestTurn && !acked && stBucket(turn) === "approval" && !isMergeHoldCard) {
       actBtns.push(
         `<button type="button" class="btn btn-brass btn-xs" data-st="ack" data-job="${esc(turn.id)}">확인 완료</button>`
       );
@@ -8285,6 +8303,9 @@
         ? `<span class="st-cb-stat is-done">확인 완료</span>`
         : "";
 
+    const actsBarHtml = actBtns.length
+      ? `<div class="st-cb-acts${isMergeHoldCard ? " is-merge-top" : ""}">${actBtns.join("")}</div>`
+      : "";
     const elvinBubbleHtml = `
       <div class="st-cb-row is-elvin">
         <div class="st-cb-bubble is-elvin">
@@ -8296,8 +8317,7 @@
             ${statusChip}
           </div>
           <div class="st-cb-body">${summaryHtml}${inlineConsultBodyHtml}${tailCapturesHtml}</div>
-          ${panelTabsHtml}
-          ${actBtns.length ? `<div class="st-cb-acts">${actBtns.join("")}</div>` : ""}
+          ${isMergeHoldCard ? `${actsBarHtml}${panelTabsHtml}` : `${panelTabsHtml}${actsBarHtml}`}
           <div id="stStudyDrawer-${esc(turn.id)}" class="st-study-drawer" hidden></div>
         </div>
       </div>`;
@@ -8305,32 +8325,182 @@
     return `${userBubbleHtml}${dividerChipHtml}${elvinBubbleHtml}`;
   }
 
-  function stBuildSingleTurnFoldHtml(turn, detail) {
+  function stCompactSentences(text, maxSentences, maxChars) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    const limS = maxSentences || 2;
+    const limC = maxChars || 190;
+    const parts = clean.split(/(?<=[.!?。]|다\.|요\.)\s+/).filter(Boolean);
+    let out = parts.slice(0, limS).join(" ");
+    if (!out) out = clean;
+    if (out.length > limC) out = `${out.slice(0, limC - 1).trimEnd()}…`;
+    return out;
+  }
+
+  function stShortenVerifyCommand(cmd) {
+    const raw = String(cmd || "").trim();
+    if (!raw) return { label: "검증 명령", raw: "" };
+    if (/compile\(open\(/i.test(raw) || /syntax verified/i.test(raw)) {
+      return { label: "문법 자동 검사 (Python · JSON · JS)", raw };
+    }
+    const firstLine = raw.split(/\r?\n/)[0].trim();
+    if (raw.length <= 92 && !raw.includes("\n")) {
+      return { label: firstLine, raw: "" };
+    }
+    const short = firstLine.length > 86 ? `${firstLine.slice(0, 85)}…` : `${firstLine} …`;
+    return { label: short, raw };
+  }
+
+  function stHumanizeForCeoCard(text) {
+    let s = String(text || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    // 영문 함수·메서드·식별자·경로가 섞인 기존 검수 문구를 비개발자 대표님용 자연어로 다듬는다.
+    s = s
+      .replace(/\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\([^()]{0,80}\)/g, "해당 기능")
+      .replace(/(?:^|\s)[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+(?::\d+)?\b/g, " 해당 파일")
+      .replace(/\(\s*[a-zA-Z0-9_.,:<>=!'"\/\s-]{1,32}\s*\)/g, "")
+      .replace(/\bHTTP\s+Accept-Language\s*헤더/gi, "언어 요청 정보")
+      .replace(/\bAccept-Language\b/gi, "언어 요청 정보")
+      .replace(/\bcountry가\b/gi, "국가 설정이")
+      .replace(/\bcountry는\b/gi, "국가 설정은")
+      .replace(/\bcountry를\b/gi, "국가 설정을")
+      .replace(/\bcountry\b/gi, "국가 설정")
+      .replace(/\b(?:payload)\b|페이로드/gi, "전송 데이터")
+      .replace(/\b(?:assertions?)\b|단언/gi, "검사 기준")
+      .replace(/\b(?:pytest|cargo\s+test)\b/gi, "자동 테스트")
+      .replace(/\b[a-z]+_[a-z0-9_]+\b/gi, "관련 설정값")
+      .replace(/해당 기능\s*(?:와|과|및)\s*해당 기능/g, "해당 기능들")
+      .replace(/해당 기능에서\s*해당 기능(?:을|를)\s*/g, "관련 기능에서 기존 처리를 ")
+      .replace(/별도\s+관련 설정값(?:을|를)\s*넘기는/g, "별도 언어 설정을 넘기는")
+      .replace(/\s+([.,!?])/g, "$1")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    return s;
+  }
+
+  function stBuildMergeHoldQuickHtml(turn, detail, fd) {
+    const m = turn.merge && turn.merge.status === "needs_ceo" ? turn.merge : null;
+    const kind = (m && m.kind) || "";
+    const cw = (detail && detail.check_weakenings) || {};
+    const ir = (detail && detail.independent_review) || {};
+    const dg = (detail && detail.diff_guardrails) || {};
+    const rev = ir.latest || null;
+    const findings = (rev && Array.isArray(rev.findings) && rev.findings) || [];
+    const blocking = findings.filter((f) => f && f.severity === "blocking");
+    const advisoryCount = findings.length - blocking.length;
+    const weak = Array.isArray(cw.findings) ? cw.findings : [];
+    const guard = Array.isArray(dg.findings) ? dg.findings : [];
+    const showGuard = guard.length > 0 && (dg.auto_approval_blocked || dg.acknowledgement || kind === "diff_guardrail");
+    const arts = (detail && Array.isArray(detail.artifacts) && detail.artifacts) || [];
+    const lastArt = arts.length ? arts[arts.length - 1] : null;
+    const payload = lastArt ? stParse(lastArt.fixture_payload_json) : null;
+    const files = (payload && Array.isArray(payload.changed_files) && payload.changed_files) || [];
+    const rcptLines = (detail && detail.receipt && Array.isArray(detail.receipt.lines) && detail.receipt.lines) || [];
+    const zeroTests = rcptLines.some((l) => /실행된\s*(?:자동\s*)?테스트가?\s*0개/.test(String(l || "")));
+
+    const chips = [];
+    if (blocking.length) chips.push(`<span class="st-mh-chip is-block">막는 지적 ${blocking.length}건</span>`);
+    if (weak.length) chips.push(`<span class="st-mh-chip is-warn">테스트 변경 ${weak.length}곳</span>`);
+    if (showGuard) chips.push(`<span class="st-mh-chip is-block">위험 흔적 ${guard.length}곳</span>`);
+    if (kind === "conflict") chips.push(`<span class="st-mh-chip is-block">합병 충돌</span>`);
+    else if (kind === "stale") chips.push(`<span class="st-mh-chip is-warn">최신 코드 변경됨</span>`);
+    if (zeroTests) chips.push(`<span class="st-mh-chip is-warn">자동 테스트 0건</span>`);
+    if (files.length) chips.push(`<span class="st-mh-chip">바뀐 파일 ${files.length}개</span>`);
+
+    // 겉면 요약은 영어 함수명·파일명 없이 대표님 눈높이 자연어로 1~2문장만 보여준다.
+    const rawLead =
+      (rev && rev.status !== "pass" && rev.ceo_request_ko && rev.ceo_request_ko.trim()) ||
+      (rev && rev.status !== "pass" && rev.summary_ko && rev.summary_ko.trim()) ||
+      (showGuard && dg.summary_ko && dg.summary_ko.trim()) ||
+      ((fd && fd.headline) || "합병 전 대표님 확인이 필요합니다.");
+    const leadText = stCompactSentences(stHumanizeForCeoCard(rawLead), 2, 200);
+
+    const issueItems = [];
+    blocking.forEach((f) => {
+      const plain = stHumanizeForCeoCard(f.problem_ko || "");
+      const txt = stCompactSentences(plain, 1, 130) || "보완 수정이 필요한 항목입니다.";
+      issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-block">꼭 고칠 것</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+    });
+    weak.forEach((w) => {
+      const txt = ST_WEAK_KO[w.kind] || "원래 있던 테스트나 검사가 바뀌었습니다.";
+      issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-warn">테스트 변경</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+    });
+    if (showGuard) {
+      guard.forEach((g) => {
+        const txt = g.explanation_ko
+          ? stCompactSentences(stHumanizeForCeoCard(g.explanation_ko), 1, 120)
+          : (ST_GUARD_KO[g.kind] || "되돌리기 어려운 위험 변경이 감지되었습니다.");
+        issueItems.push(`<li class="st-mh-item"><span class="st-mh-tag is-block">위험 흔적</span><span class="st-mh-txt">${esc(txt)}</span></li>`);
+      });
+    }
+    const visibleIssues = issueItems.slice(0, 3);
+    const hiddenIssueCount = Math.max(0, issueItems.length - visibleIssues.length) + advisoryCount;
+    const moreHint = hiddenIssueCount > 0
+      ? `<p class="st-mh-more">외 세부/참고 ${hiddenIssueCount}건과 파일·코드 근거는 아래 <b>상세 근거 · 바뀐 파일</b>에서 볼 수 있습니다.</p>`
+      : "";
+
+    const noteInputs = [];
+    const waitingMerge = turn.runState === "ready_for_human_merge" || Boolean(m);
+    if (cw.approval_blocked && !cw.acknowledgement && waitingMerge) {
+      const saved = (st.ackNotes && st.ackNotes[turn.id]) || "";
+      noteInputs.push(`<div class="st-mh-note"><label for="stAckNote">그대로 합병할 때만 입력 · 테스트 변경 괜찮은 이유</label><input type="text" id="stAckNote" data-job="${esc(turn.id)}" value="${esc(saved)}" placeholder="예: 새 스펙에 맞춘 정상 테스트 갱신입니다."></div>`);
+    }
+    if (dg.auto_approval_blocked && !dg.acknowledgement && waitingMerge) {
+      const savedGuard = (st.guardNotes && st.guardNotes[turn.id]) || "";
+      noteInputs.push(`<div class="st-mh-note"><label for="stGuardNote">그대로 합병할 때만 입력 · 위험 흔적 괜찮은 이유</label><input type="text" id="stGuardNote" data-job="${esc(turn.id)}" value="${esc(savedGuard)}" placeholder="예: 임시 테이블 정리라 운영 데이터에 영향 없음."></div>`);
+    }
+    if (!detail && turn.runId) {
+      return `<div class="st-mh-quick"><p class="st-mh-lead">${esc(leadText)}</p><p class="st-mh-more">검수 세부 내역을 불러오는 중입니다…</p></div>`;
+    }
+    return `<div class="st-mh-quick">
+      ${chips.length ? `<div class="st-mh-chips">${chips.join("")}</div>` : ""}
+      <p class="st-mh-lead">${esc(leadText)}</p>
+      ${visibleIssues.length ? `<ul class="st-mh-list">${visibleIssues.join("")}</ul>` : ""}
+      ${moreHint}
+      ${noteInputs.join("")}
+    </div>`;
+  }
+
+  function stBuildSingleTurnFoldHtml(turn, detail, opts) {
     if (!detail) {
       return `<p class="st-hint">세부 실행 기록을 불러오는 중입니다...</p>`;
     }
+    const compactMergeHold = Boolean(opts && opts.compactMergeHold);
     const parts = [];
-    if (detail.receipt) {
+    if (detail.receipt && !compactMergeHold) {
       parts.push(stReceiptHtml(detail));
     }
-    const gate = stGateHtml(turn, detail);
+    const gate = stGateHtml(turn, detail, { omitNoteInputs: compactMergeHold });
     if (gate) parts.push(gate);
     const arts = Array.isArray(detail.artifacts) ? detail.artifacts : [];
     const lastArt = arts.length ? arts[arts.length - 1] : null;
     const payload = lastArt ? stParse(lastArt.fixture_payload_json) : null;
     const files = (payload && Array.isArray(payload.changed_files) && payload.changed_files) || [];
     if (files.length) {
-      parts.push(`<div class="st-fold-block"><h4>바뀐 파일 (${files.length}개)</h4><p>${files.map((f) => `<code>${esc(f)}</code>`).join(", ")}</p></div>`);
+      const filePills = `<p class="st-file-list">${files.map((f) => `<code>${esc(f)}</code>`).join(" ")}</p>`;
+      if (files.length > 6) {
+        parts.push(stFold(`바뀐 파일 (${files.length}개)`, filePills));
+      } else {
+        parts.push(`<div class="st-fold-block"><h4>바뀐 파일 (${files.length}개)</h4>${filePills}</div>`);
+      }
     }
     const checks = (payload && Array.isArray(payload.verification_checks) && payload.verification_checks) || [];
     if (checks.length) {
-      parts.push(`<div class="st-fold-block"><h4>검증 결과</h4><ul class="st-list">${checks.map((ck) => `<li>${ck.passed ? "통과" : `실패 (${esc(ck.exit_code)})`} — <code>${esc(ck.command || "")}</code></li>`).join("")}</ul></div>`);
+      const checkRows = checks.map((ck) => {
+        const shortCmd = stShortenVerifyCommand(ck.command || "");
+        const statusTxt = ck.passed ? "통과" : `실패 (${esc(ck.exit_code)})`;
+        const rawFold = shortCmd.raw
+          ? `<details class="st-verify-fold"><summary>명령 원문 보기</summary><pre class="st-verify-raw">${esc(shortCmd.raw)}</pre></details>`
+          : "";
+        return `<li><b>${statusTxt}</b> — <code>${esc(shortCmd.label)}</code>${rawFold}</li>`;
+      });
+      parts.push(`<div class="st-fold-block"><h4>검증 결과</h4><ul class="st-list">${checkRows.join("")}</ul></div>`);
     }
     if (detail.failure_reason) {
       parts.push(`<div class="st-err-box"><div class="st-err-box-head">오류 원문</div><pre class="st-err-log">${esc(String(detail.failure_reason).slice(0, 1200))}</pre></div>`);
     }
     if (payload && payload.summary) {
-      parts.push(`<div class="st-fold-block"><h4>작업 메모</h4><div class="st-md">${stMarkdownHtml(payload.summary, { withJump: false })}</div></div>`);
+      parts.push(stFold("작업자 메모", `<div class="st-md">${stMarkdownHtml(payload.summary, { withJump: false })}</div>`));
     }
     return parts.join("") || `<p class="st-hint">추가 세부 기록이 없습니다.</p>`;
   }
@@ -9435,15 +9605,35 @@
   }
 
   // 자동 진행이 멈추거나 합병 대기·합병 완료인 일에 나오는 단추 (D-033·D-034·D-037).
-  function stAutoActions(j) {
+  function stAutoActions(j, detail) {
     if (j.demo) return "";
     const chief = esc(stName(ST_CHIEF));
     const out = [];
     const m = j.merge && j.merge.status === "needs_ceo" ? j.merge : null;
     const bucket = stBucket(j);
+    const runDetail = detail || (j.runId && st.threadRunCache && st.threadRunCache.get(j.runId)) || null;
+    const rev = runDetail && runDetail.independent_review ? runDetail.independent_review.latest : null;
+    const blockingCount = rev && Array.isArray(rev.findings)
+      ? rev.findings.filter((f) => f && f.severity === "blocking").length
+      : 0;
+    const weakCount = runDetail && runDetail.check_weakenings && Array.isArray(runDetail.check_weakenings.findings)
+      ? runDetail.check_weakenings.findings.length
+      : 0;
+    const guardCount = runDetail && runDetail.diff_guardrails && runDetail.diff_guardrails.auto_approval_blocked && Array.isArray(runDetail.diff_guardrails.findings)
+      ? runDetail.diff_guardrails.findings.length
+      : 0;
+    const canFixReview = Boolean(
+      m &&
+        j.runId &&
+        !ST_MERGE_REBASE_KINDS.includes(m.kind) &&
+        (m.kind === "review_failed" || m.kind === "weakening" || m.kind === "diff_guardrail" || blockingCount > 0 || weakCount > 0 || guardCount > 0)
+    );
+    const hasRebase = Boolean(m && ST_MERGE_REBASE_KINDS.includes(m.kind) && j.runId && j.runState === "ready_for_human_merge");
+    const hasReject = Boolean(j.runId && j.runState !== "merged" && j.runState !== "reverted" && j.runState !== "rejected" && (j.runState === "ready_for_human_merge" || m));
     const canCancel =
       !j.demo &&
       !j.cancelled &&
+      !hasReject &&
       j.runState !== "cancelled" &&
       j.runState !== "merged" &&
       j.runState !== "reverted" &&
@@ -9452,20 +9642,34 @@
     if (canCancel) {
       out.push(`<button type="button" class="btn btn-danger" data-st="cancel-task" data-job="${esc(j.id)}">작업 취소</button>`);
     }
-    if (m && ST_MERGE_REBASE_KINDS.includes(m.kind) && j.runId && j.runState === "ready_for_human_merge") {
+    if (hasRebase) {
       const rebaseLabel = m.kind === "conflict" ? "충돌 자동 리베이스 · 재합병" : "최신 코드 기준 자동 재작업 · 재합병";
       out.push(`<button type="button" class="btn btn-brass" data-st="resolve-conflict" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">${rebaseLabel}</button>`);
+    } else if (canFixReview) {
+      const fixLabel =
+        weakCount > 0 && blockingCount > 0
+          ? `테스트 복구 · 지적 ${blockingCount}건 바로 고치기 (추천)`
+          : weakCount > 0
+            ? "테스트 원복 · 다시 고치기 (추천)"
+            : blockingCount > 0
+              ? `지적 ${blockingCount}건만 바로 고치기 (추천)`
+              : guardCount > 0
+                ? `위험 흔적 ${guardCount}곳 정리해서 다시 받기 (추천)`
+                : "지적 사항 바로 고치기 (추천)";
+      out.push(`<button type="button" class="btn btn-brass" data-st="fix-review" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">${fixLabel}</button>`);
     }
     if ((m && !ST_MERGE_REDO_KINDS.includes(m.kind)) || (!m && j.runId && j.runState === "ready_for_human_merge")) {
-      out.push(`<button type="button" class="btn btn-brass" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">합병하기</button>`);
+      const mergeCls = hasRebase || canFixReview ? "btn-quiet" : "btn-brass";
+      const mergeLabel = hasRebase || canFixReview ? "그대로 합병하기" : "합병하기";
+      out.push(`<button type="button" class="btn ${mergeCls}" data-st="merge-retry" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">${mergeLabel}</button>`);
     }
-    if (j.runId && j.runState !== "merged" && j.runState !== "reverted" && j.runState !== "rejected" && (j.runState === "ready_for_human_merge" || m)) {
-      out.push(`<button type="button" class="btn btn-danger" data-st="merge-reject" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">폐기</button>`);
+    if (hasReject) {
+      out.push(`<button type="button" class="btn btn-danger-quiet" data-st="merge-reject" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">이번 수정 폐기</button>`);
     }
     if (j.runId && j.runState === "merged") {
       out.push(`<button type="button" class="btn btn-danger" data-st="revert" data-job="${esc(j.id)}" data-run="${esc(j.runId)}">되돌리기</button>`);
     }
-    if (m || (j.autoStop && j.runId)) {
+    if ((m && !canFixReview && !hasRebase) || (j.autoStop && j.runId)) {
       const highlightRedo = Boolean(j.autoStop || (m && ST_MERGE_REDO_KINDS.includes(m.kind)));
       out.push(`<button type="button" class="btn ${highlightRedo ? "btn-brass" : ""}" data-st="redo" data-job="${esc(j.id)}">${chief}에게 새로 맡기기</button>`);
     } else if (j.autoStop) {
@@ -9499,7 +9703,8 @@
 
   // 합병 전에 확인할 것: 다른 AI의 검수 의견, 원래 있던 테스트·검사를 바꾼 부분, 바뀐 내용의 위험 흔적(변경분 가드레일, D-045).
   // 약화 확인·위험 흔적 확인(acknowledge)은 사람만 할 수 있어서, 이유를 적는 칸을 여기 둔다.
-  function stGateHtml(j, detail) {
+  function stGateHtml(j, detail, opts) {
+    const omitNoteInputs = Boolean(opts && opts.omitNoteInputs);
     const cw = detail.check_weakenings || {};
     const ir = detail.independent_review || {};
     const dg = detail.diff_guardrails || {};
@@ -9522,7 +9727,7 @@
       parts.push(stFold("자동 검사가 남긴 원문 (영어)", `<ul class="st-list">${guard.map((g) => `<li><code>${esc(g.kind)}</code> ${esc(g.path || "")} — ${esc(g.detail || "")}${(g.evidence || []).length ? `<br><code>${esc((g.evidence || []).join(", ").slice(0, 400))}</code>` : ""}</li>`).join("")}</ul>`));
       if (dg.acknowledgement) {
         parts.push(`<p class="st-fine">확인함: ${esc(dg.acknowledgement.actor)} — ${esc(dg.acknowledgement.note || "")}</p>`);
-      } else if (dg.auto_approval_blocked && waitingMerge) {
+      } else if (dg.auto_approval_blocked && waitingMerge && !omitNoteInputs) {
         const savedGuard = (st.guardNotes && st.guardNotes[j.id]) || "";
         parts.push(`<div class="st-form"><label for="stGuardNote">이 변경이 괜찮다고 본 이유 <small>(합병하려면 꼭 적어 주세요. 기록에 남습니다. 비밀값은 적지 마세요)</small></label>
           <textarea id="stGuardNote" data-job="${esc(j.id)}" placeholder="예: 지우는 테이블은 이번에 새로 만든 임시 테이블이라 기존 데이터에 영향이 없습니다.">${esc(savedGuard)}</textarea></div>`);
@@ -9552,7 +9757,7 @@
       parts.push(stFold("자동 검사가 남긴 원문 (영어)", `<ul class="st-list">${weak.map((w) => `<li><code>${esc(w.kind)}</code> ${esc(w.path || "")} — ${esc(w.detail || "")}${(w.evidence || []).length ? `<br><code>${esc((w.evidence || []).join(", ").slice(0, 400))}</code>` : ""}</li>`).join("")}</ul>`));
       if (cw.acknowledgement) {
         parts.push(`<p class="st-fine">확인함: ${esc(cw.acknowledgement.actor)} — ${esc(cw.acknowledgement.note || "")}</p>`);
-      } else if (cw.approval_blocked && (j.runState === "ready_for_human_merge" || (j.merge && j.merge.status === "needs_ceo"))) {
+      } else if (cw.approval_blocked && !omitNoteInputs && (j.runState === "ready_for_human_merge" || (j.merge && j.merge.status === "needs_ceo"))) {
         const saved = (st.ackNotes && st.ackNotes[j.id]) || "";
         parts.push(`<div class="st-form"><label for="stAckNote">괜찮다고 본 이유 <small>(합병하려면 꼭 적어 주세요. 기록에 남습니다)</small></label>
           <textarea id="stAckNote" data-job="${esc(j.id)}" placeholder="예: 지운 테스트는 새로 만든 테스트가 같은 내용을 확인합니다.">${esc(saved)}</textarea></div>`);
@@ -15419,7 +15624,7 @@
       void stMasterRetry(t.dataset.master, t.dataset.child, null, t);
     } else if (act === "demo") {
       stDemoDispatch();
-    } else if (act === "merge-retry" || act === "merge-reject" || act === "resolve-conflict" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
+    } else if (act === "merge-retry" || act === "merge-reject" || act === "resolve-conflict" || act === "fix-review" || act === "redo" || act === "resend" || act === "revert" || act === "cancel-task") {
       stAutoAction(act, t);
     }
   });
@@ -15822,6 +16027,40 @@
         const ok = await stCancelJobAndRestore(j.id, { skipConfirm: false });
         if (!ok) btn.disabled = false;
         return;
+      } else if (act === "fix-review") {
+        const d = (j.runId && st.threadRunCache && st.threadRunCache.get(j.runId)) || (j.runId ? await api(`/api/v1/runs/${stEnc(j.runId)}`) : null);
+        const rev = d && d.independent_review ? d.independent_review.latest : null;
+        const blocking = rev && Array.isArray(rev.findings) ? rev.findings.filter((f) => f && f.severity === "blocking") : [];
+        const weak = d && d.check_weakenings && Array.isArray(d.check_weakenings.findings) ? d.check_weakenings.findings : [];
+        const guard = d && d.diff_guardrails && d.diff_guardrails.auto_approval_blocked && Array.isArray(d.diff_guardrails.findings) ? d.diff_guardrails.findings : [];
+        const fixLines = [];
+        blocking.forEach((f, idx) => {
+          fixLines.push(`${idx + 1}. [검수 지적] ${f.problem_ko || ""}${f.path ? ` (${f.path})` : ""}`);
+        });
+        weak.forEach((w) => {
+          fixLines.push(`- [기존 테스트 원복 필수] ${ST_WEAK_KO[w.kind] || w.kind}${w.path ? ` (${w.path})` : ""}`);
+        });
+        guard.forEach((g) => {
+          fixLines.push(`- [위험 흔적 정리] ${g.explanation_ko || ST_GUARD_KO[g.kind] || g.kind}${g.path ? ` (${g.path})` : ""}`);
+        });
+        const fixBlock = fixLines.length
+          ? `[직전 검수에서 지적된 항목만 정확히 수정하세요 — 기존 정상 수정·기본값·기존 테스트는 유지]\n${fixLines.join("\n")}`
+          : "[직전 검수 반려 사유를 반영해 보완 수정하고, 기존 테스트는 약화시키지 마세요]";
+        await api(`/api/v1/projects/${stEnc(j.projectId)}/tasks`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: `${stPlainTitle(j).slice(0, 62)} (검수 지적 수정)`,
+            description: `${fixBlock}\n\n[원래 작업 내용]\n${j.description || stPlainTitle(j)}`,
+            origin: "pwa",
+            thread_id: j.threadId || j.id,
+          }),
+        });
+        st.acked.add(j.id);
+        await stSaveAcked(j.id, true);
+        st.tab = "working";
+        st.threadFilter = "working";
+        st.tabTouched = true;
+        showToast("검수 지적 사항 수정 작업을 바로 맡겼습니다.");
       } else if (act === "resend") {
         if (st.acked.has(j.id)) {
           st.acked.delete(j.id);

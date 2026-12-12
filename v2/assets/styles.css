@@ -10784,5 +10784,235 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   }
 }
 
+/* 합병 확인 필요 · 간편 요약 카드 (1화면 요약 + 원클릭 3선택) */
+.st-mh-quick {
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+}
+.st-mh-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.st-mh-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.35;
+  background: rgba(90, 62, 40, 0.08);
+  color: var(--ink-muted);
+}
+.st-mh-chip.is-block {
+  background: rgba(180, 48, 48, 0.12);
+  color: #a42828;
+}
+.st-mh-chip.is-warn {
+  background: rgba(186, 124, 24, 0.14);
+  color: #8a5608;
+}
+.st-mh-lead {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.st-mh-list {
+  margin: 0;
+  padding: 0.42rem 0 0;
+  list-style: none;
+  border-top: 1px solid rgba(90, 62, 40, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+}
+.st-mh-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink);
+}
+.st-mh-tag {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.st-mh-tag.is-block {
+  background: rgba(180, 48, 48, 0.13);
+  color: #a42828;
+}
+.st-mh-tag.is-warn {
+  background: rgba(186, 124, 24, 0.15);
+  color: #8a5608;
+}
+.st-mh-txt {
+  min-width: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.st-mh-file {
+  font-size: 0.74rem;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(90, 62, 40, 0.08);
+  color: var(--ink-muted);
+}
+.st-mh-more {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+}
+.st-mh-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 0.28rem;
+}
+.st-mh-note label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.st-mh-note input {
+  width: 100%;
+  padding: 0.42rem 0.6rem;
+  border-radius: 7px;
+  border: 1px solid rgba(90, 62, 40, 0.26);
+  background: #fffdf8;
+  color: var(--ink);
+  font-size: 0.82rem;
+}
+.st-cb-acts.is-merge-top {
+  margin-top: 0.6rem;
+  padding-top: 0.52rem;
+  gap: 6px;
+}
+.st-cb-acts.is-merge-top .btn {
+  font-size: 0.8rem;
+  padding: 0.42rem 0.75rem;
+  border-radius: 8px;
+}
+.btn-danger-quiet {
+  background: transparent;
+  color: #a42828;
+  border: 1px solid rgba(180, 48, 48, 0.35);
+}
+.btn-danger-quiet:hover {
+  background: rgba(180, 48, 48, 0.1);
+}
+.st-file-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0.3rem 0 0;
+}
+.st-file-list code {
+  font-size: 0.75rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.st-verify-fold {
+  margin-top: 4px;
+}
+.st-verify-fold > summary {
+  cursor: pointer;
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+.st-verify-raw {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.06);
+  font-size: 0.72rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 160px;
+  overflow: auto;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-chip {
+  background: rgba(255, 255, 255, 0.08);
+  color: #c8d2c8;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-chip.is-block,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-tag.is-block {
+  background: rgba(235, 95, 95, 0.2);
+  color: #ff9c9c;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-chip.is-warn,
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-tag.is-warn {
+  background: rgba(230, 175, 70, 0.2);
+  color: #f4cd7c;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-list {
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-mh-file {
+  background: rgba(255, 255, 255, 0.09);
+  color: #cfd8cf;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .btn-danger-quiet {
+  color: #ff9c9c;
+  border-color: rgba(235, 95, 95, 0.4);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .st-verify-raw {
+  background: rgba(0, 0, 0, 0.32);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-chip {
+    background: rgba(255, 255, 255, 0.08);
+    color: #c8d2c8;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-chip.is-block,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-tag.is-block {
+    background: rgba(235, 95, 95, 0.2);
+    color: #ff9c9c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-chip.is-warn,
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-tag.is-warn {
+    background: rgba(230, 175, 70, 0.2);
+    color: #f4cd7c;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-list {
+    border-top-color: rgba(255, 255, 255, 0.12);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-mh-file {
+    background: rgba(255, 255, 255, 0.09);
+    color: #cfd8cf;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .btn-danger-quiet {
+    color: #ff9c9c;
+    border-color: rgba(235, 95, 95, 0.4);
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .st-verify-raw {
+    background: rgba(0, 0, 0, 0.32);
+  }
+}
+
+@media (max-width: 920px) {
+  .st-cb-acts.is-merge-top {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .st-cb-acts.is-merge-top .btn-brass {
+    grid-column: 1 / -1;
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+
 
 
