@@ -7685,12 +7685,31 @@
     return false;
   }
 
+  function stMasterViewIsTerminal(cached) {
+    if (!cached) return false;
+    if (typeof cached.is_terminal === "boolean") return cached.is_terminal;
+    const stName = String(cached.state || "").trim().toLowerCase();
+    if (["completed", "partial_failed", "failed", "cancelled", "done", "needs_merge"].includes(stName)) {
+      return true;
+    }
+    const total = Number(cached.total_count ?? 0);
+    const running = Number(cached.running_count ?? 0);
+    return total > 0 && running === 0 && !cached.aggregating;
+  }
+
   function stMasterCacheNeedsRefresh(t, cached) {
     if (!t || !t.isMaster) return false;
     if (!cached) return true;
-    if (Boolean(cached.is_terminal) !== Boolean(t.masterCompleted)) return true;
-    if (t.status !== "working" && !cached.is_terminal) return true;
+    const cachedTerminal = stMasterViewIsTerminal(cached);
+    if (cachedTerminal !== Boolean(t.masterCompleted)) return true;
+    if (t.status !== "working" && !cachedTerminal) return true;
     return false;
+  }
+
+  function stHydrateCooldownReady(key, minGapMs = 3000) {
+    if (!st.chatHydrateAt) st.chatHydrateAt = new Map();
+    const last = Number(st.chatHydrateAt.get(key) || 0);
+    return Date.now() - last >= minGapMs;
   }
 
   async function stHydrateChatThread(room) {
@@ -7698,42 +7717,67 @@
     if (!st.masterViewCache) st.masterViewCache = new Map();
     if (!st.threadRunCache) st.threadRunCache = new Map();
     if (!st.chatHydrating) st.chatHydrating = new Set();
+    if (!st.chatHydrateAt) st.chatHydrateAt = new Map();
     let changed = false;
     const targets = room.turns.slice(-3); // 최근 3턴 상세 데이터 백그라운드 동기화
     await Promise.all(
       targets.map(async (t) => {
         if (!t || t.demo || t.pending) return;
-        if (t.isMaster && stMasterCacheNeedsRefresh(t, st.masterViewCache.get(t.id)) && !st.chatHydrating.has(`m:${t.id}`)) {
-          st.chatHydrating.add(`m:${t.id}`);
+        const mKey = `m:${t.id}`;
+        const rKey = t.runId ? `r:${t.runId}` : "";
+        if (
+          t.isMaster &&
+          stMasterCacheNeedsRefresh(t, st.masterViewCache.get(t.id)) &&
+          !st.chatHydrating.has(mKey) &&
+          stHydrateCooldownReady(mKey, 3000)
+        ) {
+          st.chatHydrating.add(mKey);
+          st.chatHydrateAt.set(mKey, Date.now());
           try {
+            const prevView = st.masterViewCache.get(t.id);
+            const prevSig = prevView
+              ? `${prevView.state || ""}:${prevView.done_count || 0}:${prevView.succeeded_count || 0}:${prevView.failed_count || 0}:${prevView.needs_merge_count || 0}:${(prevView.report_ko || "").length}`
+              : "";
             const view = await api(`/api/v1/tasks/${stEnc(t.id)}/master`);
             if (view) {
               st.masterViewCache.set(t.id, view);
               stSyncMasterCountsFromView(t, view);
-              changed = true;
+              const nextSig = `${view.state || ""}:${view.done_count || 0}:${view.succeeded_count || 0}:${view.failed_count || 0}:${view.needs_merge_count || 0}:${(view.report_ko || "").length}`;
+              if (nextSig !== prevSig) changed = true;
             }
           } catch (_) {
           } finally {
-            st.chatHydrating.delete(`m:${t.id}`);
+            st.chatHydrating.delete(mKey);
           }
-        } else if (t.runId && stRunCacheNeedsRefresh(t, st.threadRunCache.get(t.runId)) && !st.chatHydrating.has(`r:${t.runId}`)) {
-          st.chatHydrating.add(`r:${t.runId}`);
+        } else if (
+          t.runId &&
+          stRunCacheNeedsRefresh(t, st.threadRunCache.get(t.runId)) &&
+          !st.chatHydrating.has(rKey) &&
+          stHydrateCooldownReady(rKey, 3000)
+        ) {
+          st.chatHydrating.add(rKey);
+          st.chatHydrateAt.set(rKey, Date.now());
           try {
+            const prevRun = st.threadRunCache.get(t.runId);
+            const prevSig = prevRun
+              ? `${prevRun.run ? prevRun.run.state : ""}:${prevRun.merge_queue_item ? prevRun.merge_queue_item.status : ""}:${(prevRun.worker_summary || "").length}:${Array.isArray(prevRun.artifacts) ? prevRun.artifacts.length : 0}`
+              : "";
             const d = await api(`/api/v1/runs/${stEnc(t.runId)}`);
             if (d) {
               st.threadRunCache.set(t.runId, d);
-              changed = true;
+              const nextSig = `${d.run ? d.run.state : ""}:${d.merge_queue_item ? d.merge_queue_item.status : ""}:${(d.worker_summary || "").length}:${Array.isArray(d.artifacts) ? d.artifacts.length : 0}`;
+              if (nextSig !== prevSig) changed = true;
             }
           } catch (_) {
           } finally {
-            st.chatHydrating.delete(`r:${t.runId}`);
+            st.chatHydrating.delete(rKey);
           }
         }
       })
     );
     if (changed && st.activeThreadId === room.id) {
-      stRenderPanel(true);
-      stRenderChatDock(true);
+      stRenderPanel(false);
+      stRenderChatDock(false);
     }
   }
 
@@ -8318,9 +8362,19 @@
           ? { cls: "is-need", label: "확인 대기" }
           : { cls: "is-done", label: "완료" };
 
-    // 채팅창 뼈대가 아직 없거나(최초 마운트) force일 때 기본 구조 생성 — 입력창은 타이핑 중 보존!
+    // 채팅창 뼈대가 아직 없거나(최초 마운트) force일 때 기본 구조 생성 — 입력창 포커스/타이핑 중엔 절대 덮어쓰지 않음!
     const existingInput = dock.querySelector("#stReorderText");
-    const isTyping = Boolean(existingInput && existingInput.value.trim());
+    const existingForm = dock.querySelector("#stReorderForm");
+    const isInputFocused = Boolean(existingInput && document.activeElement === existingInput);
+    const isToolsOpen = Boolean(existingForm && existingForm.classList.contains("is-tools-open"));
+    const sameRoomAndMode = Boolean(
+      existingForm &&
+        (existingForm.dataset.thread || "") === (room ? room.id : "") &&
+        (dock.dataset.composerMode || "") === String(st.chatMode || "exec")
+    );
+    const isTyping = Boolean(
+      existingInput && (existingInput.value.trim() || ((isInputFocused || isToolsOpen) && sameRoomAndMode))
+    );
     const composerKey = `${room ? room.id : "__new__"}|${latest ? `${latest.id}:${latest.status}:${latest.stuck}:${latest.isMaster ? (latest.masterLive && latest.masterLive.failedCount) || 0 : 0}` : ""}|${st.chatMode}`;
     const msgSig = JSON.stringify([
       room ? room.id : "__new__",
@@ -8459,11 +8513,14 @@
       stSyncChatScrollJumps(dock, prevRoomId !== msgEl.dataset.roomId);
     }
 
-    // 5) 하단 입력창 업데이트 (타이핑 중이면 유지!)
+    // 5) 하단 입력창 업데이트 (타이핑·포커스 중이면 DOM 유지!)
     const compEl = dock.querySelector("#stChatComposer");
     if (compEl && (!isTyping || needScaffold) && (needScaffold || dock.dataset.composerKey !== composerKey || force)) {
       const draftVal = existingInput ? existingInput.value : "";
+      const prevSelStart = isInputFocused && existingInput ? existingInput.selectionStart : null;
+      const prevSelEnd = isInputFocused && existingInput ? existingInput.selectionEnd : null;
       dock.dataset.composerKey = composerKey;
+      dock.dataset.composerMode = String(st.chatMode || "exec");
       let chipsHtml = "";
       let masterRetryBar = "";
       if (latest && !latest.pending) {
@@ -8497,11 +8554,11 @@
       compEl.innerHTML = `
         ${chipsHtml ? `<div id="stModalConsultChips" class="st-quick-chips st-cd-chips">${chipsHtml}</div>` : ""}
         ${masterRetryBar}
-        <form class="st-cd-form" id="stReorderForm" data-chat-dock="1" data-thread="${esc(room ? room.id : "")}" data-from-job="${esc(latest ? latest.id : "")}" data-project="${esc(latest && latest.projectId ? latest.projectId : "__auto__")}">
+        <form class="st-cd-form${isToolsOpen && sameRoomAndMode ? " is-tools-open" : ""}" id="stReorderForm" data-chat-dock="1" data-thread="${esc(room ? room.id : "")}" data-from-job="${esc(latest ? latest.id : "")}" data-project="${esc(latest && latest.projectId ? latest.projectId : "__auto__")}">
           <input type="file" id="stAttachInput" multiple accept="image/*,.pdf,.txt,.md,.json,.csv,.log,.html,.css,.js,.ts,.py,.rs" hidden>
           <div class="st-attach-list" id="stAttachList"></div>
           <div class="st-cd-input-row">
-            <button type="button" class="st-cd-plus-btn" data-st="toggle-chat-tools" aria-expanded="false" aria-label="첨부·어사이드·모드 열기" title="첨부·어사이드·실행모드·새 대화">+</button>
+            <button type="button" class="st-cd-plus-btn" data-st="toggle-chat-tools" aria-expanded="${isToolsOpen && sameRoomAndMode ? "true" : "false"}" aria-label="첨부·어사이드·모드 열기" title="첨부·어사이드·실행모드·새 대화">${isToolsOpen && sameRoomAndMode ? "×" : "+"}</button>
             <textarea id="stReorderText" name="text" class="st-dock-input st-cd-input" rows="2" enterkeyhint="enter" placeholder="${esc(ph)}">${esc(draftVal)}</textarea>
             <button type="submit" class="btn btn-brass btn-sm st-cd-send-inline">보내기</button>
           </div>
@@ -8518,11 +8575,17 @@
             </div>
           </div>
         </form>`;
-      if (window.matchMedia && window.matchMedia("(max-width: 920px)").matches) {
-        const renderedBox = compEl.querySelector("#stReorderText");
-        if (renderedBox) {
-          renderedBox.setAttribute("rows", "1");
-          stAutoSizeDockInput(renderedBox);
+      const renderedBox = compEl.querySelector("#stReorderText");
+      if (renderedBox && window.matchMedia && window.matchMedia("(max-width: 920px)").matches) {
+        renderedBox.setAttribute("rows", "1");
+        stAutoSizeDockInput(renderedBox);
+      }
+      if (renderedBox && isInputFocused) {
+        renderedBox.focus({ preventScroll: true });
+        if (typeof prevSelStart === "number" && typeof prevSelEnd === "number") {
+          try {
+            renderedBox.setSelectionRange(prevSelStart, prevSelEnd);
+          } catch (_) {}
         }
       }
       stRenderAttach();
