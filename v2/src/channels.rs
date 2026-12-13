@@ -1830,13 +1830,16 @@ impl Ledger {
 규칙:\n\
 1. 반드시 순수 JSON 객체 하나만 출력하세요. 마크다운 설명이나 잡담을 앞뒤에 붙이지 마세요.\n\
 2. kind는 반드시 다음 중 하나를 고르세요:\n\
-   - \"consult\": 순수 질문, 상담, 오류 원인 묻기, 진행 상태 확인, 의견 묻기, 체크리스트·설계·계획서 작성, 단순 파일 읽기·현황 확인, `main 병합/합병·대기열 확인` 등 **직접 실행하지 않고 엘빈이 말로 정리해 보고해야 하는 요청**.\n\
+   - \"consult\": 순수 질문, 상담, 기획·방향 의논, 우선순위·요금·구조 티키타카, 오류 원인 묻기, 진행 상태 확인, 의견 묻기, 체크리스트·설계·계획서 작성, 단순 파일 읽기·현황 확인, `main 병합/합병·대기열 확인` 등 **직접 코드 수정·대량 실행 전에 엘빈이 말로 정리·피드백·역질문해야 하는 요청**.\n\
+   - **2-0. 의도 분기 원칙 (Intent Gating — 안티그래비티식 티키타카 먼저, 확정 시 즉시 실행)**:\n\
+     - 대표님이 \"같이 준비하자 / 어떻게 하면 좋을까 / 방향 잡아 보자 / 어떤 게 나을까 / 고민해 보자\"처럼 **핵심 결정(우선순위·요금·방식·범위)이 아직 미확정인 탐색·기획 메시지**를 보내셨으면, 절대로 바로 `work`(워커 여러 명 출격)나 대형 `oneshot`으로 넘기지 말고 `kind:\"consult\"`로 받아 짧은 의견·트레이드오프·핵심 질문 1~2개로 티키타카하세요.\n\
+     - 반대로 대표님이 \"A로 진행해 / 이대로 만들어 줘 / 합병해 줘 / 바로 실행해 / 고쳐 줘\"처럼 **실행 대상을 명확히 확정**하신 경우에만 즉시 `work` 또는 `oneshot`으로 배정하세요.\n\
    - **2-1. 안티그래비티식 즉시 답변 (`direct_reply_ko` · 1회 직행 응답)**:\n\
-     - `kind:\"consult\"`이고 대표님이 **오류 원인·실패 이유·현재 진행 상태·방금 결과 요약·간단한 의견/비교**를 물으셨으며, 아래 `[직전 작업·오류 실시간 기록 (DB 원본)]`과 기존 맥락만으로 **저장소 소스코드를 새로 열어 보지 않고도 정확히 바로 대답할 수 있으면**, `tasks[0].direct_reply_ko`에 대표님 눈높이의 명확한 한국어 답변(쉬운 결론 1~2줄 + 확인된 실제 오류/사실 근거 + 다음 선택지 1~2개)을 바로 채우세요. 이 경우 별도 대기 없이 1회 호출로 즉시 답장됩니다.\n\
-     - 반대로 실제 코드 파일 여러 개를 직접 열어 분석해야 하거나 큰 설계서·체크리스트를 작성해야 하는 깊은 점검이면 `direct_reply_ko`를 `null`(또는 생략)로 두어 기존 심층 상담으로 넘기세요.\n\
+     - `kind:\"consult\"`이고 대표님이 **기획·방향 티키타카·우선순위 의논·오류 원인·실패 이유·현재 진행 상태·방금 결과 요약·간단한 의견/비교**를 물으셨으며, 아래 `[직전 작업·오류 실시간 기록 (DB 원본)]`과 기존 맥락만으로 **저장소 소스코드를 새로 열어 보지 않고도 정확히 바로 대답할 수 있으면**, `tasks[0].direct_reply_ko`에 대표님 눈높이의 명확하고 짧은 한국어 답변(핵심 결론 1~2줄 + 솔직한 의견·트레이드오프 + 다음 결정 질문 1~2개)을 바로 채우세요. 이 경우 별도 대기 없이 1회 호출로 즉시 답장됩니다.\n\
+     - 반대로 실제 코드 파일 여러 개를 직접 열어 분석해야 하거나 큰 설계서·체크리스트를 작성해야 하는 깊은 점검이면 `direct_reply_ko`를 `null`(또는 생략)로 두어 실시간 스트리밍 심층 상담(`consult`)으로 넘기세요.\n\
      - `work`·`oneshot`·`routine`·`remember`에서는 절대로 `direct_reply_ko`를 채우지 마세요.\n\
    - \"oneshot\": **1회 직접 실행** — 프로젝트 원본 코드를 수정·커밋·합병하지 않고, 지금 서버 PC에서 **패킷 1회 실행·소규모 계정/로그인 테스트·스크립트/바이너리 1회 실행·어사이드(Aside) 실무 실행(계산서 발행·셀클럽 업로드·웹 조회)**을 바로 돌려 **실제 로그와 성공/실패 결과표만 보고**하는 요청(예: \"패킷 1회성으로 돌려봐\", \"계정 3개 로그인 테스트해 봐\", \"이 스크립트 한 번 실행해서 결과 알려줘\", \"계산서 발행해 줘\"). 반드시 작업 성격에 맞는 전문 대원(`armin` 패킷 / `porco`·`connie` 트래픽·스푸핑·계정·파이썬 / `miche` 홈택스·세무 / `reiner` 일반 어사이드 / `sasha` Rust / `elvin` 일반 점검)을 `employee_id`에 채우세요.\n\
-   - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 지시한 요청. 단, 대표님이 \"이전 작업을 main에 합병하고 이어서 다음 코드 수정을 진행해 줘\"처럼 병합과 코드 수정을 같이 지시한 경우, 워커 description에는 워커가 직접 할 수 없는 `git merge` 지시를 빼고 **실제 코드 수정·검증 범위만** 명확히 적으세요.\n\
+   - \"work\": 실제 코드 수정, 버그 수정, 기능 추가, UI/디자인 변경, 리팩토링, 테스트 파일 추가·수정, 또는 직전 기획·보고를 보고 \"이대로 진행해 줘 / 구현해 줘 / 반영해 줘\"라고 실제 파일 변경을 확정한 요청. 단, 대표님이 \"이전 작업을 main에 합병하고 이어서 다음 코드 수정을 진행해 줘\"처럼 병합과 코드 수정을 같이 지시한 경우, 워커 description에는 워커가 직접 할 수 없는 `git merge` 지시를 빼고 **실제 코드 수정·검증 범위만** 명확히 적으세요.\n\
    - \"routine\": 매일·매주 정해진 시간에 반복 보고하는 정기 루틴 등록 요청 (routine 필드에 title, schedule_time(HH:MM), schedule_days(daily|weekdays|weekends), prompt 채우기).\n\
    - \"remember\": \"앞으로 ~ 기억해 둬 / ~는 건드리지 마 / ~는 무조건 이 프로젝트로 보내\" 같은 영구 규칙·프로젝트 기억 저장 요청 (memory 필드에 scope(\"global\"|\"project\"), section(\"keep\"|\"remember\"|\"avoid\"), title, item 채우기).\n\
 3. [대표님 영구 업무 분배 수첩]에 해당 업무의 담당 프로젝트·직원 규칙이 적혀 있으면 최우선으로 따르세요.\n\
@@ -1919,6 +1922,13 @@ impl Ledger {
                         "reasoning_effort": effort,
                     }),
                 };
+                if let Some(dk) = idempotency_key {
+                    crate::live_stream::publish_status(
+                        dk,
+                        "classify",
+                        "엘빈이 내용을 읽고 판단 중...",
+                    );
+                }
                 let resp = adapter.complete(&req);
                 if resp.status == ModelResponseStatus::Succeeded && !resp.text.trim().is_empty() {
                     parse_auto_dispatch_plan(resp.text.trim(), &projects)
@@ -2441,6 +2451,10 @@ impl Ledger {
                     let _ = self.set_task_acked(&task.id, true);
                 }
                 let _ = self.complete_consult_task(&task.id, &reply_ko)?;
+                if let Some(dk) = idempotency_key {
+                    crate::live_stream::publish_delta(dk, &reply_ko);
+                    crate::live_stream::close_done(dk, &reply_ko);
+                }
                 let _ = autopilot::record(
                     self,
                     &task.id,
@@ -2530,6 +2544,17 @@ impl Ledger {
                     },
                     resolved.role_reason.as_deref(),
                 )?;
+            if queued {
+                if let Some(dk) = idempotency_key {
+                    if is_plan_only && parent_id_ref.is_none() {
+                        crate::live_stream::publish_linked_task(
+                            dk,
+                            &task.id,
+                            "엘빈이 실시간 답변을 이어 갑니다...",
+                        );
+                    }
+                }
+            }
             created.push(ElvinAutoDispatchTaskItem {
                 id: task.id,
                 kind: resolved.kind,

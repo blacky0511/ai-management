@@ -4535,6 +4535,7 @@
       if (l && l.event_type === "autopilot_dispatched" && l.at) j.dispatchedAt = l.at;
       if (r) {
         if (r.employee_id) j.employeeId = r.employee_id;
+        j.activeStage = r.stage;
         j.status = "working";
         j.stuck = false;
         if (stIsPreStage(r.stage)) {
@@ -4766,9 +4767,19 @@
       });
     });
     stApplyAutopilot(jobs, autopilot);
+    // A requested reviewer can differ from the employee actually called.
+    for (const j of jobs) {
+      const detail = activeRunDetails?.[j.runId];
+      if (detail?.active_reviewer_id && detail.run?.id === j.runId) {
+        j.activeReviewerId = detail.active_reviewer_id;
+      }
+    }
     st.autopilot = autopilot;
     if (autopilot && typeof autopilot.auto_merge === "boolean") {
       st.autoMerge = autopilot.auto_merge;
+    }
+    if (autopilot && typeof autopilot.strict_review_gate === "boolean") {
+      st.strictReviewGate = autopilot.strict_review_gate;
     }
     const applyRunDetail = (j, d) => {
       if (!d) return;
@@ -6415,6 +6426,9 @@
 
   // ---------- 데이터 → 화면 동기화 ----------
   function stSync(initial, settle = false) {
+    st.courtyard?.sync(st.cast, st.jobs, initial || settle, st.acked);
+    st.raid?.sync(st.cast, st.realJobs, st.acked, initial || settle);
+    st.hunt?.update(st.realJobs, st.acked);
     const byEmp = {};
     st.jobs.forEach((j) => {
       if (!j.employeeId) return;
@@ -6611,7 +6625,7 @@
       if (stIsChildJob(j)) return;
       c[j.status] += 1;
     });
-    c.out = new Set(st.jobs.filter((j) => stIsBattleJob(j) && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
+    c.out = st.raid?.count ?? new Set(st.jobs.filter((j) => stIsBattleJob(j) && st.actors.has(j.employeeId)).map((j) => j.employeeId)).size;
     return c;
   }
 
@@ -6636,8 +6650,13 @@
     const total = st.cast.length;
     const showProj = stReadShowProjects();
     const autoMergeOn = st.autoMerge !== false;
+    const strictGateOn = st.strictReviewGate !== false;
     stApplyShowProjects();
     const egoOpen = Boolean(typeof stEgoViewer !== "undefined" && stEgoViewer.open);
+    const showYard = st.courtyard?.ready && st.scene === "village" && !egoOpen;
+    st.dom.stage.classList.toggle("has-yard", !!showYard);
+    if (st.scene === "battle" && !egoOpen) st.raid?.prepare();
+    st.dom.stage.classList.toggle("has-raid", !!st.raid?.ready && st.scene === "battle" && !egoOpen);
     const aq = (st.autopilot && st.autopilot.aside_queue) || null;
     const aqActive = aq && aq.active ? aq.active : null;
     const aqWait = aq ? Number(aq.waiting_count || 0) : 0;
@@ -6665,6 +6684,7 @@
     };
     st.dom.sw.innerHTML = `
       <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
+      <button type="button" class="st-pill st-pill-reviewgate" data-st="review-gate-toggle" aria-pressed="${strictGateOn}" title="다른 모델 강제 교차 검수·테스트 약화 차단 켜기/끄기 (OFF: 테스트 통과 시 바로 합병)">강제 검수 <b>${strictGateOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 역할명 표시 켜기/끄기">역할명 <b>${showProj ? "ON" : "OFF"}</b></button>
       <span class="st-aq-wrap">
         <button type="button" class="st-pill st-pill-aside${aqBusy ? " is-busy" : ""}" data-st="aside-queue-toggle" aria-expanded="${aqOpen}" title="어사이드 브라우저 순차 대기줄 실시간 전광판 (차단 없음)">${aqLabel}</button>
@@ -6672,9 +6692,10 @@
       </span>
       <span class="st-switch-tabs" role="tablist" aria-label="무대 전환">
         <button type="button" class="st-pill" role="tab" data-st="ego-stage-toggle" aria-selected="${egoOpen}" title="브라우저 화면으로 전환 (다시 누르면 마을로 복귀)">브라우저</button>
-        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${!egoOpen && st.scene === "village"}">마을 <b>${total - c.out}</b></button>
-        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${!egoOpen && st.scene === "battle"}">전장 <b>${c.out}</b></button>
-      </span>`;
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${!egoOpen && st.scene === "village"}">마을 <b>${st.courtyard?.ready ? total : total - c.out}</b></button>
+        <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${!egoOpen && st.scene === "battle"}">전장 · 거인 사냥 <b>${c.out}</b></button>
+      </span>
+      ${!egoOpen && window.openGiantHunt ? `<button type="button" class="st-pill hunt-play" data-st="hunt" aria-haspopup="dialog" title="세 번째 종 · 미카사 출연 · 36초"><span aria-hidden="true">▶</span> 단편 영화</button>` : ""}`;
     const autoAlerts = stAutomationAlertItems();
     const totalBadge = c.approval + autoAlerts.length;
     st.dom.hud.innerHTML = `
@@ -7857,6 +7878,194 @@
     return raw;
   }
 
+  // ---------- 엘빈 실시간 SSE 스트리밍 (agy stream-json -> 채팅 말풍선) ----------
+  const stLiveStreams = new Map();
+
+  function stCleanLiveStreamPreview(raw) {
+    let txt = String(raw || "");
+    const tagIdx = txt.indexOf("[[V2_NEXT_CHOICES:");
+    if (tagIdx !== -1) txt = txt.slice(0, tagIdx);
+    return txt.trimEnd();
+  }
+
+  function stGetLiveStreamEntry(turn) {
+    if (!turn) return null;
+    const keys = [];
+    if (turn.id) keys.push(turn.id);
+    if (turn.dispatchKey) keys.push(turn.dispatchKey);
+    for (const k of keys) {
+      const e = stLiveStreams.get(k);
+      if (e) {
+        if (e.linkedTaskId && stLiveStreams.has(e.linkedTaskId)) {
+          return stLiveStreams.get(e.linkedTaskId);
+        }
+        return e;
+      }
+    }
+    return null;
+  }
+
+  function stPatchLiveStreamDom(key, entry) {
+    const dock = st.dom && st.dom.chatDock;
+    if (!dock || !entry) return;
+    const msgEl = dock.querySelector("#stChatMessages");
+    if (!msgEl) return;
+    const targetKeys = [String(key || "")];
+    for (const [k, v] of stLiveStreams.entries()) {
+      if (v && v.linkedTaskId === key && k !== key) {
+        targetKeys.push(k);
+      }
+    }
+    const wasNearBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 110;
+    const preview = entry.text ? stCleanLiveStreamPreview(entry.text) : "";
+    const html = preview
+      ? `<div class="st-md">${stMarkdownHtml(preview, { withJump: false })}</div>${entry.done ? "" : '<span class="st-live-cursor" aria-hidden="true">▍</span>'}`
+      : "";
+    for (const tk of targetKeys) {
+      const safeKey = String(tk).replace(/"/g, '\\"');
+      if (entry.statusText) {
+        msgEl.querySelectorAll(`[data-live-status="${safeKey}"]`).forEach((el) => {
+          el.textContent = entry.statusText;
+        });
+      }
+      if (entry.text) {
+        msgEl.querySelectorAll(`[data-live-stream="${safeKey}"]`).forEach((el) => {
+          el.hidden = !html;
+          el.innerHTML = html;
+        });
+      }
+    }
+    if (wasNearBottom) {
+      msgEl.scrollTop = msgEl.scrollHeight;
+    }
+  }
+
+  function stSubscribeLiveStream(streamKey) {
+    const key = String(streamKey || "").trim();
+    if (!key) return;
+    let entry = stLiveStreams.get(key);
+    if (entry && (entry.active || entry.done)) return;
+    entry = entry || {
+      key,
+      text: "",
+      statusText: "",
+      linkedTaskId: "",
+      lastSeq: 0,
+      active: false,
+      done: false,
+      controller: null,
+    };
+    entry.active = true;
+    const controller = new AbortController();
+    entry.controller = controller;
+    stLiveStreams.set(key, entry);
+
+    const headers = { Accept: "text/event-stream" };
+    if (state.token) {
+      headers["Authorization"] = `Bearer ${state.token}`;
+    }
+    const url = `/api/v1/elvin/stream/${stEnc(key)}?after=${entry.lastSeq || 0}`;
+    void (async () => {
+      try {
+        const res = await fetch(url, {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers,
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          entry.active = false;
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+        let curEvent = "message";
+        let dataLines = [];
+        const flushFrame = () => {
+          if (!dataLines.length) {
+            curEvent = "message";
+            return;
+          }
+          const rawData = dataLines.join("\n");
+          dataLines = [];
+          const evKind = curEvent;
+          curEvent = "message";
+          let ev = null;
+          try {
+            ev = JSON.parse(rawData);
+          } catch (_) {
+            return;
+          }
+          if (ev && typeof ev.seq === "number" && ev.seq > entry.lastSeq) {
+            entry.lastSeq = ev.seq;
+          }
+          const kind = (ev && ev.kind) || evKind;
+          if (kind === "status" || kind === "tool") {
+            if (ev && ev.text) {
+              entry.statusText = String(ev.text);
+              stPatchLiveStreamDom(key, entry);
+            }
+          } else if (kind === "delta") {
+            if (ev && ev.text) {
+              entry.text += String(ev.text);
+              if (!entry.statusText || entry.statusText.includes("준비")) {
+                entry.statusText = "실시간 답변 작성 중...";
+              }
+              stPatchLiveStreamDom(key, entry);
+            }
+          } else if (kind === "linked_task" && ev && ev.linked_task_id) {
+            entry.linkedTaskId = String(ev.linked_task_id);
+            if (ev.text) entry.statusText = String(ev.text);
+            stSubscribeLiveStream(entry.linkedTaskId);
+            stPatchLiveStreamDom(key, entry);
+          } else if (kind === "done" || kind === "error") {
+            entry.done = true;
+            entry.active = false;
+            if (!entry.linkedTaskId) {
+              if (kind === "done" && !entry.text && ev && ev.text) {
+                entry.text = String(ev.text);
+              }
+              stPatchLiveStreamDom(key, entry);
+            }
+          }
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (line === "") {
+              flushFrame();
+            } else if (line.startsWith(":")) {
+              // keepalive comment
+            } else if (line.startsWith("event:")) {
+              curEvent = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+        }
+        flushFrame();
+      } catch (_) {
+        // Network sleep or abort; polling fallback remains active.
+      } finally {
+        entry.active = false;
+        if (stLiveStreams.size > 48) {
+          for (const [k, v] of stLiveStreams.entries()) {
+            if (v.done && k !== key) {
+              stLiveStreams.delete(k);
+              if (stLiveStreams.size <= 32) break;
+            }
+          }
+        }
+      }
+    })();
+  }
+
   function stRenderChatTurnHtml(turn, isLatestTurn) {
     const userPrompt = stCleanUserBubblePrompt(turn);
     const isLongPrompt = userPrompt.length > 220 || userPrompt.split("\n").length > 5;
@@ -7922,11 +8131,27 @@
       dividerChipHtml = `<div class="st-cb-divider"><span${tipAttr}>${esc(label)}${esc(pn)}${esc(reasonTxt)}에게 맡겼어요</span></div>`;
     }
 
-    // 3) 진행 중일 때만 보이는 실시간 '>' 토글 (대표님 지시: 진행할 때만 표시, 완료 후 기본 접힘!)
+    // 3) 진행 중일 때만 보이는 실시간 '>' 토글 + 실시간 SSE 스트리밍 말풍선
     if (isWorking) {
+      const liveKey = turn.pending && turn.dispatchKey ? turn.dispatchKey : turn.id;
+      const shouldStreamLive =
+        Boolean(turn.pending && turn.dispatchKey) ||
+        (!turn.isMaster &&
+          (turn.autoStage === "consult" ||
+            turn.autoStage === "submitting" ||
+            (turn.employeeId === ST_CHIEF && (turn.autoStage === "queued" || turn.autoStage === "prepare"))));
+      if (shouldStreamLive && liveKey && !turn.demo) {
+        stSubscribeLiveStream(liveKey);
+      }
+      const liveEntry = stGetLiveStreamEntry(turn);
+      const effectiveStreamKey = (liveEntry && liveEntry.key) || liveKey || "";
       const pct = Math.floor(turn.progress || 0);
-      let liveLabel = turn.stageLabel || "진행 중";
+      let liveLabel = (liveEntry && liveEntry.statusText) || turn.stageLabel || "진행 중";
       let liveDetailHtml = `<p class="st-hint">${esc(stLeadText(turn, null))}</p>`;
+      const livePreview = liveEntry && liveEntry.text ? stCleanLiveStreamPreview(liveEntry.text) : "";
+      const liveStreamHtml = livePreview
+        ? `<div class="st-md">${stMarkdownHtml(livePreview, { withJump: false })}</div>${liveEntry && liveEntry.done ? "" : '<span class="st-live-cursor" aria-hidden="true">▍</span>'}`
+        : "";
       if (turn.isMaster) {
         const children = (cachedMaster && cachedMaster.children) || turn.childJobs || [];
         if (children.length) {
@@ -7964,8 +8189,9 @@
               <span class="st-cb-role">총괄</span>
               <span class="st-cb-live-pill">진행 중 ${pct}%</span>
             </div>
+            <div class="st-cb-body st-cb-live-stream" data-live-stream="${esc(effectiveStreamKey)}"${liveStreamHtml ? "" : " hidden"}>${liveStreamHtml}</div>
             <details class="st-chat-fold is-live" data-fold-key="${esc(foldKey)}"${isFoldOpen ? " open" : ""}>
-              <summary>${esc(liveLabel)}</summary>
+              <summary data-live-status="${esc(effectiveStreamKey)}">${esc(liveLabel)}</summary>
               <div class="st-chat-fold-body">
                 <div class="st-progress"><i class="st-bar"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>
                 ${liveDetailHtml}
@@ -14489,7 +14715,8 @@
     stTickSaluteEvents();
     stTickAmbientEvents();
     stTickChief(dt);
-    st.titans.forEach((t) => {
+    const inRaid = st.dom.stage.classList.contains("has-raid");
+    if (!inRaid) st.titans.forEach((t) => {
       if (!t.dying) stTickTitan(t, dt);
     });
     st.actors.forEach((a) => {
@@ -14498,7 +14725,7 @@
         if (a.sayT <= 0) stHush(a);
       }
       if (a.loc === "village") stTickVillage(a, dt);
-      else if (a.loc === "battle") stTickBattle(a, dt);
+      else if (a.loc === "battle" && !inRaid) stTickBattle(a, dt);
       else if (a.loc === "returning") stTickReturn(a, dt);
     });
     stSeparateVillage(dt);
@@ -14526,12 +14753,33 @@
       }
     }
     const inBattleScene = st.scene === "battle";
-    if (inBattleScene) {
+    const inYard = st.dom.stage.classList.contains("has-yard");
+    if (st.courtyard) {
+      try {
+        st.courtyard.tick(ts, st.dom.stage.dataset.tod, inYard);
+      } catch (_) {
+        // A canvas failure must not stop the chat, stage clock or scene switch.
+        st.courtyard.close();
+        st.courtyard = null;
+        stRenderHud();
+      }
+    }
+    const inRaid = st.dom.stage.classList.contains("has-raid");
+    if (st.raid) {
+      try {
+        st.raid.tick(ts, inRaid && !st.hunt);
+      } catch (_) {
+        st.raid.close();
+        st.raid = null;
+        stRenderHud();
+      }
+    }
+    if (inBattleScene && !inRaid) {
       st.titans.forEach((t) => {
         if (!t.dying) stApplyTitan(t);
       });
     }
-    st.actors.forEach((a) => {
+    if (!inYard && !inRaid) st.actors.forEach((a) => {
       if ((a.loc === "village") !== inBattleScene) stApply(a);
     });
     st.raf = requestAnimationFrame(stTick);
@@ -14539,6 +14787,11 @@
 
   function stUnmount() {
     if (!st.mounted) return;
+    st.hunt?.close();
+    st.raid?.close();
+    st.raid = null;
+    st.courtyard?.close();
+    st.courtyard = null;
     st.mounted = false;
     cancelAnimationFrame(st.raf);
     clearInterval(st.timer);
@@ -14735,9 +14988,29 @@
         <div class="st-mobile-bar" id="stMobileBar"></div>
         <aside class="st-panel st-left-rail" id="stPanel" aria-label="대화방 및 오늘의 자동화"></aside>
         <div class="st-stage" id="stStage">
+          <section class="st-yard" aria-label="실시간 병단 마을">
+            <div class="yard-floor"><canvas width="1672" height="941" aria-hidden="true"></canvas></div>
+            <div class="yard-strip">
+              <div class="yard-controls">
+                <strong class="yard-status"></strong>
+                <button type="button" class="yard-pause"></button>
+                <button type="button" class="yard-prev" aria-label="이전 대원">‹</button>
+                <button type="button" class="yard-next" aria-label="다음 대원">›</button>
+              </div>
+              <div class="yard-team"></div>
+            </div>
+          </section>
           <div class="st-world" id="stWorld">
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
-            <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div><p class="st-battle-empty" id="stBattleEmpty">출격 중인 대원이 없습니다. 일을 시키면 대원이 이곳으로 출정합니다.</p></div>
+            <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div>
+              <div id="stBattleEmpty">
+                <button type="button" class="hunt-preview" data-st="hunt" aria-haspopup="dialog">
+                  <small>거인 사냥　/　제 1 화</small><strong>세 번째 종</strong>
+                  <span>▶　미카사 편 보기　·　36초</span>
+                </button>
+                <p>현재 출격 중인 대원이 없습니다.</p>
+              </div>
+            </div>
           </div>
           <div class="st-switch" id="stSwitch" aria-label="화면 전환 및 표시 설정"></div>
           <aside class="st-roster-dock st-auto-dock" id="stRosterDock" aria-label="오늘의 자동화" hidden></aside>
@@ -14852,6 +15125,10 @@
       if (e.target === st.dom.modal) st.dom.modal.close();
     });
     st.dom.villageLayer.insertAdjacentHTML("beforeend", stDecorHtml());
+    if (window.ResizeObserver && window.Path2D) {
+      st.courtyard = window.mountVillageStage?.(st.dom.stage, ST_REDUCED, stRenderHud);
+      if (!st.demo) st.raid = window.mountLiveHunt?.(st.dom.stage, ST_REDUCED, stRenderHud);
+    }
     // 무대 크기는 바뀔 때만 잰다(매 프레임 재면 배치 계산이 강제돼 끊긴다).
     stLayout();
     if (window.ResizeObserver) {
@@ -14982,6 +15259,9 @@
       st.inFlightSettle = false;
       stRefresh({ settle: applySettle });
     } catch (_) {
+      st.courtyard?.disconnected();
+      st.raid?.disconnected();
+      st.hunt?.update(null);
     } finally {
       st.loading = false;
       st.inFlightSettle = false;
@@ -15063,7 +15343,24 @@
     const t = e.target.closest("[data-st]");
     if (!t || !st.mounted) return;
     const act = t.dataset.st;
-    if (act === "scene") {
+    if (act === "hunt") {
+      if (!st.hunt && window.openGiantHunt) {
+        st.escCancelCandidate = null;
+        st.hunt = window.openGiantHunt({
+          jobs: st.realJobs, acked: st.acked, name: stName, reduced: ST_REDUCED, sound: v2Notify.soundEnabled(),
+          async load(signal) {
+            const response = await fetch("/third-bell.mp4?v=20261213hunt1", { signal });
+            if (!response.ok || !response.headers.get("content-type")?.startsWith("video/mp4")) throw new Error("Film unavailable");
+            return response.blob();
+          },
+          onClose() {
+            st.hunt = null;
+            const target = t.isConnected ? t : st.dom.sw.querySelector(".hunt-play");
+            target?.focus({ preventScroll: true });
+          },
+        });
+      }
+    } else if (act === "scene") {
       if (stEgoViewer.open) stEgoHideViewer();
       stSetScene(t.dataset.scene);
     } else if (act === "aside-queue-toggle") {
@@ -15094,6 +15391,26 @@
         })
         .catch((err) => {
           showToast(err.message || "자동 합병 설정을 바꾸지 못했습니다.", true);
+          t.disabled = false;
+        });
+    } else if (act === "review-gate-toggle") {
+      const next = st.strictReviewGate === false;
+      t.disabled = true;
+      api("/api/v1/autopilot/review-gate", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      })
+        .then((res) => {
+          st.strictReviewGate = Boolean(res && res.strict_review_gate);
+          stRenderHud();
+          showToast(
+            st.strictReviewGate
+              ? "강제 검수를 켰습니다. 다른 모델 교차 검수와 테스트 약화 차단을 모두 적용합니다."
+              : "강제 검수를 껐습니다(빠른 실행). 프로젝트 자동 테스트만 통과하면 교차 검수 반려 없이 바로 합병합니다."
+          );
+        })
+        .catch((err) => {
+          showToast(err.message || "강제 검수 설정을 바꾸지 못했습니다.", true);
           t.disabled = false;
         });
     } else if (act === "proj-toggle") {
@@ -15739,6 +16056,7 @@
   document.addEventListener(
     "keydown",
     (e) => {
+      if (st.hunt || document.fullscreenElement?.classList.contains("raid")) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
         e.preventDefault();
         if (state.view !== "village" || !st.mounted) {
@@ -16936,6 +17254,7 @@
           async_dispatch: true,
           thread_id: activeThreadId || null,
         });
+        stSubscribeLiveStream(dispatchKey);
         void (async () => {
           try {
             let autoRes = await api("/api/v1/elvin/auto-dispatch", {

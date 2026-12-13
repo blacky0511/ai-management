@@ -47,6 +47,108 @@ use uuid::Uuid;
 const ASSET_INDEX_HTML: &str = include_str!("../assets/index.html");
 const ASSET_STYLES_CSS: &str = include_str!("../assets/styles.css");
 const ASSET_APP_JS: &str = include_str!("../assets/app.js");
+// The preview and the command centre use the same clock-driven poses. Ship
+// only the painter and its local assets, without the demo inbox or dispatcher.
+const VILLAGE_STAGE: &str = concat!(
+    "(() => {\n",
+    include_str!("../ops/village-life/people.js"),
+    include_str!("../ops/village-life/drawing.js"),
+    include_str!("../ops/village-life/walk.js"),
+    include_str!("../ops/village-life/activity.js"),
+    include_str!("../ops/village-life/craft.js"),
+    include_str!("../ops/village-life/living.js"),
+    include_str!("../ops/village-life/duty.js"),
+    include_str!("../assets/village-stage.js"),
+    include_str!("../assets/hunt.js"),
+    include_str!("../assets/raid-roster.js"),
+    include_str!("../assets/raid-painter.js"),
+    include_str!("../assets/live-hunt.js"),
+    "\n})();"
+);
+const HUNT_FILM: &[u8] = include_bytes!("../assets/third-bell.mp4");
+const HUNT_POSTER: &[u8] = include_bytes!("../assets/sprites/third-bell.webp");
+
+fn village_sprite(path: &str) -> Option<&'static [u8]> {
+    // A fixed manifest, never a path obtained from the request.
+    macro_rules! sprites {
+        ($dir:literal, $($key:literal),+ $(,)?) => {
+            match path {
+                $(concat!("/sprites/", $dir, "/", $key, ".webp") =>
+                    Some(include_bytes!(concat!("../assets/sprites/", $dir, "/", $key, ".webp"))),)+
+                _ => None,
+            }
+        };
+    }
+    if path.starts_with("/sprites/hunt/") {
+        return sprites!(
+            "hunt",
+            "ward",
+            "grove",
+            "ferns",
+            "bridge",
+            "moonrise",
+            "river",
+            "roofs",
+            "armor",
+            "beast",
+            "armor-motion",
+            "beast-motion",
+            "roar",
+            "grin",
+            "laugh",
+            "drool",
+            "lanky",
+            "blond",
+            "tongue",
+            "fang",
+            "gaunt",
+            "sour",
+            "stare",
+            "gaptooth",
+            "mantles",
+        );
+    }
+    sprites!(
+        "village",
+        "sun",
+        "moon",
+        "furniture",
+        "props",
+        "stand",
+        "walk-side",
+        "walk-in",
+        "walk-out",
+        "vest",
+        "vest-side",
+        "vest-in",
+        "vest-out",
+        "mantle",
+        "trio-heads",
+        "trio-jackets",
+        "tools",
+        "angle-1",
+        "angle-2",
+        "angle-3",
+        "angle-4",
+        "angle-5",
+        "angle-6",
+        "angle-7",
+        "heads-0",
+        "heads-1",
+        "heads-2",
+        "heads-3",
+        "heads-4",
+        "heads-5",
+        "heads-6",
+        "heads-7",
+        "command",
+        "studio",
+        "archive",
+        "gate",
+        "garden",
+        "post",
+    )
+}
 const ASSET_USAGE_CSS: &str = include_str!("../assets/usage.css");
 const ASSET_USAGE_JS: &str = include_str!("../assets/usage.js");
 const ASSET_ROUTINES_CSS: &str = include_str!("../assets/routines.css");
@@ -666,6 +768,9 @@ fn handle_connection(mut stream: TcpStream, config: &ServerConfig) -> CoreResult
     if handle_aside_direct_connection(&mut stream, &req, authorized)? {
         return Ok(());
     }
+    if handle_elvin_stream_connection(&mut stream, &req, authorized)? {
+        return Ok(());
+    }
     if let Some(resp) = handle_local_exec_direct(&req, &config.db_path, authorized) {
         write_http_response(&mut stream, &resp)?;
         return Ok(());
@@ -773,6 +878,20 @@ pub fn route_request_with_config(
         }
         ("GET", "/app.js") => {
             return HttpResponse::ok_static("application/javascript; charset=utf-8", ASSET_APP_JS);
+        }
+        ("GET", "/village-stage.js") => {
+            return HttpResponse::ok_static("application/javascript; charset=utf-8", VILLAGE_STAGE);
+        }
+        ("GET", "/third-bell.mp4") => return HttpResponse::ok_bytes("video/mp4", HUNT_FILM),
+        ("GET", "/sprites/third-bell.webp") => {
+            return HttpResponse::ok_bytes("image/webp", HUNT_POSTER);
+        }
+        ("GET", path)
+            if path.starts_with("/sprites/village/") || path.starts_with("/sprites/hunt/") =>
+        {
+            if let Some(sprite) = village_sprite(path) {
+                return HttpResponse::ok_bytes("image/webp", sprite);
+            }
         }
         ("GET", "/usage.css") => {
             return HttpResponse::ok_static("text/css; charset=utf-8", ASSET_USAGE_CSS);
@@ -2065,6 +2184,81 @@ fn fast_frame_hash(bytes: &[u8]) -> u64 {
     h ^ (bytes.len() as u64)
 }
 
+/// Handles `GET /api/v1/elvin/stream/<key>` directly over the raw `TcpStream` using Server-Sent
+/// Events (`text/event-stream`) so Elvin's live `agy` token deltas and tool activity reach the
+/// browser in real time without occupying SQLite.
+fn handle_elvin_stream_connection(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    authorized: bool,
+) -> CoreResult<bool> {
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    let Some(raw_key) = path.strip_prefix("/api/v1/elvin/stream/") else {
+        return Ok(false);
+    };
+    if req.method != "GET" {
+        return Ok(false);
+    }
+    if !authorized {
+        write_http_response(
+            stream,
+            &HttpResponse::error(401, "missing or invalid bearer token"),
+        )?;
+        return Ok(true);
+    }
+    let key = attachments::percent_decode(raw_key.trim_matches('/'));
+    let key = key.trim();
+    if key.is_empty() || key.contains('/') || key.contains('\\') || key.len() > 160 {
+        write_http_response(stream, &HttpResponse::error(400, "invalid stream key"))?;
+        return Ok(true);
+    }
+    let mut cursor = query_param(query, "after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-transform\r\n",
+        "Connection: keep-alive\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "\r\n",
+        ": connected\n\n"
+    );
+    if stream.write_all(headers.as_bytes()).is_err() || stream.flush().is_err() {
+        return Ok(true);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+    while std::time::Instant::now() < deadline {
+        let batch = crate::live_stream::wait_next(key, cursor, std::time::Duration::from_secs(10));
+        if batch.events.is_empty() {
+            if batch.closed {
+                break;
+            }
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+            continue;
+        }
+        let mut disconnected = false;
+        for ev in &batch.events {
+            cursor = ev.seq;
+            let payload = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+            let frame = format!("id: {}\nevent: {}\ndata: {}\n\n", ev.seq, ev.kind, payload);
+            if stream.write_all(frame.as_bytes()).is_err() {
+                disconnected = true;
+                break;
+            }
+        }
+        if disconnected || stream.flush().is_err() {
+            break;
+        }
+        if batch.closed {
+            break;
+        }
+    }
+    Ok(true)
+}
+
 /// Handles `/api/v1/aside/*` directly before opening SQLite so live MJPEG streaming and mouse/key
 /// actions have near-zero server overhead.
 fn handle_aside_direct_connection(
@@ -3055,6 +3249,7 @@ fn dispatch_api(
             let mut tasks_by_project = serde_json::Map::with_capacity(projects.len());
             let mut runs_by_project = serde_json::Map::with_capacity(projects.len());
             let mut active_run_details = serde_json::Map::new();
+            let reviewers = crate::review::active_reviewers();
             for p in &projects {
                 let tasks = ledger.list_tasks_for_project(&p.id)?;
                 let runs = ledger.list_runs_for_project(&p.id)?;
@@ -3066,7 +3261,15 @@ fn dispatch_api(
                     {
                         blocked_runs.push(r.clone());
                     }
-                    if r.state == "queued" || r.state == "running" {
+                    // The gate may already have queued the result for merge
+                    // while its independent reviewer is still answering.
+                    let reviewer = reviewers.get(&r.id).filter(|_| {
+                        matches!(
+                            r.state.as_str(),
+                            "running" | "ready_for_human_merge" | "review_pending"
+                        )
+                    });
+                    if r.state == "queued" || r.state == "running" || reviewer.is_some() {
                         let artifacts = ledger.list_artifacts_for_run(&r.id)?;
                         let reviews = ledger.list_reviews_for_run(&r.id)?;
                         let tool_executions = ledger.list_tool_executions(Some(&r.id), 50)?;
@@ -3082,6 +3285,7 @@ fn dispatch_api(
                                 "tool_executions": tool_executions,
                                 "merge_queue_item": merge_item,
                                 "independent_review": independent_review,
+                                "active_reviewer_id": reviewer,
                                 "live_worktree": live_worktree
                             }),
                         );
@@ -3107,6 +3311,8 @@ fn dispatch_api(
             }
             let mut autopilot_out = json!(autopilot::status());
             autopilot_out["auto_merge"] = json!(autopilot::effective_auto_merge(ledger));
+            autopilot_out["strict_review_gate"] =
+                json!(autopilot::effective_strict_review_gate(ledger));
             autopilot_out["recent"] = json!(autopilot::latest_by_task(ledger)?);
             let pending_outbox_count = outbox
                 .iter()
@@ -3492,6 +3698,7 @@ fn dispatch_api(
         ("GET", ["api", "v1", "autopilot"]) => {
             let mut out = json!(autopilot::status());
             out["auto_merge"] = json!(autopilot::effective_auto_merge(ledger));
+            out["strict_review_gate"] = json!(autopilot::effective_strict_review_gate(ledger));
             out["recent"] = json!(autopilot::latest_by_task(ledger)?);
             Ok(HttpResponse::json(200, &out))
         }
@@ -3505,6 +3712,18 @@ fn dispatch_api(
             Ok(HttpResponse::json(
                 200,
                 &json!({ "auto_merge": enabled, "source": "runtime_setting" }),
+            ))
+        }
+        ("POST", ["api", "v1", "autopilot", "review-gate"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                enabled: bool,
+            }
+            let parsed: Body = serde_json::from_slice(body)?;
+            let enabled = autopilot::set_strict_review_gate_setting(ledger, parsed.enabled)?;
+            Ok(HttpResponse::json(
+                200,
+                &json!({ "strict_review_gate": enabled, "source": "runtime_setting" }),
             ))
         }
         ("GET", ["api", "v1", "ui", "acked-tasks"]) => {
@@ -3730,6 +3949,10 @@ fn dispatch_api(
                                         .is_elvin_dispatch_cancelled(&bg_id)
                                         .unwrap_or(false)
                                     {
+                                        crate::live_stream::close_error(
+                                            &bg_id,
+                                            "작업이 취소되었습니다.",
+                                        );
                                         return;
                                     }
                                     match bg_ledger.run_elvin_auto_dispatch_with_key(
@@ -3753,21 +3976,30 @@ fn dispatch_api(
                                                 }
                                                 let _ =
                                                     bg_ledger.complete_elvin_dispatch(&bg_id, &res);
+                                                crate::live_stream::close_done(&bg_id, "");
+                                            } else {
+                                                crate::live_stream::close_error(
+                                                    &bg_id,
+                                                    "작업이 취소되었습니다.",
+                                                );
                                             }
                                         }
                                         Err(err) => {
-                                            let _ = bg_ledger
-                                                .fail_elvin_dispatch(&bg_id, &err.to_string());
+                                            let err_s = err.to_string();
+                                            crate::live_stream::close_error(&bg_id, &err_s);
+                                            let _ = bg_ledger.fail_elvin_dispatch(&bg_id, &err_s);
                                         }
                                     }
                                 }
                                 Err(err) => {
+                                    crate::live_stream::close_error(&bg_id, err.to_string());
                                     eprintln!(
                                         "elvin-dispatch background open failed ({bg_id}): {err}"
                                     );
                                 }
                             });
                         if let Err(err) = spawn_res {
+                            crate::live_stream::close_error(&dispatch_id, err.to_string());
                             let _ = ledger.fail_elvin_dispatch(&dispatch_id, &err.to_string());
                             return Err(CoreError::InvalidState(format!(
                                 "failed to spawn background dispatch thread: {err}"
@@ -5757,6 +5989,66 @@ mod tests {
         // 다른 주소는 건드리지 않는다
         let other = make_req("GET", "/api/v1/dashboard", None, &[]);
         assert!(handle_attachment_request(&other, &db, true).is_none());
+    }
+
+    #[test]
+    fn village_stage_uses_only_embedded_assets() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let mut get =
+            |path: &str| route_request(&mut ledger, &make_req("GET", path, None, &[]), "test");
+        let script = get("/village-stage.js?v=test");
+        assert_eq!(script.status, 200);
+        let source = std::str::from_utf8(&script.body).unwrap();
+        assert!(source.contains("window.mountVillageStage"));
+        assert!(source.contains("window.openGiantHunt"));
+        assert!(source.contains("window.mountLiveHunt"));
+        assert!(source.contains("function runExhibition("));
+        assert!(source.contains("function foeMotion("));
+        assert!(source.contains("function setupLiving("));
+        assert!(!source.contains("fetch("));
+        for key in ["sun", "moon", "furniture", "angle-7", "heads-0", "tools"] {
+            let resp = get(&format!("/sprites/village/{key}.webp"));
+            assert_eq!(resp.content_type, "image/webp");
+            assert!(resp.body.starts_with(b"RIFF"));
+        }
+        assert_eq!(get("/sprites/village/not-in-manifest.webp").status, 404);
+        for key in [
+            "armor",
+            "beast",
+            "ward",
+            "grove",
+            "ferns",
+            "bridge",
+            "moonrise",
+            "river",
+            "roofs",
+            "mantles",
+            "armor-motion",
+            "beast-motion",
+            "roar",
+            "grin",
+            "laugh",
+            "drool",
+            "lanky",
+            "blond",
+            "tongue",
+            "fang",
+            "gaunt",
+            "sour",
+            "stare",
+            "gaptooth",
+        ] {
+            let resp = get(&format!("/sprites/hunt/{key}.webp"));
+            assert_eq!(resp.content_type, "image/webp");
+            assert_eq!(&resp.body[8..12], b"WEBP");
+        }
+        assert_eq!(get("/sprites/hunt/not-in-manifest.webp").status, 404);
+        let film = get("/third-bell.mp4?v=test");
+        assert_eq!(film.content_type, "video/mp4");
+        assert_eq!(&film.body[4..8], b"ftyp");
+        let poster = get("/sprites/third-bell.webp");
+        assert_eq!(poster.content_type, "image/webp");
+        assert_eq!(&poster.body[8..12], b"WEBP");
     }
 
     #[test]
@@ -8553,5 +8845,62 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("[추정]"));
+    }
+
+    #[test]
+    fn review_gate_toggle_and_elvin_consult_session_rotation_work() {
+        let mut ledger = Ledger::open_in_memory().expect("db");
+        let token = "tok-gate";
+
+        // Default is strict (true) so existing invariants stay unchanged.
+        let before = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
+            token,
+        );
+        assert_eq!(before.status, 200);
+        let before_json: Value = serde_json::from_slice(&before.body).unwrap();
+        assert_eq!(before_json["strict_review_gate"], true);
+
+        // Toggle OFF via official endpoint.
+        let off = route_request(
+            &mut ledger,
+            &make_req(
+                "POST",
+                "/api/v1/autopilot/review-gate",
+                Some(token),
+                br#"{"enabled":false}"#,
+            ),
+            token,
+        );
+        assert_eq!(off.status, 200);
+        let off_json: Value = serde_json::from_slice(&off.body).unwrap();
+        assert_eq!(off_json["strict_review_gate"], false);
+
+        let after = route_request(
+            &mut ledger,
+            &make_req("GET", "/api/v1/autopilot", Some(token), &[]),
+            token,
+        );
+        let after_json: Value = serde_json::from_slice(&after.body).unwrap();
+        assert_eq!(after_json["strict_review_gate"], false);
+
+        // Elvin consult session persistence + auto-rotation at MAX_ELVIN_RESUME_TURNS.
+        let tid = "thread-realtime-1";
+        assert_eq!(ledger.get_elvin_consult_session(tid), None);
+        for _ in 0..(Ledger::MAX_ELVIN_RESUME_TURNS - 1) {
+            ledger
+                .record_elvin_consult_session(tid, "conv-live-001")
+                .expect("record");
+            assert_eq!(
+                ledger.get_elvin_consult_session(tid).as_deref(),
+                Some("conv-live-001")
+            );
+        }
+        // Reaching MAX_ELVIN_RESUME_TURNS rotates/clears the session so context stays bounded.
+        ledger
+            .record_elvin_consult_session(tid, "conv-live-001")
+            .expect("rotate");
+        assert_eq!(ledger.get_elvin_consult_session(tid), None);
     }
 }

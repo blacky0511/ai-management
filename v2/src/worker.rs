@@ -2439,20 +2439,22 @@ pub fn execute_single_worker_run(
 ) -> CoreResult<WorkerRunReport> {
     // The independent review calls real models. Unit tests never do: they hand in their own
     // reviewers through `execute_single_worker_run_reviewed_by_with_policy`.
-    let mandatory_post_review = ledger
-        .get_task(&request.task_id)?
-        .and_then(|t| {
-            crate::autopilot::ensure_security_arch_post_review_policy(ledger, &t)
-                .ok()
-                .flatten()
-        })
-        .is_some_and(|p| p.require_cross_family_review)
-        || ledger
-            .task_requires_blueprint_cross_family_review(&request.task_id)
-            .unwrap_or(false);
+    let strict_gate = crate::autopilot::effective_strict_review_gate(ledger);
+    let mandatory_post_review = strict_gate
+        && (ledger
+            .get_task(&request.task_id)?
+            .and_then(|t| {
+                crate::autopilot::ensure_security_arch_post_review_policy(ledger, &t)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|p| p.require_cross_family_review)
+            || ledger
+                .task_requires_blueprint_cross_family_review(&request.task_id)
+                .unwrap_or(false));
     let live = LiveReviewers;
     let reviewers: Option<&dyn ReviewerSource> =
-        if live_review_applies_with_policy(executor, mandatory_post_review) {
+        if strict_gate && live_review_applies_with_policy(executor, mandatory_post_review) {
             Some(&live)
         } else {
             None
@@ -2729,11 +2731,14 @@ fn execute_run_with_gate_review_and_policy(
     let blueprint_requires_review = ledger
         .task_requires_blueprint_cross_family_review(&task.id)
         .unwrap_or(false);
-    let mandatory_post_review = post_review_policy
-        .as_ref()
-        .is_some_and(|p| p.require_cross_family_review)
-        || blueprint_requires_review;
-    let effective_independent_review = request.independent_review || mandatory_post_review;
+    let strict_gate = crate::autopilot::effective_strict_review_gate(ledger);
+    let mandatory_post_review = strict_gate
+        && (post_review_policy
+            .as_ref()
+            .is_some_and(|p| p.require_cross_family_review)
+            || blueprint_requires_review);
+    let effective_independent_review =
+        strict_gate && (request.independent_review || mandatory_post_review);
     let project = ledger
         .get_project(&task.project_id)?
         .ok_or_else(|| CoreError::NotFound(format!("project {}", task.project_id)))?;
@@ -3529,6 +3534,10 @@ fn execute_run_with_gate_review_and_policy(
             Vec::new()
         );
     }
+    // Re-apply `.worktreeinclude` gitignored local files (e.g. `.env`) after cleaning untracked
+    // build artifacts so project verification commands can read local runtime config without
+    // polluting the committed patch.
+    sync_worktree_include_files(&repo_root, &worktree_path);
 
     // Compare the recorded commit with its base for changes that weaken the checks themselves
     // (D-031): the gate below cannot tell a fixed bug from a deleted test. Findings do not stop
@@ -3545,7 +3554,7 @@ fn execute_run_with_gate_review_and_policy(
         })
         .unwrap_or_default();
     attempted_diff_excerpt = capture_commit_diff_excerpt(&worktree_path, &recorded_commit, 3_600);
-    if policy.should_run_weakening_scan() {
+    if policy.should_run_weakening_scan() && strict_gate {
         check_weakenings = scan_commit(
             &worktree_path,
             &base_commit,
@@ -4476,7 +4485,105 @@ fn create_git_worktree(
         repo_root,
         &["worktree", "add", "-b", branch_name, &wt_str, base_commit],
     )?;
+    sync_worktree_include_files(repo_root, worktree_path);
     Ok(())
+}
+
+/// Paseo-style `.worktreeinclude` helper: copies gitignored local config files (such as `.env`
+/// or `.env.local`) listed in `<repo_root>/.worktreeinclude` into the isolated worktree.
+/// Only gitignored relative paths inside `repo_root` are copied so tracked files are never
+/// overwritten and secrets are never staged into commits.
+pub(crate) fn sync_worktree_include_files(repo_root: &Path, worktree_path: &Path) -> usize {
+    let manifest_path = repo_root.join(".worktreeinclude");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return 0;
+    };
+    let Ok(canon_repo) = fs::canonicalize(repo_root) else {
+        return 0;
+    };
+    let mut copied = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rel = trimmed.replace('\\', "/");
+        let rel = rel.trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains(':')
+            || rel.split('/').any(|seg| seg == ".." || seg == ".git")
+        {
+            continue;
+        }
+        let src = repo_root.join(rel);
+        if !src.exists() {
+            continue;
+        }
+        let Ok(canon_src) = fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_repo) {
+            continue;
+        }
+        // Only copy paths that git actually ignores so `.worktreeinclude` can never cause local
+        // secrets/config to be staged into the worker's commit.
+        let mut check_cmd = Command::new("git");
+        check_cmd
+            .arg("-C")
+            .arg(repo_root)
+            .args(["check-ignore", "-q", "--", rel]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            check_cmd.creation_flags(0x0800_0000);
+        }
+        let is_ignored = check_cmd.status().map(|s| s.success()).unwrap_or(false);
+        if !is_ignored {
+            continue;
+        }
+        let dst = worktree_path.join(rel);
+        if dst.exists() {
+            continue;
+        }
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        } else if src.is_dir() && copy_dir_recursive_safe(&canon_repo, &src, &dst) {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+fn copy_dir_recursive_safe(canon_repo: &Path, src: &Path, dst: &Path) -> bool {
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut ok = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(canon_repo) {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            ok &= copy_dir_recursive_safe(canon_repo, &path, &target);
+        } else if path.is_file() && fs::copy(&path, &target).is_err() {
+            ok = false;
+        }
+    }
+    ok
 }
 
 fn verify_worktree_isolation(
@@ -8241,6 +8348,41 @@ mod tests {
     }
 
     #[test]
+    fn village_stage_tracks_the_active_independent_reviewer_until_the_call_returns() {
+        let (dir, repo) = create_temp_git_repo_with_v2_stub();
+        let db = dir.path().join("ledger.sqlite3");
+        let mut ledger = Ledger::open(&db).expect("ledger");
+        let (project_id, task_id) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        let reviewers = ScriptedReviewers::passing();
+        reviewers.meanwhile(move || {
+            let mut other = Ledger::open(&db).expect("stage connection");
+            let run = other
+                .list_runs_for_project(&project_id)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(run.state, "ready_for_human_merge");
+            let request = crate::server::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/stage".into(),
+                headers: [("authorization".into(), "Bearer fixture".into())].into(),
+                body: Vec::new(),
+            };
+            let response = crate::server::route_request(&mut other, &request, "fixture");
+            assert_eq!(response.status, 200);
+            let snapshot: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(
+                snapshot["active_run_details"][&run.id]["active_reviewer_id"],
+                "elvin"
+            );
+        });
+        let report = reviewed_run(&mut ledger, &task_id, &adding_worker(), &reviewers);
+        assert_eq!(report.independent_review.unwrap().status, REVIEW_PASS);
+        assert!(!crate::review::active_reviewers().contains_key(&report.run.id));
+    }
+
+    #[test]
     fn a_pass_that_arrives_after_a_person_decided_does_not_reopen_the_run() {
         let (dir, repo) = create_temp_git_repo_with_v2_stub();
         let db = dir.path().join("ledger.sqlite3");
@@ -10808,5 +10950,102 @@ mod tests {
                 .expect("standing approval succeeds once cross-family review passes");
             assert_eq!(approved.status, "approved_for_human_merge");
         }
+    }
+
+    #[test]
+    fn worktreeinclude_copies_only_gitignored_safe_files() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        fs::write(repo.join(".gitignore"), ".env\nlocal_cfg/\n").expect("gitignore");
+        fs::write(
+            repo.join(".worktreeinclude"),
+            "# local secrets\n.env\nlocal_cfg\nREADME.md\n../outside.txt\n.git/config\n",
+        )
+        .expect("manifest");
+        fs::write(repo.join(".env"), "API_TOKEN=local-only\n").expect("env");
+        fs::create_dir_all(repo.join("local_cfg")).expect("dir");
+        fs::write(repo.join("local_cfg").join("a.json"), "{\"ok\":true}").expect("cfg");
+        fs::write(repo.join("README.md"), "tracked readme\n").expect("readme");
+        run_git(
+            &repo,
+            &["add", ".gitignore", ".worktreeinclude", "README.md"],
+        )
+        .expect("stage");
+        run_git(&repo, &["commit", "-m", "add worktreeinclude"]).expect("commit");
+
+        let wt_parent = std::env::temp_dir().join(format!("v2-wtinc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&wt_parent).expect("wt parent");
+        let wt_path = wt_parent.join("wt");
+        let head = resolve_base_commit(&repo, "main").expect("head");
+        create_git_worktree(&repo, &wt_path, "test/wtinc", &head).expect("create wt");
+
+        assert!(wt_path.join(".env").is_file(), ".env copied");
+        assert!(
+            wt_path.join("local_cfg").join("a.json").is_file(),
+            "ignored dir copied"
+        );
+        assert!(!wt_path.join("outside.txt").exists(), "traversal refused");
+        // git status must stay completely clean (copied files are gitignored).
+        let status = git_status_porcelain(&wt_path).expect("status");
+        assert!(status.trim().is_empty(), "worktree status dirty: {status}");
+
+        let _ = run_git(
+            &repo,
+            &["worktree", "remove", "--force", &wt_path.to_string_lossy()],
+        );
+        let _ = fs::remove_dir_all(&wt_parent);
+    }
+
+    #[test]
+    fn strict_review_gate_off_skips_independent_review_and_allows_standing_approval() {
+        let (_dir, repo) = create_temp_git_repo_with_v2_stub();
+        let mut ledger = Ledger::open_in_memory().expect("ledger");
+        let (project_id, _) = seed_ready_task(&mut ledger, &repo);
+        seed_reviewers(&mut ledger);
+        crate::autopilot::set_strict_review_gate_setting(&mut ledger, false)
+            .expect("disable strict gate");
+        assert!(!crate::autopilot::effective_strict_review_gate(&ledger));
+
+        let task = ledger
+            .create_task(TaskInput {
+                project_id,
+                goal_version_id: None,
+                origin: "pwa".to_string(),
+                request_hash: None,
+                title: "인증 토큰 처리 및 빠른 실행 확인".to_string(),
+                description: "인증 흐름 수정".to_string(),
+                policy_state: "auto_allowed".to_string(),
+            })
+            .expect("task");
+        ledger
+            .record_elvin_solo_approval(&task.id)
+            .expect("solo approval");
+
+        let mut req = fixture_request(&task.id);
+        req.enqueue_merge_queue = true;
+        req.independent_review = true;
+        let report = execute_run_with_gate_review_and_policy(
+            &mut ledger,
+            &req,
+            &adding_worker(),
+            &PassingTestGate,
+            None,
+            GateRuntimePolicy {
+                mode: FastGateMode::Tests,
+            },
+        )
+        .expect("run");
+        assert_eq!(report.final_state, "ready_for_human_merge");
+        assert!(
+            report.independent_review.is_none(),
+            "strict_review_gate=off must skip mandatory cross-family review"
+        );
+        let mq = ledger
+            .get_merge_queue_by_run(&report.run.id)
+            .expect("mq")
+            .expect("queued");
+        let approved = ledger
+            .approve_merge_queue_item(&mq.id, "ceo-standing-approval")
+            .expect("standing approval passes when strict_review_gate=off");
+        assert_eq!(approved.status, "approved_for_human_merge");
     }
 }

@@ -159,6 +159,7 @@ pub trait CliProcessRunner: Send + Sync {
 pub struct OsCliRunner;
 
 const INTERNAL_DISABLE_IDLE_TIMEOUT_ENV: &str = "V2_INTERNAL_DISABLE_IDLE_TIMEOUT";
+const INTERNAL_LIVE_STREAM_KEY_ENV: &str = "V2_INTERNAL_LIVE_STREAM_KEY";
 
 impl CliProcessRunner for OsCliRunner {
     fn run(
@@ -172,6 +173,12 @@ impl CliProcessRunner for OsCliRunner {
         let disable_idle_timeout = environment
             .get(INTERNAL_DISABLE_IDLE_TIMEOUT_ENV)
             .is_some_and(|v| v == "1");
+        let live_stream_key = environment
+            .get(INTERNAL_LIVE_STREAM_KEY_ENV)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let mut cmd = if cfg!(windows)
             && (command.to_ascii_lowercase().ends_with(".cmd")
                 || command.to_ascii_lowercase().ends_with(".bat"))
@@ -184,11 +191,10 @@ impl CliProcessRunner for OsCliRunner {
         };
         cmd.args(args)
             .env_clear()
-            .envs(
-                environment
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != INTERNAL_DISABLE_IDLE_TIMEOUT_ENV),
-            )
+            .envs(environment.iter().filter(|(k, _)| {
+                k.as_str() != INTERNAL_DISABLE_IDLE_TIMEOUT_ENV
+                    && k.as_str() != INTERNAL_LIVE_STREAM_KEY_ENV
+            }))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -222,6 +228,7 @@ impl CliProcessRunner for OsCliRunner {
             working_dir,
             disable_idle_timeout,
             agy_guard.as_ref(),
+            live_stream_key,
         )
     }
 }
@@ -482,6 +489,7 @@ fn collect_child(
     working_dir: Option<&Path>,
     disable_idle_timeout: bool,
     agy_guard: Option<&AgyOrphanGuardConfig>,
+    live_stream_key: Option<String>,
 ) -> Result<CliCommandResult, ProviderError> {
     let started = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -493,10 +501,17 @@ fn collect_child(
     let out_mon = agy_monitor.as_ref().map(Arc::clone);
     let err_mon = agy_monitor.as_ref().map(Arc::clone);
     let stdout_handle = thread::spawn(move || {
-        read_pipe_tracking_activity(stdout_pipe, started, out_act, out_mon, false)
+        read_pipe_tracking_activity(
+            stdout_pipe,
+            started,
+            out_act,
+            out_mon,
+            false,
+            live_stream_key,
+        )
     });
     let stderr_handle = thread::spawn(move || {
-        read_pipe_tracking_activity(stderr_pipe, started, err_act, err_mon, true)
+        read_pipe_tracking_activity(stderr_pipe, started, err_act, err_mon, true, None)
     });
 
     let idle_timeout = if disable_idle_timeout {
@@ -649,18 +664,75 @@ fn collect_child(
     })
 }
 
+fn publish_agy_stream_line(key: &str, line: &str, last_tool_label: &mut String) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    let ev_name = val.get("event").and_then(Value::as_str).unwrap_or("");
+    if ev_name == "init" {
+        if let Some(cid) = val
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::live_stream::publish_session(key, cid);
+        }
+        crate::live_stream::publish_status(key, "thinking", "엘빈 연결됨 · 생각 중...");
+        return;
+    }
+    if ev_name == "step_update" {
+        let Some(su) = val.get("step_update") else {
+            return;
+        };
+        let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+        if step_type == "agent_response" {
+            if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    crate::live_stream::publish_delta(key, delta);
+                }
+            }
+            return;
+        }
+        let lower = step_type.to_ascii_lowercase();
+        let label = if lower.contains("read") || lower.contains("view") || lower.contains("list") {
+            "파일·문서 읽는 중..."
+        } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+            "코드·기록 검색 중..."
+        } else if lower.contains("command") || lower.contains("shell") || lower.contains("exec") {
+            "상태·명령 확인 중..."
+        } else if lower.contains("web") || lower.contains("browser") {
+            "외부 자료 확인 중..."
+        } else if lower.contains("think") || lower.contains("plan") {
+            "내용 정리·판단 중..."
+        } else {
+            ""
+        };
+        if !label.is_empty() && *last_tool_label != label {
+            *last_tool_label = label.to_string();
+            crate::live_stream::publish_tool(key, label);
+        }
+    }
+}
+
 fn read_pipe_tracking_activity<R: Read>(
     pipe: Option<R>,
     started: Instant,
     last_activity_ms: Arc<AtomicU64>,
     agy_monitor: Option<Arc<Mutex<AgyStreamMonitor>>>,
     is_stderr: bool,
+    live_stream_key: Option<String>,
 ) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
     };
     let mut buf = Vec::new();
     let mut line_buf = Vec::new();
+    let mut last_tool_label = String::new();
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
@@ -670,8 +742,8 @@ fn read_pipe_tracking_activity<R: Read>(
                 buf.extend_from_slice(slice);
                 let now_ms = started.elapsed().as_millis() as u64;
                 last_activity_ms.store(now_ms, Ordering::Relaxed);
-                if let Some(mon) = agy_monitor.as_ref() {
-                    if is_stderr {
+                if is_stderr {
+                    if let Some(mon) = agy_monitor.as_ref() {
                         let text = String::from_utf8_lossy(slice);
                         if text.contains(AGY_IDLE_WAITING_BG_MARKER) {
                             if let Ok(mut guard) = mon.lock() {
@@ -693,31 +765,41 @@ fn read_pipe_tracking_activity<R: Read>(
                                 line_buf.clear();
                             }
                         }
-                    } else {
-                        let needs_init =
-                            mon.lock().ok().is_some_and(|g| g.conversation_id.is_none());
-                        if needs_init {
-                            line_buf.extend_from_slice(slice);
-                            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                                let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
-                                let line = String::from_utf8_lossy(&line_bytes);
-                                if let Some((cid, model)) = extract_agy_init_fields_from_line(&line)
-                                {
-                                    if let Ok(mut guard) = mon.lock() {
-                                        if guard.conversation_id.is_none() {
-                                            guard.conversation_id = cid;
-                                        }
-                                        if guard.init_model.is_none() {
-                                            guard.init_model = model;
+                    }
+                } else {
+                    let needs_init = agy_monitor
+                        .as_ref()
+                        .and_then(|mon| mon.lock().ok())
+                        .is_some_and(|g| g.conversation_id.is_none());
+                    if needs_init || live_stream_key.is_some() {
+                        line_buf.extend_from_slice(slice);
+                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            if let Some(mon) = agy_monitor.as_ref() {
+                                let still_needs_init =
+                                    mon.lock().ok().is_some_and(|g| g.conversation_id.is_none());
+                                if still_needs_init {
+                                    if let Some((cid, model)) =
+                                        extract_agy_init_fields_from_line(&line)
+                                    {
+                                        if let Ok(mut guard) = mon.lock() {
+                                            if guard.conversation_id.is_none() {
+                                                guard.conversation_id = cid;
+                                            }
+                                            if guard.init_model.is_none() {
+                                                guard.init_model = model;
+                                            }
                                         }
                                     }
-                                    line_buf.clear();
-                                    break;
                                 }
                             }
-                            if line_buf.len() > 65536 {
-                                line_buf.clear();
+                            if let Some(ref stream_key) = live_stream_key {
+                                publish_agy_stream_line(stream_key, &line, &mut last_tool_label);
                             }
+                        }
+                        if line_buf.len() > 131_072 {
+                            line_buf.clear();
                         }
                     }
                 }
@@ -1025,6 +1107,28 @@ pub const READ_ONLY_REPO_DIR_METADATA_KEY: &str = "read_only_repo_dir";
 /// internet search, external URLs, installed skills, MCP servers, and local research CLIs
 /// (`yt-dlp`, `ffmpeg`, `aside`, etc.) without lifting isolation on automated code-review calls.
 pub const ALLOW_EXTERNAL_TOOLS_METADATA_KEY: &str = "allow_external_tools";
+
+/// Metadata key carrying a `live_stream` channel key (`dispatch_id` or `task_id`) so `agy`
+/// NDJSON token deltas and tool activity stream live to the UI over SSE while running.
+pub const LIVE_STREAM_KEY_METADATA_KEY: &str = "live_stream_key";
+
+/// Metadata key carrying a persisted `agy` conversation ID to pass via `--resume <id>` so
+/// consecutive chat turns in the same thread keep real stateful session memory.
+pub const RESUME_CONVERSATION_ID_METADATA_KEY: &str = "resume_conversation_id";
+
+fn safe_agy_resume_id(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.len() < 4 || s.len() > 128 {
+        return None;
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
 
 /// Returns whether the request explicitly opted into external research / browser (`aside`) tools.
 fn request_allows_external_tools(request: &ModelRequest) -> bool {
@@ -1695,18 +1799,21 @@ impl<R: CliProcessRunner> SubscriptionCliAdapter<R> {
     }
 }
 
-fn request_is_aside_or_external_tools(request: &ModelRequest) -> bool {
-    request_allows_external_tools(request)
-        || request
-            .metadata
-            .get("execution_mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("aside"))
+fn request_uses_aside(request: &ModelRequest) -> bool {
+    request
+        .metadata
+        .get("execution_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("aside"))
         || request
             .metadata
             .get("uses_aside")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+}
+
+fn request_is_aside_or_external_tools(request: &ModelRequest) -> bool {
+    request_allows_external_tools(request) || request_uses_aside(request)
 }
 
 fn should_retry_gemini_api_key_after_error(
@@ -2131,6 +2238,21 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
             evidence_file_placed,
             &mut args,
         );
+        let agy_resume_cid =
+            if self.config.kind == SubscriptionCliKind::Gemini && is_agy_command_name(command) {
+                safe_agy_resume_id(
+                    request
+                        .metadata
+                        .get(RESUME_CONVERSATION_ID_METADATA_KEY)
+                        .and_then(Value::as_str),
+                )
+            } else {
+                None
+            };
+        if let Some(ref cid) = agy_resume_cid {
+            args.push("--resume".to_string());
+            args.push(cid.clone());
+        }
         // Windows refuses a longer command line with an error that reads like a missing
         // program. Stop here with the real reason instead of starting a process that cannot
         // start.
@@ -2179,6 +2301,18 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 "1".to_string(),
             );
         }
+        if let Some(stream_key) = request
+            .metadata
+            .get(LIVE_STREAM_KEY_METADATA_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            env.insert(
+                INTERNAL_LIVE_STREAM_KEY_ENV.to_string(),
+                stream_key.to_string(),
+            );
+        }
         let mut result = match self.runner.run(
             command,
             &args,
@@ -2201,6 +2335,46 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 );
             }
         };
+
+        // If `--resume <conversation_id>` failed because the stored agy session expired or was
+        // cleaned up, retry once cleanly with a fresh conversation (never re-running Aside or oneshot).
+        let is_oneshot = request
+            .metadata
+            .get("oneshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if agy_resume_cid.is_some()
+            && !result.exit_success
+            && !result.timed_out
+            && !request_uses_aside(request)
+            && !is_oneshot
+        {
+            let fresh_args: Vec<String> = {
+                let mut out = Vec::with_capacity(args.len());
+                let mut skip_next = false;
+                for arg in &args {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if arg == "--resume" {
+                        skip_next = true;
+                        continue;
+                    }
+                    out.push(arg.clone());
+                }
+                out
+            };
+            if let Ok(retried) = self.runner.run(
+                command,
+                &fresh_args,
+                &env,
+                working_dir_buf.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            ) {
+                result = retried;
+            }
+        }
 
         // agy occasionally fails a single cold model-catalog lookup or hits a transient
         // Google Cloud Code backend 404/5xx/transport drop mid-session. Retry once cleanly,
@@ -4259,5 +4433,54 @@ mod tests {
             metadata: json!({ "reasoning_effort": "xhigh" }),
         });
         assert_eq!(drift_resp.status, ModelResponseStatus::Drift);
+    }
+
+    #[test]
+    fn agy_resume_flag_and_live_stream_publishing_work() {
+        assert_eq!(
+            safe_agy_resume_id(Some("conv-abc_123")),
+            Some("conv-abc_123".to_string())
+        );
+        assert_eq!(safe_agy_resume_id(Some("../bad")), None);
+        assert_eq!(safe_agy_resume_id(Some("a b")), None);
+
+        let stream_key = format!("test-agy-live-{}", uuid::Uuid::new_v4());
+        let mut last_tool = String::new();
+        publish_agy_stream_line(
+            &stream_key,
+            r#"{"event":"init","conversation_id":"conv-xyz-9","init":{"model":"gemini-4-neon"}}"#,
+            &mut last_tool,
+        );
+        publish_agy_stream_line(
+            &stream_key,
+            r#"{"event":"step_update","step_update":{"step_type":"read_file","state":"ACTIVE"}}"#,
+            &mut last_tool,
+        );
+        publish_agy_stream_line(
+            &stream_key,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"대표님, "}}"#,
+            &mut last_tool,
+        );
+        publish_agy_stream_line(
+            &stream_key,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"바로 확인했습니다."}}"#,
+            &mut last_tool,
+        );
+        crate::live_stream::close_done(&stream_key, "완료");
+
+        let batch = crate::live_stream::wait_next(&stream_key, 0, Duration::from_millis(50));
+        assert!(batch.closed);
+        assert!(batch
+            .events
+            .iter()
+            .any(|e| e.kind == "session" && e.conversation_id.as_deref() == Some("conv-xyz-9")));
+        assert!(batch.events.iter().any(|e| e.kind == "tool"));
+        let joined: String = batch
+            .events
+            .iter()
+            .filter(|e| e.kind == "delta")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(joined, "대표님, 바로 확인했습니다.");
     }
 }

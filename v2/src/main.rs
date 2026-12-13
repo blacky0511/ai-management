@@ -9,6 +9,7 @@ mod errors;
 mod guide;
 mod isolation;
 mod limits;
+mod live_stream;
 mod memory;
 mod merge;
 mod model_feedback;

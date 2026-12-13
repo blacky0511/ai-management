@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use uuid::Uuid;
 
 pub const REVIEW_PASS: &str = "pass";
@@ -39,6 +40,37 @@ pub const REVIEW_UNAVAILABLE: &str = "unavailable";
 /// review that is still running, or one whose process ended before it finished, keeps
 /// automatic approval away instead of looking like "never reviewed".
 pub const REVIEW_STARTED: &str = "started";
+
+// The ledger's 'started' row precedes candidate selection. Expose just the
+// current participant to the stage while a call is in flight. This never
+// writes a verdict or affects candidate selection or the merge gate.
+static ACTIVE_REVIEWERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct ActiveReview<'a>(&'a str);
+
+impl<'a> ActiveReview<'a> {
+    pub(crate) fn begin(run_id: &'a str, reviewer: &str) -> Self {
+        if let Ok(mut active) = ACTIVE_REVIEWERS.lock() {
+            active.insert(run_id.to_owned(), reviewer.to_owned());
+        }
+        Self(run_id)
+    }
+}
+
+impl Drop for ActiveReview<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_REVIEWERS.lock() {
+            active.remove(self.0);
+        }
+    }
+}
+
+pub(crate) fn active_reviewers() -> BTreeMap<String, String> {
+    ACTIVE_REVIEWERS
+        .lock()
+        .map(|active| active.clone())
+        .unwrap_or_default()
+}
 
 /// Canonical rejection categories for `fail` verdicts (D-044 Stage 2).
 pub const REJECTION_LOCAL_DEFECT: &str = "local_defect";
@@ -3605,6 +3637,7 @@ pub fn run_independent_review(
     )> = None;
 
     for ((candidate, provider), passed_over_before_candidate) in eligible {
+        let _active_review = ActiveReview::begin(&run.id, &candidate.employee_id);
         match call_single_reviewer_candidate(
             &candidate,
             provider.as_ref(),

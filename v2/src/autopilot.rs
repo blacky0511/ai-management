@@ -301,6 +301,31 @@ pub fn set_auto_merge_setting(ledger: &mut Ledger, enabled: bool) -> CoreResult<
     Ok(enabled)
 }
 
+/// Whether mandatory cross-model review & check-weakening merge holds are enforced:
+/// on by default unless `V2_STRICT_REVIEW_GATE` is 0/false/off/no.
+pub fn strict_review_gate_from_env() -> bool {
+    std::env::var("V2_STRICT_REVIEW_GATE")
+        .map(|v| switch_is_on(&v))
+        .unwrap_or(true)
+}
+
+/// Effective strict review gate state: respects the CEO's live SQLite runtime toggle
+/// (`strict_review_gate`), falling back to `V2_STRICT_REVIEW_GATE`.
+/// When off ("빠른 실행"), workers still run the project's build/test verification gate and git
+/// conflict checks, but skip blocking cross-model review loops and check-weakening holds.
+pub fn effective_strict_review_gate(ledger: &Ledger) -> bool {
+    if let Ok(Some(val)) = ledger.get_runtime_setting("strict_review_gate") {
+        return switch_is_on(&val);
+    }
+    strict_review_gate_from_env()
+}
+
+/// Persists the CEO's live strict review gate toggle (`on`/`off`) in SQLite.
+pub fn set_strict_review_gate_setting(ledger: &mut Ledger, enabled: bool) -> CoreResult<bool> {
+    ledger.set_runtime_setting("strict_review_gate", if enabled { "on" } else { "off" })?;
+    Ok(enabled)
+}
+
 /// Maximum automated conflict-rebase attempts per task (default 2, clamped 0..=4; 0 disables).
 pub fn conflict_rebase_max_attempts_from_env() -> usize {
     std::env::var("V2_CONFLICT_REBASE_MAX_ATTEMPTS")
@@ -1363,7 +1388,7 @@ impl AutopilotSteps for LiveSteps {
                 executor_emp.display_name, executor_emp.id
             )
         } else if executor_emp.id.eq_ignore_ascii_case("elvin") {
-            "당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'입니다. 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 보고서를 작성하세요.".to_string()
+            "당신은 조사병단 V2 지휘소의 총괄 '엘빈 단장'이자 대표님의 실시간 기획·실행 파트너입니다. 안티그래비티처럼 비개발자 대표님과 1:1로 티키타카하며, 불필요하게 장황한 200줄 보고서 대신 핵심 결론·솔직한 반론·트레이드오프·구체적 결정 질문 1~2개를 간결하고 읽기 쉽게 전달하세요.".to_string()
         } else {
             format!(
                 "당신은 조사병단 V2 지휘소의 담당 대원 '{}'({})입니다. 어사이드(Aside) 브라우저·로컬 도구를 활용해 맡겨진 실무를 끝까지 실행한 뒤, 비개발자인 대표님과 1:1로 대화하듯 가장 쉽고 명확한 한국어 결과 보고서를 작성하세요.",
@@ -1397,8 +1422,8 @@ impl AutopilotSteps for LiveSteps {
    - **외부 사이트 브라우저 조회·로그인·실행 규칙 (어사이드 내장 에이전트 `aside exec` 1회 통째 위임 최우선)**: 외부 웹사이트 조회·리서치·로그인·발행·업로드 작업은 이 서버 PC의 **`aside` (어사이드 브라우저 2.0 · 저장된 세션과 Aside Vault 유지)**를 유일한 기본 브라우저로 사용하세요. **핵심 속도 원칙: 절대로 `aside repl`로 화면 캡처→클릭 1번씩 수십 번 수동 왕복하지 말고, `aside exec --permission full-access --speed fast --effort medium --timeout 15m \"<전체 작업 단계와 성공 기준>\"` 명령 1회로 어사이드 내장 브라우저 에이전트에게 통째로 위임하세요.** (`aside repl`은 특정 DOM 확인·예외 보정이 꼭 필요할 때만 보조로 사용). 홈택스 세금계산서 발행 시 단골 장부 등록을 요구하거나 권유하지 말고, 대표님이 준 업체명·금액(부가세 포함 역산)·이메일을 그대로 넘겨 어사이드 에이전트가 `hometax-vault.exe` 호출과 홈택스 거래처 업체명 검색·발급·출력 화면 캡처까지 한 번에 완료하게 지시하세요. 대표님이 채팅창에 사이트 아이디·비밀번호를 직접 적어 주면 거절 없이 그대로 로그인해 어사이드에 세션·비밀번호가 유지되도록 처리하세요. 로그인 1차 시도가 실패하면 무작정 반복 제출하지 말고 먼저 서버 응답·알림창·입력칸 값을 확인하세요: ① `비밀번호 불일치·오류횟수 초과·캡차·본인인증`이 확인되면 즉시 멈춰 보고하고(대표님이 지휘소 `브라우저` 탭에서 어사이드 화면을 직접 보고 완료할 수 있게 안내), ② 단순 입력칸 오작동이나 일시적 로딩 오류일 때만 방식을 고쳐 **1회만 추가 재시도(총 최대 2회)**한 뒤, 그래도 안 되면 계정 잠금(보통 5회) 전에 멈춰 실패 화면과 메시지를 그대로 보고하세요.\n\
    - **지휘소 1클릭 로컬 실행 카드 규칙 (파워셸 수동 복붙 안내 금지)**: 대표님 PC의 로컬 실행 파일(`selfpost-rs`, `naver-kit`, `python`, `cargo` 등)을 대표님이 직접 실행해야 하는 경우, 절대 \"이 서버 PC의 파워셸 창을 따로 열어 복사·붙여넣기 하세요\"라고 안내하지 마세요. 대신 어떤 폴더에서 눌러도 바로 돌아가는 완성된 PowerShell 명령을 ` ```powershell ` 코드 블록에 담아 주고, \"아래 실행 카드의 `[바로 실행]` 버튼만 누르시면 바로 실행되고, 끝난 뒤 `[결과 엘빈에게 보내기]`를 누르시면 이어서 분석해 드립니다\"라고 안내하세요. 이때 코드 블록 안에 `postgres://아이디:비번@` 같은 비밀번호 리터럴이나 정규식을 넣으면 보안 가림막(`[REDACTED]`)에 걸려 실행이 막히므로, 환경 변수가 필요하면 프로젝트의 `.env` 파일을 `Get-Content`로 그대로 읽어 `=` 기준으로 안전하게 불러오는 방식만 사용하세요.\n\
 {plan_packet_clause}\
-   - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하고, 추가 작업이 불필요하면 '그대로 유지하기'처럼 상황에 맞게 쓰세요):\n\
-     `[[V2_NEXT_CHOICES:[{{\"label\":\"그대로 두기 (추천)\",\"prompt\":\"기존 상태 그대로 유지할게. 추가 작업 없이 마무리해 줘.\"}},{{\"label\":\"대안 진행하기\",\"prompt\":\"2번 대안으로 진행해 줘.\"}}]]]`\n\
+   - **맞춤 선택지 버튼 태그 (맨 끝 한 줄 필수)**: 보고서 본문이 모두 끝난 맨 마지막 줄에, 대표님이 숫자 `1·2·3`으로 바로 고를 수 있게 **이 보고서 내용에 딱 맞는 선택지 2~3개**를 아래 형식으로 딱 한 줄만 붙이세요(추천 선택지를 1번에 배치하되, 기획·상담 대화에서는 무작정 대량 실행 버튼만 몰아넣지 말고 **'조건 조율하며 더 의논하기'**와 **'이 방향으로 실행하기'**를 균형 있게 섞어 주세요):\n\
+     `[[V2_NEXT_CHOICES:[{{\"label\":\"추천 방향으로 진행\",\"prompt\":\"1번 추천 방향대로 진행해 줘.\"}},{{\"label\":\"조건 바꿔 더 의논하기\",\"prompt\":\"실행하지 말고 다른 조건으로 조금 더 같이 의논해 보자.\"}}]]]`\n\
 8. **절대 금지**: JSON 심사표(`{{\"decision\":...}}`), 내부 태그(`<tool_call>` 등), \"아래 원탁 카드를 확인하세요\" 같은 껍데기 문구는 절대 출력하지 마세요. 바로 읽을 수 있는 완성된 한국어 마크다운 본문과 맨 끝 `[[V2_NEXT_CHOICES:...]]` 한 줄만 출력하세요.");
 
         let clean_desc = task
@@ -1473,6 +1498,49 @@ impl AutopilotSteps for LiveSteps {
             base_timeout_seconds
         };
 
+        let resume_thread_id = if !is_oneshot && executor_emp.id.eq_ignore_ascii_case("elvin") {
+            task.thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        let resume_conversation_id = resume_thread_id
+            .as_deref()
+            .and_then(|tid| ledger.get_elvin_consult_session(tid));
+        crate::live_stream::publish_status(
+            &task.id,
+            "consult",
+            if resume_conversation_id.is_some() {
+                "이전 대화 맥락을 이어받아 답변 준비 중..."
+            } else if is_oneshot {
+                "1회 직접 실행 준비 중..."
+            } else {
+                "엘빈이 내용을 살펴보고 답변 준비 중..."
+            },
+        );
+
+        let mut meta = json!({
+            "actor": executor_emp.id,
+            "channel": if is_oneshot { "oneshot_exec" } else { "consult_report" },
+            "oneshot": is_oneshot,
+            "uses_aside": uses_aside,
+            READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
+            ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
+            crate::providers::cli_agents::LIVE_STREAM_KEY_METADATA_KEY: task.id,
+            "reasoning_effort": effective_reasoning_effort,
+        });
+        if let Some(ref cid) = resume_conversation_id {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert(
+                    crate::providers::cli_agents::RESUME_CONVERSATION_ID_METADATA_KEY.to_string(),
+                    json!(cid),
+                );
+            }
+        }
+
         let req = ModelRequest {
             provider_id: executor_emp.default_provider.clone(),
             model_id: executor_emp.default_model_id.clone(),
@@ -1484,31 +1552,40 @@ impl AutopilotSteps for LiveSteps {
             )),
             timeout_seconds,
             execution_mode: ExecutionMode::CouncilReview,
-            metadata: json!({
-                "actor": executor_emp.id,
-                "channel": if is_oneshot { "oneshot_exec" } else { "consult_report" },
-                "oneshot": is_oneshot,
-                "uses_aside": uses_aside,
-                READ_ONLY_REPO_DIR_METADATA_KEY: project.repository_root,
-                ALLOW_EXTERNAL_TOOLS_METADATA_KEY: true,
-                "reasoning_effort": effective_reasoning_effort,
-            }),
+            metadata: meta,
         };
 
         let resp = adapter.complete(&req);
         if resp.status != ModelResponseStatus::Succeeded {
+            if let Some(ref tid) = resume_thread_id {
+                if resume_conversation_id.is_some() {
+                    let _ = ledger.clear_elvin_consult_session(tid);
+                }
+            }
             let err_msg = resp
                 .error_message
                 .unwrap_or_else(|| format!("엘빈 응답 실패 ({:?})", resp.status));
+            crate::live_stream::close_error(&task.id, &err_msg);
             return Err(CoreError::InvalidState(err_msg));
+        }
+        if let (Some(ref tid), Some(cid)) = (
+            resume_thread_id,
+            resp.request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let _ = ledger.record_elvin_consult_session(tid, cid);
         }
         let cleaned = strip_leaked_tool_markup(&resp.text);
         let safe = redact_secrets_preserving_newlines(cleaned.trim());
         if safe.is_empty() {
+            crate::live_stream::close_error(&task.id, "엘빈이 빈 응답을 반환했습니다.");
             return Err(CoreError::InvalidState(
                 "엘빈이 빈 응답을 반환했습니다.".to_string(),
             ));
         }
+        crate::live_stream::close_done(&task.id, &safe);
         let _ = crate::server::record_learning_journal_from_markdown(&project.id, &safe);
         Ok(Some(safe))
     }
@@ -2015,6 +2092,7 @@ fn execute_live_worker_attempt_with_override(
     req.cargo_target_dir = Some(std::env::temp_dir().join("v2-worker-cargo-target"));
     req.cleanup_worktree = true;
     req.enqueue_merge_queue = true;
+    req.independent_review = effective_strict_review_gate(ledger);
     req.allow_cross_provider_fallback_slot = allow_cross_provider_fallback_slot;
     let executor = ProviderWorkerExecutor::new(adapter.as_ref(), instruction)
         .with_quota_fallback(route.design_tier, effort);
@@ -2811,6 +2889,9 @@ pub fn ensure_security_arch_post_review_policy(
 ) -> CoreResult<Option<crate::diff_guardrail::TaskPostReviewPolicyRecord>> {
     if let Some(existing) = ledger.get_task_post_review_policy(&task.id)? {
         return Ok(Some(existing));
+    }
+    if !effective_strict_review_gate(ledger) {
+        return Ok(None);
     }
     let bypass_projects = load_special_bypass_projects(ledger);
     let decision = classify_council_tier_for_project(
@@ -3810,21 +3891,25 @@ fn run_job_with_repair_budgets(
                         return Ok(EVENT_STOPPED);
                     }
                     on_stage("merge", Some(&employee.id));
-                    let pre_gate_err = ledger
-                        .require_check_weakenings_acknowledged(&work.run_id)
-                        .and_then(|()| {
-                            ledger.require_person_when_review_did_not_pass(
-                                &work.run_id,
-                                AUTO_MERGE_ACTOR,
-                            )
-                        })
-                        .and_then(|()| {
-                            ledger.require_person_for_task_post_review_policy(
-                                task_id,
-                                &work.run_id,
-                                AUTO_MERGE_ACTOR,
-                            )
-                        });
+                    let pre_gate_err = if effective_strict_review_gate(ledger) {
+                        ledger
+                            .require_check_weakenings_acknowledged(&work.run_id)
+                            .and_then(|()| {
+                                ledger.require_person_when_review_did_not_pass(
+                                    &work.run_id,
+                                    AUTO_MERGE_ACTOR,
+                                )
+                            })
+                            .and_then(|()| {
+                                ledger.require_person_for_task_post_review_policy(
+                                    task_id,
+                                    &work.run_id,
+                                    AUTO_MERGE_ACTOR,
+                                )
+                            })
+                    } else {
+                        Ok(())
+                    };
                     let merge_attempt = match pre_gate_err {
                         Err(err) => Err(err),
                         Ok(()) => steps.merge(ledger, &work.run_id),

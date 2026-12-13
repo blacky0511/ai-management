@@ -3054,6 +3054,95 @@ impl Ledger {
         Ok(())
     }
 
+    /// Maximum consecutive `agy --resume` turns per chat thread before automatically starting a
+    /// fresh session so context tokens stay bounded.
+    pub const MAX_ELVIN_RESUME_TURNS: u64 = 20;
+
+    /// Returns the active persisted `agy` conversation ID for a chat thread if present and under
+    /// `MAX_ELVIN_RESUME_TURNS`.
+    pub fn get_elvin_consult_session(&self, thread_id: &str) -> Option<String> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let key = format!("elvin_consult_session:{tid}");
+        let raw = self.get_runtime_setting(&key).ok().flatten()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let cid = parsed
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let turns = parsed.get("turns").and_then(|v| v.as_u64()).unwrap_or(0);
+        if turns >= Self::MAX_ELVIN_RESUME_TURNS {
+            return None;
+        }
+        Some(cid.to_string())
+    }
+
+    /// Persists the `agy` conversation ID for a chat thread and increments its turn counter.
+    /// Automatically rotates (clears) once `MAX_ELVIN_RESUME_TURNS` is reached.
+    pub fn record_elvin_consult_session(
+        &mut self,
+        thread_id: &str,
+        conversation_id: &str,
+    ) -> CoreResult<()> {
+        let tid = thread_id.trim();
+        let cid = conversation_id.trim();
+        if tid.is_empty() || cid.is_empty() {
+            return Ok(());
+        }
+        let key = format!("elvin_consult_session:{tid}");
+        let prev_turns = self
+            .get_runtime_setting(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|v| {
+                v.get("conversation_id")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.trim() == cid)
+            })
+            .and_then(|v| v.get("turns").and_then(|t| t.as_u64()))
+            .unwrap_or(0);
+        let next_turns = prev_turns.saturating_add(1);
+        let val = if next_turns >= Self::MAX_ELVIN_RESUME_TURNS {
+            json!({
+                "conversation_id": "",
+                "turns": 0,
+                "rotated_from": cid,
+                "updated_at": now(),
+            })
+        } else {
+            json!({
+                "conversation_id": cid,
+                "turns": next_turns,
+                "updated_at": now(),
+            })
+        };
+        let timestamp = now();
+        let tx = self.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO runtime_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, val.to_string(), timestamp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_elvin_consult_session(&mut self, thread_id: &str) -> CoreResult<()> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(());
+        }
+        let key = format!("elvin_consult_session:{tid}");
+        let tx = self.immediate_transaction()?;
+        tx.execute("DELETE FROM runtime_settings WHERE key = ?1", params![key])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_task_elvin_suggestions(
         &self,
         task_id: &str,

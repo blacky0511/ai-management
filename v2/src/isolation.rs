@@ -1067,15 +1067,17 @@ impl Ledger {
                 item.id, item.status
             )));
         }
-        // A Run that changed existing tests or checks is approved only after a person has
-        // acknowledged the findings (D-031).
-        self.require_check_weakenings_acknowledged(&item.run_id)?;
-        // A Run whose independent review did not pass is approved by a person only, never by
-        // a standing or automatic approval (D-036).
-        self.require_person_when_review_did_not_pass(&item.run_id, actor)?;
-        // High-risk or no-blueprint tasks enforce mandatory cross-family independent review
-        // passage before automatic approval (D-045 / D-046 / D-047).
-        self.require_person_for_task_post_review_policy(&item.task_id, &item.run_id, actor)?;
+        if crate::autopilot::effective_strict_review_gate(self) {
+            // A Run that changed existing tests or checks is approved only after a person has
+            // acknowledged the findings (D-031).
+            self.require_check_weakenings_acknowledged(&item.run_id)?;
+            // A Run whose independent review did not pass is approved by a person only, never by
+            // a standing or automatic approval (D-036).
+            self.require_person_when_review_did_not_pass(&item.run_id, actor)?;
+            // High-risk or no-blueprint tasks enforce mandatory cross-family independent review
+            // passage before automatic approval (D-045 / D-046 / D-047).
+            self.require_person_for_task_post_review_policy(&item.task_id, &item.run_id, actor)?;
+        }
         let timestamp = now();
         let tx = self.immediate_transaction()?;
         tx.execute(
