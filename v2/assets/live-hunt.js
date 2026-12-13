@@ -178,7 +178,7 @@ window.mountLiveHunt=function(stage,reduced,onReady){
     const msg=offline?'연결 대기':demo==='relay'?'전원 시연 '+(active.scene.cut.i+1)+'/14':demo?'합동 시연':win!==null?'토벌 완료':team.length?'실시간 전장':'출격 대기'
     const tally=offline?'업무 상태 확인 중':win!==null?'임무 완료 · 대원 귀환':team.length?
       team.length+'명 출격 · 업무 '+tasks.size+'건':districtNames[districts[active.scene.enemy]]
-    const key=JSON.stringify([demo,msg,tally,team.map(m=>[m.p.id,m.slot,m.kind,m.jobs.map(j=>[j.id,j.title])])])
+    const key=JSON.stringify([demo,msg,tally,active.scene.showRoles,team.map(m=>[m.p.id,m.slot,m.kind,m.jobs.map(j=>[j.id,j.title])])])
     if(menu===key)return
     menu=key
     host.classList.toggle('is-demo',demo)
@@ -203,7 +203,7 @@ window.mountLiveHunt=function(stage,reduced,onReady){
       icon.width=icon.height=88
       head(icon.getContext('2d'),m.p,0,44,89,88)
       const who=document.createElement('b')
-      who.textContent=m.p.name
+      who.textContent=m.p.name+(active.scene.showRoles?" · "+m.p.role:"")
       const detail=document.createElement('small')
       detail.textContent=dutyKinds[m.kind].label+(m.jobs.length>1?' · '+m.jobs.length+'건':'')
       b.title=m.jobs.map(j=>j.title).join(' / ')
@@ -265,9 +265,10 @@ window.mountLiveHunt=function(stage,reduced,onReady){
   })
   observer.observe(top);observer.observe(bottom);observer.observe(canvas)
   let due=0
-  function tick(ts,visible){
+  function tick(ts,visible,rolesOn){
     if(!visible||document.hidden){last=undefined;return}
     if(!loaded)return
+    if(active.scene.showRoles!==rolesOn){active.scene.showRoles=rolesOn;dirty=true}
     const stop=paused||active.scene.offline
     if(!dirty&&(stop||(last!==undefined&&ts+1<due)))return
     // Keep the frame deadline independent from browser scheduling jitter.

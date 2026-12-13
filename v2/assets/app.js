@@ -6428,7 +6428,6 @@
   function stSync(initial, settle = false) {
     st.courtyard?.sync(st.cast, st.jobs, initial || settle, st.acked);
     st.raid?.sync(st.cast, st.realJobs, st.acked, initial || settle);
-    st.hunt?.update(st.realJobs, st.acked);
     const byEmp = {};
     st.jobs.forEach((j) => {
       if (!j.employeeId) return;
@@ -6682,7 +6681,7 @@
         <div class="st-aq-body">${activeHtml}${waitHtml}</div>
       </div>`;
     };
-    st.dom.sw.innerHTML = `
+    const switchHtml = `
       <button type="button" class="st-pill st-pill-automerge" data-st="auto-merge-toggle" aria-pressed="${autoMergeOn}" title="검증 통과 시 자동 합병 · 충돌 시 AI 자동 리베이스 켜기/끄기">자동 합병 <b>${autoMergeOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-reviewgate" data-st="review-gate-toggle" aria-pressed="${strictGateOn}" title="다른 모델 강제 교차 검수·테스트 약화 차단 켜기/끄기 (OFF: 테스트 통과 시 바로 합병)">강제 검수 <b>${strictGateOn ? "ON" : "OFF"}</b></button>
       <button type="button" class="st-pill st-pill-proj" data-st="proj-toggle" aria-pressed="${showProj}" title="캐릭터 이름 아래 역할명 표시 켜기/끄기">역할명 <b>${showProj ? "ON" : "OFF"}</b></button>
@@ -6694,8 +6693,14 @@
         <button type="button" class="st-pill" role="tab" data-st="ego-stage-toggle" aria-selected="${egoOpen}" title="브라우저 화면으로 전환 (다시 누르면 마을로 복귀)">브라우저</button>
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="village" aria-selected="${!egoOpen && st.scene === "village"}">마을 <b>${st.courtyard?.ready ? total : total - c.out}</b></button>
         <button type="button" class="st-pill" role="tab" data-st="scene" data-scene="battle" aria-selected="${!egoOpen && st.scene === "battle"}">전장 · 거인 사냥 <b>${c.out}</b></button>
-      </span>
-      ${!egoOpen && window.openGiantHunt ? `<button type="button" class="st-pill hunt-play" data-st="hunt" aria-haspopup="dialog" title="세 번째 종 · 미카사 출연 · 36초"><span aria-hidden="true">▶</span> 단편 영화</button>` : ""}`;
+      </span>`;
+    // Keep the controls attached across stage polls, including between pointer down and up.
+    if (switchHtml !== st.dom.switchHtml) {
+      const restoreRoleFocus = document.activeElement === st.dom.sw.querySelector(".st-pill-proj");
+      st.dom.sw.innerHTML = switchHtml;
+      st.dom.switchHtml = switchHtml;
+      if (restoreRoleFocus) st.dom.sw.querySelector(".st-pill-proj").focus({ preventScroll: true });
+    }
     const autoAlerts = stAutomationAlertItems();
     const totalBadge = c.approval + autoAlerts.length;
     st.dom.hud.innerHTML = `
@@ -14756,7 +14761,7 @@
     const inYard = st.dom.stage.classList.contains("has-yard");
     if (st.courtyard) {
       try {
-        st.courtyard.tick(ts, st.dom.stage.dataset.tod, inYard);
+        st.courtyard.tick(ts, st.dom.stage.dataset.tod, inYard, stReadShowProjects());
       } catch (_) {
         // A canvas failure must not stop the chat, stage clock or scene switch.
         st.courtyard.close();
@@ -14767,7 +14772,7 @@
     const inRaid = st.dom.stage.classList.contains("has-raid");
     if (st.raid) {
       try {
-        st.raid.tick(ts, inRaid && !st.hunt);
+        st.raid.tick(ts, inRaid, stReadShowProjects());
       } catch (_) {
         st.raid.close();
         st.raid = null;
@@ -14787,7 +14792,6 @@
 
   function stUnmount() {
     if (!st.mounted) return;
-    st.hunt?.close();
     st.raid?.close();
     st.raid = null;
     st.courtyard?.close();
@@ -15004,10 +15008,6 @@
             <div class="st-scene st-village is-on" id="stVillage"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stVillageAmbient">${stVillageAmbientHtml()}</div><div class="st-layer" id="stVillageLayer"></div></div>
             <div class="st-scene st-battle" id="stBattle"><div class="st-tod-tint" aria-hidden="true"></div><div class="st-ambient" id="stBattleAmbient">${stBattleAmbientHtml()}</div><div class="st-layer" id="stBattleLayer"></div>
               <div id="stBattleEmpty">
-                <button type="button" class="hunt-preview" data-st="hunt" aria-haspopup="dialog">
-                  <small>거인 사냥　/　제 1 화</small><strong>세 번째 종</strong>
-                  <span>▶　미카사 편 보기　·　36초</span>
-                </button>
                 <p>현재 출격 중인 대원이 없습니다.</p>
               </div>
             </div>
@@ -15126,7 +15126,7 @@
     });
     st.dom.villageLayer.insertAdjacentHTML("beforeend", stDecorHtml());
     if (window.ResizeObserver && window.Path2D) {
-      st.courtyard = window.mountVillageStage?.(st.dom.stage, ST_REDUCED, stRenderHud);
+      st.courtyard = window.mountVillageStage?.(st.dom.stage, ST_REDUCED, stRenderHud, ST_ROLE_BY_ID);
       if (!st.demo) st.raid = window.mountLiveHunt?.(st.dom.stage, ST_REDUCED, stRenderHud);
     }
     // 무대 크기는 바뀔 때만 잰다(매 프레임 재면 배치 계산이 강제돼 끊긴다).
@@ -15261,7 +15261,6 @@
     } catch (_) {
       st.courtyard?.disconnected();
       st.raid?.disconnected();
-      st.hunt?.update(null);
     } finally {
       st.loading = false;
       st.inFlightSettle = false;
@@ -15343,24 +15342,7 @@
     const t = e.target.closest("[data-st]");
     if (!t || !st.mounted) return;
     const act = t.dataset.st;
-    if (act === "hunt") {
-      if (!st.hunt && window.openGiantHunt) {
-        st.escCancelCandidate = null;
-        st.hunt = window.openGiantHunt({
-          jobs: st.realJobs, acked: st.acked, name: stName, reduced: ST_REDUCED, sound: v2Notify.soundEnabled(),
-          async load(signal) {
-            const response = await fetch("/third-bell.mp4?v=20261213hunt1", { signal });
-            if (!response.ok || !response.headers.get("content-type")?.startsWith("video/mp4")) throw new Error("Film unavailable");
-            return response.blob();
-          },
-          onClose() {
-            st.hunt = null;
-            const target = t.isConnected ? t : st.dom.sw.querySelector(".hunt-play");
-            target?.focus({ preventScroll: true });
-          },
-        });
-      }
-    } else if (act === "scene") {
+    if (act === "scene") {
       if (stEgoViewer.open) stEgoHideViewer();
       stSetScene(t.dataset.scene);
     } else if (act === "aside-queue-toggle") {
@@ -15418,7 +15400,6 @@
       try {
         localStorage.setItem("v2_stage_show_projects", st.showProjects ? "1" : "0");
       } catch (_) {}
-      stApplyShowProjects();
       stRenderHud();
     } else if (act === "panel-toggle") {
       st.panelHidden = !st.panelHidden;
@@ -16056,7 +16037,7 @@
   document.addEventListener(
     "keydown",
     (e) => {
-      if (st.hunt || document.fullscreenElement?.classList.contains("raid")) return;
+      if (document.fullscreenElement?.classList.contains("raid")) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
         e.preventDefault();
         if (state.view !== "village" || !st.mounted) {

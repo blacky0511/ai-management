@@ -578,7 +578,9 @@ function paintRaid(c,scene,t,focus,extraX=0,extraY=0){
     c.textBaseline='middle'
     for(const s of labels){
       if(s.x<0||s.x>W||s.y<0||s.y>H)continue
-      const name=s.m.p.name,h=font+20,w=c.measureText(name).width+56
+      const name=s.m.p.name,role=scene.showRoles?s.m.p.role:''
+      const h=font+20+(role?font:0),w=Math.max(c.measureText(name).width+56,
+        role?c.measureText(role).width*.82+24:0)
       const left=Math.max(14,Math.min(W-14-w,s.x-w/2))
       const above=s.y-214*s.sc-h
       const options=[above,s.y+156*s.sc,above-h-9,s.y+156*s.sc+h+9]
@@ -586,11 +588,19 @@ function paintRaid(c,scene,t,focus,extraX=0,extraY=0){
         !rects.some(r=>left<r.x+r.w+7&&left+w+7>r.x&&y<r.y+h+6&&y+h+6>r.y)&&
         !anchors.some(q=>q!==s&&abs(q.x-left-w/2)<w*.5+96*q.sc&&abs(q.y-y-h/2)<h*.5+106*q.sc))
       if(top===undefined)continue
-      rects.push({x:left,y:top,w})
+      rects.push({x:left,y:top,w,h})
       c.beginPath();c.roundRect(left,top,w,h,8)
       c.fillStyle='#0e201ff2';c.fill();c.strokeStyle=s.tint;c.lineWidth=1.5;c.stroke()
-      disc(c,left+19,top+h/2,6,6,s.tint)
-      c.fillStyle='#fff7e3';c.fillText(name,left+34,top+h/2+1)
+      const mid=left+w/2,baseline=top+font/2+10
+      disc(c,mid-c.measureText(name).width/2-10,baseline,6,6,s.tint)
+      c.fillStyle='#fff7e3';c.fillText(name,mid-c.measureText(name).width/2+5,baseline+1)
+      if(role){
+        c.save()
+        c.font='700 '+Math.floor(font*.82)+'px Paperlogy, Paper, sans-serif'
+        c.fillStyle='#f7d18a';c.textAlign='center'
+        c.fillText(role,mid,baseline+font,w-12)
+        c.restore()
+      }
     }
   }
   if(star)paintMoveTitle(c,star.m.p,star.age)

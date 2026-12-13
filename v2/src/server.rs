@@ -59,14 +59,11 @@ const VILLAGE_STAGE: &str = concat!(
     include_str!("../ops/village-life/living.js"),
     include_str!("../ops/village-life/duty.js"),
     include_str!("../assets/village-stage.js"),
-    include_str!("../assets/hunt.js"),
     include_str!("../assets/raid-roster.js"),
     include_str!("../assets/raid-painter.js"),
     include_str!("../assets/live-hunt.js"),
     "\n})();"
 );
-const HUNT_FILM: &[u8] = include_bytes!("../assets/third-bell.mp4");
-const HUNT_POSTER: &[u8] = include_bytes!("../assets/sprites/third-bell.webp");
 
 fn village_sprite(path: &str) -> Option<&'static [u8]> {
     // A fixed manifest, never a path obtained from the request.
@@ -881,10 +878,6 @@ pub fn route_request_with_config(
         }
         ("GET", "/village-stage.js") => {
             return HttpResponse::ok_static("application/javascript; charset=utf-8", VILLAGE_STAGE);
-        }
-        ("GET", "/third-bell.mp4") => return HttpResponse::ok_bytes("video/mp4", HUNT_FILM),
-        ("GET", "/sprites/third-bell.webp") => {
-            return HttpResponse::ok_bytes("image/webp", HUNT_POSTER);
         }
         ("GET", path)
             if path.starts_with("/sprites/village/") || path.starts_with("/sprites/hunt/") =>
@@ -6000,7 +5993,8 @@ mod tests {
         assert_eq!(script.status, 200);
         let source = std::str::from_utf8(&script.body).unwrap();
         assert!(source.contains("window.mountVillageStage"));
-        assert!(source.contains("window.openGiantHunt"));
+        assert!(!source.contains("window.openGiantHunt"));
+        assert!(!ASSET_APP_JS.contains("단편 영화"));
         assert!(source.contains("window.mountLiveHunt"));
         assert!(source.contains("function runExhibition("));
         assert!(source.contains("function foeMotion("));
@@ -6043,12 +6037,8 @@ mod tests {
             assert_eq!(&resp.body[8..12], b"WEBP");
         }
         assert_eq!(get("/sprites/hunt/not-in-manifest.webp").status, 404);
-        let film = get("/third-bell.mp4?v=test");
-        assert_eq!(film.content_type, "video/mp4");
-        assert_eq!(&film.body[4..8], b"ftyp");
-        let poster = get("/sprites/third-bell.webp");
-        assert_eq!(poster.content_type, "image/webp");
-        assert_eq!(&poster.body[8..12], b"WEBP");
+        assert_eq!(get("/third-bell.mp4?v=test").status, 404);
+        assert_eq!(get("/sprites/third-bell.webp").status, 404);
     }
 
     #[test]

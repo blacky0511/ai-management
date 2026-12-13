@@ -12,7 +12,9 @@ function loadVillageImages(){
   }
   return villageImages
 }
-window.mountVillageStage=function(stage,reduced,onReady){
+window.mountVillageStage=function(stage,reduced,onReady,roles={}){
+  // Both scenes use this cast. Keep labels in sync with the employee directory.
+  for(const p of people)p.role=roles[p.id]||p.role
   const host=stage.querySelector('.st-yard')
   const floor=host.querySelector('.yard-floor'),ctx=floor.querySelector('canvas').getContext('2d',{alpha:false})
   const rail=host.querySelector('.yard-team'),status=host.querySelector('.yard-status')
@@ -62,8 +64,8 @@ window.mountVillageStage=function(stage,reduced,onReady){
       buttons.clear()
       for(const p of cast){
         const b=button(floor,'yard-actor')
-        b.innerHTML='<span></span><small></small>'
-        b.lastChild.textContent=p.role
+        b.innerHTML='<span><b></b><small></small></span>'
+        b.firstChild.lastChild.textContent=p.role
         buttons.set(p,b)
       }
       settle=true
@@ -80,34 +82,45 @@ window.mountVillageStage=function(stage,reduced,onReady){
     duty.sync([],clock,true)
     dirty=true
   }
-  // Prefer above the head, then below the boots or beside the actor. Skip a
-  // crowded label until there is space. Focus and hover always reveal it.
+  // Keep the name and role together. Prefer the last clear spot, then the
+  // closest free edge of the actor. Never discard a label in a crowded group.
   function placeLabels(poses){
-    const scale=W/floor.clientWidth
-    const obstacles=poses.map(s=>({x:s.x,y:s.y-s.h*.47,w:s.h*.15,h:s.h*.45}))
-    for(const s of [...poses].sort((a,b)=>Number(!!b.say)-Number(!!a.say))){
-      const b=buttons.get(s.p)
-      let winner
-      if(s.job?.priority>=4){
-        const label=b.firstChild
-        const w=scale*label.offsetWidth/2,h=scale*label.offsetHeight/2
-        const side=scale*b.offsetWidth*.65+w
-        const options=[[s.x,s.y-s.h-h-3],[s.x,s.y+h+3],
-          [s.x+side,s.y-s.h*.65+h],[s.x-side,s.y-s.h*.65+h]]
-        const order=[0,1,2,3]
-        if(b.anchor!==undefined)order.unshift(b.anchor)
-        for(const i of order){
-          const [x,y]=options[i]
-          if(x<w||x+w>W||y<h||y+h>H)continue
-          if(obstacles.some(o=>Math.abs(o.x-x)<o.w+w&&Math.abs(o.y-y)<o.h+h))continue
-          obstacles.push({x,y,w:w+3,h:h+3})
-          winner=i;break
+    const width=floor.clientWidth,height=floor.clientHeight
+    if(!width||!height)return
+    const obstacles=[],tags=[]
+    for(const s of poses){
+      const b=buttons.get(s.p),tag=b.firstChild
+      const x=s.x*width/W,y=s.y*height/H,body=b.offsetHeight
+      obstacles.push({x,y:y-body/2,w:body*.16,h:body*.49})
+      tags.push({b,tag,x,y,body,w:tag.offsetWidth/2,h:tag.offsetHeight/2})
+    }
+    // Place the bottom row first. There is less room to move a tag at the edge.
+    tags.sort((a,b)=>b.y-a.y)
+    for(const {b,tag,x,y,body,w,h} of tags){
+      const side=body*.18+w+3,below=h+3,above=-body-h-3
+      const choices=[[0,below],[0,above],[side,-body*.45],[-side,-body*.45],
+        [side,below],[-side,below],[side,above],[-side,above],
+        [side,-h],[-side,-h],[side,h-body],[-side,h-body],
+        [w*.8,below],[-w*.8,below],[w*.8,above],[-w*.8,above]]
+      let best=Infinity,winner
+      for(let i=0;i<choices.length;i++){
+        const [dx,dy]=choices[i]
+        const cx=Math.max(w+2,Math.min(width-w-2,x+dx)),cy=Math.max(h+2,Math.min(height-h-2,y+dy))
+        let score=i===b.anchor?-1:i
+        for(const o of obstacles){
+          const ox=w+o.w+2-Math.abs(o.x-cx),oy=h+o.h+2-Math.abs(o.y-cy)
+          if(ox>0&&oy>0)score+=o.tag?10000+ox*oy*10:20+ox*oy
         }
+        if(score<best){
+          best=score
+          winner={i,x:cx,y:cy,w,h,tag:true}
+        }
+        if(score<0)break
       }
-      if(winner===b.anchor)continue
-      b.anchor=winner
-      if(winner===undefined)delete b.dataset.anchor
-      else b.dataset.anchor=winner
+      obstacles.push(winner)
+      b.anchor=winner.i
+      tag.style.left='calc(50% + '+Math.round(winner.x-x)+'px)'
+      tag.style.top='calc(100% + '+Math.round(winner.y-y)+'px)'
     }
   }
   function drawPeople(poses){
@@ -117,7 +130,8 @@ window.mountVillageStage=function(stage,reduced,onReady){
       const caption=state?(s.dir&&s.onTask?'이동 중':state):'휴식'
       const text=s.say?s.p.name+'　'+s.say:s.p.name+(state?' · '+caption:'')
       b.toggleAttribute('data-speaking',!!s.say)
-      if(b.firstChild.textContent!==text)b.firstChild.textContent=text
+      const name=b.firstChild.firstChild
+      if(name.textContent!==text)name.textContent=text
       if(b.dataset.state!==(job?.kind||''))b.dataset.state=job?.kind||''
       bind(b,s.p,job,caption)
       if(b.x===s.x&&b.y===s.y&&b.sit===s.sit)continue
@@ -193,8 +207,10 @@ window.mountVillageStage=function(stage,reduced,onReady){
       bind(b,p,job,label+' · '+action)
     }
   }
-  function tick(ts,tod,visible){
+  let showRoles
+  function tick(ts,tod,visible,rolesOn){
     if(!loaded||!living||!visible||document.hidden||!stage.clientWidth){last=0;return}
+    if(rolesOn!==showRoles){showRoles=rolesOn;dirty=true}
     const light=tod==='night'?'moon':'sun'
     if(light!==sky){sky=light;dirty=true}
     if(!dirty&&(paused||ts-last<1000/30-1))return
@@ -214,6 +230,7 @@ window.mountVillageStage=function(stage,reduced,onReady){
     host.style.setProperty('--yard-top',top.offsetHeight+'px')
     host.style.setProperty('--yard-bottom',bottom.offsetHeight+'px')
   })
+  observer.observe(floor)
   observer.observe(host)
   observer.observe(top)
   observer.observe(bottom)

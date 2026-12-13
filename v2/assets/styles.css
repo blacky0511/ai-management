@@ -885,59 +885,7 @@ main.stage-mode {
   display:inline-block;margin:12px 0 0;padding:7px 14px;
   font-size:clamp(12px,1.9cqh,16px);background:#0c1618df;border-radius:5px;
 }
-.hunt-preview {
-  display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-start;
-  width:100%;aspect-ratio:16/9;padding:5.5%;font:inherit;
-  font-size:clamp(11px,min(2.5cqw,2.6cqh),21px);
-  border:1px solid #c2995e;border-radius:10px;color:#ffefd2;
-  background:linear-gradient(22deg,#07161aff 3%,#0e151dc2 25%,transparent 65%),
-    url("/sprites/third-bell.webp") center/cover;
-  box-shadow:0 14px 40px #0b0c10a3;cursor:pointer;
-}
-.hunt-preview small,.st-hunt small {color:#f7d699;letter-spacing:.1em;font-weight:700}
-.hunt-preview strong {font-size:2.55em;line-height:1.3;margin:.14em 0 .34em}
-.hunt-preview span {font-size:.88em;color:#211d0f;background:#ebca87;font-weight:700;padding:.64em 1em;border-radius:5px}
-.hunt-preview:hover,.hunt-preview:focus-visible {border-color:#fff2c6}
-.hunt-preview:hover span,.hunt-preview:focus-visible span {background:#ffe5ad}
 .st-stage:not(.has-yard,.has-raid) .st-switch {max-width:calc(100% - 24px);flex-wrap:wrap;justify-content:flex-end}
-button.st-pill.hunt-play {color:#ffe1a2;border-color:#be9652;background:#233c32;white-space:nowrap}
-button.st-pill.hunt-play:hover {color:#fff2d1;background:#375745}
-.st-hunt::backdrop {background:rgba(2,8,13,.85)}
-dialog.st-hunt {
-  width:min(96vw,calc((100dvh - 172px) * 16 / 9),1600px);
-  min-width:min(340px,96vw);max-width:96vw;max-height:96dvh;
-  padding:0;margin:auto;background:#112520;color:#ffeed0;
-  border:1px solid #ba985c;border-radius:10px;box-shadow:0 24px 100px #000b;
-}
-.st-hunt header,.st-hunt footer {
-  display:flex;align-items:center;gap:14px;padding:11px 19px;
-  background:linear-gradient(112deg,#1e382f,#0e1f1e);
-}
-.st-hunt header {border-bottom:1px solid #a48348}
-.st-hunt header img {width:32px;height:41px}
-.st-hunt h2 {margin:2px 0 0;font-size:19px;line-height:1.2}
-.st-hunt small {font-size:11px}
-.st-hunt .hunt-x {
-  margin-left:auto;color:inherit;font-size:28px;width:40px;height:40px;
-  border:0;background:transparent;line-height:1;cursor:pointer;border-radius:6px;
-}
-.st-hunt .hunt-x:hover {background:#ffffff20}
-.st-hunt video {display:block;width:100%;aspect-ratio:16/9;background:#020405}
-.st-hunt footer {border-top:1px solid #a48348;justify-content:space-between;font-size:14px;flex-wrap:wrap}
-.st-hunt footer b {color:#f1ce8b;margin-right:14px}
-.st-hunt footer span {line-height:1.6;color:#efebdc}
-.st-hunt select {
-  width:auto;max-width:min(100%,390px);padding:9px;color:#fff0ce;background:#182f27;
-  border:1px solid #bc9a5c;border-radius:5px;font:inherit;text-overflow:ellipsis;
-}
-.st-hunt :focus-visible,.hunt-preview:focus-visible {outline:2px solid #ffdc8b;outline-offset:-2px}
-@media(max-height:510px) and (orientation:landscape) {
-  dialog.st-hunt {width:calc((100dvh - 102px) * 16 / 9)}
-  .st-hunt header,.st-hunt footer {padding:2px 10px;gap:6px}
-  .st-hunt header img,.st-hunt small,.st-hunt footer b {display:none}
-  .st-hunt h2,.st-hunt footer {font-size:12px}
-  .st-hunt select {max-width:42%;padding:7px}
-}
 
 /* ---- 캐릭터 ---- */
 .actor {
@@ -11197,30 +11145,34 @@ body.stage-mode .st-wrap.st-layout-a.is-chat-hidden .st-chat-dock,
   position:absolute;transform:translate(-50%,-100%);background:none;box-shadow:none;
   width:3.2%;min-width:15px;border:0;padding:0;cursor:pointer;overflow:visible;
 }
-.yard-actor span,.yard-actor small {
-  display:none;position:absolute;bottom:102%;left:50%;transform:translateX(-50%);
-  font:700 clamp(10px,1.08cqw,19px)/1.4 Paperlogy,sans-serif;white-space:nowrap;
-  color:#fff4d9;background:#122820ef;border:1px solid #c9b477c9;border-radius:4px;
-  padding:.08em .42em;pointer-events:none;
+.yard-actor span {
+  position:absolute;top:102%;left:50%;transform:translate(-50%,-50%);
+  display:block;width:max-content;max-width:34cqw;pointer-events:none;text-align:center;
+  font:700 clamp(10px,1.18cqw,20px)/1.24 Paperlogy,sans-serif;letter-spacing:-.025em;
+  color:#fff9e8;background:#101e1aed;border:1px solid #c9b477ab;border-radius:5px;
+  padding:.12em .42em;box-shadow:0 1px 3px #080f1455;word-break:keep-all;
 }
-.yard-actor small {top:102%;bottom:auto;color:#f8d795}
-.yard-actor span {display:block;visibility:hidden}
+.yard-actor small {
+  display:block;color:#f7d18a;font-size:max(9px,.84em);font-weight:600;
+  line-height:1.3;white-space:nowrap;
+}
+.hide-proj-tags .yard-actor small {display:none}
+@container (max-width:650px) {
+  .yard-actor span {padding:.08em .22em;line-height:1.12}
+  .yard-actor small {font-size:8px;line-height:1.15}
+}
 .yard-actor:hover,.yard-actor:focus-visible {z-index:1200!important}
-.yard-actor:hover span,.yard-actor:focus-visible span,
-.st-wrap:not(.hide-proj-tags) .yard-actor:is(:hover,:focus-visible) small,
-.yard-actor[data-anchor] span {display:block;visibility:visible}
-.yard-actor[data-anchor="1"]:not(:hover,:focus-visible) span {top:102%;bottom:auto}
-.yard-actor[data-anchor="2"]:not(:hover,:focus-visible) span {top:35%;bottom:auto;left:115%;transform:none}
-.yard-actor[data-anchor="3"]:not(:hover,:focus-visible) span {top:35%;bottom:auto;left:auto;right:115%;transform:none}
-.yard-actor[data-state]:not([data-state=""]) span::before {
-  content:"";display:inline-block;width:.55em;height:.55em;border-radius:50%;
-  background:#9fe6b5;margin-right:.36em;vertical-align:.1em;
+.yard-actor:is(:hover,:focus-visible) span {background:#143b30;border-color:#ffde99}
+.yard-actor[data-state]:not([data-state=""]) b::before {
+  content:"";display:inline-block;width:.5em;height:.5em;border-radius:50%;
+  background:#9fe6b5;margin-right:.32em;vertical-align:.1em;
 }
 .yard-actor[data-speaking] span {
   color:#342418;background:#fffaeb;border-color:#9e7841;border-radius:7px;
   padding:.35em .68em;box-shadow:0 3px 9px #100e1244;
 }
-.yard-actor[data-speaking][data-state] span::before {display:none!important}
+.yard-actor[data-speaking] small {color:#80561d}
+.yard-actor[data-speaking] b::before {display:none!important}
 .yard-strip {
   width:100%;background:linear-gradient(to bottom,#172f27,#0d201b);
   border-top:1px solid #a68a525e;min-height:0;max-height:max(245px,16cqw);flex:1;
