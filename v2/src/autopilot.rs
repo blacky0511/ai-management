@@ -1832,6 +1832,7 @@ fn stop(
         // means the 3-way Council. Older stop events have no such field.
         json!({ "stage": stage, "reason": reason, "stage_schema": STOP_STAGE_SCHEMA }),
     )?;
+    crate::live_stream::close_error(task_id, &reason);
     if parent_task_id.is_none()
         && !cfg!(test)
         && crate::channels::telegram_run_receipt_enabled_from_env()
@@ -4125,6 +4126,7 @@ fn run_job_with_repair_budgets(
             if let Some(ref master_id) = task.parent_task_id {
                 let _ = maybe_aggregate_master_task(ledger, master_id, !cfg!(test));
             }
+            crate::live_stream::close_done(task_id, "");
             Ok(EVENT_FINISHED)
         }
         Err(err) => stop(ledger, task_id, project_id, "work", err.to_string()),

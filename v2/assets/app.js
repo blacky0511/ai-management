@@ -300,11 +300,43 @@
     return board.items.filter((i) => i && (i.status === "failed" || i.status === "delayed"));
   }
 
+  function stElapsedMinutesOf(job) {
+    if (!job) return 0;
+    const raw = job.runCreatedAt || job.dispatchedAt || job.createdAt || "";
+    const ms = typeof stUsToMs === "function" ? stUsToMs(raw) : 0;
+    if (!ms) return 0;
+    return Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  }
+
+  function stLongRunningJobs() {
+    const list = typeof st === "object" && st && Array.isArray(st.realJobs) ? st.realJobs : [];
+    return list
+      .filter((j) => j && j.status === "working" && !j.isMaster && !j.demo)
+      .map((j) => ({ job: j, mins: stElapsedMinutesOf(j) }))
+      .filter((x) => x.mins >= 60);
+  }
+
   function renderAlerts(blockedRuns) {
     state.lastBlockedRuns = Array.isArray(blockedRuns) ? blockedRuns : [];
     const active = state.lastBlockedRuns.filter((r) => !(st && st.acked && r && r.task_id && st.acked.has(r.task_id)));
     const autoAlerts = stAutomationAlertItems();
+    const longRuns = stLongRunningJobs();
     const banners = [];
+    if (longRuns.length > 0) {
+      const first = longRuns[0];
+      const summary = longRuns
+        .slice(0, 2)
+        .map(({ job, mins }) => {
+          const who = typeof stName === "function" && job.employeeId ? stName(job.employeeId) : job.employeeId || "워커";
+          return `${esc(who)} · ${esc(job.title || job.projectName || job.id.slice(0, 8))} (${mins}분째)`;
+        })
+        .join(", ");
+      const extra = longRuns.length > 2 ? ` 외 ${longRuns.length - 2}건` : "";
+      banners.push(`<div class="alert-banner alert-banner-long" role="alert">
+        <span><strong>1시간 초과 실행 중 (${longRuns.length}건)</strong> — ${summary}${extra} · 강제 중단 없이 계속 진행 중입니다</span>
+        <button type="button" class="alert-banner-btn" data-alert-act="watch-job" data-job="${esc(first.job.id)}">지켜보기</button>
+      </div>`);
+    }
     if (active.length > 0) {
       banners.push(`<div class="alert-banner" role="alert">
         <strong>차단 경보 (${active.length}건)</strong> —
@@ -332,6 +364,12 @@
     els.alertHost.addEventListener("click", (e) => {
       if (e.target.closest('[data-alert-act="open-routines"]')) {
         openRoutinesTab();
+        return;
+      }
+      const watchBtn = e.target.closest('[data-alert-act="watch-job"]');
+      if (watchBtn && watchBtn.dataset.job && typeof stOpenJob === "function") {
+        if (state.view !== "village") switchView("village");
+        stOpenJob(watchBtn.dataset.job);
       }
     });
   }
@@ -4831,6 +4869,7 @@
     st.cast = st.employees.filter((e) => !ST_HIDDEN.has(e.id) && !isOrgSeatId(e.id));
     st.owner = owner;
     st.realJobs = jobs;
+    renderAlerts(state.lastBlockedRuns || []);
     v2Notify.checkTransitions(jobs);
     v2Notify.checkAutomations(st.todayAutomations);
     stSyncBellBadge();
@@ -7910,6 +7949,25 @@
     return null;
   }
 
+  function stFormatLogClock(atMs) {
+    try {
+      const d = atMs ? new Date(Number(atMs)) : new Date();
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      const ss = String(d.getSeconds()).padStart(2, "0");
+      return `${hh}:${mm}:${ss}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function stRenderLiveTraceHtml(logs) {
+    if (!Array.isArray(logs) || !logs.length) return "";
+    return logs
+      .map((item) => `<li><time>${esc(item.time || "")}</time><span>${esc(item.text || "")}</span></li>`)
+      .join("");
+  }
+
   function stPatchLiveStreamDom(key, entry) {
     const dock = st.dom && st.dom.chatDock;
     if (!dock || !entry) return;
@@ -7926,17 +7984,30 @@
     const html = preview
       ? `<div class="st-md">${stMarkdownHtml(preview, { withJump: false })}</div>${entry.done ? "" : '<span class="st-live-cursor" aria-hidden="true">▍</span>'}`
       : "";
+    const logHtml = stRenderLiveTraceHtml(entry.logs);
     for (const tk of targetKeys) {
       const safeKey = String(tk).replace(/"/g, '\\"');
       if (entry.statusText) {
         msgEl.querySelectorAll(`[data-live-status="${safeKey}"]`).forEach((el) => {
-          el.textContent = entry.statusText;
+          el.textContent = `실시간 진행 보기 · ${entry.statusText}`;
         });
       }
       if (entry.text) {
         msgEl.querySelectorAll(`[data-live-stream="${safeKey}"]`).forEach((el) => {
           el.hidden = !html;
           el.innerHTML = html;
+        });
+      }
+      if (logHtml) {
+        msgEl.querySelectorAll(`[data-live-log="${safeKey}"]`).forEach((el) => {
+          el.hidden = false;
+          el.innerHTML = logHtml;
+          el.scrollTop = el.scrollHeight;
+        });
+      }
+      if (entry.longRunning) {
+        msgEl.querySelectorAll(`[data-live-long="${safeKey}"]`).forEach((el) => {
+          el.hidden = false;
         });
       }
     }
@@ -7954,6 +8025,8 @@
       key,
       text: "",
       statusText: "",
+      logs: [],
+      longRunning: false,
       linkedTaskId: "",
       lastSeq: 0,
       active: false,
@@ -8008,8 +8081,23 @@
           }
           const kind = (ev && ev.kind) || evKind;
           if (kind === "status" || kind === "tool") {
+            if (ev && ev.stage === "long_running") {
+              entry.longRunning = true;
+            }
             if (ev && ev.text) {
               entry.statusText = String(ev.text);
+              stPatchLiveStreamDom(key, entry);
+            }
+          } else if (kind === "log") {
+            if (ev && ev.text) {
+              if (!Array.isArray(entry.logs)) entry.logs = [];
+              entry.logs.push({
+                time: stFormatLogClock(ev.at_ms),
+                text: String(ev.text),
+              });
+              if (entry.logs.length > 40) {
+                entry.logs.splice(0, entry.logs.length - 40);
+              }
               stPatchLiveStreamDom(key, entry);
             }
           } else if (kind === "delta") {
@@ -8136,23 +8224,33 @@
       dividerChipHtml = `<div class="st-cb-divider"><span${tipAttr}>${esc(label)}${esc(pn)}${esc(reasonTxt)}에게 맡겼어요</span></div>`;
     }
 
-    // 3) 진행 중일 때만 보이는 실시간 '>' 토글 + 실시간 SSE 스트리밍 말풍선
+    // 3) 진행 중일 때만 보이는 실시간 '>' 토글 + 실시간 SSE 스트리밍·워커 활동 추적 + 1시간 초과 경고
     if (isWorking) {
       const liveKey = turn.pending && turn.dispatchKey ? turn.dispatchKey : turn.id;
-      const shouldStreamLive =
-        Boolean(turn.pending && turn.dispatchKey) ||
-        (!turn.isMaster &&
-          (turn.autoStage === "consult" ||
-            turn.autoStage === "submitting" ||
-            (turn.employeeId === ST_CHIEF && (turn.autoStage === "queued" || turn.autoStage === "prepare"))));
+      const shouldStreamLive = Boolean(turn.pending && turn.dispatchKey) || !turn.isMaster;
       if (shouldStreamLive && liveKey && !turn.demo) {
         stSubscribeLiveStream(liveKey);
       }
       const liveEntry = stGetLiveStreamEntry(turn);
       const effectiveStreamKey = (liveEntry && liveEntry.key) || liveKey || "";
       const pct = Math.floor(turn.progress || 0);
+      const elapsedMins = stElapsedMinutesOf(turn);
+      const isLongRunning = Boolean((liveEntry && liveEntry.longRunning) || elapsedMins >= 60);
+      const elapsedText =
+        (typeof stFormatElapsedKo === "function" &&
+          stFormatElapsedKo(turn.runCreatedAt || turn.dispatchedAt || turn.createdAt, Date.now())) ||
+        (elapsedMins > 0 ? `${elapsedMins}분 경과` : "");
       let liveLabel = (liveEntry && liveEntry.statusText) || turn.stageLabel || "진행 중";
-      let liveDetailHtml = `<p class="st-hint">${esc(stLeadText(turn, null))}</p>`;
+      const changedFilesMeta =
+        typeof turn.liveChangedCount === "number" && turn.liveChangedCount > 0
+          ? `<p class="st-cb-live-files">수정 중인 파일 ${turn.liveChangedCount}개${
+              Array.isArray(turn.liveChangedSample) && turn.liveChangedSample.length
+                ? `: ${esc(turn.liveChangedSample.slice(0, 4).join(", "))}${turn.liveChangedCount > 4 ? ` 외 ${turn.liveChangedCount - 4}개` : ""}`
+                : ""
+            }</p>`
+          : "";
+      const liveLogHtml = stRenderLiveTraceHtml(liveEntry && liveEntry.logs);
+      let liveDetailHtml = `${elapsedText ? `<p class="st-cb-live-meta">경과 시간: ${esc(elapsedText)}${isLongRunning ? " (1시간 초과 · 강제 중단 없음)" : ""}</p>` : ""}${changedFilesMeta}<p class="st-hint">${esc(stLeadText(turn, null))}</p><ul class="st-cb-live-trace" data-live-log="${esc(effectiveStreamKey)}"${liveLogHtml ? "" : " hidden"}>${liveLogHtml}</ul>`;
       const livePreview = liveEntry && liveEntry.text ? stCleanLiveStreamPreview(liveEntry.text) : "";
       const liveStreamHtml = livePreview
         ? `<div class="st-md">${stMarkdownHtml(livePreview, { withJump: false })}</div>${liveEntry && liveEntry.done ? "" : '<span class="st-live-cursor" aria-hidden="true">▍</span>'}`
@@ -8192,11 +8290,12 @@
               ${stFaceAvatar(ST_CHIEF, 24, "st-cb-av")}
               <b>${esc(stName(ST_CHIEF))}</b>
               <span class="st-cb-role">총괄</span>
+              <span class="st-cb-long-pill" data-live-long="${esc(effectiveStreamKey)}"${isLongRunning ? "" : " hidden"} title="1시간 넘게 실행 중입니다. > 를 눌러 진행 기록을 보고 이상하면 취소하세요.">1시간 초과${elapsedMins >= 60 ? ` · ${elapsedMins}분째` : ""}</span>
               <span class="st-cb-live-pill">진행 중 ${pct}%</span>
             </div>
             <div class="st-cb-body st-cb-live-stream" data-live-stream="${esc(effectiveStreamKey)}"${liveStreamHtml ? "" : " hidden"}>${liveStreamHtml}</div>
             <details class="st-chat-fold is-live" data-fold-key="${esc(foldKey)}"${isFoldOpen ? " open" : ""}>
-              <summary data-live-status="${esc(effectiveStreamKey)}">${esc(liveLabel)}</summary>
+              <summary data-live-status="${esc(effectiveStreamKey)}">실시간 진행 보기 · ${esc(liveLabel)}</summary>
               <div class="st-chat-fold-body">
                 <div class="st-progress"><i class="st-bar"><u style="width:${pct}%"></u></i><strong>${pct}%</strong></div>
                 ${liveDetailHtml}

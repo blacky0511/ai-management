@@ -185,6 +185,27 @@ pub fn publish_tool(key: &str, text: impl Into<String>) {
     );
 }
 
+pub fn publish_log(key: &str, text: impl Into<String>) {
+    let raw = text.into();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(safe) = crate::providers::redact_secrets_in_text(trimmed) else {
+        return;
+    };
+    let clipped: String = safe.chars().take(220).collect();
+    push_event(
+        key,
+        "log",
+        clipped,
+        Some("log".to_string()),
+        None,
+        None,
+        false,
+    );
+}
+
 pub fn publish_delta(key: &str, delta: impl Into<String>) {
     let d = delta.into();
     if d.is_empty() {
@@ -279,6 +300,7 @@ mod tests {
         let key = format!("test-stream-{}", uuid::Uuid::new_v4());
         publish_status(&key, "classify", "엘빈이 의도 파악 중...");
         publish_session(&key, "conv-abc-123");
+        publish_log(&key, "파일 수정 중: v2/src/server.rs");
         publish_delta(&key, "안녕");
         publish_delta(&key, "하세요!");
         publish_linked_task(&key, "task-999", "심층 상담 시작");
@@ -288,16 +310,17 @@ mod tests {
 
         let batch = wait_next(&key, 0, Duration::from_millis(50));
         assert!(batch.closed);
-        assert_eq!(batch.events.len(), 6);
+        assert_eq!(batch.events.len(), 7);
         assert_eq!(batch.events[0].kind, "status");
         assert_eq!(
             batch.events[1].conversation_id.as_deref(),
             Some("conv-abc-123")
         );
-        assert_eq!(batch.events[2].text, "안녕");
-        assert_eq!(batch.events[3].text, "하세요!");
-        assert_eq!(batch.events[4].linked_task_id.as_deref(), Some("task-999"));
-        assert_eq!(batch.events[5].kind, "done");
+        assert_eq!(batch.events[2].kind, "log");
+        assert_eq!(batch.events[3].text, "안녕");
+        assert_eq!(batch.events[4].text, "하세요!");
+        assert_eq!(batch.events[5].linked_task_id.as_deref(), Some("task-999"));
+        assert_eq!(batch.events[6].kind, "done");
 
         // Waiting after the final seq returns empty + closed immediately.
         let tail = wait_next(

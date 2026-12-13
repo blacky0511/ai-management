@@ -2546,11 +2546,15 @@ impl Ledger {
                 )?;
             if queued {
                 if let Some(dk) = idempotency_key {
-                    if is_plan_only && parent_id_ref.is_none() {
+                    if parent_id_ref.is_none() {
                         crate::live_stream::publish_linked_task(
                             dk,
                             &task.id,
-                            "엘빈이 실시간 답변을 이어 갑니다...",
+                            if is_plan_only {
+                                "엘빈이 실시간 답변을 이어 갑니다..."
+                            } else {
+                                "담당 대원 실시간 진행 기록을 연결했습니다..."
+                            },
                         );
                     }
                 }

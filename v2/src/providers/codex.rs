@@ -114,6 +114,18 @@ pub trait CodexRunner: Send + Sync {
         working_dir: Option<&Path>,
         timeout: Duration,
     ) -> Result<CodexCommandResult, ProviderError>;
+
+    fn run_with_stream(
+        &self,
+        command: &str,
+        args: &[String],
+        environment: &HashMap<String, String>,
+        working_dir: Option<&Path>,
+        timeout: Duration,
+        _live_stream_key: Option<&str>,
+    ) -> Result<CodexCommandResult, ProviderError> {
+        self.run(command, args, environment, working_dir, timeout)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -127,6 +139,18 @@ impl CodexRunner for ProcessRunner {
         environment: &HashMap<String, String>,
         working_dir: Option<&Path>,
         timeout: Duration,
+    ) -> Result<CodexCommandResult, ProviderError> {
+        self.run_with_stream(command_name, args, environment, working_dir, timeout, None)
+    }
+
+    fn run_with_stream(
+        &self,
+        command_name: &str,
+        args: &[String],
+        environment: &HashMap<String, String>,
+        working_dir: Option<&Path>,
+        timeout: Duration,
+        live_stream_key: Option<&str>,
     ) -> Result<CodexCommandResult, ProviderError> {
         let mut command = Command::new(command_name);
         if let Some(dir) = working_dir {
@@ -142,18 +166,56 @@ impl CodexRunner for ProcessRunner {
         let child = command
             .spawn()
             .map_err(|_| ProviderError::ToolUnavailable)?;
-        collect_child(child, timeout)
+        collect_child(
+            child,
+            timeout,
+            live_stream_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        )
     }
 }
 
-fn collect_child(mut child: Child, timeout: Duration) -> Result<CodexCommandResult, ProviderError> {
+fn collect_child(
+    mut child: Child,
+    timeout: Duration,
+    live_stream_key: Option<String>,
+) -> Result<CodexCommandResult, ProviderError> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let loop_stream_key = live_stream_key.clone();
 
     let stdout_handle = thread::spawn(move || -> io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
+        let mut line_buf = Vec::new();
+        let mut last_tool = String::new();
+        let mut chunk = [0u8; 4096];
         if let Some(mut pipe) = stdout_pipe {
-            pipe.read_to_end(&mut buffer)?;
+            loop {
+                let n = pipe.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &chunk[..n];
+                buffer.extend_from_slice(slice);
+                if let Some(ref key) = live_stream_key {
+                    line_buf.extend_from_slice(slice);
+                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        crate::providers::cli_agents::publish_cli_stream_line(
+                            key,
+                            &line,
+                            true,
+                            &mut last_tool,
+                        );
+                    }
+                    if line_buf.len() > 131_072 {
+                        line_buf.clear();
+                    }
+                }
+            }
         }
         Ok(buffer)
     });
@@ -167,6 +229,8 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CodexCommandResu
 
     let started = Instant::now();
     let mut timed_out = false;
+    let mut long_running_warned = false;
+    let warn_secs = crate::providers::cli_agents::WORKER_LONG_RUNNING_WARN_SECONDS;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|_| ProviderError::ProviderError)? {
             break status;
@@ -177,7 +241,25 @@ fn collect_child(mut child: Child, timeout: Duration) -> Result<CodexCommandResu
             let _ = stderr_handle.join();
             return Err(ProviderError::ProviderError);
         }
-        if started.elapsed() >= timeout {
+        let elapsed = started.elapsed();
+        if !long_running_warned
+            && elapsed >= Duration::from_secs(warn_secs)
+            && timeout > Duration::from_secs(warn_secs)
+        {
+            long_running_warned = true;
+            if let Some(ref key) = loop_stream_key {
+                crate::live_stream::publish_status(
+                    key,
+                    "long_running",
+                    "1시간 초과 실행 중 · 계속 진행 (이상 시 취소)",
+                );
+                crate::live_stream::publish_log(
+                    key,
+                    "실행 1시간 경과 — 강제 중단 없이 계속 진행 중입니다. 반복 오류가 보이면 [작업 취소]를 눌러 주세요.",
+                );
+            }
+        }
+        if elapsed >= timeout {
             timed_out = true;
             if let Some(status) = crate::autopilot::kill_child_tree(&mut child) {
                 break status;
@@ -442,12 +524,19 @@ impl<R: CodexRunner> ModelProvider for CodexAdapter<R> {
         } else {
             request.timeout_seconds
         };
-        let result = match self.runner.run(
+        let live_stream_key = request
+            .metadata
+            .get(crate::providers::cli_agents::LIVE_STREAM_KEY_METADATA_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let result = match self.runner.run_with_stream(
             command_name,
             &args,
             &allowlisted_environment(),
             working_dir,
             Duration::from_secs(timeout_seconds.max(1)),
+            live_stream_key,
         ) {
             Ok(result) => result,
             Err(error) => {

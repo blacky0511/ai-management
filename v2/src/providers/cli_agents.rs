@@ -160,6 +160,10 @@ pub struct OsCliRunner;
 
 const INTERNAL_DISABLE_IDLE_TIMEOUT_ENV: &str = "V2_INTERNAL_DISABLE_IDLE_TIMEOUT";
 const INTERNAL_LIVE_STREAM_KEY_ENV: &str = "V2_INTERNAL_LIVE_STREAM_KEY";
+const INTERNAL_LIVE_STREAM_WORKER_ENV: &str = "V2_INTERNAL_LIVE_STREAM_WORKER";
+/// Elapsed threshold (1 hour) after which long-running workers emit a visible UI warning
+/// instead of being forcibly killed.
+pub const WORKER_LONG_RUNNING_WARN_SECONDS: u64 = 3_600;
 
 impl CliProcessRunner for OsCliRunner {
     fn run(
@@ -179,6 +183,9 @@ impl CliProcessRunner for OsCliRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let live_stream_worker = environment
+            .get(INTERNAL_LIVE_STREAM_WORKER_ENV)
+            .is_some_and(|v| v == "1");
         let mut cmd = if cfg!(windows)
             && (command.to_ascii_lowercase().ends_with(".cmd")
                 || command.to_ascii_lowercase().ends_with(".bat"))
@@ -194,6 +201,7 @@ impl CliProcessRunner for OsCliRunner {
             .envs(environment.iter().filter(|(k, _)| {
                 k.as_str() != INTERNAL_DISABLE_IDLE_TIMEOUT_ENV
                     && k.as_str() != INTERNAL_LIVE_STREAM_KEY_ENV
+                    && k.as_str() != INTERNAL_LIVE_STREAM_WORKER_ENV
             }))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -229,6 +237,7 @@ impl CliProcessRunner for OsCliRunner {
             disable_idle_timeout,
             agy_guard.as_ref(),
             live_stream_key,
+            live_stream_worker,
         )
     }
 }
@@ -490,6 +499,7 @@ fn collect_child(
     disable_idle_timeout: bool,
     agy_guard: Option<&AgyOrphanGuardConfig>,
     live_stream_key: Option<String>,
+    live_stream_worker: bool,
 ) -> Result<CliCommandResult, ProviderError> {
     let started = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -500,6 +510,7 @@ fn collect_child(
     let err_act = Arc::clone(&last_activity_ms);
     let out_mon = agy_monitor.as_ref().map(Arc::clone);
     let err_mon = agy_monitor.as_ref().map(Arc::clone);
+    let loop_stream_key = live_stream_key.clone();
     let stdout_handle = thread::spawn(move || {
         read_pipe_tracking_activity(
             stdout_pipe,
@@ -508,10 +519,11 @@ fn collect_child(
             out_mon,
             false,
             live_stream_key,
+            live_stream_worker,
         )
     });
     let stderr_handle = thread::spawn(move || {
-        read_pipe_tracking_activity(stderr_pipe, started, err_act, err_mon, true, None)
+        read_pipe_tracking_activity(stderr_pipe, started, err_act, err_mon, true, None, false)
     });
 
     let idle_timeout = if disable_idle_timeout {
@@ -524,6 +536,7 @@ fn collect_child(
         .and(working_dir)
         .and_then(worktree_activity_fingerprint);
     let mut last_orphan_probe = Instant::now();
+    let mut long_running_warned = false;
 
     let mut timed_out = false;
     let mut idle_timed_out_secs: Option<u64> = None;
@@ -539,6 +552,23 @@ fn collect_child(
                     return Err(ProviderError::ProviderError);
                 }
                 let elapsed = started.elapsed();
+                if !long_running_warned
+                    && elapsed >= Duration::from_secs(WORKER_LONG_RUNNING_WARN_SECONDS)
+                    && timeout > Duration::from_secs(WORKER_LONG_RUNNING_WARN_SECONDS)
+                {
+                    long_running_warned = true;
+                    if let Some(ref key) = loop_stream_key {
+                        crate::live_stream::publish_status(
+                            key,
+                            "long_running",
+                            "1시간 초과 실행 중 · 계속 진행 (이상 시 취소)",
+                        );
+                        crate::live_stream::publish_log(
+                            key,
+                            "실행 1시간 경과 — 강제 중단 없이 계속 진행 중입니다. 반복 오류가 보이면 [작업 취소]를 눌러 주세요.",
+                        );
+                    }
+                }
                 if elapsed >= timeout {
                     timed_out = true;
                     crate::autopilot::kill_child_tree(&mut child);
@@ -664,14 +694,103 @@ fn collect_child(
     })
 }
 
-fn publish_agy_stream_line(key: &str, line: &str, last_tool_label: &mut String) {
+fn compact_stream_target(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let short = if parts.len() > 2 {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        normalized
+    };
+    let single_line = short.replace(['\r', '\n'], " ");
+    single_line.chars().take(72).collect()
+}
+
+fn format_worker_tool_label(tool_name: &str, target: Option<&str>) -> String {
+    let lower = tool_name.to_ascii_lowercase();
+    let verb = if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("replace")
+        || lower.contains("file_change")
+    {
+        "파일 수정"
+    } else if lower.contains("read") || lower.contains("view") || lower.contains("list") {
+        "파일 읽기"
+    } else if lower.contains("search")
+        || lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("find")
+    {
+        "코드 검색"
+    } else if lower.contains("command")
+        || lower.contains("shell")
+        || lower.contains("bash")
+        || lower.contains("exec")
+    {
+        "명령 실행"
+    } else if lower.contains("web") || lower.contains("browser") {
+        "외부 확인"
+    } else if lower.contains("think") || lower.contains("plan") {
+        "설계·정리"
+    } else {
+        "도구 실행"
+    };
+    match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => format!("{verb}: {}", compact_stream_target(t)),
+        None => format!("{verb} 중..."),
+    }
+}
+
+fn extract_tool_target_from_value(obj: &Value) -> Option<String> {
+    for key in [
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "command",
+        "CommandLine",
+        "pattern",
+        "query",
+        "url",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn publish_cli_stream_line(
+    key: &str,
+    line: &str,
+    is_worker_mode: bool,
+    last_tool_label: &mut String,
+) {
     let trimmed = line.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('{') {
+    if trimmed.is_empty() {
+        return;
+    }
+    if !trimmed.starts_with('{') {
+        if is_worker_mode {
+            let short: String = trimmed.chars().take(160).collect();
+            if *last_tool_label != short {
+                *last_tool_label = short.clone();
+                crate::live_stream::publish_log(key, short);
+            }
+        }
         return;
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return;
     };
+
+    // 1) Antigravity CLI (`agy --output-format stream-json`)
     let ev_name = val.get("event").and_then(Value::as_str).unwrap_or("");
     if ev_name == "init" {
         if let Some(cid) = val
@@ -682,7 +801,15 @@ fn publish_agy_stream_line(key: &str, line: &str, last_tool_label: &mut String) 
         {
             crate::live_stream::publish_session(key, cid);
         }
-        crate::live_stream::publish_status(key, "thinking", "엘빈 연결됨 · 생각 중...");
+        crate::live_stream::publish_status(
+            key,
+            "thinking",
+            if is_worker_mode {
+                "대원 연결됨 · 코드 살펴보는 중..."
+            } else {
+                "엘빈 연결됨 · 생각 중..."
+            },
+        );
         return;
     }
     if ev_name == "step_update" {
@@ -692,31 +819,153 @@ fn publish_agy_stream_line(key: &str, line: &str, last_tool_label: &mut String) 
         let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
         if step_type == "agent_response" {
             if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
-                if !delta.is_empty() {
+                if !delta.is_empty() && !is_worker_mode {
                     crate::live_stream::publish_delta(key, delta);
                 }
             }
             return;
         }
-        let lower = step_type.to_ascii_lowercase();
-        let label = if lower.contains("read") || lower.contains("view") || lower.contains("list") {
-            "파일·문서 읽는 중..."
-        } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
-            "코드·기록 검색 중..."
-        } else if lower.contains("command") || lower.contains("shell") || lower.contains("exec") {
-            "상태·명령 확인 중..."
-        } else if lower.contains("web") || lower.contains("browser") {
-            "외부 자료 확인 중..."
-        } else if lower.contains("think") || lower.contains("plan") {
-            "내용 정리·판단 중..."
+        let target = extract_tool_target_from_value(su).or_else(|| {
+            su.get("args")
+                .or_else(|| su.get("input"))
+                .and_then(extract_tool_target_from_value)
+        });
+        let label = if is_worker_mode {
+            format_worker_tool_label(step_type, target.as_deref())
         } else {
-            ""
+            let lower = step_type.to_ascii_lowercase();
+            if lower.contains("read") || lower.contains("view") || lower.contains("list") {
+                "파일·문서 읽는 중...".to_string()
+            } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+                "코드·기록 검색 중...".to_string()
+            } else if lower.contains("command") || lower.contains("shell") || lower.contains("exec")
+            {
+                "상태·명령 확인 중...".to_string()
+            } else if lower.contains("web") || lower.contains("browser") {
+                "외부 자료 확인 중...".to_string()
+            } else if lower.contains("think") || lower.contains("plan") {
+                "내용 정리·판단 중...".to_string()
+            } else {
+                String::new()
+            }
         };
         if !label.is_empty() && *last_tool_label != label {
-            *last_tool_label = label.to_string();
-            crate::live_stream::publish_tool(key, label);
+            *last_tool_label = label.clone();
+            crate::live_stream::publish_tool(key, &label);
+            if is_worker_mode {
+                crate::live_stream::publish_log(key, label);
+            }
         }
+        return;
     }
+
+    if !is_worker_mode {
+        return;
+    }
+
+    // 2) OMP (`--mode json`), Claude (`stream-json`), and Codex (`--json`) worker streams
+    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        // OMP tool execution events
+        "tool_execution_start" | "tool_call" => {
+            let tool = val
+                .get("toolName")
+                .or_else(|| val.get("tool"))
+                .or_else(|| val.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let target = val
+                .get("args")
+                .or_else(|| val.get("input"))
+                .and_then(extract_tool_target_from_value)
+                .or_else(|| extract_tool_target_from_value(&val));
+            let label = format_worker_tool_label(tool, target.as_deref());
+            if *last_tool_label != label {
+                *last_tool_label = label.clone();
+                crate::live_stream::publish_tool(key, &label);
+                crate::live_stream::publish_log(key, label);
+            }
+        }
+        // Claude / OMP assistant message blocks (`tool_use` / `toolCall` / short `text`)
+        "assistant" | "message_end" | "turn_end" => {
+            let msg = val.get("message").unwrap_or(&val);
+            if let Some(content) = msg.get("content").and_then(Value::as_array) {
+                for block in content {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "tool_use" || btype == "toolCall" || btype == "tool_call" {
+                        let tool = block
+                            .get("name")
+                            .or_else(|| block.get("toolName"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let target = block
+                            .get("input")
+                            .or_else(|| block.get("arguments"))
+                            .or_else(|| block.get("args"))
+                            .and_then(extract_tool_target_from_value);
+                        let label = format_worker_tool_label(tool, target.as_deref());
+                        if *last_tool_label != label {
+                            *last_tool_label = label.clone();
+                            crate::live_stream::publish_tool(key, &label);
+                            crate::live_stream::publish_log(key, label);
+                        }
+                    } else if btype == "text" {
+                        if let Some(txt) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                            .map(str::trim)
+                        {
+                            let note: String =
+                                format!("진행 메모: {txt}").chars().take(160).collect();
+                            if *last_tool_label != note {
+                                *last_tool_label = note.clone();
+                                crate::live_stream::publish_log(key, note);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Codex `--json` events
+        "item.started" | "item.completed" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let label = if itype == "command_execution" {
+                    let cmd = item.get("command").and_then(Value::as_str);
+                    format_worker_tool_label("command", cmd)
+                } else if itype == "file_change" {
+                    let first_path = item
+                        .get("changes")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("path").and_then(Value::as_str));
+                    format_worker_tool_label("file_change", first_path)
+                } else if itype == "agent_message" {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| format!("진행 메모: {}", l.trim()))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if !label.is_empty() && *last_tool_label != label {
+                    *last_tool_label = label.clone();
+                    if !label.starts_with("진행 메모:") {
+                        crate::live_stream::publish_tool(key, &label);
+                    }
+                    crate::live_stream::publish_log(key, label);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+fn publish_agy_stream_line(key: &str, line: &str, last_tool_label: &mut String) {
+    publish_cli_stream_line(key, line, false, last_tool_label);
 }
 
 fn read_pipe_tracking_activity<R: Read>(
@@ -726,6 +975,7 @@ fn read_pipe_tracking_activity<R: Read>(
     agy_monitor: Option<Arc<Mutex<AgyStreamMonitor>>>,
     is_stderr: bool,
     live_stream_key: Option<String>,
+    live_stream_worker: bool,
 ) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
@@ -795,7 +1045,12 @@ fn read_pipe_tracking_activity<R: Read>(
                                 }
                             }
                             if let Some(ref stream_key) = live_stream_key {
-                                publish_agy_stream_line(stream_key, &line, &mut last_tool_label);
+                                publish_cli_stream_line(
+                                    stream_key,
+                                    &line,
+                                    live_stream_worker,
+                                    &mut last_tool_label,
+                                );
                             }
                         }
                         if line_buf.len() > 131_072 {
@@ -2312,6 +2567,9 @@ impl<R: CliProcessRunner> ModelProvider for SubscriptionCliAdapter<R> {
                 INTERNAL_LIVE_STREAM_KEY_ENV.to_string(),
                 stream_key.to_string(),
             );
+            if request.execution_mode == ExecutionMode::WorkerExecution {
+                env.insert(INTERNAL_LIVE_STREAM_WORKER_ENV.to_string(), "1".to_string());
+            }
         }
         let mut result = match self.runner.run(
             command,
@@ -4482,5 +4740,70 @@ mod tests {
             .map(|e| e.text.as_str())
             .collect();
         assert_eq!(joined, "대표님, 바로 확인했습니다.");
+    }
+
+    #[test]
+    fn worker_stream_parser_extracts_omp_claude_codex_and_agy_activity() {
+        let stream_key = format!("test-worker-live-{}", uuid::Uuid::new_v4());
+        let mut last = String::new();
+        // OMP tool execution
+        publish_cli_stream_line(
+            &stream_key,
+            r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"C:\\repo\\src\\main.rs"}}"#,
+            true,
+            &mut last,
+        );
+        // Claude stream-json assistant tool_use
+        publish_cli_stream_line(
+            &stream_key,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"v2/src/worker.rs"}}]}}"#,
+            true,
+            &mut last,
+        );
+        // Codex --json command_execution + file_change
+        publish_cli_stream_line(
+            &stream_key,
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"cargo test --locked"}}"#,
+            true,
+            &mut last,
+        );
+        publish_cli_stream_line(
+            &stream_key,
+            r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"v2/assets/app.js"}]}}"#,
+            true,
+            &mut last,
+        );
+        // AGY worker tool step
+        publish_cli_stream_line(
+            &stream_key,
+            r#"{"event":"step_update","step_update":{"step_type":"grep_search","args":{"pattern":"strict_review_gate"}}}"#,
+            true,
+            &mut last,
+        );
+        crate::live_stream::close_done(&stream_key, "");
+
+        let batch = crate::live_stream::wait_next(&stream_key, 0, Duration::from_millis(50));
+        assert!(batch.closed);
+        let logs: Vec<&str> = batch
+            .events
+            .iter()
+            .filter(|e| e.kind == "log")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("파일 수정") && l.contains("src/main.rs")));
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("파일 읽기") && l.contains("worker.rs")));
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("명령 실행") && l.contains("cargo test")));
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("파일 수정") && l.contains("app.js")));
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("코드 검색") && l.contains("strict_review_gate")));
     }
 }

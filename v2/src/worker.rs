@@ -812,10 +812,23 @@ impl<P: ModelProvider + ?Sized> WorkerExecutor for ProviderWorkerExecutor<'_, P>
                 "task_id": context.task_id,
                 "run_id": context.run_id,
                 "worktree_id": context.worktree_id,
-                "uses_aside": uses_aside
+                "uses_aside": uses_aside,
+                crate::providers::cli_agents::LIVE_STREAM_KEY_METADATA_KEY: context.task_id
             }),
         };
 
+        crate::live_stream::publish_status(
+            &context.task_id,
+            "work",
+            "작업방 준비 완료 · 코드 분석·수정 중...",
+        );
+        crate::live_stream::publish_log(
+            &context.task_id,
+            format!(
+                "담당 대원({}) 실행 시작 ({})",
+                context.employee_id, context.model_id
+            ),
+        );
         let response = self.provider.complete(&request);
         let try_quota_fallback =
             |err_msg: &str| -> Option<Result<WorkerExecutionOutput, WorkerFailure>> {
@@ -3538,6 +3551,21 @@ fn execute_run_with_gate_review_and_policy(
     // build artifacts so project verification commands can read local runtime config without
     // polluting the committed patch.
     sync_worktree_include_files(&repo_root, &worktree_path);
+    crate::live_stream::publish_status(
+        &task.id,
+        "verify",
+        format!(
+            "파일 {}개 수정 완료 · 자동 검증 실행 중...",
+            changed_files.len()
+        ),
+    );
+    crate::live_stream::publish_log(
+        &task.id,
+        format!(
+            "파일 {}개 수정 완료 → 자동 빌드·테스트 검증 시작",
+            changed_files.len()
+        ),
+    );
 
     // Compare the recorded commit with its base for changes that weaken the checks themselves
     // (D-031): the gate below cannot tell a fixed bug from a deleted test. Findings do not stop

@@ -88,9 +88,9 @@ if ((Test-Path $ompWorkerExe) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_COMM
 if ((-not [string]::IsNullOrWhiteSpace($env:V2_OMP_COMMAND)) -and [string]::IsNullOrWhiteSpace($env:V2_OMP_ROUTING)) {
   $env:V2_OMP_ROUTING = "openai-codex,inferhub"
 }
-# Generous worker timeout while keeping chat/consult waits bounded.
+# Emergency ceiling (12h) instead of hard 1h kill: workers warn in UI after 1h while keeping 15m idle cutoff for truly hung runs.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_TIMEOUT_SECONDS)) {
-  $env:V2_WORKER_TIMEOUT_SECONDS = "3600"
+  $env:V2_WORKER_TIMEOUT_SECONDS = "43200"
 }
 # Early idle-timeout (15 min) cuts off hung workers with zero output and zero worktree edits.
 if ([string]::IsNullOrWhiteSpace($env:V2_WORKER_IDLE_TIMEOUT_SECONDS)) {
